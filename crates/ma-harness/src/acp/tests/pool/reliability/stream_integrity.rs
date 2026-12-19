@@ -120,6 +120,17 @@ async fn reverse_permission_for_another_session_is_rejected_not_answered() {
         texts[0].contains("cross-talk-turn"),
         "a misplaced reverse request must not stall the live turn"
     );
+    // Run a follow-up turn on the same pooled process so the FIFO stdin pipe delivers and flushes
+    // the client's rejection frame before we inspect the child's request log.
+    let sync_texts = open_and_drain(
+        &transport,
+        open_request("ws_1", "sesn_1", &["cross-talk-turn", "sync-turn"], None),
+    )
+    .await;
+    assert!(
+        sync_texts[0].contains("sync-turn"),
+        "the pooled process stays healthy after rejecting a foreign reverse request"
+    );
     let live_session = session_of(&fx.prompts()[0]);
     let foreign = fx.events("foreign_permission")[0]["sessionId"]
         .as_str()
