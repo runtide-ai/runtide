@@ -11,4 +11,15 @@ regexTarget = "line"
 regexes = [
   # Loopback development connection string in .env.example and docs.
   '''postgres://runtide:runtide@localhost:5432/runtide''',
+  # Synthetic sequential-hex session token ID in ma-domain identity unit tests.
+  '''stok_0123456789abcdef0123456789abcdef''',
+  # Empty Vault token env placeholder next to non-secret transit key name in .env.example.
+  '''MA_VAULT_TRANSIT_KEY=runtide''',
+  # Base64-encoded synthetic work poll payloads in crates/ma-worker/tests/fixtures/work/poll_decode.json.
+  '''eyJzZXNzaW9uc190b2tlbiI6InN0X3N5bnRoZXRpY19jbGFpbV90b2tlbiJ9''',
+  '''eyJvdGhlciI6InZhbHVlIn0''',
+  '''eyJzZXNzaW9uc190b2tlbiI6IiJ9''',
+  '''eyJzZXNzaW9uc190b2tlbiI6NDJ9''',
+  # Prose phrase in docs/roadmap.md (false positive on "authentication, organization/principal/RBAC").
+  '''authentication, organization/principal/RBAC roles''',
 ]

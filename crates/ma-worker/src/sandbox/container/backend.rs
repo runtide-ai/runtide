@@ -30,7 +30,7 @@ const EXEC_WRAPPER: &str =
 ///
 /// Uses `ps` when present (Linux images with procps and the host fake runtime) and falls back to
 /// `/proc/<pid>/status` so minimal Linux images need no extra tools.
-const KILL_TREE_SCRIPT: &str = r#"
+pub(super) const KILL_TREE_SCRIPT: &str = r#"
 pidfile="$1"
 root=$(cat "$pidfile" 2>/dev/null)
 rm -f "$pidfile"
@@ -42,7 +42,7 @@ if [ -d /proc ]; then
     p=${status#/proc/}
     p=${p%/status}
     parent=""
-    while IFS=' ' read -r key value _; do
+    while IFS=$' \t' read -r key value _; do
       if [ "$key" = "PPid:" ]; then parent="$value"; break; fi
     done < "$status" 2>/dev/null
     if [ -n "$parent" ]; then

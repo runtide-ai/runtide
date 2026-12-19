@@ -1134,3 +1134,46 @@ async fn cli_remove_handles_being_removed_race_as_idempotent() {
     assert_eq!(runtime.count("rm "), 1);
     runtime.cleanup();
 }
+
+#[test]
+fn kill_tree_script_parses_tab_delimited_linux_proc_status() {
+    let base = fresh_root("proc-tab-kill");
+    let fake_proc = base.join("proc");
+    for (pid, ppid) in [(60, 1), (64, 60), (65, 64), (99, 1)] {
+        let dir = fake_proc.join(pid.to_string());
+        std::fs::create_dir_all(&dir).expect("proc dir");
+        std::fs::write(
+            dir.join("status"),
+            format!("Name:\tsleep\nState:\tS (sleeping)\nPid:\t{pid}\nPPid:\t{ppid}\n"),
+        )
+        .expect("status");
+    }
+    let pidfile = base.join("exec.pid");
+    std::fs::write(&pidfile, "60\n").expect("pidfile");
+    let log = base.join("killed.log");
+
+    let script = format!(
+        "kill() {{ printf '%s %s\\n' \"$1\" \"$2\" >> \"{}\"; }}\n{}",
+        log.display(),
+        backend::KILL_TREE_SCRIPT.replace("/proc", &fake_proc.display().to_string())
+    );
+    let output = std::process::Command::new("/bin/bash")
+        .arg("-c")
+        .arg(script)
+        .arg("runtide-kill")
+        .arg(&pidfile)
+        .output()
+        .expect("run kill script");
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let recorded = std::fs::read_to_string(&log).expect("killed log");
+    assert_eq!(
+        recorded,
+        "-TERM 65\n-TERM 64\n-TERM 60\n-KILL 65\n-KILL 64\n-KILL 60\n"
+    );
+    assert!(!pidfile.exists(), "pidfile must be removed");
+    let _ = std::fs::remove_dir_all(&base);
+}

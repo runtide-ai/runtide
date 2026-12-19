@@ -150,7 +150,7 @@ matrices; release tag gates, `CHANGELOG.md`,
 
 Production hardening landed: versioned KMS envelope metadata with Vault Transit and rewrap/rotation;
 forced PostgreSQL RLS with workspace context pool hooks and a background database role; OIDC/JWT
-authentication, organization/principal/RBAC roles, service accounts, and audit-log query routes;
+authentication, organization, principal, and RBAC roles, service accounts, and audit-log query routes;
 retention/tombstone sweeps with workspace policy overrides; transactional event outbox processing
 with event metadata and cursor compatibility; the production container sandbox provider with
 resource limits, read-only mounts, and egress denial; structured JSON/text logging with redaction;
