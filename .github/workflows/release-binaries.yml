@@ -36,21 +36,36 @@ jobs:
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             asset_suffix: linux-x86_64
+            archive_ext: tar.gz
+            include_worker: true
             smoke_test: true
           - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             asset_suffix: linux-aarch64
+            archive_ext: tar.gz
+            include_worker: true
             smoke_test: true
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             asset_suffix: darwin-arm64
+            archive_ext: tar.gz
+            include_worker: true
             smoke_test: true
-          - os: macos-14
+          - os: macos-15
             target: x86_64-apple-darwin
             asset_suffix: darwin-x86_64
+            archive_ext: tar.gz
+            include_worker: true
             smoke_test: false
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_suffix: windows-x86_64
+            archive_ext: zip
+            include_worker: false
+            smoke_test: true
     steps:
       - name: Validate release tag format
+        shell: bash
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
@@ -70,10 +85,13 @@ jobs:
         with:
           key: release-bin-${{ matrix.target }}
       - name: Build and package release binaries
+        shell: bash
         env:
           RELEASE_TAG: ${{ inputs.tag }}
           TARGET_TRIPLE: ${{ matrix.target }}
           ASSET_SUFFIX: ${{ matrix.asset_suffix }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+          INCLUDE_WORKER: ${{ matrix.include_worker }}
           SMOKE_TEST: ${{ matrix.smoke_test }}
           CARGO_INCREMENTAL: "0"
           CARGO_PROFILE_RELEASE_STRIP: symbols
@@ -81,29 +99,59 @@ jobs:
         run: |
           set -euo pipefail
           export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
-          cargo build --locked --release --target "$TARGET_TRIPLE" --bin ma-server --bin ma-worker
+
+          bin_ext=""
+          if [ "$ARCHIVE_EXT" = "zip" ]; then
+            bin_ext=".exe"
+          fi
+
+          if [ "$INCLUDE_WORKER" = "true" ]; then
+            cargo build --locked --release --target "$TARGET_TRIPLE" --bin ma-server --bin ma-worker
+          else
+            cargo build --locked --release --target "$TARGET_TRIPLE" --bin ma-server
+          fi
 
           bin_dir="target/${TARGET_TRIPLE}/release"
-          file "${bin_dir}/ma-server" "${bin_dir}/ma-worker"
+          if command -v file >/dev/null 2>&1; then
+            if [ "$INCLUDE_WORKER" = "true" ]; then
+              file "${bin_dir}/ma-server${bin_ext}" "${bin_dir}/ma-worker${bin_ext}"
+            else
+              file "${bin_dir}/ma-server${bin_ext}"
+            fi
+          fi
+
           if [ "$SMOKE_TEST" = "true" ]; then
-            "${bin_dir}/ma-server" --help >/dev/null
-            "${bin_dir}/ma-worker" --help >/dev/null
+            "${bin_dir}/ma-server${bin_ext}" --help >/dev/null
+            if [ "$INCLUDE_WORKER" = "true" ]; then
+              "${bin_dir}/ma-worker${bin_ext}" --help >/dev/null
+            fi
           fi
 
           staging="runtide-${RELEASE_TAG}-${ASSET_SUFFIX}"
           mkdir -p "dist-bin/${staging}"
-          cp "${bin_dir}/ma-server" "dist-bin/${staging}/ma-server"
-          cp "${bin_dir}/ma-worker" "dist-bin/${staging}/ma-worker"
+          cp "${bin_dir}/ma-server${bin_ext}" "dist-bin/${staging}/ma-server${bin_ext}"
+          if [ "$INCLUDE_WORKER" = "true" ]; then
+            cp "${bin_dir}/ma-worker${bin_ext}" "dist-bin/${staging}/ma-worker${bin_ext}"
+          fi
           cp LICENSE README.md "dist-bin/${staging}/"
-          chmod 0755 "dist-bin/${staging}/ma-server" "dist-bin/${staging}/ma-worker"
-          tar -C dist-bin -czf "dist-bin/${staging}.tar.gz" "${staging}"
+
+          if [ "$ARCHIVE_EXT" = "zip" ]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path 'dist-bin/${staging}' -DestinationPath 'dist-bin/${staging}.zip' -Force"
+          else
+            chmod 0755 "dist-bin/${staging}/ma-server"
+            if [ "$INCLUDE_WORKER" = "true" ]; then
+              chmod 0755 "dist-bin/${staging}/ma-worker"
+            fi
+            tar -C dist-bin -czf "dist-bin/${staging}.tar.gz" "${staging}"
+          fi
+
           rm -rf "dist-bin/${staging}"
-          ls -lh "dist-bin/${staging}.tar.gz"
+          ls -lh "dist-bin/${staging}.${ARCHIVE_EXT}"
       - name: Upload binary archive artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-binary-${{ matrix.asset_suffix }}
-          path: dist-bin/*.tar.gz
+          path: dist-bin/*.${{ matrix.archive_ext }}
           retention-days: 1
           if-no-files-found: error
 
@@ -138,7 +186,7 @@ jobs:
             for file in existing/*; do
               base="$(basename "$file")"
               case "$base" in
-                SHA256SUMS|*.sig|*.pem|*.asc|runtide-*.tar.gz)
+                SHA256SUMS|*.sig|*.pem|*.asc|runtide-*.tar.gz|runtide-*.zip)
                   ;;
                 *)
                   cp "$file" "dist/$base"
