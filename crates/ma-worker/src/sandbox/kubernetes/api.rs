@@ -31,7 +31,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MANAGED_SELECTOR: &str = "runtide.managed=true";
 
 /// Kubernetes API client implementing [`PodRuntime`].
-pub(super) struct KubernetesApiRuntime {
+pub(in crate::sandbox) struct KubernetesApiRuntime {
     base_url: String,
     namespace: String,
     token_file: PathBuf,
@@ -52,7 +52,7 @@ impl std::fmt::Debug for KubernetesApiRuntime {
 
 impl KubernetesApiRuntime {
     /// Creates a runtime from validated provider options.
-    pub(super) fn new(options: &KubernetesPodSandboxOptions) -> Self {
+    pub(in crate::sandbox) fn new(options: &KubernetesPodSandboxOptions) -> Self {
         Self {
             base_url: options.api_url.trim_end_matches('/').to_owned(),
             namespace: options.namespace.clone(),

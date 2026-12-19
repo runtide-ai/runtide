@@ -9,17 +9,17 @@
 //! `subPath`, and are removed with bounded retry on completion, stop, lease loss, idle
 //! reclamation, and shutdown. Startup reconciliation removes only this worker's stale Pods.
 
-mod api;
+pub(in crate::sandbox) mod api;
 mod exec;
-mod exec_transport;
+pub(in crate::sandbox) mod exec_transport;
 mod factory;
 mod impl_sandbox;
 mod mounts;
-mod options;
+pub(in crate::sandbox) mod options;
 mod render;
-mod runtime;
+pub(in crate::sandbox) mod runtime;
 mod session;
-mod ws;
+pub(in crate::sandbox) mod ws;
 
 pub use factory::KubernetesPodSandboxFactory;
 pub use options::{

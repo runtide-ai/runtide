@@ -18,12 +18,15 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 /// Boxed bidirectional stream used by the exec WebSocket.
-pub(super) trait AsyncIo: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(in crate::sandbox) trait AsyncIo:
+    AsyncRead + AsyncWrite + Unpin + Send
+{
+}
 
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncIo for T {}
 
 /// One received WebSocket frame.
-pub(super) enum WsFrame {
+pub(in crate::sandbox) enum WsFrame {
     /// Binary payload (Kubernetes channel byte prefix + data).
     Binary(Vec<u8>),
     /// Ping control frame; caller responds with a pong.
@@ -37,7 +40,7 @@ pub(super) enum WsFrame {
 }
 
 /// WebSocket connection with buffered leftover bytes from the HTTP upgrade.
-pub(super) struct WsConn {
+pub(in crate::sandbox) struct WsConn {
     io: Box<dyn AsyncIo>,
     buffer: Vec<u8>,
 }
@@ -50,7 +53,7 @@ impl std::fmt::Debug for WsConn {
 
 impl WsConn {
     /// Wraps an upgraded stream plus any bytes read past the HTTP headers.
-    pub(super) fn new(io: Box<dyn AsyncIo>, leftover: Vec<u8>) -> Self {
+    pub(in crate::sandbox) fn new(io: Box<dyn AsyncIo>, leftover: Vec<u8>) -> Self {
         Self {
             io,
             buffer: leftover,
@@ -87,7 +90,7 @@ impl WsConn {
     }
 
     /// Reads one WebSocket frame.
-    pub(super) async fn read_frame(&mut self) -> Result<WsFrame, PodRuntimeError> {
+    pub(in crate::sandbox) async fn read_frame(&mut self) -> Result<WsFrame, PodRuntimeError> {
         let first = self.read_u8().await?;
         let second = self.read_u8().await?;
         let fin = first & 0x80 != 0;
@@ -166,12 +169,12 @@ impl WsConn {
     }
 
     /// Sends a masked pong control frame.
-    pub(super) async fn pong(&mut self, payload: &[u8]) -> Result<(), PodRuntimeError> {
+    pub(in crate::sandbox) async fn pong(&mut self, payload: &[u8]) -> Result<(), PodRuntimeError> {
         self.write_masked(0xa, payload).await
     }
 
     /// Sends a masked close control frame.
-    pub(super) async fn close(&mut self) -> Result<(), PodRuntimeError> {
+    pub(in crate::sandbox) async fn close(&mut self) -> Result<(), PodRuntimeError> {
         self.write_masked(0x8, &[]).await
     }
 }
@@ -185,13 +188,13 @@ fn random_bytes<const N: usize>() -> Result<[u8; N], PodRuntimeError> {
 }
 
 /// Generates a random base64 `Sec-WebSocket-Key`.
-pub(super) fn new_client_key() -> Result<String, PodRuntimeError> {
+pub(in crate::sandbox) fn new_client_key() -> Result<String, PodRuntimeError> {
     let bytes = random_bytes::<16>()?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 /// Computes the expected `Sec-WebSocket-Accept` value for a client key.
-pub(super) fn accept_key(key: &str) -> String {
+pub(in crate::sandbox) fn accept_key(key: &str) -> String {
     let digest = ring::digest::digest(
         &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
         format!("{key}{WS_GUID}").as_bytes(),

@@ -244,7 +244,7 @@ impl SessionProxyHandle for ProxyProcess {
     }
 }
 
-fn identity_json(identity: &EgressProxyIdentity) -> Value {
+pub(in crate::sandbox) fn identity_json(identity: &EgressProxyIdentity) -> Value {
     json!({
         "worker_id": identity.worker_id,
         "session_id": identity.session_id,
@@ -253,7 +253,7 @@ fn identity_json(identity: &EgressProxyIdentity) -> Value {
     })
 }
 
-fn config_json(config: &EgressConfig) -> Value {
+pub(in crate::sandbox) fn config_json(config: &EgressConfig) -> Value {
     json!({
         "allowed": config.allowed.iter().map(|entry| json!({
             "host": entry.host(),
@@ -328,7 +328,7 @@ async fn write_response(stdout: &mut tokio::io::Stdout, response: &Value) -> Res
         .map_err(|_| "flush control response failed".to_owned())
 }
 
-async fn handle_child_command(
+pub(in crate::sandbox) async fn handle_child_command(
     session: &mut Option<EgressProxySession>,
     command: &Value,
 ) -> (Value, bool) {

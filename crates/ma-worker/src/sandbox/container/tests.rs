@@ -59,7 +59,13 @@ fn claim(work_id: &str, generation: u64) -> SessionClaim {
 }
 
 mod api_mock;
+mod api_network_and_errors;
+mod cli_and_provision;
+#[path = "../kubernetes/tests.rs"]
+mod kubernetes_unit_tests;
 mod plan_contract;
+#[path = "../egress/proxy_process_tests.rs"]
+mod proxy_process_tests;
 
 #[test]
 fn validates_image_runtime_and_limits() {

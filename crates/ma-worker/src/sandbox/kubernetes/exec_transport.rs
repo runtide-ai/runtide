@@ -26,7 +26,7 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const OUTPUT_CHANNEL_CAPACITY: usize = 64;
 
 /// Target of one Kubernetes exec WebSocket upgrade.
-pub(super) struct ExecEndpoint {
+pub(in crate::sandbox) struct ExecEndpoint {
     /// Full `https://` or test-only `http://` exec URL.
     pub url: String,
     /// Bearer token for the Kubernetes API server.
@@ -46,7 +46,9 @@ impl std::fmt::Debug for ExecEndpoint {
 }
 
 /// Connects to the API server and starts a Kubernetes exec stream.
-pub(super) async fn start_exec(endpoint: ExecEndpoint) -> Result<PodExecProcess, PodRuntimeError> {
+pub(in crate::sandbox) async fn start_exec(
+    endpoint: ExecEndpoint,
+) -> Result<PodExecProcess, PodRuntimeError> {
     let url = Url::parse(&endpoint.url)
         .map_err(|_| PodRuntimeError::Message("invalid kubernetes exec URL".to_owned()))?;
     let stream = connect_stream(&url, endpoint.ca_cert_file.as_deref()).await?;
@@ -354,7 +356,7 @@ fn decode_channel_payload(payload: &[u8]) -> Result<ChannelPayload, PodRuntimeEr
 }
 
 /// Parses a Kubernetes `v4.channel.k8s.io` status JSON payload into an exit code.
-pub(super) fn parse_exec_status(data: &[u8]) -> Result<i64, PodRuntimeError> {
+pub(in crate::sandbox) fn parse_exec_status(data: &[u8]) -> Result<i64, PodRuntimeError> {
     let value: Value = serde_json::from_slice(data)
         .map_err(|_| PodRuntimeError::Message("kubernetes exec status was not JSON".to_owned()))?;
     match value.get("status").and_then(Value::as_str) {
