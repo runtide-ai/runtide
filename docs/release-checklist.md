@@ -104,19 +104,24 @@ automation:
   runtime git version check, and Trivy HIGH/CRITICAL scan). The scheduled upstream drift workflow
   runs separately on its weekly schedule and manual dispatch, reporting SDK/OpenAPI drift and
   failing on missing/unreachable upstream sources.
-- `release-publish` runs only after `release-gate` succeeds on a `v*` tag:
+- `release-binaries` (`.github/workflows/release-binaries.yml`) runs after `release-gate` on a `v*`
+  tag (and supports manual `workflow_dispatch` for an existing release tag) to compile stripped
+  `ma-server` and `ma-worker` release archives for `linux-x86_64`, `linux-aarch64`, `darwin-arm64`,
+  and `darwin-x86_64` (`runtide-<tag>-<target>.tar.gz`).
+- `release-publish` runs only after `release-gate` and `release-binaries` succeed on a `v*` tag:
   1. validates the tag again and generates `dist/sbom.cdx.json` with
      `scripts/generate-sbom.py` (CycloneDX 1.5 from `Cargo.lock`, no network) and `dist/NOTICE`
      with `scripts/generate-notice.py` (deterministic third-party license summary from locked
      `cargo metadata`; no network beyond cargo metadata);
   2. copies `CHANGELOG.md` and `spec/pins.md` into the release assets; `0.x` versions get release
-     notes prefixed with the pre-1.0 development-preview warning, while stable (`1.0`+) versions
-     use the changelog without the pre-1.0 label;
+     notes prefixed with the pre-1.0 compatibility notice, while stable (`1.0`+) versions use the
+     changelog without the pre-1.0 label;
   3. builds the multi-stage image with OCI labels and pushes
      `ghcr.io/<repository>:<tag>` and `ghcr.io/<repository>:sha-<commit>`, recording the digest in
      `dist/image-digest.txt`;
-  4. generates `dist/SHA256SUMS` and conditionally signs artifacts/image with repository secrets
-     (see "Release signing" below);
+  4. downloads the multi-platform `runtide-<tag>-<target>.tar.gz` archives into `dist/`, generates
+     `dist/SHA256SUMS`, and conditionally signs artifacts/image with repository secrets (see
+     "Release signing" below);
   5. creates or updates a GitHub release and uploads `dist/*`; `0.x` and prerelease versions pass
      `--prerelease`, while stable releases are published as normal releases.
 

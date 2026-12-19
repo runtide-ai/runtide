@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: release-binaries
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to build binaries for (e.g. v0.1.0)"
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and attach binaries for (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  build:
+    name: build-${{ matrix.asset_suffix }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            asset_suffix: linux-x86_64
+            smoke_test: true
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset_suffix: linux-aarch64
+            smoke_test: true
+          - os: macos-14
+            target: aarch64-apple-darwin
+            asset_suffix: darwin-arm64
+            smoke_test: true
+          - os: macos-14
+            target: x86_64-apple-darwin
+            asset_suffix: darwin-x86_64
+            smoke_test: false
+    steps:
+      - name: Validate release tag format
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid release tag: $RELEASE_TAG" >&2
+            exit 1
+          fi
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-bin-${{ matrix.target }}
+      - name: Build and package release binaries
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+          ASSET_SUFFIX: ${{ matrix.asset_suffix }}
+          SMOKE_TEST: ${{ matrix.smoke_test }}
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          COPYFILE_DISABLE: "1"
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          cargo build --locked --release --target "$TARGET_TRIPLE" --bin ma-server --bin ma-worker
+
+          bin_dir="target/${TARGET_TRIPLE}/release"
+          file "${bin_dir}/ma-server" "${bin_dir}/ma-worker"
+          if [ "$SMOKE_TEST" = "true" ]; then
+            "${bin_dir}/ma-server" --help >/dev/null
+            "${bin_dir}/ma-worker" --help >/dev/null
+          fi
+
+          staging="runtide-${RELEASE_TAG}-${ASSET_SUFFIX}"
+          mkdir -p "dist-bin/${staging}"
+          cp "${bin_dir}/ma-server" "dist-bin/${staging}/ma-server"
+          cp "${bin_dir}/ma-worker" "dist-bin/${staging}/ma-worker"
+          cp LICENSE README.md "dist-bin/${staging}/"
+          chmod 0755 "dist-bin/${staging}/ma-server" "dist-bin/${staging}/ma-worker"
+          tar -C dist-bin -czf "dist-bin/${staging}.tar.gz" "${staging}"
+          rm -rf "dist-bin/${staging}"
+          ls -lh "dist-bin/${staging}.tar.gz"
+      - name: Upload binary archive artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-binary-${{ matrix.asset_suffix }}
+          path: dist-bin/*.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  attach:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Download release binary archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: release-binary-*
+          path: dist
+          merge-multiple: true
+      - name: Fetch existing release assets for unified SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          asset_count="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets | length')"
+          if [ "$asset_count" -gt 0 ]; then
+            mkdir -p existing
+            gh release download "$RELEASE_TAG" --dir existing
+            shopt -s nullglob
+            for file in existing/*; do
+              base="$(basename "$file")"
+              case "$base" in
+                SHA256SUMS|*.sig|*.pem|*.asc|runtide-*.tar.gz)
+                  ;;
+                *)
+                  cp "$file" "dist/$base"
+                  ;;
+              esac
+            done
+          fi
+          ls -lh dist/
+      - name: Install cosign when signing is configured
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          SIGN_KEYLESS: ${{ secrets.SIGN_KEYLESS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${COSIGN_PRIVATE_KEY:-}" ] && [ "${SIGN_KEYLESS:-false}" != "true" ]; then
+            echo "cosign signing not configured; skipping installation"
+            exit 0
+          fi
+          if ! command -v cosign >/dev/null 2>&1; then
+            go install github.com/sigstore/cosign/v2/cmd/cosign@v2.4.1
+            echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Regenerate checksums and sign release artifacts
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          SIGN_KEYLESS: ${{ secrets.SIGN_KEYLESS }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_KEY_ID: ${{ secrets.GPG_KEY_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "${COSIGN_PRIVATE_KEY:-}" ]; then
+            printf '%s\n' "$COSIGN_PRIVATE_KEY" > "$RUNNER_TEMP/cosign.key"
+            chmod 600 "$RUNNER_TEMP/cosign.key"
+            export COSIGN_KEY="$RUNNER_TEMP/cosign.key"
+          fi
+          if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
+            export GNUPGHOME="$RUNNER_TEMP/gnupg"
+            mkdir -m 700 -p "$GNUPGHOME"
+            printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+            if [ -z "${GPG_KEY_ID:-}" ]; then
+              GPG_KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ {print $5; exit}')
+              export GPG_KEY_ID
+            fi
+          fi
+          bash scripts/release-sign.sh --output-dir dist dist/*
+      - name: Upload binary archives and updated checksums to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" dist/* --clobber
