@@ -698,7 +698,7 @@ jobs:
             fi
           done
           case "$version" in
-            0.*) echo "release $tag matches workspace version $version and required files are present (pre-1.0 development preview)" ;;
+            0.*) echo "release $tag matches workspace version $version and required files are present (pre-1.0 release)" ;;
             *) echo "release $tag matches workspace version $version and required files are present (stable release)" ;;
           esac
 
@@ -774,7 +774,7 @@ jobs:
           case "$version" in
             0.*)
               {
-                printf '%s\n\n' "**Development preview (pre-1.0).** This tagged build is a development preview, not a production release. See docs/release-checklist.md for the remaining production blockers."
+                printf '%s\n\n' "**Pre-1.0 release ($tag).** APIs, Helm defaults, and storage migrations follow pre-1.0 compatibility rules in docs/versioning.md. See docs/release-checklist.md for the operator pre-production verification checklist and docs/compatibility.md for the supported API surface."
                 cat CHANGELOG.md
               } > dist/release-notes.md
               ;;
