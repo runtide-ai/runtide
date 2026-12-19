@@ -141,7 +141,7 @@ jobs:
           cache: npm
           cache-dependency-path: compat/typescript/package-lock.json
       - name: Download ma-server binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ma-server
           path: target/debug
@@ -220,7 +220,7 @@ jobs:
           cache: maven
           cache-dependency-path: compat/java/pom.xml
       - name: Download ma-server binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ma-server
           path: target/debug
@@ -310,7 +310,7 @@ jobs:
           tools: composer:v2
           coverage: none
       - name: Download ma-server binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ma-server
           path: target/debug
@@ -407,7 +407,7 @@ jobs:
           go install github.com/anthropics/anthropic-cli/v2/cmd/ant@v2.20.0
           echo "ANT_BIN=$(go env GOPATH)/bin/ant" >> "$GITHUB_ENV"
       - name: Download ma-server binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ma-server
           path: target/debug
@@ -826,7 +826,7 @@ jobs:
           echo "RELEASE_IMAGE_DIGEST=$digest" >> "$GITHUB_ENV"
           printf '%s@%s\n' "$image" "$digest" > dist/image-digest.txt
       - name: Download release binary archives
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-binary-*
           path: dist
