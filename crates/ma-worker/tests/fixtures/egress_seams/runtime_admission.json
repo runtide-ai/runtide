@@ -1,0 +1,94 @@
+{
+  "cases": [
+    {
+      "name": "available-runtime-without-required-egress-admits",
+      "runtime": "available",
+      "runtime_reason": null,
+      "egress_required": false,
+      "gateway": "available",
+      "active_containers": 0,
+      "max_containers": 8,
+      "expected": { "decision": "admit" }
+    },
+    {
+      "name": "available-runtime-required-egress-available-gateway-admits",
+      "runtime": "available",
+      "runtime_reason": null,
+      "egress_required": true,
+      "gateway": "available",
+      "active_containers": 2,
+      "max_containers": 8,
+      "expected": { "decision": "admit" }
+    },
+    {
+      "name": "unavailable-runtime-fails-closed",
+      "runtime": "unavailable",
+      "runtime_reason": "socket_unavailable",
+      "egress_required": false,
+      "gateway": "available",
+      "active_containers": 0,
+      "max_containers": 8,
+      "expected": { "decision": "reject", "reason": "runtime_unavailable" }
+    },
+    {
+      "name": "unavailable-runtime-prioritized-over-required-egress",
+      "runtime": "unavailable",
+      "runtime_reason": "connection_failed",
+      "egress_required": true,
+      "gateway": "unavailable",
+      "active_containers": 0,
+      "max_containers": 8,
+      "expected": { "decision": "reject", "reason": "runtime_unavailable" }
+    },
+    {
+      "name": "unavailable-runtime-timeout-rejects",
+      "runtime": "unavailable",
+      "runtime_reason": "timed_out",
+      "egress_required": false,
+      "gateway": "available",
+      "active_containers": 1,
+      "max_containers": 8,
+      "expected": { "decision": "reject", "reason": "runtime_unavailable" }
+    },
+    {
+      "name": "required-egress-with-unavailable-gateway-rejects",
+      "runtime": "available",
+      "runtime_reason": null,
+      "egress_required": true,
+      "gateway": "unavailable",
+      "active_containers": 0,
+      "max_containers": 8,
+      "expected": { "decision": "reject", "reason": "egress_proxy_unavailable" }
+    },
+    {
+      "name": "optional-egress-with-unavailable-gateway-admits",
+      "runtime": "available",
+      "runtime_reason": null,
+      "egress_required": false,
+      "gateway": "unavailable",
+      "active_containers": 3,
+      "max_containers": 8,
+      "expected": { "decision": "admit" }
+    },
+    {
+      "name": "at-quota-rejects",
+      "runtime": "available",
+      "runtime_reason": null,
+      "egress_required": false,
+      "gateway": "available",
+      "active_containers": 3,
+      "max_containers": 3,
+      "expected": { "decision": "reject", "reason": "container_quota_exceeded" }
+    },
+    {
+      "name": "below-quota-admits",
+      "runtime": "available",
+      "runtime_reason": null,
+      "egress_required": true,
+      "gateway": "available",
+      "active_containers": 2,
+      "max_containers": 3,
+      "expected": { "decision": "admit" }
+    }
+  ]
+}

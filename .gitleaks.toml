@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# gitleaks configuration: the default rules, plus a narrow allowlist for
+# known false positives. Every allowlist entry must say why it is safe.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Placeholder values and synthetic test credentials"
+regexTarget = "line"
+regexes = [
+  # Loopback development connection string in .env.example and docs.
+  '''postgres://runtide:runtide@localhost:5432/runtide''',
+]

@@ -1,0 +1,157 @@
+# Production values example for the Runtide Helm chart.
+#
+# Copy this file, replace every *.example.internal placeholder, the image
+# coordinates, and the worker.environmentId placeholder with your real values,
+# create the runtide-secrets Secret (secrets never live in this file), then
+# render and install per docs/helm.md "Quick install".
+#
+# This example passes the chart's render-time validation (runtide.validateValues)
+# on top of the chart defaults, but it is a starting point, not a working
+# deployment: it needs real endpoints, a real environment key, and a reachable
+# runtime socket on every node that runs worker pods.
+#
+# Values not listed here fall back to the defaults and comments in
+# charts/runtide/values.yaml; see docs/helm.md for the full values reference.
+
+# The production profile is the chart default; kept explicit so a copied file
+# never silently downgrades it. The server requires Vault Transit KMS and S3
+# blobs; the worker requires the container or kubernetes sandbox and an https server URL.
+deploymentProfile: production
+
+image:
+  # Mirror the release image into your registry and pin an immutable tag (or
+  # set digest instead of tag for reproducible deploys).
+  repository: registry.example.internal/runtide/runtide
+  tag: "0.1.0"
+  digest: ""
+
+# Secrets stay in an externally managed Secret referenced by name. Create
+# runtide-secrets with the MA_DATABASE_URL, MA_DATABASE_BACKGROUND_URL,
+# MA_DATABASE_MIGRATE_URL, MA_VAULT_TOKEN, MA_S3_ACCESS_KEY_ID,
+# MA_S3_SECRET_ACCESS_KEY, MA_ANTHROPIC_API_KEY, and MA_WORKER_ENVIRONMENT_KEY
+# keys before installing (see the Quick install section in docs/helm.md for the
+# exact commands). Never commit secret values into a values file.
+secrets:
+  create: false
+  existingSecret: runtide-secrets
+
+server:
+  # Public https URL behind your ingress; the production profile requires
+  # https. Enrollment links and other absolute server URLs use this base.
+  publicBaseUrl: "https://runtide.example.internal"
+  # The production profile never auto-migrates at startup; apply the schema
+  # first with the migrations hook Job or the pre-deploy Job (docs/helm.md).
+  autoMigrate: false
+  kms:
+    provider: vault
+    vault:
+      # Must use https in the production profile. The default port 443 matches
+      # the server NetworkPolicy HTTPS egress rule; add a dedicated
+      # networkPolicy.server.extraEgress rule if Vault listens on 8200.
+      address: "https://vault.example.internal"
+      transitKey: "runtide"
+  blob:
+    backend: s3
+    s3:
+      # Must use https in the production profile.
+      endpoint: "https://s3.example.internal"
+      bucket: "runtide"
+      region: "us-east-1"
+  model:
+    provider: anthropic
+    # Must use https in the production profile.
+    anthropicBaseUrl: "https://api.anthropic.com"
+
+# Render the Ingress for the server Service when your ingress controller
+# terminates TLS for the publicBaseUrl host. Adjust className and add your
+# ingress controller class and TLS secret for your cluster.
+ingress:
+  enabled: true
+  className: "nginx"
+  hosts:
+    - host: runtide.example.internal
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+worker:
+  # Must use https in the production profile; point at the same public URL the
+  # ingress serves (or the in-cluster server URL when workers share the
+  # namespace).
+  serverUrl: "https://runtide.example.internal"
+  # Required at runtime: create the environment through the server admin
+  # API/CLI and replace this placeholder with its env_... id; put the matching
+  # ma_env_... key in the Secret as MA_WORKER_ENVIRONMENT_KEY.
+  environmentId: "env_REPLACE_ME"
+  # Worker identity (MA_WORKER_ID). Leave empty to use each pod's stable name
+  # (unique live, stable across container restarts). Set a fixed unique value
+  # only for a single-replica deployment (or one release per worker / a
+  # StatefulSet with per-pod identity); the chart rejects a fixed value when
+  # multiple live replicas could share it. A fixed value additionally requires
+  # an upgrade strategy that never runs the new pod beside the old one, because
+  # both pods would share MA_WORKER_ID and the new pod's startup reconciliation
+  # would remove session containers the old pod still uses: either override
+  # worker.strategy to `type: Recreate` (clearing the default rollingUpdate
+  # fields) or set `rollingUpdate.maxSurge: 0` with `maxUnavailable: 1` (Kubernetes
+  # rejects maxSurge=0 together with maxUnavailable=0). The chart rejects a
+  # fixed workerId with the default maxSurge=1 RollingUpdate strategy.
+  # Crash recovery of session containers
+  # requires the same identity to run startup reconciliation on the same host
+  # runtime; a replaced pod on a new node cannot remove containers from the old
+  # node's runtime.
+  workerId: ""
+  # The container sandbox bind-mounts workRoot into runtime containers, and the
+  # host Docker daemon resolves that path on the host, so the work volume must
+  # exist there too: keep workRootVolume.hostPath equal to worker.workRoot.
+  # Pre-create it on every worker node owned by 10001:10001 (for example
+  # `install -d -m 0700 -o 10001 -g 10001 /var/lib/runtide/work`); kubelet
+  # does not apply pod fsGroup ownership to hostPath volumes. Use Directory
+  # type so a missing/unwritable path fails at mount instead of producing
+  # per-work permission errors. A pvc is only valid when the runtime daemon
+  # itself sees the same claim at the same path, never with the node socket.
+  workRoot: "/var/lib/runtide/work"
+  workRootVolume:
+    type: hostPath
+    hostPath: "/var/lib/runtide/work"
+    hostPathType: Directory
+    claimName: ""
+  sandbox:
+    provider: container
+    # Kubernetes Pod sandbox alternative (ADR 0043): set provider: kubernetes, pre-create the
+    # sandbox namespace, use a shared work volume (workRootVolume.type=pvc with a matching
+    # claimName, or hostPath equal to worker.workRoot), leave container.egress as "none", and
+    # acknowledge per-Pod PID/disk quota and NetworkPolicy enforcement. See docs/helm.md.
+    # kubernetes:
+    #   image: "registry.example.internal/runtide/sandbox-runtime:0.1.0"
+    #   namespace: "runtide-sandboxes"
+    #   workVolumeType: pvc
+    #   workVolumeName: "runtide-work"
+    #   quotaEnforcementAcknowledged: true
+    container:
+      # Mirror the sandbox runtime image into your registry and pin an explicit
+      # tag or digest for production.
+      image: "runtide/sandbox-runtime:0.1.0"
+      # The docker runtime talks to the Docker API over the mounted socket and
+      # needs no CLI in the worker image; podman or absolute-path runtimes must
+      # provide that CLI in the worker image.
+      runtime: docker
+      # `none` blocks all container egress. `proxied` attaches each session to a per-session
+      # internal network with DNS pinned to 127.0.0.1 and the worker's host-side
+      # credential-injecting proxy, requires egressAllowlist entries (exact host[:port]), and
+      # requires the host/network firewall prerequisite in
+      # docs/adr/0042-proxied-egress-host-firewall-prerequisite.md. Keep `egressAllowHttp: false`
+      # in production. When switching to proxied, set egressHostGatewayFirewallAcknowledged:
+      # true only after enforcing the firewall rule; the chart and worker fail closed otherwise.
+      egress: none
+      egressProxyPort: 3128
+      egressHostGatewayFirewallAcknowledged: false
+  # The docker container sandbox requires this: mount the node runtime socket
+  # into worker pods (render-time validation rejects docker without it). If the
+  # socket needs group access for UID 10001, add its GID to
+  # worker.podSecurityContext.supplementalGroups. Hosting a Docker daemon
+  # socket is a privileged host integration; prefer a dedicated node pool.
+  runtimeSocket:
+    enabled: true
+    path: /var/run/docker.sock
+    type: Socket

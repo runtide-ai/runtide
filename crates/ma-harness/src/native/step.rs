@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Step preparation, request budgeting, and context-overflow recovery helpers.
+
+use std::sync::Arc;
+
+use crate::compaction::{CompactionRun, checkpoint_for, compaction_pressure, run_compaction};
+use crate::context::{
+    CompactionCheckpoint, ModelContext, derive_model_context_with_resources_and_checkpoint,
+};
+use crate::driver::{
+    CompactionTrigger, DriverAttemptRef, DriverAttemptRetry, DriverCompaction, DriverError,
+    DriverStepFailure, DriverStepInput, DriverStepOutcome, HarnessHost,
+};
+use crate::loop_guard::{LoopGuardConfig, LoopGuardDecision};
+use crate::model::Message;
+use crate::provider::{ModelProviderRoute, ModelRequest, ProviderFailure};
+use crate::retry::{ProviderErrorKind, official_error_type};
+
+pub(super) struct StepSetup {
+    pub(super) prepared: PreparedRequest,
+    pub(super) compaction_used: bool,
+}
+
+pub(super) async fn prepare_step(
+    host: &dyn HarnessHost,
+    input: &DriverStepInput,
+    route: &dyn ModelProviderRoute,
+    context_window: Option<u64>,
+    loop_guard: LoopGuardConfig,
+) -> Result<Result<StepSetup, DriverStepOutcome>, DriverError> {
+    let mut context = match derive_context(input, route, None) {
+        Ok(context) => context,
+        Err(outcome) => return Ok(Err(outcome)),
+    };
+    let mut compaction_used = false;
+    if let Some(prompt_tokens) = compaction_pressure(context_window, &context) {
+        // Any threshold trigger consumes the step's single compaction allowance so a failed
+        // summarizer cannot be followed by a second overflow-triggered compaction in this step.
+        compaction_used = true;
+        match compact_step(
+            host,
+            input,
+            route,
+            CompactionTrigger::Threshold,
+            prompt_tokens,
+        )
+        .await?
+        {
+            StepCompaction::Applied { checkpoint } => {
+                context = match derive_context(input, route, Some(&checkpoint)) {
+                    Ok(context) => context,
+                    Err(outcome) => return Ok(Err(outcome)),
+                };
+            }
+            StepCompaction::Interrupted => {
+                return Ok(Err(DriverStepOutcome::InterruptedBeforeAttempt));
+            }
+            // Threshold-triggered compaction is an optimization: when the summarizer fails while
+            // the uncompacted request still fits, proceed with it instead of terminating the
+            // session. Overflow-triggered pre-step budget checks still fail closed below.
+            StepCompaction::Failed(_) | StepCompaction::NotApplicable => {}
+        }
+    }
+    match prepare_request(host, loop_guard, input, route, context) {
+        Ok(prepared) => Ok(Ok(StepSetup {
+            prepared,
+            compaction_used,
+        })),
+        Err(outcome) => Ok(Err(outcome)),
+    }
+}
+
+pub(super) enum OverflowRecovery {
+    Applied(PreparedRequest),
+    Interrupted,
+    Failed(ProviderFailure),
+    NotApplicable,
+    Outcome(DriverStepOutcome),
+}
+
+pub(super) async fn recover_context_overflow(
+    host: &dyn HarnessHost,
+    input: &DriverStepInput,
+    route: &dyn ModelProviderRoute,
+    loop_guard: LoopGuardConfig,
+    attempt: &DriverAttemptRef,
+    failure: &ProviderFailure,
+    tokens_before: u64,
+) -> Result<OverflowRecovery, DriverError> {
+    match compact_step(
+        host,
+        input,
+        route,
+        CompactionTrigger::ContextOverflow,
+        tokens_before,
+    )
+    .await?
+    {
+        StepCompaction::Applied { checkpoint } => {
+            host.record_attempt_retry(DriverAttemptRetry {
+                attempt: attempt.clone(),
+                failure: failure.clone(),
+            })
+            .await?;
+            let context = match derive_context(input, route, Some(&checkpoint)) {
+                Ok(context) => context,
+                Err(outcome) => return Ok(OverflowRecovery::Outcome(outcome)),
+            };
+            match prepare_request(host, loop_guard, input, route, context) {
+                Ok(prepared) => Ok(OverflowRecovery::Applied(prepared)),
+                Err(outcome) => Ok(OverflowRecovery::Outcome(outcome)),
+            }
+        }
+        StepCompaction::Interrupted => Ok(OverflowRecovery::Interrupted),
+        StepCompaction::Failed(compaction_failure) => {
+            Ok(OverflowRecovery::Failed(compaction_failure))
+        }
+        StepCompaction::NotApplicable => Ok(OverflowRecovery::NotApplicable),
+    }
+}
+
+pub(super) enum StepCompaction {
+    Applied { checkpoint: CompactionCheckpoint },
+    NotApplicable,
+    Interrupted,
+    Failed(ProviderFailure),
+}
+
+pub(super) fn failed_before_attempt(failure: ProviderFailure) -> DriverStepOutcome {
+    DriverStepOutcome::Failed(Box::new(DriverStepFailure {
+        attempt: None,
+        failure,
+        exhausted: false,
+    }))
+}
+
+pub(super) fn derive_context(
+    input: &DriverStepInput,
+    route: &dyn ModelProviderRoute,
+    checkpoint: Option<&CompactionCheckpoint>,
+) -> Result<ModelContext, DriverStepOutcome> {
+    derive_model_context_with_resources_and_checkpoint(
+        &input.events,
+        &input.agent_snapshot,
+        &input.thread_id,
+        &input.attempts,
+        route.provider_id(),
+        route.wire_model(),
+        &input.discovered_mcp,
+        &input.memory_stores,
+        checkpoint,
+    )
+    .map_err(|error| {
+        failed_before_attempt(ProviderFailure {
+            message: error.to_string(),
+            retryable: false,
+            retry_after: None,
+            error_type: "model_request_failed_error".to_owned(),
+            context_overflow: false,
+        })
+    })
+}
+
+pub(super) async fn compact_step(
+    host: &dyn HarnessHost,
+    input: &DriverStepInput,
+    route: &dyn ModelProviderRoute,
+    trigger: CompactionTrigger,
+    tokens_before: u64,
+) -> Result<StepCompaction, DriverError> {
+    let outcome = run_compaction(
+        host,
+        route,
+        &input.events,
+        &input.thread_id,
+        &input.session_id,
+        trigger,
+        tokens_before,
+        input.step_timeout,
+    )
+    .await?;
+    match outcome {
+        CompactionRun::Summarized {
+            summary,
+            usage,
+            plan,
+        } => {
+            let checkpoint = checkpoint_for(&plan, &summary);
+            host.commit_compaction(DriverCompaction {
+                summary,
+                boundary_seq: plan.boundary_seq,
+                boundary_event_id: plan.boundary_event_id,
+                tokens_before: plan.tokens_before,
+                trigger,
+                provider_id: route.provider_id().to_owned(),
+                wire_model: route.wire_model().to_owned(),
+                usage,
+            })
+            .await?;
+            Ok(StepCompaction::Applied { checkpoint })
+        }
+        CompactionRun::NotApplicable => Ok(StepCompaction::NotApplicable),
+        CompactionRun::Interrupted => Ok(StepCompaction::Interrupted),
+        CompactionRun::Failed(failure) => Ok(StepCompaction::Failed(failure)),
+    }
+}
+
+pub(super) struct PreparedRequest {
+    pub(super) request: Arc<ModelRequest>,
+    pub(super) system_prompt: String,
+    pub(super) message_count: usize,
+    pub(super) tool_count: usize,
+    pub(super) prompt_tokens: u64,
+}
+
+pub(super) fn prepare_request(
+    host: &dyn HarnessHost,
+    loop_guard: LoopGuardConfig,
+    input: &DriverStepInput,
+    route: &dyn ModelProviderRoute,
+    context: ModelContext,
+) -> Result<PreparedRequest, DriverStepOutcome> {
+    let loop_decision =
+        crate::loop_guard::evaluate_for_thread(&input.events, &input.thread_id, &loop_guard);
+    if let LoopGuardDecision::Stop { reason } = &loop_decision {
+        return Err(DriverStepOutcome::Failed(Box::new(DriverStepFailure {
+            attempt: None,
+            failure: ProviderFailure {
+                message: format!("runaway tool loop detected: {reason}"),
+                retryable: false,
+                retry_after: None,
+                error_type: official_error_type(ProviderErrorKind::InvalidRequest).to_owned(),
+                context_overflow: false,
+            },
+            exhausted: false,
+        })));
+    }
+    let cache = crate::cache::request_cache_breakpoints(
+        &context.system,
+        &context.tools.tools,
+        &context.messages,
+    );
+    let mut request_messages = context.messages.clone();
+    if let Some(hint) = loop_decision.hint() {
+        request_messages.push(Message::user(hint));
+    }
+    let context_window = host
+        .context_window_override(route.provider_id(), route.wire_model())
+        .or_else(|| crate::budget::known_context_window(route.wire_model()));
+    let budget = crate::budget::fit_output_tokens(
+        context_window,
+        &context.system,
+        &context.tools.tools,
+        &request_messages,
+        None,
+        context.usage_anchor,
+    );
+    let (max_tokens, prompt_tokens) = match budget {
+        crate::budget::OutputBudget::Fit {
+            max_tokens,
+            prompt_tokens,
+            ..
+        } => (max_tokens, prompt_tokens),
+        crate::budget::OutputBudget::ContextOverflow {
+            prompt_tokens,
+            context_window,
+        } => {
+            return Err(DriverStepOutcome::Failed(Box::new(DriverStepFailure {
+                attempt: None,
+                failure: ProviderFailure {
+                    message: format!(
+                        "context window exhausted: estimated prompt {prompt_tokens} tokens leaves no room for the minimum {} output tokens in a {context_window} token window",
+                        crate::budget::MIN_FITTED_OUTPUT_TOKENS
+                    ),
+                    retryable: false,
+                    retry_after: None,
+                    error_type: official_error_type(ProviderErrorKind::ContextOverflow).to_owned(),
+                    context_overflow: true,
+                },
+                exhausted: false,
+            })));
+        }
+    };
+    let message_count = request_messages.len();
+    let tool_count = context.tools.tools.len();
+    let request = Arc::new(ModelRequest {
+        system: context.system.clone(),
+        messages: request_messages,
+        tools: context.tools.tools,
+        max_tokens,
+        session_id: Some(input.session_id.clone()),
+        cache,
+    });
+    Ok(PreparedRequest {
+        request,
+        system_prompt: context.system,
+        message_count,
+        tool_count,
+        prompt_tokens,
+    })
+}

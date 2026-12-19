@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Scheduled deployment firing with atomic per-occurrence claims.
+
+use ma_api::ids::{IdPrefix, new_id};
+use ma_api::schedule::CronSchedule;
+use ma_store::StoreError;
+use ma_store::kms::Kms;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use time::{Duration, OffsetDateTime};
+
+use crate::deployments::{SCHEDULER_ACTOR, execute_deployment_run};
+
+/// Maximum deterministic per-occurrence jitter in seconds (exclusive).
+pub const DEPLOYMENT_SCHEDULE_JITTER_SECONDS: u64 = 30;
+/// Pending runs older than this are resolved to `unknown_error`.
+pub const STALE_DEPLOYMENT_RUN_SECONDS: i64 = 300;
+/// Maximum active scheduled deployments processed per workspace per tick.
+pub const SCHEDULER_DEPLOYMENT_BATCH: i64 = 1000;
+/// Maximum occurrences considered per deployment per tick.
+const MAX_OCCURRENCES_PER_TICK: usize = 20;
+
+/// Summary of one scheduler tick, used by tests and logs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeploymentSchedulerSummary {
+    /// Active scheduled deployments inspected.
+    pub scanned: u64,
+    /// Scheduled runs that created a session.
+    pub fired: u64,
+    /// Scheduled runs that failed and recorded an error.
+    pub failed: u64,
+    /// Deployments auto-paused by fatal scheduled failures.
+    pub auto_paused: u64,
+    /// Stale pending runs resolved to `unknown_error`.
+    pub swept: u64,
+}
+
+impl DeploymentSchedulerSummary {
+    fn add(&mut self, other: Self) {
+        self.scanned += other.scanned;
+        self.fired += other.fired;
+        self.failed += other.failed;
+        self.auto_paused += other.auto_paused;
+        self.swept += other.swept;
+    }
+}
+
+/// Returns the deterministic jittered fire time for an unjittered occurrence.
+#[must_use]
+pub fn scheduled_fire_time(deployment_id: &str, scheduled_at: OffsetDateTime) -> OffsetDateTime {
+    let mut hasher = Sha256::new();
+    hasher.update(deployment_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(scheduled_at.unix_timestamp().to_string().as_bytes());
+    let digest = hasher.finalize();
+    let bytes: [u8; 8] = digest[..8].try_into().unwrap_or([0; 8]);
+    let jitter =
+        i64::try_from(u64::from_be_bytes(bytes) % DEPLOYMENT_SCHEDULE_JITTER_SECONDS).unwrap_or(0);
+    scheduled_at + Duration::seconds(jitter)
+}
+
+/// Runs one deterministic scheduler tick at `now` for every workspace.
+pub async fn run_deployment_scheduler_tick(
+    store: &ma_store::Store,
+    kms: &dyn Kms,
+    now: OffsetDateTime,
+) -> Result<DeploymentSchedulerSummary, StoreError> {
+    let mut summary = DeploymentSchedulerSummary::default();
+    for workspace_id in store.list_workspace_ids().await? {
+        let workspace_summary =
+            run_deployment_scheduler_tick_for_workspace(store, kms, &workspace_id, now).await?;
+        summary.add(workspace_summary);
+    }
+    Ok(summary)
+}
+
+/// Runs one deterministic scheduler tick at `now` for a single workspace.
+pub async fn run_deployment_scheduler_tick_for_workspace(
+    store: &ma_store::Store,
+    kms: &dyn Kms,
+    workspace_id: &str,
+    now: OffsetDateTime,
+) -> Result<DeploymentSchedulerSummary, StoreError> {
+    let stale_before = now - Duration::seconds(STALE_DEPLOYMENT_RUN_SECONDS);
+    let workspace_id = workspace_id.to_owned();
+    store
+        .with_workspace_context(workspace_id.as_str(), async {
+            let mut summary = DeploymentSchedulerSummary::default();
+            summary.swept += store
+                .sweep_stale_deployment_runs(&workspace_id, stale_before)
+                .await?;
+            let deployments = store
+                .list_active_scheduled_deployments(&workspace_id, SCHEDULER_DEPLOYMENT_BATCH)
+                .await?;
+            for deployment in deployments {
+                summary.scanned += 1;
+                let (Some(expression), Some(timezone)) = (
+                    deployment.schedule_expression.as_deref(),
+                    deployment.schedule_timezone.as_deref(),
+                ) else {
+                    continue;
+                };
+                let Ok(schedule) = CronSchedule::parse(expression, timezone) else {
+                    tracing::warn!(
+                        deployment_id = %deployment.id,
+                        "stored deployment schedule is invalid; skipping"
+                    );
+                    continue;
+                };
+                let reference = deployment
+                    .schedule_last_run_at
+                    .or(deployment.schedule_anchor_at)
+                    .unwrap_or(deployment.created_at);
+                if now <= reference {
+                    continue;
+                }
+                let occurrences =
+                    schedule.occurrences_between(reference, now, MAX_OCCURRENCES_PER_TICK);
+                for scheduled_at in occurrences {
+                    if scheduled_fire_time(&deployment.id, scheduled_at) > now {
+                        continue;
+                    }
+                    let run_id = new_id(IdPrefix::DeploymentRun);
+                    let Some(run) = store
+                        .claim_scheduled_deployment_run(
+                            &workspace_id,
+                            &deployment.id,
+                            &run_id,
+                            deployment.revision,
+                            scheduled_at,
+                            now,
+                        )
+                        .await?
+                    else {
+                        continue;
+                    };
+                    let finalized = execute_deployment_run(
+                        store,
+                        kms,
+                        &workspace_id,
+                        &deployment,
+                        &run,
+                        SCHEDULER_ACTOR,
+                    )
+                    .await?;
+                    if finalized.session_id.is_some() {
+                        summary.fired += 1;
+                        continue;
+                    }
+                    summary.failed += 1;
+                    let error_type = finalized
+                        .error
+                        .as_ref()
+                        .and_then(|error| error.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown_error");
+                    if ma_api::resources::run_error_auto_pauses(error_type) {
+                        summary.auto_paused += 1;
+                        break;
+                    }
+                }
+            }
+            Ok::<_, StoreError>(summary)
+        })
+        .await
+}

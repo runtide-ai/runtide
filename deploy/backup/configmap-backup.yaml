@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Non-secret backup configuration. Record only a KMS key reference (provider,
+# key path, and version), never key material or Vault tokens. Replace the
+# example value with the target environment's reference before applying.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: runtide-backup-config
+  labels:
+    app.kubernetes.io/name: runtide
+    app.kubernetes.io/component: backup
+data:
+  MA_BACKUP_KMS_REFERENCE: "vault:transit/runtide"
+  MA_BACKUP_METRICS_DIR: "/backups/metrics"
+  MA_BACKUP_KEEP_SETS: "14"
+  MA_BACKUP_KEEP_BASEBACKUPS: "7"
+  MA_BACKUP_KEEP_EVIDENCE: "30"
+  MA_BACKUP_KEEP_DAYS: "30"
+  # Optional mounted offsite/object-storage staging directory. Leave empty to
+  # keep local staging only. Set MA_BACKUP_ENCRYPTION_KEY_FILE to a mounted
+  # 0600 key file path (for example from a Secret volume) to encrypt offsite
+  # copies; it requires openssl (present in the backup image).
+  MA_BACKUP_OFFSITE_DIR: ""
+  MA_BACKUP_ENCRYPTION_KEY_FILE: ""

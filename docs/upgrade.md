@@ -1,0 +1,274 @@
+# Upgrade guide
+
+This guide covers upgrading a Runtide deployment between releases. Pre-1.0 releases are development
+previews; check `CHANGELOG.md` and this guide for breaking changes before every upgrade.
+
+## Before upgrading
+
+1. Read `CHANGELOG.md` for the target version and any release-specific upgrade notes in this file.
+2. Confirm the target tag matches the workspace version and that the CI `release-gate` passed.
+3. Take a backup that contains Postgres, the blob store, and the key material needed to unwrap
+   workspace DEKs together. Use the backup-set/PITR/restore scripts and `deploy/backup/` templates in
+   [`backup-restore.md`](backup-restore.md); target-topology scheduling, WAL archiving, offsite
+   copies, blob/KMS recovery, and an exercised restore drill remain operator evidence requirements.
+   For Kubernetes, the upgrade wrapper's `--backup-dir <dir>` option can create a pre-upgrade
+   logical dump before mutating the release (set `MA_DATABASE_URL` for the backup role).
+4. Record the currently running image digest and database migration version (`_sqlx_migrations`).
+5. Verify configuration variables against `.env.example` and, for Kubernetes, the values documented
+   in [`helm.md`](helm.md). Removed or renamed variables are listed as breaking changes in
+   `CHANGELOG.md`. Security hardening in this tree requires production `https` for
+   `MA_SERVER_BASE_URL` (chart `server.publicBaseUrl`), `MA_OIDC_ISSUER`/`MA_OIDC_JWKS_URI`,
+   `MA_VAULT_ADDR`, `MA_S3_ENDPOINT`, and `MA_OTEL_EXPORTER_OTLP_ENDPOINT`; admin CLI
+   credentials come only from `MA_API_KEY`/`--api-key` (no `ANTHROPIC_*` fallback) and non-loopback
+   `MA_BASE_URL` must use `https` with redirects disabled.
+6. Run the production validation script against the current target before changing it and record
+   the evidence report:
+   ```sh
+   bash scripts/validate-production-deployment.sh --mode k8s \
+     --k8s-namespace runtide --k8s-release runtide \
+     --server-url https://runtide.example.internal \
+     --output evidence/pre-upgrade-validation.txt
+   ```
+   Run the script from the checkout matching the currently deployed release (or pass
+   `--migrations-dir DIR` for that release) so the migration checksum check expects the schema
+   that is actually deployed; after the upgrade, run it again from the target release checkout.
+   See [`production-validation.md`](production-validation.md) for role setup, compose/env modes,
+   and acceptance evidence.
+
+## Database migrations and zero-downtime rollout
+
+Migrations are append-only and have no automatic down migrations.
+
+1. Run migrations as a separate pre-deploy step before new replicas start:
+   ```sh
+   ma-server migrate
+   ```
+   In containers, run the same image with the server environment and the `migrate` subcommand, for
+   example:
+   ```sh
+   docker run --rm --env-file .env <image>:<tag> migrate
+   ```
+   For Kubernetes, either create a one-off Job from the release image running `ma-server migrate`
+   with the server ConfigMap/Secret, or set `migrations.enabled=true` to let the chart's
+   pre-install/pre-upgrade hook Job run it with `MA_DATABASE_MIGRATE_URL` before Deployments roll
+   (`scripts/upgrade-runtide.sh` enables it by default). Do not rely on `MA_AUTO_MIGRATE` in
+   production; `MA_DATABASE_MIGRATE_URL` must be a privileged schema-owner/BYPASSRLS role while
+   `MA_DATABASE_URL` stays the non-owner/non-BYPASSRLS application role.
+2. If the release notes mention legacy `NOT VALID` constraints, run:
+   ```sh
+   ma-server validate-constraints
+   ```
+3. Confirm `/readyz` returns 200 on the running deployment after migrations and on each new pod.
+   `/readyz` fails while migrations are missing, out of order, failed, or checksum-mismatched, so a
+   failed migration blocks traffic instead of serving with an old schema.
+4. Roll the server Deployment with the new image digest. The chart defaults to
+   `rollingUpdate.maxUnavailable: 0` / `maxSurge: 1` with a server PodDisruptionBudget and
+   startup/liveness/readiness probes, so the previous replica keeps serving until new pods pass
+   `/readyz`. A 5-second preStop sleep lets load-balancer endpoints drain before the server's
+   bounded graceful shutdown starts.
+5. Roll the worker Deployment. With multiple replicas the chart keeps a worker available during
+   rollout (`maxUnavailable: 0`) and a PodDisruptionBudget protects voluntary evictions. Workers
+   claim work from the server, reconnect event streams, drain on SIGTERM within the 120-second
+   termination grace period, and release/expire leases according to the heartbeat rules. Helm
+   applies server and worker Deployment updates in the same release; server readiness gates
+   traffic while workers roll, and workers can run mixed versions during the rollout. If a release
+   has a protocol change that requires strict server-before-worker ordering, upgrade the server
+   image/values first, wait for `/readyz` and rollout completion, then roll the worker.
+
+Migrations `0024`-`0042` create or drop indexes with `CONCURRENTLY` in single-statement
+`-- no-transaction` files; run one migrator at a time because a second migrator waiting on the
+advisory lock can deadlock with a concurrent index build. If a concurrent index migration fails,
+inspect `pg_index.indisvalid`, remove any invalid index with `DROP INDEX CONCURRENTLY`, and re-run
+`ma-server migrate` (create migrations omit `IF NOT EXISTS` so invalid leftovers fail loudly);
+migration versions are append-only and have no down migrations. Migrations `0039` and `0043`-`0046` drop
+constraints with a brief metadata-only `ACCESS EXCLUSIVE` table lock, split into small table groups;
+apply them in a low-traffic window.
+
+If a migration is explicitly documented as stop-the-world in the release notes, stop both server
+and worker replicas before running it and start them again afterward.
+
+## Automated zero-downtime upgrade
+
+`scripts/upgrade-runtide.sh` wraps the Kubernetes/Helm workflow with readiness gates, a continuous
+canary probe, migration-hook verification, and evidence capture. It never prints database URLs or
+secret values.
+
+```sh
+# Upgrade to a pinned image digest (preferred) or tag.
+bash scripts/upgrade-runtide.sh upgrade \
+  --namespace runtide --release runtide \
+  --values values-production.yaml \
+  --image-digest sha256:<digest> \
+  --server-url https://runtide.example.internal \
+  --backup-dir backups \
+  --evidence-dir evidence/upgrade-$(date -u +%Y%m%dT%H%M%SZ)
+```
+
+What the script does:
+
+1. Verifies the baseline `GET /readyz` returns 200, records the current Helm revision and
+   server/worker images, and optionally creates a backup with `scripts/backup-postgres.sh`.
+2. Starts a continuous probe loop against `/healthz` and `/readyz` (default every second) for the
+   whole rollout and settle window.
+3. Runs `helm upgrade --install ... --wait --set migrations.enabled=true` with the supplied values
+   and image; the pre-upgrade hook Job applies migrations before Deployments roll.
+4. Waits for server and worker Deployment rollouts, checks the migration hook Job succeeded
+   (capturing its logs), checks `readyReplicas >= 2` and at least two ready Service endpoints, and
+   checks `/healthz`/`/readyz`.
+5. Fails if any probe failed beyond `--allowed-probe-failures` (default `0`). With
+   `--auto-rollback` it runs a rollback to the previous deployed/superseded revision and records
+   the outcome; the upgrade still exits non-zero because verification failed.
+6. Writes `summary.txt`, `commands.log`, `probe.txt`, rollout logs, migration logs, and Helm logs
+   under the evidence directory. Keep evidence out of source control and record the required
+   fields from [`production-validation.md`](production-validation.md).
+
+Useful options: `--image-tag TAG`, `--image-repository REPO`, `--timeout 10m`,
+`--settle-seconds 10`, `--skip-migrations` (not recommended), `--atomic`, `--auto-rollback`.
+The positional `verify` action runs the non-mutating readiness/replica/probe checks, and the
+`rollback` action tests/executes a rollback explicitly.
+
+## Multi-replica and zero-downtime acceptance evidence
+
+Before claiming the 1.0 deployment gate, run the multi-replica and upgrade validation from
+[`production-validation.md`](production-validation.md) against the target topology:
+
+- `scripts/validate-production-deployment.sh --mode k8s ...` passes with zero failures, including
+  server/worker `readyReplicas >= 2`, PDBs, probes, `maxUnavailable: 0`, two or more server
+  endpoints, forced RLS, role separation, and migration checksums.
+- An upgrade from the previous minor release completes through `scripts/upgrade-runtide.sh` with
+  zero canary probe failures and the migration Job recorded as succeeded.
+- A rollback (`scripts/upgrade-runtide.sh rollback` or `helm rollback`) returns the previous image
+  and passes readiness/rollout/probe checks; record the revision and evidence paths.
+- The backup/PITR and restore drill evidence from [`backup-restore.md`](backup-restore.md) is
+  attached for the same release commit.
+
+Do not edit `_sqlx_migrations` or roll back the schema in place. For a release with an incompatible
+migration, restore the pre-upgrade database/blob backup and previous image together.
+
+## Rollback
+
+- **Application rollback for compatible (append-only expand) migrations.** Use Helm rollback or
+  the upgrade script with a fresh continuous probe; the chart's `maxUnavailable: 0`, PDB, and
+  readiness probe keep traffic on ready replicas:
+  ```sh
+  # Explicit rollback to a revision (or omit --revision for the previous deployed/superseded revision).
+  bash scripts/upgrade-runtide.sh rollback \
+    --namespace runtide --release runtide \
+    --server-url https://runtide.example.internal \
+    --revision <previous-revision> \
+    --evidence-dir evidence/rollback-$(date -u +%Y%m%dT%H%M%SZ)
+  # Equivalent Helm command:
+  helm rollback runtide <previous-revision> --namespace runtide --wait --timeout 10m
+  ```
+  Verify `/readyz`, rollout completion, and unchanged/expected image digests after rollback. Do not
+  run destructive down migrations.
+- **Full restore rollback for an incompatible migration.** Stop the server and worker, restore the
+  matching database dump and blob copy from before the upgrade, and start the previous image with
+  the same KMS/blob configuration and original key material. Do not edit `_sqlx_migrations` or
+  apply reverse SQL by hand. Follow [`backup-restore.md`](backup-restore.md) and record the restore
+  drill evidence.
+- Blob objects are content-addressed; restore the blob store atomically with the database dump.
+- Keep `MA_KMS_MASTER_KEY` (development local KMS) or the Vault Transit key/token configuration
+  (production profile) unchanged across a rollback. Losing the key that wrapped workspace DEKs
+  makes encrypted credentials and session resource tokens unrecoverable even with a database dump.
+
+## Configuration and key-material changes
+
+- **Security hardening configuration.** Production startup rejects non-https values for
+  `MA_SERVER_BASE_URL` (or the `MA_BASE_URL` fallback), `MA_OIDC_ISSUER`, `MA_OIDC_JWKS_URI`,
+  `MA_VAULT_ADDR`, `MA_S3_ENDPOINT`, and `MA_OTEL_EXPORTER_OTLP_ENDPOINT`, and requires
+  `MA_DATABASE_BACKGROUND_URL` and `MA_AUTO_MIGRATE=false`. The Helm chart mirrors these checks at
+  render time and adds `server.publicBaseUrl` / `MA_SERVER_BASE_URL` plus
+  `server.auth.rateLimitPerMinute` / `MA_AUTH_RATE_LIMIT_PER_MINUTE` (default 600) and
+  `server.auth.maxConcurrent` / `MA_AUTH_MAX_CONCURRENT` (default 128). Admin CLI credentials no
+  longer fall back to `ANTHROPIC_BASE_URL`/`ANTHROPIC_API_KEY`; use `MA_BASE_URL`/`MA_API_KEY` with
+  `https` (or loopback `http`) and expect redirects to be refused. Migration
+  `0021_oidc_principal_workspace_scope.sql` scopes OIDC subject mappings per workspace and preserves
+  existing mappings; review the pre-upgrade migration check before rolling out.
+- **Changing KMS provider or key material.** Existing workspace DEKs are wrapped by the configured
+  KEK. Moving from `MA_KMS_PROVIDER=local` to `vault`, rotating a Vault Transit key, or changing
+  `MA_KMS_MASTER_KEY` without re-wrapping the stored DEKs makes existing ciphertext unreadable. The
+  store exposes rewrap/rotate primitives and tests, but this build has no operator CLI for them; do
+  not switch providers or key material on data you need to keep until a documented rewrap procedure
+  or restore-based migration is performed.
+- **Changing blob backend.** `MA_BLOB_BACKEND=local` and `s3` store objects under the same logical
+  keys but in different locations. Copy/migrate the blob data and keep the database consistent
+  before switching; there is no automatic dual-write migration. Plaintext `http` S3 endpoints are
+  allowed only for loopback development endpoints; production endpoints must use `https`.
+- **Deployment profile.** `MA_DEPLOYMENT_PROFILE=production` requires
+  `MA_KMS_PROVIDER=vault`, `MA_BLOB_BACKEND=s3`, S3 endpoint/bucket/credentials, a separate
+  privileged `MA_DATABASE_BACKGROUND_URL`, `MA_AUTO_MIGRATE=false`, and `https` for the server public
+  base URL, Vault, S3, OIDC, and OTLP endpoints. `ma-worker` in the production profile requires
+  `MA_SANDBOX_PROVIDER=container` with a container image (`MA_SANDBOX_CONTAINER_IMAGE`) or
+  `MA_SANDBOX_PROVIDER=kubernetes` with its namespace/image/work volume and quota acknowledgement
+  (ADR 0043), plus an `https` `--base-url`. The development profile permits local KMS/blobs/local sandbox and loopback HTTP for
+  evaluation only.
+
+## Docker Compose (development)
+
+The compose `app` profile builds the release image for local smoke testing:
+
+```sh
+docker compose --profile app build
+docker compose --profile app run --rm migrate
+docker compose --profile app up -d server
+```
+
+The worker profile requires an environment id/key created against the server:
+
+```sh
+MA_WORKER_ENVIRONMENT_ID=env_... MA_WORKER_ENVIRONMENT_KEY=ma_env_... \
+  docker compose --profile app --profile worker up -d
+```
+
+Compose remains the local development path (ADR 0018); production deployments use the Helm chart
+and external Postgres/S3/Vault services.
+
+## Kubernetes / Helm
+
+1. Update the chart values or release values file. Review `docs/helm.md` for renamed or new keys.
+2. Run the pre-deploy migration Job using the new image and the same server ConfigMap/Secret, or
+   enable the chart's pre-install/pre-upgrade migration hook with `migrations.enabled=true`
+   (`scripts/upgrade-runtide.sh` passes this automatically). The hook reads
+   `MA_DATABASE_MIGRATE_URL` from the Secret.
+3. Upgrade with an explicit image digest/tag:
+   ```sh
+   helm upgrade --install runtide charts/runtide \
+     --namespace runtide \
+     --values values-production.yaml \
+     --set image.digest=sha256:<digest> \
+     --set migrations.enabled=true \
+     --wait --timeout 10m
+   ```
+   Or use the wrapper with canary probing and evidence:
+   ```sh
+   bash scripts/upgrade-runtide.sh upgrade \
+     --namespace runtide --release runtide \
+     --values values-production.yaml \
+     --image-digest sha256:<digest> \
+     --server-url https://runtide.example.internal \
+     --backup-dir backups
+   ```
+   Use `image.tag` only when an immutable digest is unavailable.
+4. Watch server and worker readiness/rollout:
+   ```sh
+   kubectl rollout status deployment/runtide-server -n runtide
+   kubectl rollout status deployment/runtide-worker -n runtide
+   ```
+5. Verify `/healthz`, `/readyz`, a known workspace API request, and worker claim activity. Run
+   `scripts/validate-production-deployment.sh --mode k8s --k8s-namespace runtide
+   --k8s-release runtide --server-url https://runtide.example.internal` and attach the output.
+6. If the release contains an incompatible migration and a rollback is needed, restore the backup as
+   described in "Rollback" and reinstall the previous chart/image. For compatible migrations use
+   `helm rollback` or `scripts/upgrade-runtide.sh rollback` and re-verify readiness.
+
+## Version-specific notes
+
+The repository is pre-1.0. There are no accepted 1.0 upgrade guarantees yet; breaking changes
+between 0.x releases are documented in `CHANGELOG.md` and added to this section as they occur.
+`0.x` tags are published as GitHub pre-releases while stable `1.0`+ tags receive normal release
+notes without a pre-release flag. Before upgrading production clusters, operators should rehearse
+target deployment/upgrade/rollback validation, backup/PITR restore drills, and sandbox validation
+using the bundled scripts ([`release-checklist.md`](release-checklist.md),
+[`production-validation.md`](production-validation.md),
+[`production-sandbox-validation.md`](production-sandbox-validation.md)).

@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "provider_id": "mock",
+  "wire_model": "mock-model",
+  "request_manifests": [
+    {
+      "provider_id": "mock",
+      "wire_model": "mock-model",
+      "system_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "message_count": 1,
+      "tool_count": 6
+    },
+    {
+      "provider_id": "mock",
+      "wire_model": "mock-model",
+      "system_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "message_count": 3,
+      "tool_count": 6
+    }
+  ],
+  "responses": [
+    {"type": "tool", "name": "bash", "input": {"command": "echo hi"}},
+    {"type": "text", "text": "done"}
+  ],
+  "expected_events": [
+    {"type": "user.message", "content": [{"type": "text", "text": "run"}]},
+    {"type": "session.status_running"},
+    {"type": "span.model_request_start"},
+    {"type": "agent.tool_use", "name": "bash", "input": {"command": "echo hi"}, "evaluated_permission": "allow"},
+    {"type": "span.model_request_end", "is_error": false},
+    {"type": "user.tool_result", "content": [{"type": "text", "text": "hi"}], "is_error": false},
+    {"type": "agent.tool_result", "content": [{"type": "text", "text": "hi"}], "is_error": false},
+    {"type": "span.model_request_start"},
+    {"type": "agent.message", "content": [{"type": "text", "text": "done"}]},
+    {"type": "span.model_request_end", "is_error": false},
+    {"type": "session.status_idle", "stop_reason": {"type": "end_turn"}}
+  ]
+}

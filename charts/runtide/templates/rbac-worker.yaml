@@ -1,0 +1,38 @@
+{{- if and (eq .Values.worker.sandbox.provider "kubernetes") .Values.worker.sandbox.kubernetes.rbac.create }}
+{{- $sandboxNamespace := .Values.worker.sandbox.kubernetes.namespace }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "runtide.fullname" . }}-worker-sandbox
+  namespace: {{ $sandboxNamespace | quote }}
+  labels:
+    {{- include "runtide.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create", "get"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get", "list", "create", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "runtide.fullname" . }}-worker-sandbox
+  namespace: {{ $sandboxNamespace | quote }}
+  labels:
+    {{- include "runtide.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "runtide.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "runtide.fullname" . }}-worker-sandbox
+{{- end }}

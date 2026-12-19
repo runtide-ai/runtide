@@ -1,0 +1,135 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Weekly restore drills: first the logical restore drill against the newest
+# complete backup set, then a real PITR drill (base backup + archived WAL
+# staging/start/promotion) against the newest base backup and WAL archive.
+# Both write machine-readable JSON evidence reports under /backups/evidence/
+# using the runtide.restore-drill.v1 contract (the PITR report adds pitr and
+# base_backup sections), recording elapsed restore time, backup identity,
+# migration count, core table and tombstone checks, and RPO/RTO notes.
+#
+# Before applying:
+#   - Create secret `runtide-backup` key `drill-admin-url` pointing at a
+#     dedicated PostgreSQL drill server role with CREATEDB on a separate
+#     instance/topology, not the production primary. The logical drill creates
+#     and drops a uniquely named temporary database on that server.
+#   - Mirror or mount the durable WAL archive under /backups/wal-archive for
+#     the PITR drill (for example a shared archive volume or periodic copy of
+#     the archive_command destination). The PITR drill starts an ephemeral
+#     local PostgreSQL server under /tmp from a copy of the newest base backup
+#     with trust auth on a Unix socket only; it does not touch the source or
+#     drill servers.
+#   - Ensure evidence under /backups/evidence/ is copied to release evidence
+#     storage and that drill failures alert operators.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: runtide-restore-drill
+  labels:
+    app.kubernetes.io/name: runtide
+    app.kubernetes.io/component: backup
+spec:
+  schedule: "30 4 * * 0"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 8
+  failedJobsHistoryLimit: 8
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 14400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: runtide
+            app.kubernetes.io/component: backup
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            fsGroup: 999
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: restore-drill
+              image: runtide-backup:1.0
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -euo pipefail
+                  latest="$(find /backups/sets -mindepth 1 -maxdepth 1 -type d -name 'runtide-*' ! -name '*.tmp.*' 2>/dev/null | sort | tail -n 1 || true)"
+                  if [ -z "$latest" ]; then
+                    echo "no backup set found under /backups/sets" >&2
+                    exit 1
+                  fi
+                  latest_base="$(find /backups/basebackups -mindepth 1 -maxdepth 1 -type d -name 'runtide-*' ! -name '*.tmp.*' 2>/dev/null | sort | tail -n 1 || true)"
+                  if [ -z "$latest_base" ]; then
+                    echo "no PITR base backup found under /backups/basebackups" >&2
+                    exit 1
+                  fi
+                  wal_archive="/backups/wal-archive"
+                  if [ ! -d "$wal_archive" ]; then
+                    echo "WAL archive directory missing: $wal_archive" >&2
+                    exit 1
+                  fi
+                  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+                  report="/backups/evidence/restore-drill-${stamp}.json"
+                  /opt/runtide/scripts/restore-drill.sh \
+                    --backup-set "$latest" \
+                    --report "$report" \
+                    --rpo-target-minutes 15 \
+                    --rto-target-minutes 240
+                  pitr_report="/backups/evidence/pitr-restore-drill-${stamp}.json"
+                  /opt/runtide/scripts/pitr-restore-drill.sh \
+                    --base-backup "$latest_base" \
+                    --wal-archive "$wal_archive" \
+                    --database "${PITR_DRILL_DATABASE:-runtide}" \
+                    --pg-user "${PITR_DRILL_PG_USER:-postgres}" \
+                    --report "$pitr_report" \
+                    --rpo-target-minutes 15 \
+                    --rto-target-minutes 240
+              env:
+                - name: MA_DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: runtide-backup
+                      key: drill-admin-url
+                - name: MA_BACKUP_METRICS_DIR
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_METRICS_DIR
+                - name: PITR_DRILL_DATABASE
+                  value: runtide
+                - name: PITR_DRILL_PG_USER
+                  value: postgres
+                - name: TMPDIR
+                  value: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: "2"
+                  memory: 1Gi
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: backups
+              persistentVolumeClaim:
+                claimName: runtide-backup-storage
+            - name: tmp
+              emptyDir: {}

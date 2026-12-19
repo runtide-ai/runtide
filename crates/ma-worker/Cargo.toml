@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "ma-worker"
+description = "Reference official-protocol environment worker for Runtide"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "ma_worker"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ma-worker"
+path = "src/main.rs"
+
+[dependencies]
+ma-tls = { path = "../ma-tls", version = "0.1.0" }
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bollard.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+ma-api = { path = "../ma-api", version = "0.1.0" }
+ma-domain = { path = "../ma-domain", version = "0.1.0" }
+regex.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+rustls.workspace = true
+secrecy.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+zip.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
+
+[lints]
+workspace = true

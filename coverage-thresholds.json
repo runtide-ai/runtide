@@ -1,0 +1,91 @@
+{
+  "schema_version": 2,
+  "description": "Per-crate line coverage ratchet measured from cargo-llvm-cov JSON reports in full database mode. Update only upward; see docs/testing.md. Shortfalls require an explicit, expiring line waiver.",
+  "report": "target/coverage.json",
+  "exclude": [
+    "crates/*/src/main.rs"
+  ],
+  "crates": {
+    "ma-api": {
+      "min_lines_percent": 82.8,
+      "baseline": {
+        "covered": 2287,
+        "count": 2744,
+        "percent": 83.345
+      }
+    },
+    "ma-domain": {
+      "min_lines_percent": 99.5,
+      "baseline": {
+        "covered": 243,
+        "count": 243,
+        "percent": 100.0
+      }
+    },
+    "ma-harness": {
+      "min_lines_percent": 87.0,
+      "baseline": {
+        "covered": 1109,
+        "count": 1266,
+        "percent": 87.599
+      }
+    },
+    "ma-provider": {
+      "min_lines_percent": 91.4,
+      "baseline": {
+        "covered": 870,
+        "count": 946,
+        "percent": 91.966
+      }
+    },
+    "ma-server": {
+      "min_lines_percent": 84.8,
+      "baseline": {
+        "covered": 13992,
+        "count": 16392,
+        "percent": 85.359
+      }
+    },
+    "ma-store": {
+      "min_lines_percent": 92.5,
+      "baseline": {
+        "covered": 11496,
+        "count": 12351,
+        "percent": 93.077
+      }
+    },
+    "ma-tls": {
+      "min_lines_percent": 99.5,
+      "baseline": {
+        "covered": 10,
+        "count": 10,
+        "percent": 100.0
+      }
+    },
+    "ma-worker": {
+      "min_lines_percent": 81.2,
+      "baseline": {
+        "covered": 5398,
+        "count": 6634,
+        "percent": 81.369
+      }
+    }
+  },
+  "measurement": {
+    "tool": "cargo-llvm-cov",
+    "database_mode": true,
+    "command": "cargo llvm-cov --locked --workspace --all-features --fail-under-lines 80 --json --summary-only --output-path target/coverage.json --ignore-filename-regex 'crates/.*/src/main\\.rs'",
+    "include_ignored": false
+  },
+  "waivers": {},
+  "critical_files": {
+    "crates/ma-server/src/mcp_oauth.rs": 90.0,
+    "crates/ma-server/src/handlers/vaults.rs": 90.0,
+    "crates/ma-server/src/handlers/deployments.rs": 90.0,
+    "crates/ma-server/src/middleware/auth.rs": 85.0,
+    "crates/ma-server/src/harness/mcp_runtime.rs": 80.0,
+    "crates/ma-store/src/vaults.rs": 85.0,
+    "crates/ma-store/src/deployments.rs": 85.0,
+    "crates/ma-worker/src/sandbox/container/api.rs": 85.0
+  }
+}

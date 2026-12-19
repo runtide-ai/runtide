@@ -1,0 +1,139 @@
+{
+  "cases": [
+    {
+      "name": "mixed-keep-active-remove-stale-and-foreign-worker",
+      "worker_id": "worker-alpha",
+      "active_claims": [{ "work_id": "work-alpha-1", "claim_generation": 2 }],
+      "containers": [
+        {
+          "name": "sess-alpha-active",
+          "labels": {
+            "runtide.managed": "true",
+            "runtide.worker_id": "worker-alpha",
+            "runtide.work_id": "work-alpha-1",
+            "runtide.claim_generation": "2"
+          }
+        },
+        {
+          "name": "sess-alpha-stale-generation",
+          "labels": {
+            "runtide.managed": "true",
+            "runtide.worker_id": "worker-alpha",
+            "runtide.work_id": "work-alpha-1",
+            "runtide.claim_generation": "1"
+          }
+        },
+        {
+          "name": "sess-alpha-finished-work",
+          "labels": {
+            "runtide.managed": "true",
+            "runtide.worker_id": "worker-alpha",
+            "runtide.work_id": "work-beta-9",
+            "runtide.claim_generation": "1"
+          }
+        },
+        {
+          "name": "sess-bravo-active",
+          "labels": {
+            "runtide.managed": "true",
+            "runtide.worker_id": "worker-beta",
+            "runtide.work_id": "work-alpha-1",
+            "runtide.claim_generation": "2"
+          }
+        }
+      ],
+      "expected": {
+        "remove": ["sess-alpha-finished-work", "sess-alpha-stale-generation"],
+        "keep": ["sess-alpha-active"],
+        "foreign": ["sess-bravo-active"]
+      }
+    },
+    {
+      "name": "unmanaged-and-label-less-containers-are-foreign",
+      "worker_id": "worker-alpha",
+      "active_claims": [],
+      "containers": [
+        {
+          "name": "foreign-managed-false",
+          "labels": {
+            "runtide.managed": "false",
+            "runtide.worker_id": "worker-alpha",
+            "runtide.work_id": "work-alpha-1",
+            "runtide.claim_generation": "1"
+          }
+        },
+        {
+          "name": "foreign-no-labels",
+          "labels": {}
+        }
+      ],
+      "expected": { "remove": [], "keep": [], "foreign": ["foreign-managed-false", "foreign-no-labels"] }
+    },
+    {
+      "name": "malformed-managed-labels-are-foreign",
+      "worker_id": "worker-alpha",
+      "active_claims": [{ "work_id": "work-alpha-1", "claim_generation": 1 }],
+      "containers": [
+        {
+          "name": "foreign-missing-work-id",
+          "labels": {
+            "runtide.managed": "true",
+            "runtide.worker_id": "worker-alpha",
+            "runtide.claim_generation": "1"
+          }
+        },
+        {
+          "name": "foreign-non-numeric-generation",
+          "labels": {
+            "runtide.managed": "true",
+            "runtide.worker_id": "worker-alpha",
+            "runtide.work_id": "work-alpha-1",
+            "runtide.claim_generation": "not-a-number"
+          }
+        }
+      ],
+      "expected": {
+        "remove": [],
+        "keep": [],
+        "foreign": ["foreign-missing-work-id", "foreign-non-numeric-generation"]
+      }
+    },
+    {
+      "name": "no-active-claims-removes-all-own-managed-containers",
+      "worker_id": "worker-alpha",
+      "active_claims": [],
+      "containers": [
+        {
+          "name": "sess-alpha-two",
+          "labels": {
+            "runtide.managed": "true",
+            "runtide.worker_id": "worker-alpha",
+            "runtide.work_id": "work-beta-9",
+            "runtide.claim_generation": "4"
+          }
+        },
+        {
+          "name": "sess-alpha-one",
+          "labels": {
+            "runtide.managed": "true",
+            "runtide.worker_id": "worker-alpha",
+            "runtide.work_id": "work-alpha-1",
+            "runtide.claim_generation": "3"
+          }
+        }
+      ],
+      "expected": {
+        "remove": ["sess-alpha-one", "sess-alpha-two"],
+        "keep": [],
+        "foreign": []
+      }
+    },
+    {
+      "name": "empty-observations-produce-empty-plan",
+      "worker_id": "worker-alpha",
+      "active_claims": [{ "work_id": "work-alpha-1", "claim_generation": 1 }],
+      "containers": [],
+      "expected": { "remove": [], "keep": [], "foreign": [] }
+    }
+  ]
+}

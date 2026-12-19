@@ -1,0 +1,130 @@
+# HELP runtide_http_requests_total Total HTTP requests through the API pipeline.
+# TYPE runtide_http_requests_total counter
+runtide_http_requests_total 400
+# HELP runtide_http_errors_total Total HTTP requests with status >= 400.
+# TYPE runtide_http_errors_total counter
+runtide_http_errors_total 0
+# HELP runtide_http_rate_limited_total Total HTTP requests rejected with 429.
+# TYPE runtide_http_rate_limited_total counter
+runtide_http_rate_limited_total 0
+# HELP runtide_sse_fanout_queries_total Shared session fan-out database queries.
+# TYPE runtide_sse_fanout_queries_total counter
+runtide_sse_fanout_queries_total 0
+# HELP runtide_sse_fanout_frames_total Canonical SSE frames serialized once for fan-out.
+# TYPE runtide_sse_fanout_frames_total counter
+runtide_sse_fanout_frames_total 0
+# HELP runtide_events_appended_total Total canonical session events appended.
+# TYPE runtide_events_appended_total counter
+runtide_events_appended_total 400
+# HELP runtide_harness_runs_total Total claimed harness runs processed.
+# TYPE runtide_harness_runs_total counter
+runtide_harness_runs_total 0
+# HELP runtide_harness_interrupt_checks_total Total harness interrupt checks.
+# TYPE runtide_harness_interrupt_checks_total counter
+runtide_harness_interrupt_checks_total 0
+# HELP runtide_harness_interrupt_db_checks_total Harness interrupt checks that queried Postgres.
+# TYPE runtide_harness_interrupt_db_checks_total counter
+runtide_harness_interrupt_db_checks_total 0
+# HELP runtide_worker_polls_total Total worker work-queue poll claims.
+# TYPE runtide_worker_polls_total counter
+runtide_worker_polls_total 0
+# HELP runtide_worker_heartbeats_total Total worker work-queue heartbeats.
+# TYPE runtide_worker_heartbeats_total counter
+runtide_worker_heartbeats_total 0
+# HELP runtide_http_requests_in_flight Current in-flight HTTP requests.
+# TYPE runtide_http_requests_in_flight gauge
+runtide_http_requests_in_flight 0
+# HELP runtide_sse_streams_active Current active SSE response streams.
+# TYPE runtide_sse_streams_active gauge
+runtide_sse_streams_active 0
+# HELP runtide_harness_runs_active Current active harness runs.
+# TYPE runtide_harness_runs_active gauge
+runtide_harness_runs_active 0
+# HELP runtide_db_pool_connections Postgres pool connections by pool and state.
+# TYPE runtide_db_pool_connections gauge
+runtide_db_pool_connections{pool="primary",state="size"} 2
+runtide_db_pool_connections{pool="primary",state="idle"} 2
+runtide_db_pool_connections{pool="primary",state="max"} 10
+runtide_db_pool_connections{pool="lock",state="size"} 0
+runtide_db_pool_connections{pool="lock",state="idle"} 0
+runtide_db_pool_connections{pool="lock",state="max"} 4
+# HELP runtide_http_request_duration_seconds HTTP request latency in seconds.
+# TYPE runtide_http_request_duration_seconds histogram
+runtide_http_request_duration_seconds_bucket{le="0.005"} 398
+runtide_http_request_duration_seconds_bucket{le="0.01"} 399
+runtide_http_request_duration_seconds_bucket{le="0.025"} 399
+runtide_http_request_duration_seconds_bucket{le="0.05"} 400
+runtide_http_request_duration_seconds_bucket{le="0.1"} 400
+runtide_http_request_duration_seconds_bucket{le="0.25"} 400
+runtide_http_request_duration_seconds_bucket{le="0.5"} 400
+runtide_http_request_duration_seconds_bucket{le="1"} 400
+runtide_http_request_duration_seconds_bucket{le="2.5"} 400
+runtide_http_request_duration_seconds_bucket{le="5"} 400
+runtide_http_request_duration_seconds_bucket{le="10"} 400
+runtide_http_request_duration_seconds_bucket{le="+Inf"} 400
+runtide_http_request_duration_seconds_sum 0.292475
+runtide_http_request_duration_seconds_count 400
+# HELP runtide_event_append_duration_seconds Canonical session event append latency in seconds.
+# TYPE runtide_event_append_duration_seconds histogram
+runtide_event_append_duration_seconds_bucket{le="0.005"} 399
+runtide_event_append_duration_seconds_bucket{le="0.01"} 399
+runtide_event_append_duration_seconds_bucket{le="0.025"} 399
+runtide_event_append_duration_seconds_bucket{le="0.05"} 400
+runtide_event_append_duration_seconds_bucket{le="0.1"} 400
+runtide_event_append_duration_seconds_bucket{le="0.25"} 400
+runtide_event_append_duration_seconds_bucket{le="0.5"} 400
+runtide_event_append_duration_seconds_bucket{le="1"} 400
+runtide_event_append_duration_seconds_bucket{le="2.5"} 400
+runtide_event_append_duration_seconds_bucket{le="5"} 400
+runtide_event_append_duration_seconds_bucket{le="10"} 400
+runtide_event_append_duration_seconds_bucket{le="+Inf"} 400
+runtide_event_append_duration_seconds_sum 0.200804
+runtide_event_append_duration_seconds_count 400
+# HELP runtide_harness_run_duration_seconds Harness run processing latency in seconds.
+# TYPE runtide_harness_run_duration_seconds histogram
+runtide_harness_run_duration_seconds_bucket{le="0.005"} 0
+runtide_harness_run_duration_seconds_bucket{le="0.01"} 0
+runtide_harness_run_duration_seconds_bucket{le="0.025"} 0
+runtide_harness_run_duration_seconds_bucket{le="0.05"} 0
+runtide_harness_run_duration_seconds_bucket{le="0.1"} 0
+runtide_harness_run_duration_seconds_bucket{le="0.25"} 0
+runtide_harness_run_duration_seconds_bucket{le="0.5"} 0
+runtide_harness_run_duration_seconds_bucket{le="1"} 0
+runtide_harness_run_duration_seconds_bucket{le="2.5"} 0
+runtide_harness_run_duration_seconds_bucket{le="5"} 0
+runtide_harness_run_duration_seconds_bucket{le="10"} 0
+runtide_harness_run_duration_seconds_bucket{le="+Inf"} 0
+runtide_harness_run_duration_seconds_sum 0.000000
+runtide_harness_run_duration_seconds_count 0
+# HELP runtide_worker_poll_duration_seconds Worker work-queue poll claim latency in seconds.
+# TYPE runtide_worker_poll_duration_seconds histogram
+runtide_worker_poll_duration_seconds_bucket{le="0.005"} 0
+runtide_worker_poll_duration_seconds_bucket{le="0.01"} 0
+runtide_worker_poll_duration_seconds_bucket{le="0.025"} 0
+runtide_worker_poll_duration_seconds_bucket{le="0.05"} 0
+runtide_worker_poll_duration_seconds_bucket{le="0.1"} 0
+runtide_worker_poll_duration_seconds_bucket{le="0.25"} 0
+runtide_worker_poll_duration_seconds_bucket{le="0.5"} 0
+runtide_worker_poll_duration_seconds_bucket{le="1"} 0
+runtide_worker_poll_duration_seconds_bucket{le="2.5"} 0
+runtide_worker_poll_duration_seconds_bucket{le="5"} 0
+runtide_worker_poll_duration_seconds_bucket{le="10"} 0
+runtide_worker_poll_duration_seconds_bucket{le="+Inf"} 0
+runtide_worker_poll_duration_seconds_sum 0.000000
+runtide_worker_poll_duration_seconds_count 0
+# HELP runtide_worker_heartbeat_duration_seconds Worker work-queue heartbeat latency in seconds.
+# TYPE runtide_worker_heartbeat_duration_seconds histogram
+runtide_worker_heartbeat_duration_seconds_bucket{le="0.005"} 0
+runtide_worker_heartbeat_duration_seconds_bucket{le="0.01"} 0
+runtide_worker_heartbeat_duration_seconds_bucket{le="0.025"} 0
+runtide_worker_heartbeat_duration_seconds_bucket{le="0.05"} 0
+runtide_worker_heartbeat_duration_seconds_bucket{le="0.1"} 0
+runtide_worker_heartbeat_duration_seconds_bucket{le="0.25"} 0
+runtide_worker_heartbeat_duration_seconds_bucket{le="0.5"} 0
+runtide_worker_heartbeat_duration_seconds_bucket{le="1"} 0
+runtide_worker_heartbeat_duration_seconds_bucket{le="2.5"} 0
+runtide_worker_heartbeat_duration_seconds_bucket{le="5"} 0
+runtide_worker_heartbeat_duration_seconds_bucket{le="10"} 0
+runtide_worker_heartbeat_duration_seconds_bucket{le="+Inf"} 0
+runtide_worker_heartbeat_duration_seconds_sum 0.000000
+runtide_worker_heartbeat_duration_seconds_count 0

@@ -1,0 +1,13 @@
+/target
+/.env
+/.env.*
+!.env.example
+/coverage
+/data
+*.profraw
+*.profdata
+.DS_Store
+
+.local-*
+/.idea/
+/compat/typescript/node_modules/

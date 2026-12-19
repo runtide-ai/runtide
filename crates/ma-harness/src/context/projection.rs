@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Span, tool-result, and user-content projection helpers.
+
+use std::collections::HashMap;
+
+use crate::events::{content_text, data_str, user_message_texts};
+use crate::model::{
+    AssistantContentPart, AssistantMessage, Message, ReasoningPart, TextPart, ToolCallPart,
+    ToolMessage, ToolResultPart, ToolResultValue, UserContentPart,
+};
+use crate::{HarnessError, StoredEvent};
+use serde_json::Value;
+
+use super::AttemptState;
+
+pub(super) fn tool_results(events: &[StoredEvent]) -> HashMap<String, (bool, String)> {
+    let mut results = HashMap::new();
+    for event in events {
+        let id = match event.event_type.as_str() {
+            "agent.tool_result" => data_str(&event.data, "tool_use_id"),
+            "agent.mcp_tool_result" => data_str(&event.data, "mcp_tool_use_id"),
+            "user.custom_tool_result" => data_str(&event.data, "custom_tool_use_id"),
+            _ => None,
+        };
+        let Some(id) = id else {
+            continue;
+        };
+        let is_error = event
+            .data
+            .get("is_error")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let text = content_text(event.data.get("content"));
+        let text = crate::truncation::truncate_tool_result(&text);
+        results.insert(id.to_owned(), (is_error, text));
+    }
+    results
+}
+
+pub(super) fn user_content(texts: &[String]) -> Vec<UserContentPart> {
+    texts
+        .iter()
+        .map(|text| UserContentPart::Text(TextPart::new(text.clone())))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn project_span(
+    events: &[StoredEvent],
+    index: usize,
+    start_id: &str,
+    attempts: &HashMap<String, AttemptState>,
+    route_provider: &str,
+    route_model: &str,
+    results: &HashMap<String, (bool, String)>,
+) -> Result<(Vec<Message>, usize, bool), HarnessError> {
+    let mut end_index = index + 1;
+    while end_index < events.len() {
+        let candidate = &events[end_index];
+        if candidate.event_type == "span.model_request_end"
+            && data_str(&candidate.data, "model_request_start_id") == Some(start_id)
+        {
+            break;
+        }
+        end_index += 1;
+    }
+    let mut content: Vec<AssistantContentPart> = Vec::new();
+    if let Some(attempt) = attempts.get(start_id)
+        && attempt.provider_id == route_provider
+        && attempt.wire_model == route_model
+        && let Some(message) = &attempt.message
+    {
+        for part in &message.content {
+            if let AssistantContentPart::Reasoning(reasoning) = part {
+                content.push(AssistantContentPart::Reasoning(ReasoningPart {
+                    text: reasoning.text.clone(),
+                    encrypted: reasoning.encrypted.clone(),
+                    cache: reasoning.cache.clone(),
+                    native: reasoning.native.clone(),
+                }));
+            }
+        }
+    }
+    let mut calls: Vec<(String, String)> = Vec::new();
+    for inner in &events[index + 1..end_index.min(events.len())] {
+        match inner.event_type.as_str() {
+            "agent.message" => {
+                let texts = user_message_texts(&inner.data);
+                for text in texts {
+                    content.push(AssistantContentPart::Text(TextPart::new(text)));
+                }
+            }
+            "agent.tool_use" | "agent.custom_tool_use" => {
+                let Some(name) = data_str(&inner.data, "name") else {
+                    continue;
+                };
+                let input = inner
+                    .data
+                    .get("input")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                content.push(AssistantContentPart::ToolCall(ToolCallPart::new(
+                    inner.id.clone(),
+                    name,
+                    input,
+                )));
+                calls.push((inner.id.clone(), name.to_owned()));
+            }
+            "agent.mcp_tool_use" => {
+                let Some(name) = data_str(&inner.data, "name") else {
+                    continue;
+                };
+                let Some(server_name) = data_str(&inner.data, "mcp_server_name") else {
+                    continue;
+                };
+                let composed = format!("{server_name}_{name}");
+                let input = inner
+                    .data
+                    .get("input")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                content.push(AssistantContentPart::ToolCall(ToolCallPart::new(
+                    inner.id.clone(),
+                    composed.clone(),
+                    input,
+                )));
+                calls.push((inner.id.clone(), composed));
+            }
+            _ => {}
+        }
+    }
+    let mut messages = Vec::new();
+    let assistant_added = !content.is_empty();
+    if assistant_added {
+        messages.push(Message::Assistant(AssistantMessage::new(content)));
+    }
+    if !calls.is_empty() {
+        let mut tool_parts = Vec::with_capacity(calls.len());
+        for (call_id, name) in calls {
+            let Some((is_error, text)) = results.get(&call_id) else {
+                return Err(HarnessError::MissingToolResult(call_id));
+            };
+            let value = if *is_error {
+                ToolResultValue::error(text.clone())
+            } else {
+                ToolResultValue::text(text.clone())
+            };
+            tool_parts.push(ToolResultPart::new(call_id, name, value));
+        }
+        messages.push(Message::Tool(ToolMessage {
+            content: tool_parts,
+        }));
+    }
+    let next_index = if end_index < events.len() {
+        end_index + 1
+    } else {
+        end_index
+    };
+    Ok((messages, next_index, assistant_added))
+}

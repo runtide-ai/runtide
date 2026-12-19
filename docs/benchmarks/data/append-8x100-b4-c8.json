@@ -1,0 +1,20 @@
+{
+  "append_event": "user.interrupt",
+  "batch": 4,
+  "client_cpu_percent": 52.8,
+  "client_cpu_seconds": 0.1272,
+  "mode": "append",
+  "processes": 1,
+  "result": {
+    "count": 3200,
+    "elapsed_seconds": 0.2408,
+    "latency_ms": {
+      "max": 13.414,
+      "p50": 2.135,
+      "p95": 3.058,
+      "p99": 6.688
+    },
+    "throughput_per_second": 13286.68
+  },
+  "sessions": 8
+}

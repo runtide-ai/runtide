@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::HashMap;
+
+use ma_harness::EventDraft;
+use ma_harness::StoredEvent;
+use ma_harness::context::AttemptState;
+use ma_harness::events;
+use ma_harness::model::{AssistantMessage, ModelUsage};
+use ma_store::harness::{HarnessToolCallRow, HarnessToolCallWrite};
+use ma_store::sessions::{NewSessionEvent, SessionRow};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+pub(super) fn mcp_text_content(text: &str) -> Value {
+    json!([{"type": "text", "text": text}])
+}
+
+pub(super) fn snapshot_sha256(snapshot: &Value) -> String {
+    match serde_json::to_vec(snapshot) {
+        Ok(bytes) => hex::encode(Sha256::digest(&bytes)),
+        Err(_) => String::new(),
+    }
+}
+
+pub(super) fn tool_result_event(
+    call: &HarnessToolCallRow,
+    text: &str,
+    is_error: bool,
+    timestamp: &str,
+) -> EventDraft {
+    if call.family == "mcp" {
+        events::agent_mcp_tool_result(
+            &call.tool_use_id,
+            &mcp_text_content(text),
+            is_error,
+            timestamp,
+        )
+    } else {
+        events::agent_tool_result(&call.tool_use_id, text, is_error, timestamp)
+    }
+}
+
+pub(super) fn route_result_parts<'a>(provider: &'a str, model: &'a str) -> (&'a str, &'a str) {
+    (provider, model)
+}
+
+pub(super) fn apply_event_id(draft: &mut EventDraft, id: Option<&str>) {
+    let Some(id) = id else {
+        return;
+    };
+    draft.id = id.to_owned();
+    if let Some(payload) = draft.payload.as_object_mut() {
+        payload.insert("id".to_owned(), Value::String(id.to_owned()));
+    }
+}
+
+pub(super) fn new_event(draft: EventDraft) -> NewSessionEvent {
+    NewSessionEvent {
+        id: draft.id,
+        event_type: draft.event_type,
+        payload: draft.payload,
+        thread_id: draft.thread_id,
+        outcome: None,
+    }
+}
+
+pub(super) fn work_generation_matches(call_generation: Option<i64>, work_generation: i64) -> bool {
+    call_generation.is_none_or(|generation| {
+        generation == work_generation || (generation == 0 && work_generation == 1)
+    })
+}
+
+pub(super) fn is_open_call(state: &str) -> bool {
+    matches!(
+        state,
+        "pending_confirmation" | "dispatched" | "waiting_custom_result"
+    )
+}
+
+pub(super) fn completed_call(
+    tool_use_id: &str,
+    family: &str,
+    name: &str,
+    result_event_id: String,
+) -> HarnessToolCallWrite {
+    HarnessToolCallWrite {
+        tool_use_id: tool_use_id.to_owned(),
+        family: family.to_owned(),
+        name: name.to_owned(),
+        state: "completed".to_owned(),
+        work_id: None,
+        claim_generation: None,
+        result_event_id: Some(result_event_id),
+        mcp_snapshot_sha256: None,
+    }
+}
+
+pub(super) fn park_state(
+    open_calls: &[HarnessToolCallRow],
+    writes: &[HarnessToolCallWrite],
+) -> &'static str {
+    let written_state = |tool_use_id: &str| {
+        writes
+            .iter()
+            .rev()
+            .find(|write| write.tool_use_id == tool_use_id)
+            .map(|write| write.state.as_str())
+    };
+    let pending_confirmation = writes
+        .iter()
+        .any(|call| call.state == "pending_confirmation")
+        || open_calls.iter().any(|call| {
+            call.state == "pending_confirmation" && written_state(&call.tool_use_id).is_none()
+        });
+    if pending_confirmation {
+        return "waiting_confirmation";
+    }
+    let waiting_custom_result = writes
+        .iter()
+        .any(|call| call.state == "waiting_custom_result")
+        || open_calls.iter().any(|call| {
+            call.state == "waiting_custom_result" && written_state(&call.tool_use_id).is_none()
+        });
+    if waiting_custom_result {
+        "waiting_custom_tool"
+    } else {
+        "waiting_worker"
+    }
+}
+
+pub(super) fn stop_reason_type(session: &SessionRow) -> Option<String> {
+    session
+        .stop_reason
+        .as_ref()
+        .and_then(|value| value.get("type"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+pub(super) fn requires_action_reason(event_ids: &[String]) -> Value {
+    json!({"type": "requires_action", "event_ids": event_ids})
+}
+
+pub(super) fn find_canonical_result(events: &[StoredEvent], tool_use_id: &str) -> Option<String> {
+    events
+        .iter()
+        .rev()
+        .find(|event| match event.event_type.as_str() {
+            "agent.tool_result" => {
+                event.data.get("tool_use_id").and_then(Value::as_str) == Some(tool_use_id)
+            }
+            "agent.mcp_tool_result" => {
+                event.data.get("mcp_tool_use_id").and_then(Value::as_str) == Some(tool_use_id)
+            }
+            _ => false,
+        })
+        .map(|event| event.id.clone())
+}
+
+pub(super) fn find_user_result<'a>(
+    events: &'a [StoredEvent],
+    call: &HarnessToolCallRow,
+) -> Option<&'a StoredEvent> {
+    let (event_type, field) = if call.family == "custom" {
+        ("user.custom_tool_result", "custom_tool_use_id")
+    } else {
+        ("user.tool_result", "tool_use_id")
+    };
+    events.iter().rev().find(|event| {
+        event.event_type == event_type
+            && event.data.get(field).and_then(Value::as_str) == Some(call.tool_use_id.as_str())
+    })
+}
+
+pub(super) fn find_tool_confirmation<'a>(
+    events: &'a [StoredEvent],
+    tool_use_id: &str,
+) -> Option<&'a StoredEvent> {
+    events.iter().rev().find(|event| {
+        event.event_type == "user.tool_confirmation"
+            && event.data.get("tool_use_id").and_then(Value::as_str) == Some(tool_use_id)
+    })
+}
+
+pub(super) fn has_unhandled_interrupt(events: &[StoredEvent], turn_start_seq: i64) -> bool {
+    let mut pending = false;
+    for event in events.iter().filter(|event| event.seq >= turn_start_seq) {
+        match event.event_type.as_str() {
+            "user.interrupt" => pending = true,
+            "session.status_running" | "session.status_idle" | "session.status_terminated" => {
+                pending = false;
+            }
+            _ => {}
+        }
+    }
+    pending
+}
+
+pub(super) fn attempt_map(
+    rows: &[ma_store::harness::HarnessModelAttemptRow],
+) -> HashMap<String, AttemptState> {
+    let mut map = HashMap::new();
+    for row in rows {
+        if let Some(message) = row.provider_state.get("message")
+            && let Ok(message) = serde_json::from_value::<AssistantMessage>(message.clone())
+        {
+            map.insert(
+                row.start_event_id.clone(),
+                AttemptState {
+                    provider_id: row.provider_id.clone(),
+                    wire_model: row.wire_model.clone(),
+                    message: Some(message),
+                },
+            );
+        }
+    }
+    map
+}
+
+pub(super) fn request_manifest(
+    provider_id: &str,
+    wire_model: &str,
+    system: &str,
+    message_count: usize,
+    tool_count: usize,
+) -> Value {
+    let system_hash = hex::encode(Sha256::digest(system.as_bytes()));
+    let mut manifest = Map::new();
+    manifest.insert("provider_id".to_owned(), json!(provider_id));
+    manifest.insert("wire_model".to_owned(), json!(wire_model));
+    manifest.insert("system_sha256".to_owned(), json!(system_hash));
+    manifest.insert("message_count".to_owned(), json!(message_count));
+    manifest.insert("tool_count".to_owned(), json!(tool_count));
+    Value::Object(manifest)
+}
+
+pub(super) fn model_usage(usage: Option<&ModelUsage>) -> Value {
+    json!({
+        "input_tokens": usage.and_then(|usage| usage.input_tokens).unwrap_or(0) as i64,
+        "output_tokens": usage.and_then(|usage| usage.output_tokens).unwrap_or(0) as i64,
+        "cache_creation_input_tokens": usage
+            .and_then(|usage| usage.cache_write_input_tokens)
+            .unwrap_or(0) as i64,
+        "cache_read_input_tokens": usage
+            .and_then(|usage| usage.cache_read_input_tokens)
+            .unwrap_or(0) as i64,
+    })
+}
+
+pub(super) fn add_usage(existing: &Value, usage: Option<&ModelUsage>) -> Value {
+    let mut map = existing.as_object().cloned().unwrap_or_default();
+    if let Some(usage) = usage {
+        let input = usage.input_tokens.unwrap_or(0) as i64;
+        let output = usage.output_tokens.unwrap_or(0) as i64;
+        let cache_read = usage.cache_read_input_tokens.unwrap_or(0) as i64;
+        let cache_creation = usage.cache_write_input_tokens.unwrap_or(0) as i64;
+        let current_input = map.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
+        let current_output = map
+            .get("output_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let current_cache_read = map
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        map.insert("input_tokens".to_owned(), json!(current_input + input));
+        map.insert("output_tokens".to_owned(), json!(current_output + output));
+        map.insert(
+            "cache_read_input_tokens".to_owned(),
+            json!(current_cache_read + cache_read),
+        );
+        if cache_creation > 0 || map.contains_key("cache_creation") {
+            let creation = map
+                .get("cache_creation")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let current_5m = creation
+                .get("ephemeral_5m_input_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let current_1h = creation
+                .get("ephemeral_1h_input_tokens")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            map.insert(
+                "cache_creation".to_owned(),
+                json!({
+                    "ephemeral_5m_input_tokens": current_5m + cache_creation,
+                    "ephemeral_1h_input_tokens": current_1h,
+                }),
+            );
+        }
+    }
+    Value::Object(map)
+}

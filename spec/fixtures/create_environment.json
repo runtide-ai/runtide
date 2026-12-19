@@ -1,0 +1,6 @@
+{
+  "name": "self-hosted",
+  "config": { "type": "self_hosted" },
+  "description": "Local worker pool",
+  "metadata": { "region": "local" }
+}

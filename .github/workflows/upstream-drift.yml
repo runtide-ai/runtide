@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: upstream-drift
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+concurrency:
+  group: upstream-drift
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  upstream-drift:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Check upstream SDK and OpenAPI drift
+        # Configure RUNTIDE_UPSTREAM_OPENAPI_URL (and optionally the token secret) so the
+        # live OpenAPI digest is verified. When it is not configured, still check SDK
+        # releases and record the OpenAPI check as explicitly skipped instead of failing
+        # the scheduled workflow every week.
+        env:
+          RUNTIDE_UPSTREAM_OPENAPI_URL: ${{ vars.RUNTIDE_UPSTREAM_OPENAPI_URL }}
+          RUNTIDE_UPSTREAM_OPENAPI_TOKEN: ${{ secrets.RUNTIDE_UPSTREAM_OPENAPI_TOKEN }}
+        run: |
+          set -o pipefail
+          if [ -n "${RUNTIDE_UPSTREAM_OPENAPI_URL:-}" ]; then
+            python3 scripts/check-upstream-drift.py | tee drift-report.txt
+          else
+            echo "RUNTIDE_UPSTREAM_OPENAPI_URL is not configured; running SDK-only upstream drift check." | tee drift-report.txt
+            python3 scripts/check-upstream-drift.py --skip-openapi | tee -a drift-report.txt
+          fi
+      - name: Publish drift report to job summary
+        if: always()
+        run: |
+          if [ -s drift-report.txt ]; then
+            {
+              echo '## Upstream drift report'
+              echo '```'
+              cat drift-report.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi

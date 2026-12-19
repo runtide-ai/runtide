@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "ma-tls"
+description = "Shared rustls crypto-provider initialization for Runtide binaries and libraries"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+rustls.workspace = true
+
+[lints]
+workspace = true

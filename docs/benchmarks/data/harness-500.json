@@ -1,0 +1,33 @@
+{
+  "completion_ms": {
+    "p50": 4450.354,
+    "p99": 4563.253
+  },
+  "elapsed_seconds": 4.572,
+  "error_samples": [],
+  "errors": 0,
+  "first_token_ms": {
+    "p50": 939.931,
+    "p99": 1038.18
+  },
+  "interrupt_check_qps": 1859.16,
+  "interrupt_checks_delta": 8500,
+  "interrupt_db_check_qps": 109.36,
+  "interrupt_db_checks_delta": 500,
+  "interrupt_db_ratio": 0.0588,
+  "metrics": {
+    "harness_runs_total": 500.0,
+    "http_errors_total": 0.0,
+    "primary_pool_idle": 32.0,
+    "primary_pool_max": 32.0,
+    "primary_pool_size": 32.0
+  },
+  "mode": "harness-concurrency",
+  "server_resources": {
+    "peak_fds": 1079,
+    "peak_rss_kb": 206160
+  },
+  "sessions": 500,
+  "stream_seconds": 4.0,
+  "succeeded": 500
+}

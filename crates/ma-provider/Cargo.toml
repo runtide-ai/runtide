@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "ma-provider"
+description = "Model provider adapter and routing for ma-harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+ma-harness = { path = "../ma-harness", version = "0.1.0" }
+opencode-ai.workspace = true
+reqwest = { workspace = true, features = ["http2"] }
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+secrecy.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+
+[lints]
+workspace = true

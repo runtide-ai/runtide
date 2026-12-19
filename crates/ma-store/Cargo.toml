@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "ma-store"
+description = "Postgres persistence layer and schema migrations for the Managed Agents server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ma-tls = { path = "../ma-tls", version = "0.1.0" }
+aes-gcm.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+ma-domain = { path = "../ma-domain", version = "0.1.0" }
+object_store.workspace = true
+reqwest.workspace = true
+secrecy.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+
+[lints]
+workspace = true

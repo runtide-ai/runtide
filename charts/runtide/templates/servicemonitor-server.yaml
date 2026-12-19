@@ -1,0 +1,44 @@
+{{- if .Values.monitoring.serviceMonitor.enabled }}
+{{- $monitor := .Values.monitoring.serviceMonitor }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "runtide.fullname" . }}-server
+  namespace: {{ default .Release.Namespace $monitor.namespace | quote }}
+  labels:
+    {{- include "runtide.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+    {{- with $monitor.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- if $monitor.namespaceSelector }}
+  namespaceSelector:
+    {{- toYaml $monitor.namespaceSelector | nindent 4 }}
+  {{- else }}
+  namespaceSelector:
+    matchNames:
+      - {{ .Release.Namespace | quote }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "runtide.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: server
+  endpoints:
+    - port: http
+      path: /metrics
+      {{- with $monitor.interval }}
+      interval: {{ . }}
+      {{- end }}
+      {{- with $monitor.scrapeTimeout }}
+      scrapeTimeout: {{ . }}
+      {{- end }}
+      {{- with $monitor.bearerTokenSecret }}
+      bearerTokenSecret:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $monitor.relabelings }}
+      relabelings:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

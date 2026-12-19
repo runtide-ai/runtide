@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "ma-harness"
+description = "Event-sourced agent harness kernel: canonical session events, context projection, tool policy, compaction, loop guard, driver boundary"
+readme = "README.md"
+keywords = ["agents", "llm", "harness", "event-sourcing", "ai"]
+categories = ["asynchronous", "network-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Packaging readiness: blocked on the workspace leaves, not on this manifest. `ma-api` is a required
+# dependency and `ma-domain`/`ma-tls` back the `mcp`/`acp` features, and all three set
+# `publish = false`, so an upload would reference unpublished path dependencies. See README.md.
+publish = false
+
+[features]
+default = ["mcp", "acp"]
+mcp = ["dep:rmcp", "dep:reqwest", "dep:ma-tls", "dep:url", "dep:ma-domain"]
+# The ACP HTTP transport reuses mcp's outbound URL validation
+# (`validate_outbound_url` / `resolve_outbound_addrs`), so `acp` enables `mcp`.
+acp = [
+    "mcp",
+    "dep:agent-client-protocol-schema",
+    "dep:reqwest",
+    "dep:ma-tls",
+    "dep:url",
+    "dep:secrecy",
+    "dep:tracing",
+]
+local-runner = []
+
+[[example]]
+name = "pi_like_local"
+required-features = ["local-runner"]
+
+[[example]]
+name = "durable_replay"
+required-features = ["local-runner"]
+
+[[example]]
+name = "hitl_confirmation"
+required-features = ["local-runner"]
+
+[dependencies]
+agent-client-protocol-schema = { workspace = true, optional = true }
+ma-tls = { path = "../ma-tls", version = "0.1.0", optional = true }
+async-trait.workspace = true
+futures-util.workspace = true
+ma-api = { path = "../ma-api", version = "0.1.0" }
+ma-domain = { path = "../ma-domain", version = "0.1.0", optional = true }
+reqwest = { workspace = true, optional = true }
+rmcp = { workspace = true, optional = true }
+secrecy = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+
+
+[lints]
+workspace = true

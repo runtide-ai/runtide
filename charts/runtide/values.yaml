@@ -1,0 +1,534 @@
+# Default values for the Runtide Helm chart.
+# Every environment variable wired here is read by the current ma-server or
+# ma-worker code. See docs/helm.md for the full values reference and required
+# external services.
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: runtide/runtide
+  # Defaults to .Chart.AppVersion when empty.
+  tag: ""
+  # When set, overrides tag and is appended as repository@digest.
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Deployment profile passed to both ma-server and ma-worker. The default is
+# the production profile: server requires Vault Transit KMS and S3 blobs;
+# worker requires the container or kubernetes sandbox provider and an https server URL.
+# Set to development only for local/non-production evaluation.
+deploymentProfile: production
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  automountServiceAccountToken: false
+
+podAnnotations: {}
+podLabels: {}
+
+server:
+  # Public https base URL used to build absolute server URLs such as enrollment
+  # links. Required to use https in the production deployment profile.
+  publicBaseUrl: "https://runtide.example.internal"
+  replicaCount: 2
+  # Optional HorizontalPodAutoscaler. When enabled the Deployment omits
+  # spec.replicas and replicaCount is ignored; at least one target metric must
+  # be set. Requires metrics-server (or a compatible resource metrics API).
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: ""
+  # Rolling updates keep at least one ready server replica serving traffic while
+  # a new pod passes /readyz. maxUnavailable=0 requires replicaCount >= 2.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  progressDeadlineSeconds: 600
+  bindHost: "0.0.0.0"
+  port: 8080
+  autoMigrate: false
+  logFilter: "info,ma_server=info"
+  logFormat: json
+  retentionIntervalSeconds: 300
+
+  observability:
+    otelExporterOtlpEndpoint: ""
+    otelServiceName: "ma-server"
+    otelSampleRate: 1.0
+
+  database:
+    maxConnections: 10
+    lockConnections: 4
+    acquireTimeoutMs: 5000
+
+  request:
+    maxBodyBytes: "10485760"
+
+  auth:
+    # Per-TCP-peer-IP pre-auth request budget for /v1/** API routes
+    # (health/readiness/metrics probes are exempt; default 600/min) and global
+    # concurrent auth attempts. Buckets key only on the TCP peer IP:
+    # X-Forwarded-For is ignored, and PROXY protocol headers are not parsed or
+    # accepted, so ingress header forwarding does not change the bucket key.
+    # Behind an ingress/ClusterIP or SNAT all clients share one peer bucket per
+    # server replica. Only an L4 path that preserves the client source address
+    # (the client TCP connection terminates at the pod) gives each client its
+    # own bucket, for example a NodePort or LoadBalancer Service with
+    # externalTrafficPolicy: Local. The chart templates
+    # server.service.externalTrafficPolicy for NodePort/LoadBalancer Services.
+    # Setting externalTrafficPolicy: Local on an L7 ingress controller's own
+    # Service does not change the peer IP ma-server sees. Direct L4 traffic must
+    # also be admitted by networkPolicy.server.ingressFrom (the default admits
+    # same-namespace worker pods and the ingress-nginx namespace), for example
+    # by adding a selector or ipBlock; when networkPolicy.enabled is true (the
+    # default), the server NetworkPolicy drops direct L4 traffic otherwise. On
+    # cloud load balancers using pod-target modes, the node/pod firewall or
+    # security group must allow the preserved client source address. Size
+    # rateLimitPerMinute for the aggregate traffic of those clients as the
+    # primary control. Tracked buckets are bounded by the compile-time constant
+    # MAX_TRACKED_CLIENTS=4096 (not configurable via env or Helm values) with
+    # bounded per-entry eviction (idle refilled buckets first, then the
+    # least-depleted bucket).
+    rateLimitPerMinute: 600
+    maxConcurrent: 128
+
+  kms:
+    # "vault" is required by the production profile; "local" is development-only.
+    provider: vault
+    vault:
+      # Must use https in the production profile. Default port 443 matches the
+      # server NetworkPolicy HTTPS egress rule; add a dedicated extraEgress rule
+      # if your Vault listens on another port.
+      address: "https://vault.example.internal"
+      transitKey: "runtide"
+      namespace: ""
+
+  blob:
+    # "s3" is required by the production profile; "local" is development-only.
+    backend: s3
+    localDir: "/app/data/blobs"
+    s3:
+      endpoint: "https://s3.example.internal"
+      bucket: "runtide"
+      region: "us-east-1"
+
+  harness:
+    concurrency: 4
+    leaseTtlSeconds: 30
+    maxModelAttempts: 3
+    modelTimeoutSeconds: 300
+
+  model:
+    provider: anthropic
+    # Must use https in the production deployment profile.
+    anthropicBaseUrl: "https://api.anthropic.com"
+
+  # OIDC bearer authentication. Leave issuer/audience/jwksUri empty to keep
+  # OIDC disabled; set all three together to enable it (partial config is
+  # rejected by ma-server). Claim names are optional and default to
+  # workspace_id / roles / sub.
+  oidc:
+    issuer: ""
+    audience: ""
+    jwksUri: ""
+    workspaceClaim: workspace_id
+    rolesClaim: roles
+    subjectClaim: sub
+
+  # Comma-separated hostnames allowed to resolve to private/loopback addresses
+  # for MCP in production. Empty by default.
+  mcpAllowedHosts: ""
+
+  extraEnv: []
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+  probes:
+    startup:
+      enabled: true
+      failureThreshold: 30
+      periodSeconds: 2
+    liveness:
+      path: /healthz
+      initialDelaySeconds: 10
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    readiness:
+      path: /readyz
+      initialDelaySeconds: 5
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 3
+
+  service:
+    type: ClusterIP
+    port: 8080
+    annotations: {}
+    # Optional NodePort/LoadBalancer externalTrafficPolicy ("Cluster" or
+    # "Local"). Leave empty for the Kubernetes default (Cluster).
+    externalTrafficPolicy: ""
+
+  podAnnotations: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  terminationGracePeriodSeconds: 30
+  # Delay SIGTERM briefly so the load balancer removes the pod endpoint before
+  # the server begins draining in-flight requests and SSE streams.
+  preStopSleepSeconds: 5
+  topologySpreadConstraints: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraVolumes: []
+  extraVolumeMounts: []
+
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+worker:
+  replicaCount: 2
+  # Stable worker identity (MA_WORKER_ID). Empty injects the pod name via the
+  # Downward API, which is unique among live pods and stable across container
+  # restarts so startup orphan reconciliation can remove this worker's stale
+  # session containers. Set a fixed unique value only with one live replica
+  # (replicaCount=1 and autoscaling off or maxReplicas=1) and an upgrade
+  # strategy that never runs a second worker pod at once (see worker.strategy
+  # below); the chart rejects a fixed value when multiple live worker replicas
+  # could share it or when the strategy can surge a new pod beside the old one.
+  # A pod replacement/reschedule changes the pod-name identity, so containers
+  # left on a previously used host/runtime are not reclaimed by the new pod
+  # unless a fixed identity is reused there.
+  workerId: ""
+  # Optional HorizontalPodAutoscaler. When enabled the Deployment omits
+  # spec.replicas and replicaCount is ignored; at least one target metric must
+  # be set. Requires metrics-server (or a compatible resource metrics API).
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: ""
+  # Workers claim work through the server and drain on SIGTERM within
+  # terminationGracePeriodSeconds. maxUnavailable=0 keeps a worker available
+  # during rolling updates when replicaCount >= 2. A fixed worker.workerId
+  # instead requires an upgrade strategy that never runs the new pod while the
+  # old pod is live: worker.strategy.type=Recreate, or RollingUpdate with
+  # rollingUpdate.maxSurge=0 and rollingUpdate.maxUnavailable>=1 (Kubernetes
+  # rejects maxSurge=0 together with maxUnavailable=0); the chart rejects a
+  # fixed workerId with any strategy that can surge, including this default.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  progressDeadlineSeconds: 600
+  # Add an environment to the system, create an environment key, and set this
+  # base URL to the server's cluster or ingress URL. In the production
+  # deployment profile the URL must use https.
+  serverUrl: "https://runtide.example.internal"
+  # Required at runtime: the environment id this worker polls (env_...).
+  environmentId: ""
+  concurrency: 2
+  streamConnectTimeoutSeconds: 15
+  streamIdleTimeoutSeconds: 60
+  # Optional worker HTTP probe/metrics listener. The worker binary disables it
+  # when MA_WORKER_PROBE_ADDR is unset; the chart enables it by default and
+  # wires the metrics container port plus startup/liveness/readiness probes.
+  probe:
+    enabled: true
+    bindHost: "0.0.0.0"
+    port: 9090
+    startup:
+      enabled: true
+      failureThreshold: 30
+      periodSeconds: 2
+    liveness:
+      path: /healthz
+      initialDelaySeconds: 10
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    readiness:
+      path: /readyz
+      initialDelaySeconds: 5
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 3
+  workRoot: "/var/lib/runtide/work"
+  # The container sandbox bind-mounts workRoot into runtime containers. When
+  # the runtime daemon runs on the host (worker.runtimeSocket.enabled=true),
+  # the same path must exist on the host: use type=hostPath with hostPath equal
+  # to worker.workRoot. Pre-create that directory on every worker node owned by
+  # UID/GID 10001 (for example `install -d -m 0700 -o 10001 -g 10001
+  # /var/lib/runtide/work`) and use hostPathType=Directory; kubelet does not
+  # apply pod fsGroup ownership to hostPath volumes. A pvc is only valid when
+  # the runtime daemon itself sees the same claim at the same path, never with
+  # the node socket; the chart rejects runtimeSocket.enabled=true without a
+  # matching hostPath and Directory type.
+  workRootVolume:
+    type: emptyDir
+    hostPath: ""
+    hostPathType: Directory
+    claimName: ""
+  logFilter: "info,ma_worker=info"
+  logFormat: json
+
+  sandbox:
+    # "container" or "kubernetes" is required by the production profile;
+    # "local" is development-only. The kubernetes provider runs one hardened
+    # Pod per claimed work item in worker.sandbox.kubernetes.namespace and
+    # supports egress=none only (see docs/helm.md and ADR 0043).
+    provider: container
+    kubernetes:
+      # Sandbox image pulled by the cluster for every session Pod.
+      image: "runtide/sandbox-runtime:0.1.0"
+      # Existing namespace where sandbox Pods and deny-all NetworkPolicies are
+      # created; the chart renders Role/RoleBinding there when rbac.create=true.
+      namespace: ""
+      # Kubernetes API server base URL; production requires https.
+      apiUrl: "https://kubernetes.default.svc"
+      tokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+      caCertFile: "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+      # Shared workspace volume mounted into sandbox Pods by subPath: "pvc"
+      # requires workVolumeName to match worker.workRootVolume.claimName and
+      # workRootVolume.type=pvc; "hostPath" requires workVolumeName and
+      # workRootVolume.hostPath to equal worker.workRoot on a pre-created
+      # Directory, with Pods pinned to the worker node (spec.nodeName).
+      workVolumeType: pvc
+      workVolumeName: ""
+      # Shared sandbox resource/lifecycle limits come from
+      # worker.sandbox.container.{cpus,memoryMb,pidsLimit} and
+      # worker.sandbox.container.egress must be "none" for kubernetes.
+      # Required acknowledgement that the cluster enforces per-Pod PID/disk
+      # quota and NetworkPolicy controls (ADR 0043).
+      quotaEnforcementAcknowledged: false
+      # Render the namespaced Role/RoleBinding for pods, pods/exec, and
+      # networkpolicies in worker.sandbox.kubernetes.namespace.
+      rbac:
+        create: true
+    container:
+      image: "runtide/sandbox-runtime:0.1.0"
+      runtime: docker
+      cpus: 1
+      memoryMb: 512
+      pidsLimit: 256
+      egress: none
+      # Proxied egress (`egress: proxied`) allowlist and bounded proxy limits.
+      egressAllowlist: ""
+      egressAllowHttp: false
+      egressDnsTimeoutSeconds: 5
+      egressConnectTimeoutSeconds: 10
+      egressRequestTimeoutSeconds: 120
+      egressMaxConnections: 32
+      egressMaxHeaderBytes: 32768
+      egressMaxRequestBytes: 16777216
+      egressMaxResponseBytes: 67108864
+      egressCaValiditySeconds: 86400
+      # Fixed gateway listener port; the host/network firewall prerequisite must
+      # permit only this port from sandbox subnets to the session gateway.
+      egressProxyPort: 3128
+      # Set true only after enforcing the host/network firewall prerequisite
+      # from docs/adr/0042-proxied-egress-host-firewall-prerequisite.md. Required
+      # when egress is proxied; the chart refuses to render without it.
+      egressHostGatewayFirewallAcknowledged: false
+
+  # The container sandbox needs access to the runtime socket (not used by the
+  # kubernetes provider). The default
+  # `docker` runtime uses the Docker API over this socket and needs no CLI; the
+  # `podman` or absolute-path runtimes invoke a CLI that must be present in the
+  # worker image (see docs/helm.md). The chart rejects the Docker runtime unless
+  # runtimeSocket.enabled is true and the work root is hostPath equal to
+  # worker.workRoot; pvc is only valid without the node socket.
+  runtimeSocket:
+    enabled: false
+    path: /var/run/docker.sock
+    type: Socket
+
+  extraEnv: []
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+  podAnnotations: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    # Supplemental groups for host-mounted runtime sockets (for example the
+    # Docker socket group GID when 0660 root:docker access is required).
+    supplementalGroups: []
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  terminationGracePeriodSeconds: 120
+  topologySpreadConstraints: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraVolumes: []
+  extraVolumeMounts: []
+
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+# Optional Prometheus Operator monitors. Disabled by default so the chart
+# installs without monitoring.coreos.com CRDs. Custom labels are merged with
+# the chart labels (use them for your Prometheus selector, for example
+# release: kube-prometheus-stack). The default namespaceSelector selects the
+# release namespace; set namespaceSelector explicitly to override.
+monitoring:
+  serviceMonitor:
+    enabled: false
+    # Namespace where the ServiceMonitor is created; empty uses the release namespace.
+    namespace: ""
+    labels: {}
+    interval: 30s
+    scrapeTimeout: 10s
+    # Target namespace selector for the server Service; empty uses matchNames: [<release namespace>].
+    namespaceSelector: {}
+    # Optional secret reference for MA_METRICS_TOKEN bearer scraping:
+    #   name: runtide-secrets
+    #   key: MA_METRICS_TOKEN
+    bearerTokenSecret: {}
+    relabelings: []
+  podMonitor:
+    enabled: false
+    # Namespace where the PodMonitor is created; empty uses the release namespace.
+    namespace: ""
+    labels: {}
+    interval: 30s
+    scrapeTimeout: 10s
+    # Target namespace selector for worker pods; empty uses matchNames: [<release namespace>].
+    namespaceSelector: {}
+    relabelings: []
+
+# Optional pre-install/pre-upgrade migration Job (batches/v1). When enabled,
+# Helm runs `ma-server migrate` with the release image and MA_DATABASE_MIGRATE_URL
+# before applying the Deployments. Migrations are append-only; take a backup
+# before upgrading (see docs/upgrade.md and docs/production-validation.md).
+migrations:
+  enabled: false
+  backoffLimit: 0
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 3600
+  annotations: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+secrets:
+  # Set true to render a Secret from secrets.values for the Deployments. Keep
+  # false and provide an existing Secret managed by your secret store; the
+  # pre-install/pre-upgrade migration hook requires this external-Secret mode.
+  # Generated Secrets are injected through secretKeyRef, never as plaintext
+  # env values in PodSpecs.
+  create: false
+  existingSecret: runtide-secrets
+  # Keys are the exact environment variable names consumed by the binaries.
+  # When create=true every key is rendered; populate the values your
+  # deployment profile requires.
+  values:
+    MA_DATABASE_URL: ""
+    MA_DATABASE_MIGRATE_URL: ""
+    MA_KMS_MASTER_KEY: ""
+    MA_VAULT_TOKEN: ""
+    MA_S3_ACCESS_KEY_ID: ""
+    MA_S3_SECRET_ACCESS_KEY: ""
+    MA_ANTHROPIC_API_KEY: ""
+    MA_DATABASE_BACKGROUND_URL: ""
+    MA_METRICS_TOKEN: ""
+    MA_WORKER_ENVIRONMENT_KEY: ""
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: runtide.example.internal
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+networkPolicy:
+  enabled: true
+  dns:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: kube-system
+  server:
+    # Additional ingress sources added to the same-namespace worker pods.
+    ingressFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: ingress-nginx
+        podSelector: {}
+    # Ingress sources admitted to the server HTTP/metrics port when
+    # monitoring.serviceMonitor.enabled is true and networkPolicy.enabled is
+    # true (for example a namespaceSelector for the Prometheus namespace).
+    # Required in that combination so Prometheus scraping is not blocked.
+    metricsIngressFrom: []
+    # Server egress: Postgres, external HTTPS (S3/KMS/model), and DNS.
+    databaseCidr: "0.0.0.0/0"
+    databasePort: 5432
+    externalHttpsCidr: "0.0.0.0/0"
+    # Raw NetworkPolicy egress rules appended to the server policy, for example
+    # Vault on 8200 or an internal S3 endpoint on a non-443 port.
+    extraEgress: []
+  worker:
+    # Worker egress: server, GitHub/HTTPS resources, and DNS. Tighten to the
+    # required CIDRs in restricted environments.
+    externalHttpsCidr: "0.0.0.0/0"
+    # Ingress sources admitted to the worker probe/metrics port when
+    # worker.probe.enabled is true (for example the Prometheus namespace when
+    # PodMonitor scraping crosses namespaces). Empty keeps worker ingress
+    # denied; required when monitoring.podMonitor.enabled and
+    # networkPolicy.enabled are both true. Add a rule when NetworkPolicy
+    # enforcement also applies to kubelet probes.
+    probeIngressFrom: []
+    # Raw NetworkPolicy egress rules appended to the worker policy.
+    extraEgress: []

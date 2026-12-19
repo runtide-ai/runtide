@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Projects canonical session events into a provider-neutral model request.
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::model::{AssistantMessage, Message};
+use serde_json::Value;
+
+use crate::events::{content_text, data_str, user_message_texts};
+use crate::policy::ToolCatalog;
+use crate::{HarnessError, StoredEvent};
+
+mod projection;
+
+use self::projection::{project_span, tool_results, user_content};
+
+/// Internal provider attempt replay state keyed by model request start event id.
+#[derive(Debug, Clone)]
+pub struct AttemptState {
+    /// Provider id that produced the attempt.
+    pub provider_id: String,
+    /// Wire model id that produced the attempt.
+    pub wire_model: String,
+    /// Assistant message retained internally (may include reasoning/native metadata).
+    pub message: Option<AssistantMessage>,
+}
+
+/// Memory store attached to the session, rendered into the system prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryStoreResource {
+    /// Display name of the attached store.
+    pub name: String,
+    /// Store description snapshotted at attach time.
+    pub description: Option<String>,
+    /// Filesystem mount path inside the session container.
+    pub mount_path: String,
+    /// Access mode (`read_only` or `read_write`).
+    pub access: String,
+    /// Per-attachment guidance for using the store.
+    pub instructions: Option<String>,
+}
+
+/// Latest valid compaction checkpoint found in the canonical event log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionCheckpoint {
+    /// Structured Markdown summary of earlier context.
+    pub summary: String,
+    /// Sequence of the last canonical event covered by the summary.
+    pub boundary_seq: i64,
+}
+
+/// Derived model request inputs for one step.
+#[derive(Debug, Clone)]
+pub struct ModelContext {
+    /// System prompt.
+    pub system: String,
+    /// Ordered canonical messages.
+    pub messages: Vec<Message>,
+    /// Tool catalog and policies.
+    pub tools: ToolCatalog,
+    /// Provider-reported usage anchor from the newest completed model request, when known.
+    pub usage_anchor: Option<crate::budget::UsageAnchor>,
+}
+
+/// Finds the newest valid compaction checkpoint for the thread.
+#[must_use]
+pub fn latest_compaction_checkpoint(
+    events: &[StoredEvent],
+    thread_id: &str,
+) -> Option<CompactionCheckpoint> {
+    latest_compaction_checkpoint_entry(events, thread_id).map(|(checkpoint, _)| checkpoint)
+}
+
+fn latest_compaction_checkpoint_entry(
+    events: &[StoredEvent],
+    thread_id: &str,
+) -> Option<(CompactionCheckpoint, i64)> {
+    for event in events.iter().rev() {
+        if event.event_type != crate::events::THREAD_CONTEXT_COMPACTED_EVENT_TYPE {
+            continue;
+        }
+        if let Some(thread) = &event.thread_id
+            && thread != thread_id
+        {
+            continue;
+        }
+        let Some(summary) = data_str(&event.data, "summary") else {
+            continue;
+        };
+        if summary.is_empty() {
+            continue;
+        }
+        let Some(boundary_seq) = event.data.get("boundary_seq").and_then(Value::as_i64) else {
+            continue;
+        };
+        return Some((
+            CompactionCheckpoint {
+                summary: summary.to_owned(),
+                boundary_seq,
+            },
+            event.seq,
+        ));
+    }
+    None
+}
+
+fn render_system(snapshot: &Value, memory_stores: &[MemoryStoreResource]) -> String {
+    let mut system = snapshot
+        .get("system")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if memory_stores.is_empty() {
+        return system;
+    }
+    if !system.is_empty() {
+        system.push_str("\n\n");
+    }
+    let mut ordered: Vec<&MemoryStoreResource> = memory_stores.iter().collect();
+    ordered.sort_by(|left, right| {
+        (
+            left.name.as_str(),
+            left.mount_path.as_str(),
+            left.description.as_deref(),
+            left.access.as_str(),
+            left.instructions.as_deref(),
+        )
+            .cmp(&(
+                right.name.as_str(),
+                right.mount_path.as_str(),
+                right.description.as_deref(),
+                right.access.as_str(),
+                right.instructions.as_deref(),
+            ))
+    });
+    system.push_str("# Memory Stores\n\n");
+    system.push_str("The following memory stores are attached to this session:\n");
+    for store in ordered {
+        system.push_str("\n## ");
+        system.push_str(&store.name);
+        system.push('\n');
+        system.push_str("Name: ");
+        system.push_str(&store.name);
+        system.push('\n');
+        if let Some(description) = &store.description
+            && !description.is_empty()
+        {
+            system.push_str("Description: ");
+            system.push_str(description);
+            system.push('\n');
+        }
+        system.push_str("Mount path: ");
+        system.push_str(&store.mount_path);
+        system.push('\n');
+        system.push_str("Access: ");
+        system.push_str(&store.access);
+        system.push('\n');
+        if let Some(instructions) = &store.instructions
+            && !instructions.is_empty()
+        {
+            system.push_str("Instructions: ");
+            system.push_str(instructions);
+            system.push('\n');
+        }
+    }
+    system
+}
+
+/// Derives a provider-neutral message history from committed canonical events.
+///
+/// Tool calls without a canonical `agent.tool_result` are an error; recovery must
+/// materialize or close them before a new model request is assembled.
+pub fn derive_model_context(
+    events: &[StoredEvent],
+    snapshot: &Value,
+    thread_id: &str,
+    attempts: &HashMap<String, AttemptState>,
+    route_provider: &str,
+    route_model: &str,
+) -> Result<ModelContext, HarnessError> {
+    derive_model_context_with_mcp(
+        events,
+        snapshot,
+        thread_id,
+        attempts,
+        route_provider,
+        route_model,
+        &BTreeMap::new(),
+    )
+}
+
+/// Derives the next model request after registering discovered MCP tools.
+pub fn derive_model_context_with_mcp(
+    events: &[StoredEvent],
+    snapshot: &Value,
+    thread_id: &str,
+    attempts: &HashMap<String, AttemptState>,
+    route_provider: &str,
+    route_model: &str,
+    discovered_mcp: &BTreeMap<String, Vec<crate::mcp_types::McpDiscoveredTool>>,
+) -> Result<ModelContext, HarnessError> {
+    derive_model_context_with_resources(
+        events,
+        snapshot,
+        thread_id,
+        attempts,
+        route_provider,
+        route_model,
+        discovered_mcp,
+        &[],
+    )
+}
+
+/// Derives the next model request after registering MCP tools and attached
+/// memory store resources.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_model_context_with_resources(
+    events: &[StoredEvent],
+    snapshot: &Value,
+    thread_id: &str,
+    attempts: &HashMap<String, AttemptState>,
+    route_provider: &str,
+    route_model: &str,
+    discovered_mcp: &BTreeMap<String, Vec<crate::mcp_types::McpDiscoveredTool>>,
+    memory_stores: &[MemoryStoreResource],
+) -> Result<ModelContext, HarnessError> {
+    derive_model_context_with_resources_and_checkpoint(
+        events,
+        snapshot,
+        thread_id,
+        attempts,
+        route_provider,
+        route_model,
+        discovered_mcp,
+        memory_stores,
+        None,
+    )
+}
+
+/// Derives the next model request using an explicit checkpoint override.
+///
+/// When `checkpoint` is `None`, the newest `agent.thread_context_compacted` event in
+/// `events` defines the projection boundary. Summarized events stay stored and immutable;
+/// projection begins after `checkpoint.boundary_seq` with the summary prepended.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_model_context_with_resources_and_checkpoint(
+    events: &[StoredEvent],
+    snapshot: &Value,
+    thread_id: &str,
+    attempts: &HashMap<String, AttemptState>,
+    route_provider: &str,
+    route_model: &str,
+    discovered_mcp: &BTreeMap<String, Vec<crate::mcp_types::McpDiscoveredTool>>,
+    memory_stores: &[MemoryStoreResource],
+    checkpoint: Option<&CompactionCheckpoint>,
+) -> Result<ModelContext, HarnessError> {
+    let system = render_system(snapshot, memory_stores);
+    let tools = ToolCatalog::from_snapshot_with_mcp(snapshot, discovered_mcp)?;
+    let (checkpoint, anchor_floor_seq) = match checkpoint {
+        // An explicit override is used right after committing a checkpoint in this step; every
+        // event in `events` predates it, so any reported usage anchor counts summarized context.
+        Some(checkpoint) => (Some(checkpoint.clone()), Some(i64::MAX)),
+        None => latest_compaction_checkpoint_entry(events, thread_id)
+            .map_or((None, None), |(checkpoint, seq)| {
+                (Some(checkpoint), Some(seq))
+            }),
+    };
+    let slice = match &checkpoint {
+        Some(checkpoint) => {
+            let start = events
+                .iter()
+                .position(|event| event.seq > checkpoint.boundary_seq)
+                .unwrap_or(events.len());
+            &events[start..]
+        }
+        None => events,
+    };
+    let results = tool_results(slice);
+    let mut anchor_source = crate::budget::latest_usage_anchor(slice);
+    if let (Some(source), Some(floor)) = (&anchor_source, anchor_floor_seq) {
+        let post_checkpoint = slice
+            .get(source.start_event_index)
+            .is_some_and(|event| event.seq > floor);
+        if !post_checkpoint {
+            anchor_source = None;
+        }
+    }
+    let mut anchor_prefix = None;
+    let mut messages = Vec::new();
+    if let Some(checkpoint) = &checkpoint {
+        messages.push(Message::user(format!(
+            "# Conversation Summary\n\n{}",
+            checkpoint.summary
+        )));
+    }
+    let mut index = 0usize;
+    while index < slice.len() {
+        let event = &slice[index];
+        if let Some(thread) = &event.thread_id
+            && thread != thread_id
+        {
+            index += 1;
+            continue;
+        }
+        if anchor_source
+            .as_ref()
+            .is_some_and(|source| source.start_event_index == index)
+        {
+            anchor_prefix = Some(messages.len());
+        }
+        match event.event_type.as_str() {
+            "user.message" => {
+                let texts = user_message_texts(&event.data);
+                if !texts.is_empty() {
+                    messages.push(Message::user_parts(user_content(&texts)));
+                }
+                index += 1;
+            }
+            "system.message" => {
+                let text = content_text(event.data.get("content"));
+                if !text.is_empty() {
+                    messages.push(Message::system(text));
+                }
+                index += 1;
+            }
+            "span.model_request_start" => {
+                let (span_messages, next_index, assistant_added) = project_span(
+                    slice,
+                    index,
+                    event.id.as_str(),
+                    attempts,
+                    route_provider,
+                    route_model,
+                    &results,
+                )?;
+                if assistant_added
+                    && anchor_source
+                        .as_ref()
+                        .is_some_and(|source| source.start_event_index == index)
+                    && let Some(prefix) = anchor_prefix.as_mut()
+                {
+                    *prefix += 1;
+                }
+                messages.extend(span_messages);
+                index = next_index;
+            }
+            _ => {
+                index += 1;
+            }
+        }
+    }
+    let usage_anchor = anchor_source.and_then(|source| {
+        anchor_prefix.map(|prefix_message_count| crate::budget::UsageAnchor {
+            tokens: source.tokens,
+            prefix_message_count,
+        })
+    });
+    Ok(ModelContext {
+        system,
+        messages,
+        tools,
+        usage_anchor,
+    })
+}

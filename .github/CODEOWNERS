@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
+
+* @runtide-ai
+
+/migrations/ @runtide-ai
+/crates/ma-store/src/rls.rs @runtide-ai
+/crates/ma-store/src/kms.rs @runtide-ai
+/crates/ma-store/src/kms/ @runtide-ai
+/crates/ma-worker/src/sandbox/ @runtide-ai
+/.github/workflows/ @runtide-ai
+/charts/runtide/ @runtide-ai

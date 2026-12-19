@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Safe turn-boundary selection and summary input serialization.
+
+use std::collections::HashSet;
+
+use serde_json::Value;
+
+use crate::StoredEvent;
+use crate::events::{content_text, data_str, user_message_texts};
+use crate::truncation::truncate_middle;
+
+use super::COMPACTED_TOOL_RESULT_MAX_BYTES;
+
+fn thread_matches(event: &StoredEvent, thread_id: &str) -> bool {
+    event
+        .thread_id
+        .as_deref()
+        .is_none_or(|thread| thread == thread_id)
+}
+
+/// Returns effective thread events after `after_seq`, excluding checkpoint events.
+#[must_use]
+pub(super) fn effective_events<'a>(
+    events: &'a [StoredEvent],
+    thread_id: &str,
+    after_seq: i64,
+) -> Vec<&'a StoredEvent> {
+    events
+        .iter()
+        .filter(|event| {
+            event.seq > after_seq
+                && event.event_type != crate::events::THREAD_CONTEXT_COMPACTED_EVENT_TYPE
+                && thread_matches(event, thread_id)
+        })
+        .collect()
+}
+
+fn result_ids(events: &[&StoredEvent]) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    for event in events {
+        let id = match event.event_type.as_str() {
+            "agent.tool_result" => data_str(&event.data, "tool_use_id"),
+            "agent.mcp_tool_result" => data_str(&event.data, "mcp_tool_use_id"),
+            "user.tool_result" => data_str(&event.data, "tool_use_id"),
+            "user.custom_tool_result" => data_str(&event.data, "custom_tool_use_id"),
+            _ => None,
+        };
+        if let Some(id) = id {
+            ids.insert(id.to_owned());
+        }
+    }
+    ids
+}
+
+/// Returns whether the prefix ends outside every model span with all tool calls paired.
+#[must_use]
+pub fn is_complete_turn_boundary(prefix: &[&StoredEvent]) -> bool {
+    let mut open_spans: HashSet<&str> = HashSet::new();
+    let mut tool_uses: Vec<&str> = Vec::new();
+    for event in prefix {
+        match event.event_type.as_str() {
+            "span.model_request_start" => {
+                open_spans.insert(event.id.as_str());
+            }
+            "span.model_request_end" => {
+                let Some(start_id) = data_str(&event.data, "model_request_start_id") else {
+                    return false;
+                };
+                if !open_spans.remove(start_id) {
+                    return false;
+                }
+            }
+            "agent.tool_use" | "agent.custom_tool_use" | "agent.mcp_tool_use" => {
+                tool_uses.push(event.id.as_str());
+            }
+            _ => {}
+        }
+    }
+    if !open_spans.is_empty() {
+        return false;
+    }
+    let results = result_ids(prefix);
+    tool_uses
+        .iter()
+        .all(|tool_use_id| results.contains(*tool_use_id))
+}
+
+/// Finds the latest safe split index: prefix is summarized, suffix stays verbatim.
+///
+/// The split always starts a new turn at a `user.message` or a model request span, and the
+/// prefix is verified balanced so no span or tool-call pair is cut.
+#[must_use]
+pub fn latest_safe_boundary(effective: &[&StoredEvent]) -> Option<usize> {
+    let mut chosen = None;
+    for index in 1..effective.len() {
+        let event_type = effective[index].event_type.as_str();
+        if !matches!(event_type, "user.message" | "span.model_request_start") {
+            continue;
+        }
+        if is_complete_turn_boundary(&effective[..index]) {
+            chosen = Some(index);
+        }
+    }
+    chosen
+}
+
+fn push_part(parts: &mut Vec<String>, label: &str, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    parts.push(format!("[{label}]: {text}"));
+}
+
+fn tool_call_label(event: &StoredEvent) -> Option<String> {
+    let name = data_str(&event.data, "name")?;
+    let input = event
+        .data
+        .get("input")
+        .map_or_else(|| "{}".to_owned(), Value::to_string);
+    if event.event_type == "agent.mcp_tool_use" {
+        let server = data_str(&event.data, "mcp_server_name").unwrap_or("mcp");
+        return Some(format!("{server}_{name}({input})"));
+    }
+    Some(format!("{name}({input})"))
+}
+
+fn tool_result_text(event: &StoredEvent) -> String {
+    let text = content_text(event.data.get("content"));
+    let is_error = event
+        .data
+        .get("is_error")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let truncated = truncate_middle(&text, COMPACTED_TOOL_RESULT_MAX_BYTES);
+    if is_error {
+        format!("error: {truncated}")
+    } else {
+        truncated
+    }
+}
+
+/// Escapes boundary tags so untrusted conversation text cannot close prompt sections.
+#[must_use]
+pub fn escape_boundary_tags(text: &str) -> String {
+    let mut escaped = text.to_owned();
+    for tag in [
+        "</conversation>",
+        "<conversation>",
+        "</previous-summary>",
+        "<previous-summary>",
+    ] {
+        escaped = escaped.replace(tag, &tag.replace('<', "&lt;"));
+    }
+    escaped
+}
+
+fn serialize_event(event: &StoredEvent, parts: &mut Vec<String>) {
+    match event.event_type.as_str() {
+        "user.message" => {
+            let text = user_message_texts(&event.data).join("\n");
+            push_part(parts, "User", &text);
+        }
+        "system.message" => {
+            let text = content_text(event.data.get("content"));
+            push_part(parts, "System", &text);
+        }
+        "agent.message" => {
+            let text = content_text(event.data.get("content"));
+            push_part(parts, "Assistant", &text);
+        }
+        "agent.tool_use" | "agent.custom_tool_use" | "agent.mcp_tool_use" => {
+            if let Some(label) = tool_call_label(event) {
+                push_part(parts, "Tool Call", &label);
+            }
+        }
+        "agent.tool_result" | "agent.mcp_tool_result" => {
+            let text = tool_result_text(event);
+            push_part(parts, "Tool Result", &text);
+        }
+        "user.tool_result" | "user.custom_tool_result" => {
+            let text = tool_result_text(event);
+            push_part(parts, "Tool Result", &text);
+        }
+        // Reasoning/thinking blocks are stripped from summary input; spans, lifecycle events,
+        // and checkpoints carry no conversation content.
+        "agent.thinking" | "span.model_request_start" | "span.model_request_end" => {}
+        _ => {}
+    }
+}
+
+/// Serializes summarized events into structured transcript text for the summarizer.
+///
+/// Prior thinking blocks are stripped and oversized tool results are truncated to
+/// [`COMPACTED_TOOL_RESULT_MAX_BYTES`].
+#[must_use]
+pub fn serialize_transcript(events: &[&StoredEvent]) -> String {
+    let mut parts = Vec::new();
+    for event in events {
+        serialize_event(event, &mut parts);
+    }
+    escape_boundary_tags(&parts.join("\n\n"))
+}

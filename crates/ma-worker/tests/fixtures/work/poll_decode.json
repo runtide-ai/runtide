@@ -1,0 +1,159 @@
+{
+  "source": "Redacted environment-worker wire payloads. Shapes follow the pinned official Anthropic TypeScript SDK work contract (compat/typescript/node_modules/@anthropic-ai/sdk/resources/beta/environments/work.d.ts, pinned version in spec/pins.md) and this control plane's poll/heartbeat responses (crates/ma-store/src/work/queue.rs). Identifiers, timestamps and tokens are synthetic.",
+  "cases": [
+    {
+      "name": "session-work-full-upstream-object-with-unknown-field",
+      "response": {
+        "type": "work",
+        "id": "work_01SyntheticClaimA",
+        "environment_id": "env_01SyntheticEnvironment",
+        "data": { "type": "session", "id": "session_01SyntheticSession" },
+        "state": "queued",
+        "created_at": "2026-04-01T00:00:00Z",
+        "acknowledged_at": null,
+        "started_at": null,
+        "stop_requested_at": null,
+        "stopped_at": null,
+        "latest_heartbeat_at": null,
+        "metadata": { "queue": "synthetic" },
+        "secret": "eyJzZXNzaW9uc190b2tlbiI6InN0X3N5bnRoZXRpY19jbGFpbV90b2tlbiJ9",
+        "future_field": { "added_upstream": true }
+      },
+      "expected": {
+        "work_id": "work_01SyntheticClaimA",
+        "session_id": "session_01SyntheticSession",
+        "session_token": "st_synthetic_claim_token"
+      }
+    },
+    {
+      "name": "session-work-minimal-poll-payload",
+      "response": {
+        "id": "work_01SyntheticClaimB",
+        "data": { "type": "session", "id": "session_01SyntheticSession" },
+        "secret": "eyJzZXNzaW9uc190b2tlbiI6InN0X3N5bnRoZXRpY19jbGFpbV90b2tlbiJ9"
+      },
+      "expected": {
+        "work_id": "work_01SyntheticClaimB",
+        "session_id": "session_01SyntheticSession",
+        "session_token": "st_synthetic_claim_token"
+      }
+    },
+    {
+      "name": "empty-queue-answers-null",
+      "response": null,
+      "expected": { "no_work": true }
+    },
+    {
+      "name": "healthcheck-work-data-is-not-executed",
+      "response": {
+        "id": "work_01SyntheticHealthCheck",
+        "data": { "type": "healthcheck", "id": "healthcheck_01Synthetic" },
+        "secret": "eyJzZXNzaW9uc190b2tlbiI6InN0X3N5bnRoZXRpY19jbGFpbV90b2tlbiJ9"
+      },
+      "expected": {
+        "error": "invalid_response",
+        "message_contains": "unsupported work data type"
+      }
+    },
+    {
+      "name": "work-data-type-missing",
+      "response": {
+        "id": "work_01SyntheticClaimC",
+        "data": { "id": "session_01SyntheticSession" },
+        "secret": "eyJzZXNzaW9uc190b2tlbiI6InN0X3N5bnRoZXRpY19jbGFpbV90b2tlbiJ9"
+      },
+      "expected": {
+        "error": "invalid_response",
+        "message_contains": "work data.type is missing"
+      }
+    },
+    {
+      "name": "work-id-missing",
+      "response": {
+        "data": { "type": "session", "id": "session_01SyntheticSession" },
+        "secret": "eyJzZXNzaW9uc190b2tlbiI6InN0X3N5bnRoZXRpY19jbGFpbV90b2tlbiJ9"
+      },
+      "expected": {
+        "error": "invalid_response",
+        "message_contains": "work id is missing"
+      }
+    },
+    {
+      "name": "session-id-missing",
+      "response": {
+        "id": "work_01SyntheticClaimD",
+        "data": { "type": "session" },
+        "secret": "eyJzZXNzaW9uc190b2tlbiI6InN0X3N5bnRoZXRpY19jbGFpbV90b2tlbiJ9"
+      },
+      "expected": {
+        "error": "invalid_response",
+        "message_contains": "work data.id is missing"
+      }
+    },
+    {
+      "name": "secret-missing",
+      "response": {
+        "id": "work_01SyntheticClaimE",
+        "data": { "type": "session", "id": "session_01SyntheticSession" }
+      },
+      "expected": {
+        "error": "invalid_secret",
+        "message_contains": "secret is missing"
+      }
+    },
+    {
+      "name": "secret-is-not-url-safe-base64",
+      "response": {
+        "id": "work_01SyntheticClaimF",
+        "data": { "type": "session", "id": "session_01SyntheticSession" },
+        "secret": "@@@@@@"
+      },
+      "expected": { "error": "invalid_secret" }
+    },
+    {
+      "name": "secret-decodes-to-non-json",
+      "response": {
+        "id": "work_01SyntheticClaimG",
+        "data": { "type": "session", "id": "session_01SyntheticSession" },
+        "secret": "bm90IGpzb24"
+      },
+      "expected": { "error": "invalid_secret" }
+    },
+    {
+      "name": "secret-without-sessions-token",
+      "response": {
+        "id": "work_01SyntheticClaimH",
+        "data": { "type": "session", "id": "session_01SyntheticSession" },
+        "secret": "eyJvdGhlciI6InZhbHVlIn0"
+      },
+      "expected": {
+        "error": "invalid_secret",
+        "message_contains": "sessions_token is missing"
+      }
+    },
+    {
+      "name": "secret-with-empty-sessions-token",
+      "response": {
+        "id": "work_01SyntheticClaimI",
+        "data": { "type": "session", "id": "session_01SyntheticSession" },
+        "secret": "eyJzZXNzaW9uc190b2tlbiI6IiJ9"
+      },
+      "expected": {
+        "error": "invalid_secret",
+        "message_contains": "sessions_token is missing"
+      }
+    },
+    {
+      "name": "secret-with-non-string-sessions-token",
+      "response": {
+        "id": "work_01SyntheticClaimJ",
+        "data": { "type": "session", "id": "session_01SyntheticSession" },
+        "secret": "eyJzZXNzaW9uc190b2tlbiI6NDJ9"
+      },
+      "expected": {
+        "error": "invalid_secret",
+        "message_contains": "sessions_token is missing"
+      }
+    }
+  ]
+}

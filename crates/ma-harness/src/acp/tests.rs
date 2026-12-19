@@ -1,0 +1,476 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#![cfg(test)]
+
+#[path = "tests/driver.rs"]
+mod driver;
+#[path = "tests/http_transport.rs"]
+mod http_transport;
+#[path = "tests/model_observability.rs"]
+mod model_observability;
+#[path = "tests/pool.rs"]
+mod pool;
+#[path = "tests/retry_backoff.rs"]
+mod retry_backoff;
+#[path = "tests/standard.rs"]
+mod standard;
+#[path = "tests/upstream_fixtures.rs"]
+mod upstream_fixtures;
+#[path = "tests/usage.rs"]
+mod usage;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::json;
+
+use crate::StoredEvent;
+use crate::acp::{
+    AcpPermissionMode, AcpProtocolError, AcpStreamMapper, ContentBlock, JsonRpcFrame,
+    MAX_STEP_FRAME_BYTES, PermissionOptionKind, RequestId, SessionId, TextContent,
+    build_cancel_notification, build_initialize_request, build_new_session_request,
+    build_prompt_request, decode_frame, encode_frame, encode_line, parse_initialize_response,
+    parse_new_session_response, parse_permission_request, parse_prompt_response,
+    parse_session_notification, permission_response_frame, render_acp_prompt,
+    resolve_permission_request, unsupported_method_response,
+};
+use crate::context::MemoryStoreResource;
+use crate::driver::DriverStepInput;
+use crate::mcp::McpDiscoveredTool;
+use crate::model::FinishReason;
+
+fn stored_event(seq: i64, id: &str, event_type: &str, data: serde_json::Value) -> StoredEvent {
+    StoredEvent {
+        seq,
+        id: id.to_owned(),
+        thread_id: Some("thr_1".to_owned()),
+        event_type: event_type.to_owned(),
+        data,
+    }
+}
+
+fn sample_input() -> DriverStepInput {
+    let events = vec![
+        stored_event(
+            1,
+            "evt_user",
+            "user.message",
+            json!({"type":"user.message","id":"evt_user","content":[{"type":"text","text":"hello"}]}),
+        ),
+        stored_event(
+            2,
+            "evt_start",
+            "span.model_request_start",
+            json!({"type":"span.model_request_start","id":"evt_start"}),
+        ),
+        stored_event(
+            3,
+            "toolu_1",
+            "agent.tool_use",
+            json!({"type":"agent.tool_use","id":"toolu_1","name":"bash","input":{"command":"echo hi"}}),
+        ),
+        stored_event(
+            4,
+            "evt_result",
+            "agent.tool_result",
+            json!({"type":"agent.tool_result","id":"evt_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"ok"}],"is_error":false}),
+        ),
+        stored_event(
+            5,
+            "evt_end",
+            "span.model_request_end",
+            json!({"type":"span.model_request_end","id":"evt_end","model_request_start_id":"evt_start","is_error":false}),
+        ),
+    ];
+    let mut discovered = BTreeMap::new();
+    discovered.insert(
+        "docs".to_owned(),
+        vec![McpDiscoveredTool {
+            name: "search".to_owned(),
+            description: "search docs".to_owned(),
+            input_schema: json!({"type":"object"}),
+        }],
+    );
+    DriverStepInput {
+        workspace_id: "ws_1".to_owned(),
+        session_id: "sesn_1".to_owned(),
+        thread_id: "thr_1".to_owned(),
+        session_status: "running".to_owned(),
+        idle_requires_action: false,
+        agent_snapshot: json!({
+            "system": "be concise",
+            "tools": [
+                {"type": "agent_toolset_20260401"},
+                {"type": "mcp_toolset", "mcp_server_name": "docs"}
+            ],
+            "mcp_servers": [{"type":"url","name":"docs","url":"https://mcp.example.com"}]
+        }),
+        events: Arc::from(events),
+        attempts: HashMap::new(),
+        discovered_mcp: discovered,
+        memory_stores: vec![MemoryStoreResource {
+            name: "notes".to_owned(),
+            description: Some("notes".to_owned()),
+            mount_path: "/memory".to_owned(),
+            access: "read_only".to_owned(),
+            instructions: None,
+        }],
+        max_attempts: 1,
+        step_timeout: Duration::from_secs(1),
+    }
+}
+
+#[test]
+fn json_rpc_round_trips_all_frame_kinds_and_rejects_malformed_frames() {
+    let request = build_initialize_request(RequestId::Number(1)).expect("initialize");
+    let encoded = encode_line(&request, 1024).expect("encode initialize");
+    assert_eq!(encoded.last(), Some(&b'\n'));
+    assert_eq!(
+        decode_frame(&encoded[..encoded.len() - 1], 1024).expect("decode initialize"),
+        request
+    );
+
+    let notification =
+        build_cancel_notification(&SessionId::new("sesn_1")).expect("cancel notification");
+    let encoded = encode_frame(&notification, 1024).expect("encode cancel");
+    assert_eq!(
+        decode_frame(&encoded, 1024).expect("decode cancel"),
+        notification
+    );
+
+    let response = JsonRpcFrame::Response {
+        id: RequestId::String("abc".to_owned()),
+        result: json!({"ok": true}),
+    };
+    let encoded = encode_frame(&response, 1024).expect("encode response");
+    assert_eq!(
+        decode_frame(&encoded, 1024).expect("decode response"),
+        response
+    );
+
+    let error = JsonRpcFrame::Error {
+        id: RequestId::Number(2),
+        error: crate::acp::JsonRpcError {
+            code: -32000,
+            message: "bad".to_owned(),
+            data: Some(json!({"detail":"x"})),
+        },
+    };
+    let encoded = encode_frame(&error, 1024).expect("encode error");
+    assert_eq!(decode_frame(&encoded, 1024).expect("decode error"), error);
+
+    assert!(matches!(
+        decode_frame(br#"{"jsonrpc":"1.0","id":1,"method":"initialize"}"#, 1024),
+        Err(AcpProtocolError::UnsupportedVersion(_))
+    ));
+    assert!(matches!(
+        decode_frame(br#"{"jsonrpc":"2.0","id":1}"#, 1024),
+        Err(AcpProtocolError::Malformed(_))
+    ));
+    assert!(matches!(
+        decode_frame(
+            br#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":1,"message":"x"}}"#,
+            1024
+        ),
+        Err(AcpProtocolError::Malformed(_))
+    ));
+    assert!(matches!(
+        decode_frame(br#"{"jsonrpc":"2.0","method":"x","params":"bad"}"#, 1024),
+        Err(AcpProtocolError::Malformed(_))
+    ));
+    assert!(matches!(
+        encode_frame(&request, 8),
+        Err(AcpProtocolError::FrameTooLarge { .. })
+    ));
+    let oversized = vec![b' '; 16];
+    assert!(matches!(
+        decode_frame(&oversized, 8),
+        Err(AcpProtocolError::FrameTooLarge { .. })
+    ));
+    assert!(matches!(
+        encode_line(&request, 20),
+        Err(AcpProtocolError::FrameTooLarge { .. })
+    ));
+}
+
+#[test]
+fn cancel_notification_and_initialize_have_expected_shapes() {
+    let init = build_initialize_request(RequestId::Number(1)).expect("initialize");
+    let JsonRpcFrame::Request(request) = init else {
+        panic!("initialize must be request");
+    };
+    assert_eq!(request.method, "initialize");
+    let params = request.params.expect("params");
+    assert_eq!(params["protocolVersion"], 1);
+    assert_eq!(params["clientCapabilities"]["fs"]["readTextFile"], false);
+    assert_eq!(params["clientCapabilities"]["fs"]["writeTextFile"], false);
+    assert_eq!(params["clientCapabilities"]["terminal"], false);
+    assert_eq!(params["clientInfo"]["name"], "runtide");
+    let cancel = build_cancel_notification(&SessionId::new("sesn_1")).expect("cancel notification");
+    let JsonRpcFrame::Notification { method, params } = cancel else {
+        panic!("cancel must be notification");
+    };
+    assert_eq!(method, "session/cancel");
+    let params = params.expect("params");
+    assert_eq!(params["sessionId"], "sesn_1");
+}
+
+#[test]
+fn standard_zed_acp_v1_frames_parse_and_forward_unknown_fields() {
+    let parsed = parse_initialize_response(&json!({
+        "protocolVersion": 1,
+        "agentCapabilities": {"loadSession": false},
+        "agentInfo": {"name": "zed-test", "version": "1.0"},
+        "authMethods": [],
+        "futureField": true
+    }))
+    .expect("initialize response");
+    assert_eq!(parsed.protocol_version.as_u16(), 1);
+    assert!(matches!(
+        parse_initialize_response(&json!({"protocolVersion": "1"})),
+        Err(AcpProtocolError::Malformed(_))
+    ));
+
+    let new_session =
+        build_new_session_request(RequestId::Number(2), "/tmp/work").expect("new session request");
+    let JsonRpcFrame::Request(request) = new_session else {
+        panic!("session/new request");
+    };
+    assert_eq!(request.method, "session/new");
+    let params = request.params.expect("params");
+    assert_eq!(params["cwd"], "/tmp/work");
+    assert_eq!(params["mcpServers"], json!([]));
+    assert!(build_new_session_request(RequestId::Number(2), "relative/path").is_err());
+    let session_id = parse_new_session_response(&json!({"sessionId": "acp_sess_1", "extra": true}))
+        .expect("session/new response");
+    assert_eq!(session_id.0.as_ref(), "acp_sess_1");
+    assert!(parse_new_session_response(&json!({"sessionId": ""})).is_err());
+
+    let prompt = build_prompt_request(
+        RequestId::Number(3),
+        &session_id,
+        vec![ContentBlock::Text(TextContent::new("hello"))],
+    )
+    .expect("prompt request");
+    let JsonRpcFrame::Request(request) = prompt else {
+        panic!("session/prompt request");
+    };
+    assert_eq!(request.method, "session/prompt");
+    let params = request.params.expect("params");
+    assert_eq!(params["sessionId"], "acp_sess_1");
+    assert_eq!(params["prompt"][0]["type"], "text");
+    assert_eq!(params["prompt"][0]["text"], "hello");
+
+    let result = parse_prompt_response(&json!({"stopReason": "end_turn", "future": 1}))
+        .expect("prompt response");
+    assert_eq!(result.finish.reason, FinishReason::Stop);
+    assert!(result.usage.is_none());
+    let result = parse_prompt_response(&json!({"stopReason": "future_stop_reason"}))
+        .expect("unknown stop reason is forward compatible");
+    assert_eq!(
+        result.finish.reason,
+        FinishReason::Other("future_stop_reason".to_owned())
+    );
+    assert!(parse_prompt_response(&json!({})).is_err());
+}
+
+#[test]
+fn standard_session_updates_permissions_and_unknown_reverse_methods() {
+    let thought = json!({
+        "sessionId": "sesn_1",
+        "update": {
+            "sessionUpdate": "agent_thought_chunk",
+            "content": {"type": "text", "text": "thinking"}
+        }
+    });
+    let update = parse_session_notification(&thought, "sesn_1")
+        .expect("thought update")
+        .expect("known update");
+    let mut mapper = AcpStreamMapper::new();
+    let previews = mapper.apply_standard_update(update).expect("apply thought");
+    assert!(
+        previews
+            .iter()
+            .any(|preview| preview.event == "event_delta")
+    );
+    assert!(
+        previews
+            .iter()
+            .any(|preview| preview.data["event"]["type"] == "agent.thinking")
+    );
+
+    let message = json!({
+        "sessionId": "sesn_1",
+        "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "answer"}
+        }
+    });
+    let update = parse_session_notification(&message, "sesn_1")
+        .expect("message update")
+        .expect("known update");
+    mapper.apply_standard_update(update).expect("apply message");
+    let plan = json!({
+        "sessionId": "sesn_1",
+        "update": {"sessionUpdate": "plan", "entries": []}
+    });
+    let update = parse_session_notification(&plan, "sesn_1")
+        .expect("plan update")
+        .expect("known plan");
+    assert!(
+        mapper
+            .apply_standard_update(update)
+            .expect("ignored plan")
+            .is_empty()
+    );
+    let unknown = json!({
+        "sessionId": "sesn_1",
+        "update": {"sessionUpdate": "future_update", "future": 1}
+    });
+    assert_eq!(
+        parse_session_notification(&unknown, "sesn_1").expect("unknown ignored"),
+        None
+    );
+    assert!(parse_session_notification(&message, "other").is_err());
+    mapper.apply_finish(
+        parse_prompt_response(&json!({"stopReason":"end_turn"}))
+            .expect("finish")
+            .finish,
+    );
+    let assembled = mapper.finish().expect("assembled");
+    assert_eq!(assembled.output.texts, vec!["answer"]);
+
+    let permission = json!({
+        "sessionId": "sesn_1",
+        "toolCall": {"toolCallId": "call_1", "title": "run"},
+        "options": [
+            {"optionId": "allow_1", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "reject_1", "name": "Deny", "kind": "reject_once"}
+        ]
+    });
+    let request = parse_permission_request(&permission).expect("permission request");
+    let deny = resolve_permission_request(&request, AcpPermissionMode::Deny);
+    let deny_result = serde_json::to_value(&deny).expect("deny response");
+    assert_eq!(deny_result["outcome"]["outcome"], "selected");
+    assert_eq!(deny_result["outcome"]["optionId"], "reject_1");
+    let allow = resolve_permission_request(&request, AcpPermissionMode::AllowOnce);
+    let allow_result = serde_json::to_value(&allow).expect("allow response");
+    assert_eq!(allow_result["outcome"]["optionId"], "allow_1");
+    let frame = permission_response_frame(RequestId::Number(7), &request, AcpPermissionMode::Deny)
+        .expect("permission frame");
+    let JsonRpcFrame::Response { id, result } = frame else {
+        panic!("permission response frame");
+    };
+    assert_eq!(id, RequestId::Number(7));
+    assert_eq!(result["outcome"]["optionId"], "reject_1");
+
+    let no_match = parse_permission_request(&json!({
+        "sessionId": "sesn_1",
+        "toolCall": {"toolCallId": "call_2"},
+        "options": []
+    }))
+    .expect("empty options");
+    let cancelled = resolve_permission_request(&no_match, AcpPermissionMode::Deny);
+    assert_eq!(
+        serde_json::to_value(cancelled).expect("cancelled")["outcome"]["outcome"],
+        "cancelled"
+    );
+    let unsupported = unsupported_method_response(RequestId::Number(8), "fs/read_text_file");
+    let JsonRpcFrame::Error { id, error } = unsupported else {
+        panic!("unsupported response");
+    };
+    assert_eq!(id, RequestId::Number(8));
+    assert_eq!(error.code, -32601);
+    let _ = PermissionOptionKind::RejectOnce;
+}
+
+#[test]
+fn observational_updates_are_forward_compatible_but_core_chunks_fail_closed() {
+    let malformed_tool_update = json!({
+        "sessionId": "sesn_1",
+        "update": {"sessionUpdate": "tool_call_update", "title": "missing toolCallId"}
+    });
+    assert_eq!(
+        parse_session_notification(&malformed_tool_update, "sesn_1")
+            .expect("malformed observational update ignored"),
+        None
+    );
+    let malformed_usage = json!({
+        "sessionId": "sesn_1",
+        "update": {"sessionUpdate": "usage_update"}
+    });
+    assert_eq!(
+        parse_session_notification(&malformed_usage, "sesn_1")
+            .expect("malformed observational update ignored"),
+        None
+    );
+    let evolved_usage = json!({
+        "sessionId": "sesn_1",
+        "update": {"sessionUpdate": "usage_update", "used": 10, "size": 100, "futureField": 1}
+    });
+    let update = parse_session_notification(&evolved_usage, "sesn_1")
+        .expect("evolved usage parsed")
+        .expect("known usage update");
+    let mut mapper = AcpStreamMapper::new();
+    assert!(
+        mapper
+            .apply_standard_update(update)
+            .expect("usage ignored")
+            .is_empty()
+    );
+
+    let malformed_core = json!({
+        "sessionId": "sesn_1",
+        "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": 42}}
+    });
+    assert!(parse_session_notification(&malformed_core, "sesn_1").is_err());
+}
+
+#[test]
+fn permission_parser_tolerates_evolved_tool_call_payloads() {
+    let evolved = json!({
+        "sessionId": "sesn_1",
+        "toolCall": {"futureField": true, "nested": {"x": 1}},
+        "options": [
+            {"optionId": "deny_1", "name": "Deny", "kind": "reject_always"}
+        ]
+    });
+    let request = parse_permission_request(&evolved).expect("tolerant permission request");
+    let response = resolve_permission_request(&request, AcpPermissionMode::Deny);
+    let value = serde_json::to_value(response).expect("response");
+    assert_eq!(value["outcome"]["optionId"], "deny_1");
+}
+
+#[test]
+fn render_acp_prompt_contains_system_memory_and_history() {
+    let input = sample_input();
+    let first = render_acp_prompt(&input).expect("render");
+    let second = render_acp_prompt(&input).expect("render again");
+    assert_eq!(first, second);
+    let text = match &first[0] {
+        ContentBlock::Text(text) => text.text.clone(),
+        other => panic!("expected text block: {other:?}"),
+    };
+    assert!(text.contains("be concise"), "{text}");
+    assert!(text.contains("notes"), "{text}");
+    assert!(text.contains("hello"), "{text}");
+    assert!(text.contains("ok"), "{text}");
+}
+
+#[test]
+fn large_prompt_payload_encodes_only_with_step_limit() {
+    let session_id = SessionId::new("sesn_1");
+    let prompt = vec![ContentBlock::Text(TextContent::new("x".repeat(300 * 1024)))];
+    let frame = build_prompt_request(RequestId::Number(3), &session_id, prompt).expect("request");
+    assert!(matches!(
+        encode_frame(&frame, 256 * 1024),
+        Err(AcpProtocolError::FrameTooLarge { .. })
+    ));
+    let encoded = encode_frame(&frame, MAX_STEP_FRAME_BYTES).expect("large frame");
+    assert!(encoded.len() > 256 * 1024);
+    assert_eq!(
+        decode_frame(&encoded, MAX_STEP_FRAME_BYTES).expect("decode"),
+        frame
+    );
+}

@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#152645"/>
+      <stop offset="55%" stop-color="#0A101E"/>
+      <stop offset="100%" stop-color="#050810"/>
+    </linearGradient>
+    <linearGradient id="crest" x1="128" y1="112" x2="366" y2="392" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DCE7F5"/>
+    </linearGradient>
+    <linearGradient id="tide" x1="196" y1="276" x2="386" y2="396" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="45%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#bg)"/>
+  <rect x="17" y="17" width="478" height="478" rx="107" fill="none" stroke="#38BDF8" stroke-opacity="0.18" stroke-width="2"/>
+
+  <path fill="url(#crest)" d="
+    M 134 394
+    V 134
+    C 134 121 144 112 157 112
+    H 272
+    C 338 112 378 148 378 202
+    C 378 242 352 272 312 282
+    C 295 271 274 265 250 266
+    C 296 260 322 238 322 204
+    C 322 178 302 164 266 164
+    H 192
+    V 360
+    L 134 394 Z
+  "/>
+
+  <path fill="url(#tide)" d="
+    M 196 346
+    C 214 294 252 276 296 282
+    C 324 286 346 302 362 330
+    L 386 376
+    C 391 386 384 398 372 398
+    H 314
+    C 306 398 299 393 295 386
+    L 272 342
+    C 262 323 246 318 228 324
+    C 214 329 204 337 196 346 Z
+  "/>
+</svg>

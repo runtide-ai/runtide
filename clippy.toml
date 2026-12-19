@@ -1,0 +1,14 @@
+too-many-lines-threshold = 150
+too-many-arguments-threshold = 7
+cognitive-complexity-threshold = 25
+
+disallowed-methods = [
+    { path = "std::env::var", reason = "read configuration through typed config modules" },
+    { path = "std::process::exit", reason = "return a Result from main so shutdown hooks run" },
+    { path = "std::thread::sleep", reason = "use tokio::time::sleep in async code" },
+]
+
+disallowed-types = [
+    { path = "std::sync::OnceLock", reason = "inject runtime state explicitly via AppState/config instead of adding process-global singletons" },
+    { path = "std::sync::LazyLock", reason = "inject runtime state explicitly via AppState/config instead of adding process-global singletons" },
+]

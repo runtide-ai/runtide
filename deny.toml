@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+all-features = true
+
+[advisories]
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+highlight = "all"
+# Unavoidable duplicates from upstream transitive dependencies. Every entry is
+# pinned to an exact version so an upgrade cannot silently widen the exemption.
+skip = [
+    { crate = "base64@0.22.1", reason = "sqlx 0.8 depends on base64 0.22 while reqwest/opencode-ai/rmcp use 0.23" },
+    { crate = "block-buffer@0.10.4", reason = "sqlx/digest 0.10 stack uses block-buffer 0.10 while jsonwebtoken RustCrypto needs 0.12" },
+    { crate = "cpufeatures@0.2.17", reason = "aes-gcm/sha2 0.10 stack uses cpufeatures 0.2 while sha2 0.11 uses 0.3" },
+    { crate = "crypto-common@0.1.7", reason = "digest 0.10 (sqlx/aes-gcm) and digest 0.11 (jsonwebtoken) use different crypto-common majors" },
+    { crate = "digest@0.10.7", reason = "sqlx/aes-gcm use digest 0.10 while jsonwebtoken rust_crypto uses digest 0.11" },
+    { crate = "foldhash@0.1.5", reason = "hashbrown 0.15 (via sqlx/hashlink) uses foldhash 0.1 while newer deps use 0.2" },
+    { crate = "getrandom@0.2.17", reason = "older transitive crates require getrandom 0.2 while newer deps use 0.4" },
+    { crate = "hashbrown@0.15.5", reason = "hashlink/sqlx require hashbrown 0.15 while newer deps use 0.17" },
+    { crate = "hmac@0.12.1", reason = "sqlx uses hmac 0.12 while jsonwebtoken rust_crypto uses hmac 0.13" },
+    { crate = "lock_api@0.4.14", reason = "existing parking_lot 0.12 uses lock_api 0.4 while object_store's parking_lot needs 0.5" },
+    { crate = "md-5@0.10.6", reason = "sqlx uses md-5 0.10 while object_store 0.14 aws-base uses md-5 0.11" },
+    { crate = "parking_lot@0.12.5", reason = "existing transitive stack uses parking_lot 0.12 while object_store 0.14 uses 0.13" },
+    { crate = "parking_lot_core@0.9.12", reason = "parking_lot 0.12 uses parking_lot_core 0.9 while parking_lot 0.13 uses 0.10" },
+    { crate = "rand@0.8.8", reason = "existing transitive stack uses rand 0.8 while object_store 0.14 aws/cloud stack uses rand 0.10" },
+    { crate = "rand_core@0.6.4", reason = "rand 0.8 stack uses rand_core 0.6 while object_store 0.14 uses rand_core 0.10" },
+    { crate = "sha2@0.10.9", reason = "workspace/sqlx use sha2 0.10 while jsonwebtoken rust_crypto uses sha2 0.11" },
+    { crate = "spin@0.9.9", reason = "axum/multer use spin 0.9 while object_store crc-fast uses spin 0.10" },
+    { crate = "syn@2.0.119", reason = "proc-macro dependencies have both syn 2 and syn 3" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+
+[licenses]
+confidence-threshold = 0.93
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]

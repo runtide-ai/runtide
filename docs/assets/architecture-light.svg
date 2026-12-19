@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 560" width="1120" height="560" fill="none">
+  <defs>
+    <style>
+      .font { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+      .zone-label { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; fill: #64748B; text-transform: uppercase; }
+      .cp-label { font-size: 12px; font-weight: 700; letter-spacing: 0.04em; fill: #0284C7; }
+      .title { font-size: 14.5px; font-weight: 650; fill: #0F172A; }
+      .sub { font-size: 12px; font-weight: 450; fill: #475569; }
+      .badge { font-size: 11px; font-weight: 600; fill: #0284C7; }
+      .edge-label { font-size: 10.5px; font-weight: 600; fill: #475569; }
+    </style>
+    <linearGradient id="canvasBg" x1="0" y1="0" x2="1120" y2="560" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#F1F5F9"/>
+    </linearGradient>
+    <linearGradient id="cpFill" x1="312" y1="36" x2="778" y2="352" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#EFF6FF"/>
+      <stop offset="100%" stop-color="#ECFEFF"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0284C7"/>
+    </marker>
+    <marker id="arrowMuted" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748B"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1120" height="560" rx="16" fill="url(#canvasBg)"/>
+  <rect x="0.75" y="0.75" width="1118.5" height="558.5" rx="15.25" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- Column headers -->
+  <text x="36" y="34" class="font zone-label">CLIENTS</text>
+  <text x="838" y="34" class="font zone-label">EXTERNAL EXECUTION &amp; MODELS</text>
+
+  <!-- LEFT: Clients -->
+  <g>
+    <rect x="36" y="54" width="224" height="106" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="54" y="84" class="font title">Official Anthropic SDKs</text>
+    <text x="54" y="108" class="font sub">TS · Python · Go · Java</text>
+    <text x="54" y="128" class="font sub">C# · Ruby · PHP</text>
+    <text x="54" y="146" class="mono badge">base_url drop-in</text>
+  </g>
+
+  <g>
+    <rect x="36" y="182" width="224" height="86" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="54" y="212" class="font title">Runtide Web &amp; CLI</text>
+    <text x="54" y="236" class="font sub">Next.js Console · ant CLI</text>
+    <text x="54" y="254" class="font sub">REST &amp; SSE streaming</text>
+  </g>
+
+  <!-- CENTER: ma-server Control Plane -->
+  <rect x="312" y="44" width="468" height="316" rx="16" fill="url(#cpFill)" stroke="#0284C7" stroke-opacity="0.45" stroke-width="1.5"/>
+  <text x="334" y="72" class="mono cp-label">ma-server  ·  Stateless Rust Control Plane</text>
+
+  <!-- API Card -->
+  <rect x="334" y="92" width="424" height="92" rx="12" fill="#FFFFFF" stroke="#BAE6FD" stroke-width="1.5"/>
+  <text x="354" y="122" class="font title">REST &amp; SSE API</text>
+  <text x="354" y="146" class="font sub">113/121 pinned OpenAPI ops · OIDC / RBAC / Rate limits</text>
+  <text x="354" y="166" class="font sub">Shared SSE fan-out · Last-Event-ID replay · Preview frames</text>
+
+  <!-- Harness Card -->
+  <rect x="334" y="218" width="218" height="118" rx="12" fill="#FFFFFF" stroke="#38BDF8" stroke-width="1.5"/>
+  <text x="352" y="248" class="font title">Pluggable Harness</text>
+  <text x="352" y="272" class="font sub">native@1 durable loop</text>
+  <text x="352" y="292" class="font sub">Zed ACP v1 process pool</text>
+  <text x="352" y="314" class="mono badge">Compaction · HITL · Guard</text>
+
+  <!-- MCP Card -->
+  <rect x="570" y="218" width="188" height="118" rx="12" fill="#FFFFFF" stroke="#BAE6FD" stroke-width="1.5"/>
+  <text x="588" y="248" class="font title">Server-side MCP</text>
+  <text x="588" y="272" class="font sub">Streamable HTTP</text>
+  <text x="588" y="292" class="font sub">Vault credential injection</text>
+  <text x="588" y="314" class="font sub">OAuth single-flight refresh</text>
+
+  <!-- Internal Control Plane Arrows -->
+  <line x1="443" y1="184" x2="443" y2="216" stroke="#0284C7" stroke-width="1.6" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <line x1="552" y1="277" x2="568" y2="277" stroke="#0284C7" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <!-- RIGHT: Model Providers & ma-worker -->
+  <g>
+    <rect x="838" y="54" width="246" height="122" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="858" y="84" class="font title">Model Providers</text>
+    <text x="858" y="108" class="font sub">Anthropic Messages API</text>
+    <text x="858" y="128" class="font sub">External Zed ACP Harnesses</text>
+    <text x="858" y="152" class="mono badge">HTTP/2 · Prompt Caching</text>
+  </g>
+
+  <g>
+    <rect x="838" y="206" width="246" height="154" rx="12" fill="#FFFFFF" stroke="#0284C7" stroke-opacity="0.45" stroke-width="1.5"/>
+    <text x="858" y="236" class="font title">ma-worker</text>
+    <text x="858" y="258" class="mono badge">Official Environment Work</text>
+    <text x="858" y="284" class="font sub">Session Containers (bollard)</text>
+    <text x="858" y="304" class="font sub">Kubernetes Pod Sandbox</text>
+    <text x="858" y="324" class="font sub">Credential-Injecting Egress</text>
+    <text x="858" y="344" class="font sub">Git · Files · Skills · Memory</text>
+  </g>
+
+  <!-- BOTTOM: Persistence & Secrets -->
+  <g>
+    <rect x="304" y="418" width="164" height="104" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="320" y="448" class="font title">PostgreSQL</text>
+    <text x="320" y="470" class="font sub">Forced RLS</text>
+    <text x="320" y="488" class="font sub">Append-only events</text>
+    <text x="320" y="506" class="font sub">Work queue · PgBouncer</text>
+  </g>
+
+  <g>
+    <rect x="480" y="418" width="136" height="104" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="496" y="448" class="font title">Blob Store</text>
+    <text x="496" y="470" class="font sub">S3-compatible</text>
+    <text x="496" y="488" class="font sub">or local disk</text>
+    <text x="496" y="506" class="font sub">Files &amp; skills</text>
+  </g>
+
+  <g>
+    <rect x="628" y="418" width="156" height="104" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="644" y="448" class="font title">Vault Transit</text>
+    <text x="644" y="470" class="font sub">KMS envelopes</text>
+    <text x="644" y="488" class="font sub">Multi-version DEK</text>
+    <text x="644" y="506" class="font sub">Vault credentials</text>
+  </g>
+
+  <text x="546" y="544" text-anchor="middle" class="font zone-label">STATE, BLOBS &amp; SECRETS</text>
+
+  <!-- External Edges -->
+  <path d="M 260 118 H 332" stroke="#0284C7" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <path d="M 260 225 H 286 V 154 H 332" stroke="#0284C7" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <path d="M 780 116 H 836" stroke="#0284C7" stroke-width="1.6" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <text x="808" y="106" text-anchor="middle" class="font edge-label">LLM</text>
+
+  <path d="M 780 282 H 836" stroke="#0284C7" stroke-width="1.6" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  <text x="808" y="272" text-anchor="middle" class="font edge-label">Work</text>
+
+  <line x1="386" y1="362" x2="386" y2="416" stroke="#64748B" stroke-width="1.6" marker-start="url(#arrowMuted)" marker-end="url(#arrowMuted)"/>
+  <line x1="548" y1="362" x2="548" y2="416" stroke="#64748B" stroke-width="1.6" marker-start="url(#arrowMuted)" marker-end="url(#arrowMuted)"/>
+  <line x1="706" y1="362" x2="706" y2="416" stroke="#64748B" stroke-width="1.6" marker-start="url(#arrowMuted)" marker-end="url(#arrowMuted)"/>
+</svg>

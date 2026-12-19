@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Shared storage for backup sets, PITR base backups, blob export staging,
+# restore-drill evidence, the WAL archive mirror used by the PITR drill
+# (/backups/wal-archive), and Prometheus textfile metrics (/backups/metrics).
+# Choose a storage class that supports ReadWriteMany, or change accessModes to
+# ReadWriteOnce and pin the CronJobs to one node. This claim is local staging
+# only: copy backup sets, base backups, and evidence offsite or configure
+# volume snapshots/replication for production retention.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: runtide-backup-storage
+  labels:
+    app.kubernetes.io/name: runtide
+    app.kubernetes.io/component: backup
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 200Gi
+  # storageClassName: ""

@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pod session lifecycle manager: admission quotas, reuse, orphan reconciliation, idle
+//! reclamation, and bounded cleanup for the Kubernetes Pod sandbox provider.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use tracing::{debug, warn};
+
+use super::super::contract::SandboxError;
+use super::super::egress::EgressGatewayState;
+use super::super::session::{
+    ActiveWorkClaim, SessionContainerAdmission, SessionContainerLabels,
+    SessionContainerRejectReason, SessionLifecyclePolicy, admit_session_container,
+    plan_orphan_cleanup,
+};
+use super::runtime::{PodRuntime, PodRuntimeError, PodSpec};
+use tokio::time::Instant;
+
+const SESSION_CREATE_TIMEOUT: Duration = Duration::from_secs(120);
+const REMOVE_RETRY_ATTEMPTS: usize = 3;
+const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+#[derive(Debug, Clone)]
+struct ManagedPod {
+    name: String,
+    last_used: Instant,
+    active_execs: usize,
+}
+
+impl ManagedPod {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            last_used: Instant::now(),
+            active_execs: 0,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ManagerState {
+    pods: BTreeMap<ClaimKey, ManagedPod>,
+}
+
+type ClaimKey = (String, String, u64);
+
+fn key_for(labels: &SessionContainerLabels) -> ClaimKey {
+    (
+        labels.worker_id().to_owned(),
+        labels.work_id().to_owned(),
+        labels.claim_generation(),
+    )
+}
+
+fn labels_equal(labels: &BTreeMap<String, String>, expected: &SessionContainerLabels) -> bool {
+    SessionContainerLabels::from_labels(labels).ok().as_ref() == Some(expected)
+}
+
+fn reject_message(reason: SessionContainerRejectReason) -> String {
+    match reason {
+        SessionContainerRejectReason::RuntimeUnavailable => {
+            "pod runtime unavailable; sandbox pod admission rejected".to_owned()
+        }
+        SessionContainerRejectReason::EgressProxyUnavailable => {
+            "egress proxy unavailable; sandbox pod admission rejected".to_owned()
+        }
+        SessionContainerRejectReason::ContainerQuotaExceeded => {
+            "per-worker sandbox pod quota exceeded; admission rejected".to_owned()
+        }
+    }
+}
+
+/// Coordinates persistent sandbox Pods owned by one worker process.
+pub(super) struct PodSessionManager {
+    runtime: Arc<dyn PodRuntime>,
+    lifecycle: SessionLifecyclePolicy,
+    state: Mutex<ManagerState>,
+}
+
+impl std::fmt::Debug for PodSessionManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PodSessionManager")
+            .field("runtime", &self.runtime)
+            .field("lifecycle", &self.lifecycle)
+            .finish()
+    }
+}
+
+impl PodSessionManager {
+    pub(super) fn new(runtime: Arc<dyn PodRuntime>, lifecycle: SessionLifecyclePolicy) -> Self {
+        Self {
+            runtime,
+            lifecycle,
+            state: Mutex::new(ManagerState::default()),
+        }
+    }
+
+    pub(super) fn runtime(&self) -> &dyn PodRuntime {
+        self.runtime.as_ref()
+    }
+
+    pub(super) fn runtime_arc(&self) -> Arc<dyn PodRuntime> {
+        Arc::clone(&self.runtime)
+    }
+
+    pub(super) fn lifecycle(&self) -> &SessionLifecyclePolicy {
+        &self.lifecycle
+    }
+
+    pub(super) fn cleanup_timeout(&self) -> Duration {
+        self.lifecycle.cleanup_timeout
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, ManagerState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Ensures a live Pod exists for `labels`, adopting or creating as needed.
+    pub(super) async fn ensure_pod(
+        &self,
+        labels: &SessionContainerLabels,
+        proposed_name: &str,
+        spec: &PodSpec,
+    ) -> Result<String, SandboxError> {
+        let key = key_for(labels);
+        if let Some(name) = self.tracked_name(&key) {
+            match self.runtime.inspect(&name).await {
+                Ok(Some(info)) if info.running && labels_equal(&info.labels, labels) => {
+                    self.touch(&key);
+                    return Ok(name);
+                }
+                Ok(Some(_)) | Ok(None) => self.remove_stale_entry(&key).await,
+                Err(error) => {
+                    return Err(SandboxError::Rejected(format!(
+                        "pod runtime inspect failed: {error}"
+                    )));
+                }
+            }
+        }
+        let availability = self.runtime.probe().await;
+        if !availability.is_available() {
+            return Err(SandboxError::Rejected(
+                "pod runtime unavailable; refusing to admit a sandbox pod".to_owned(),
+            ));
+        }
+        {
+            let mut state = self.lock_state();
+            if let Some(entry) = state.pods.get(&key) {
+                return Ok(entry.name.clone());
+            }
+            let active = state.pods.len();
+            match admit_session_container(
+                availability,
+                false,
+                EgressGatewayState::Unavailable,
+                active,
+                &self.lifecycle,
+            ) {
+                SessionContainerAdmission::Admit => {
+                    state
+                        .pods
+                        .insert(key.clone(), ManagedPod::new(proposed_name.to_owned()));
+                }
+                SessionContainerAdmission::Reject(reason) => {
+                    return Err(SandboxError::Rejected(reject_message(reason)));
+                }
+            }
+        }
+        if spec.name != proposed_name {
+            self.rollback_reservation(&key, proposed_name);
+            return Err(SandboxError::Rejected(
+                "sandbox pod specification name mismatch".to_owned(),
+            ));
+        }
+        let observed = match self.reconcile_for_admission(labels).await {
+            Ok(observed) => observed,
+            Err(error) => {
+                self.rollback_reservation(&key, proposed_name);
+                return Err(error);
+            }
+        };
+        if let Some(adopted) = self.adopt_existing(labels, &key, &observed).await? {
+            return Ok(adopted);
+        }
+        let created =
+            tokio::time::timeout(SESSION_CREATE_TIMEOUT, self.runtime.create_and_start(spec)).await;
+        match created {
+            Ok(Ok(())) => {
+                self.touch(&key);
+                Ok(spec.name.clone())
+            }
+            Ok(Err(error)) => {
+                self.rollback_reservation(&key, proposed_name);
+                let _ = self.force_remove(&spec.name).await;
+                Err(SandboxError::Rejected(format!(
+                    "sandbox pod create failed: {error}"
+                )))
+            }
+            Err(_) => {
+                self.rollback_reservation(&key, proposed_name);
+                let _ = self.force_remove(&spec.name).await;
+                Err(SandboxError::Rejected(
+                    "sandbox pod create timed out".to_owned(),
+                ))
+            }
+        }
+    }
+
+    fn tracked_name(&self, key: &ClaimKey) -> Option<String> {
+        let state = self.lock_state();
+        state.pods.get(key).map(|entry| entry.name.clone())
+    }
+
+    async fn remove_stale_entry(&self, key: &ClaimKey) {
+        let removed = { self.lock_state().pods.remove(key) };
+        let Some(entry) = removed else {
+            return;
+        };
+        if let Err(error) = self.force_remove(&entry.name).await {
+            debug!(pod = %entry.name, error = %error, "failed to remove stale sandbox pod");
+        }
+    }
+
+    async fn reconcile_for_admission(
+        &self,
+        labels: &SessionContainerLabels,
+    ) -> Result<Vec<super::super::session::ObservedContainer>, SandboxError> {
+        let observed = self.runtime.list_managed().await.map_err(|error| {
+            SandboxError::Rejected(format!(
+                "pod runtime list failed during session admission: {error}"
+            ))
+        })?;
+        let active_claims: Vec<ActiveWorkClaim> = {
+            let state = self.lock_state();
+            state
+                .pods
+                .keys()
+                .filter(|key| key.0 == labels.worker_id())
+                .map(|key| ActiveWorkClaim {
+                    work_id: key.1.clone(),
+                    claim_generation: key.2,
+                })
+                .collect()
+        };
+        let plan = plan_orphan_cleanup(labels.worker_id(), &active_claims, &observed);
+        for name in &plan.remove {
+            if let Err(error) = self.remove_with_retry(name).await {
+                debug!(pod = %name, error = %error, "failed to remove stale sandbox pod during admission");
+            }
+        }
+        for name in &plan.foreign {
+            warn!(pod = %name, "leaving foreign or unmanaged pod untouched during session admission");
+        }
+        Ok(observed)
+    }
+
+    async fn adopt_existing(
+        &self,
+        labels: &SessionContainerLabels,
+        key: &ClaimKey,
+        observed: &[super::super::session::ObservedContainer],
+    ) -> Result<Option<String>, SandboxError> {
+        let mut matching: Vec<String> = observed
+            .iter()
+            .filter(|pod| {
+                SessionContainerLabels::from_labels(&pod.labels)
+                    .ok()
+                    .as_ref()
+                    == Some(labels)
+            })
+            .map(|pod| pod.name.clone())
+            .collect();
+        matching.sort();
+        for name in matching {
+            match self.runtime.inspect(&name).await {
+                Ok(Some(info)) if info.running && labels_equal(&info.labels, labels) => {
+                    if let Some(entry) = self.lock_state().pods.get_mut(key) {
+                        entry.name = name.clone();
+                        entry.last_used = Instant::now();
+                    }
+                    return Ok(Some(name));
+                }
+                Ok(Some(_)) => {
+                    let _ = self.force_remove(&name).await;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(SandboxError::Rejected(format!(
+                        "pod runtime inspect failed during adoption: {error}"
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Marks one exec as active for `name` so idle reclamation skips it.
+    pub(super) fn begin_exec(&self, name: &str) {
+        let mut state = self.lock_state();
+        if let Some(entry) = state.pods.values_mut().find(|entry| entry.name == name) {
+            entry.active_execs = entry.active_execs.saturating_add(1);
+            entry.last_used = Instant::now();
+        }
+    }
+
+    /// Marks one exec finished and refreshes the idle timestamp.
+    pub(super) fn end_exec(&self, name: &str) {
+        let mut state = self.lock_state();
+        if let Some(entry) = state.pods.values_mut().find(|entry| entry.name == name) {
+            entry.active_execs = entry.active_execs.saturating_sub(1);
+            entry.last_used = Instant::now();
+        }
+    }
+
+    /// Removes the Pod owned by one sandbox (idempotent).
+    pub(super) async fn remove_for_sandbox(
+        &self,
+        labels: &SessionContainerLabels,
+        name: Option<&str>,
+    ) -> Result<(), SandboxError> {
+        let key = key_for(labels);
+        let entry = { self.lock_state().pods.remove(&key) };
+        let entry_name = entry.as_ref().map(|entry| entry.name.clone());
+        let target = name.map(str::to_owned).or(entry_name);
+        if let Some(target_name) = target
+            && let Err(error) = self.force_remove(&target_name).await
+        {
+            if let Some(entry) = entry {
+                self.lock_state().pods.entry(key).or_insert(entry);
+            }
+            return Err(SandboxError::Rejected(error.to_string()));
+        }
+        Ok(())
+    }
+
+    fn touch(&self, key: &ClaimKey) {
+        if let Some(entry) = self.lock_state().pods.get_mut(key) {
+            entry.last_used = Instant::now();
+        }
+    }
+
+    fn rollback_reservation(&self, key: &ClaimKey, reserved_name: &str) {
+        let mut state = self.lock_state();
+        if state
+            .pods
+            .get(key)
+            .is_some_and(|entry| entry.name == reserved_name)
+        {
+            state.pods.remove(key);
+        }
+    }
+
+    async fn force_remove(&self, name: &str) -> Result<(), PodRuntimeError> {
+        match tokio::time::timeout(
+            self.lifecycle.cleanup_timeout,
+            self.runtime.remove_force(name),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(PodRuntimeError::TimedOut(format!(
+                "sandbox pod removal for {name} timed out"
+            ))),
+        }
+    }
+
+    /// Drops tracking and removes a Pod that failed mid-exec so the next call recreates it.
+    pub(super) async fn mark_broken(&self, name: &str) {
+        let removed = {
+            let mut state = self.lock_state();
+            let key = state
+                .pods
+                .iter()
+                .find(|(_, entry)| entry.name == name)
+                .map(|(key, _)| key.clone());
+            key.and_then(|key| state.pods.remove(&key))
+        };
+        if let Some(entry) = removed
+            && let Err(error) = self.force_remove(&entry.name).await
+        {
+            debug!(pod = %entry.name, error = %error, "failed to remove broken sandbox pod");
+        }
+    }
+
+    /// Reclaims Pods that have been idle longer than the configured timeout.
+    pub(super) async fn reap_idle(&self, now: Instant) -> Result<(), SandboxError> {
+        let timeout = self.lifecycle.idle_timeout;
+        let due: Vec<ClaimKey> = {
+            let state = self.lock_state();
+            state
+                .pods
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.active_execs == 0
+                        && now.saturating_duration_since(entry.last_used) >= timeout
+                })
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        for key in due {
+            let removed = { self.lock_state().pods.remove(&key) };
+            if let Some(entry) = removed
+                && let Err(error) = self.force_remove(&entry.name).await
+            {
+                warn!(pod = %entry.name, error = %error, "failed to reap idle sandbox pod");
+            }
+        }
+        Ok(())
+    }
+
+    /// Startup orphan reconciliation before claiming new work.
+    pub(super) async fn reconcile_startup(&self, worker_id: &str) -> Result<(), SandboxError> {
+        let availability = self.runtime.probe().await;
+        if !availability.is_available() {
+            return Err(SandboxError::Rejected(
+                "pod runtime unavailable during startup reconciliation; failing closed".to_owned(),
+            ));
+        }
+        let observed = self.runtime.list_managed().await.map_err(|error| {
+            SandboxError::Rejected(format!(
+                "pod runtime list failed during reconciliation: {error}"
+            ))
+        })?;
+        let plan = plan_orphan_cleanup(worker_id, &[], &observed);
+        for name in &plan.remove {
+            if let Err(error) = self.remove_with_retry(name).await {
+                warn!(pod = %name, error = %error, "failed to remove stale sandbox pod during reconciliation");
+            }
+        }
+        for name in &plan.foreign {
+            warn!(pod = %name, "leaving foreign or unmanaged pod untouched during reconciliation");
+        }
+        Ok(())
+    }
+
+    /// Force-removes every Pod still tracked by this worker.
+    pub(super) async fn shutdown(&self) -> Result<(), SandboxError> {
+        let names: Vec<String> = {
+            let mut state = self.lock_state();
+            let pods = std::mem::take(&mut state.pods);
+            pods.into_values().map(|entry| entry.name).collect()
+        };
+        let mut error: Option<PodRuntimeError> = None;
+        for name in names {
+            if let Err(remove_error) = self.remove_with_retry(&name).await {
+                error = Some(remove_error);
+            }
+        }
+        match error {
+            Some(error) => Err(SandboxError::Rejected(error.to_string())),
+            None => Ok(()),
+        }
+    }
+
+    async fn remove_with_retry(&self, name: &str) -> Result<(), PodRuntimeError> {
+        let mut last_error = None;
+        for attempt in 0..REMOVE_RETRY_ATTEMPTS {
+            match self.force_remove(name).await {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    last_error = Some(error);
+                    if attempt + 1 < REMOVE_RETRY_ATTEMPTS {
+                        tokio::time::sleep(REMOVE_RETRY_DELAY).await;
+                    }
+                }
+            }
+        }
+        let error = last_error.unwrap_or_else(|| {
+            PodRuntimeError::Message(format!("failed to remove sandbox pod {name}"))
+        });
+        warn!(pod = %name, error = %error, "failed to remove sandbox pod after retries");
+        Err(error)
+    }
+}

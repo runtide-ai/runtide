@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Daily retention pruning for backup sets, PITR base backups, and drill
+# evidence under /backups. Uses scripts/backup-prune.sh, which keeps the newest
+# configured count per kind plus anything newer than MA_BACKUP_KEEP_DAYS, only
+# touches recognized entry names, refuses symlinks and paths outside the root,
+# and reports removed bytes. Retention counts and the metrics directory come
+# from the runtide-backup-config ConfigMap (see configmap-backup.yaml).
+#
+# Before applying:
+#   - Size MA_BACKUP_KEEP_SETS, MA_BACKUP_KEEP_BASEBACKUPS, and
+#     MA_BACKUP_KEEP_EVIDENCE for the deletion window and offsite copy cadence.
+#   - Prune the offsite mount separately by running the same script with
+#     --root <offsite-root> on the copy host; the CronJob only prunes /backups.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: runtide-backup-prune
+  labels:
+    app.kubernetes.io/name: runtide
+    app.kubernetes.io/component: backup
+spec:
+  schedule: "45 3 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: runtide
+            app.kubernetes.io/component: backup
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            fsGroup: 999
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup-prune
+              image: runtide-backup:1.0
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -euo pipefail
+                  exec /opt/runtide/scripts/backup-prune.sh \
+                    --root /backups \
+                    --keep-sets "${MA_BACKUP_KEEP_SETS:?MA_BACKUP_KEEP_SETS must be configured}" \
+                    --keep-basebackups "${MA_BACKUP_KEEP_BASEBACKUPS:?MA_BACKUP_KEEP_BASEBACKUPS must be configured}" \
+                    --keep-evidence "${MA_BACKUP_KEEP_EVIDENCE:?MA_BACKUP_KEEP_EVIDENCE must be configured}" \
+                    --keep-days "${MA_BACKUP_KEEP_DAYS:?MA_BACKUP_KEEP_DAYS must be configured}"
+              env:
+                - name: MA_BACKUP_KEEP_SETS
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_KEEP_SETS
+                - name: MA_BACKUP_KEEP_BASEBACKUPS
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_KEEP_BASEBACKUPS
+                - name: MA_BACKUP_KEEP_EVIDENCE
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_KEEP_EVIDENCE
+                - name: MA_BACKUP_KEEP_DAYS
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_KEEP_DAYS
+                - name: MA_BACKUP_METRICS_DIR
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_METRICS_DIR
+                - name: TMPDIR
+                  value: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: "1"
+                  memory: 256Mi
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: backups
+              persistentVolumeClaim:
+                claimName: runtide-backup-storage
+            - name: tmp
+              emptyDir: {}

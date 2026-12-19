@@ -1,0 +1,11 @@
+{
+    "name": "runtide/compat-php",
+    "description": "Official Anthropic PHP SDK compatibility smoke for Runtide",
+    "type": "project",
+    "license": "Apache-2.0",
+    "require": {
+        "php": "^8.1",
+        "anthropic-ai/sdk": "1.22.0",
+        "guzzlehttp/guzzle": "^7.9"
+    }
+}

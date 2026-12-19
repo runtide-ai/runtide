@@ -1,0 +1,69 @@
+{
+  "source": "Redacted environment-worker heartbeat wire payloads. Shapes follow the pinned official Anthropic TypeScript SDK contract (compat/typescript/node_modules/@anthropic-ai/sdk/resources/beta/environments/work.d.ts, pinned version in spec/pins.md). Identifiers and timestamps are synthetic.",
+  "requested_ttl_seconds": 45,
+  "cases": [
+    {
+      "name": "full-upstream-heartbeat-response",
+      "response": {
+        "type": "work_heartbeat",
+        "state": "active",
+        "ttl_seconds": 60,
+        "lease_extended": true,
+        "last_heartbeat": "2026-04-01T00:00:30Z"
+      },
+      "expected": { "state": "active", "ttl_seconds": 60, "lease_extended": true }
+    },
+    {
+      "name": "stopping-state-is-reported-verbatim",
+      "response": {
+        "type": "work_heartbeat",
+        "state": "stopping",
+        "ttl_seconds": 60,
+        "lease_extended": true,
+        "last_heartbeat": "2026-04-01T00:00:30Z"
+      },
+      "expected": { "state": "stopping", "ttl_seconds": 60, "lease_extended": true }
+    },
+    {
+      "name": "refused-heartbeat-does-not-extend-the-lease",
+      "response": {
+        "type": "work_heartbeat",
+        "state": "active",
+        "ttl_seconds": 0,
+        "lease_extended": false,
+        "last_heartbeat": ""
+      },
+      "expected": { "state": "active", "ttl_seconds": 0, "lease_extended": false }
+    },
+    {
+      "name": "missing-ttl-falls-back-to-the-requested-ttl",
+      "response": { "type": "work_heartbeat", "state": "active", "lease_extended": true },
+      "expected": { "state": "active", "ttl_seconds": "requested", "lease_extended": true }
+    },
+    {
+      "name": "ttl-beyond-i32-falls-back-to-the-requested-ttl",
+      "response": {
+        "type": "work_heartbeat",
+        "state": "active",
+        "ttl_seconds": 99999999999,
+        "lease_extended": true
+      },
+      "expected": { "state": "active", "ttl_seconds": "requested", "lease_extended": true }
+    },
+    {
+      "name": "missing-lease-flag-fails-closed",
+      "response": { "type": "work_heartbeat", "state": "active", "ttl_seconds": 30 },
+      "expected": { "state": "active", "ttl_seconds": 30, "lease_extended": false }
+    },
+    {
+      "name": "null-lease-flag-fails-closed",
+      "response": {
+        "type": "work_heartbeat",
+        "state": "active",
+        "ttl_seconds": 30,
+        "lease_extended": null
+      },
+      "expected": { "state": "active", "ttl_seconds": 30, "lease_extended": false }
+    }
+  ]
+}

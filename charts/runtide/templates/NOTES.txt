@@ -1,0 +1,40 @@
+Runtide {{ .Chart.AppVersion }} has been rendered for profile {{ .Values.deploymentProfile | quote }}.
+
+Before starting pods:
+{{- if not .Values.secrets.create }}
+- Create or point secrets.existingSecret at a Secret named {{ .Values.secrets.existingSecret | quote }} containing the keys:
+  MA_DATABASE_URL, MA_DATABASE_BACKGROUND_URL, MA_DATABASE_MIGRATE_URL, MA_VAULT_TOKEN,
+  MA_S3_ACCESS_KEY_ID, MA_S3_SECRET_ACCESS_KEY, MA_ANTHROPIC_API_KEY, and
+  MA_WORKER_ENVIRONMENT_KEY (plus MA_KMS_MASTER_KEY only for the development profile
+  with MA_KMS_PROVIDER=local). In the production profile the server/worker database,
+  Vault token, and S3 credential keys are required and pods fail to start if absent.
+{{- else }}
+- secrets.create is true: verify every non-empty secret key in values is populated.
+{{- end }}
+- Set worker.environmentId to an environment id (env_...) and set worker.serverUrl.
+- Run `ma-server migrate` as a pre-deploy step with the same database/KMS settings,
+  or set migrations.enabled=true to run it as a Helm pre-install/pre-upgrade hook Job.
+- The production deployment profile requires Vault Transit KMS, S3 blobs, the container
+  sandbox provider, and an https worker.serverUrl. When the runtime daemon runs on the node,
+  enable worker.runtimeSocket and use a matching hostPath work root owned by 10001:10001
+  (`hostPathType: Directory`).
+{{- if not .Values.worker.environmentId }}
+- WARNING: worker.environmentId is empty; the worker will fail validation until set.
+{{- end }}
+{{- if eq .Values.worker.sandbox.provider "kubernetes" }}
+- Kubernetes sandbox provider selected: create namespace {{ .Values.worker.sandbox.kubernetes.namespace | quote }}
+  (or set worker.sandbox.kubernetes.rbac.create=false and manage RBAC yourself), ensure the cluster CNI
+  enforces NetworkPolicy and that per-Pod PID/disk quota controls are configured, and keep
+  worker.sandbox.kubernetes.quotaEnforcementAcknowledged=true. Proxied egress is not supported.
+{{- end }}
+{{- if eq .Values.worker.sandbox.provider "container" }}
+{{- if eq .Values.worker.sandbox.container.runtime "docker" }}
+- The docker runtime uses the mounted Docker API socket (DOCKER_HOST) and needs no Docker CLI
+  in the worker image.
+{{- else }}
+- NOTE: the default image does not include a CLI for runtime {{ .Values.worker.sandbox.container.runtime | quote }}; build a worker image that provides it.
+{{- end }}
+{{- end }}
+
+Pre-1.0 releases are early previews; review docs/release-checklist.md and
+docs/production-validation.md before serving production traffic.

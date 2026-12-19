@@ -1,0 +1,31 @@
+{
+  "name": "research-agent",
+  "model": "claude-sonnet-4-6",
+  "description": "Reviews documents",
+  "system": "You are a research assistant.",
+  "tools": [
+    {
+      "type": "agent_toolset_20260401"
+    },
+    {
+      "type": "mcp_toolset",
+      "mcp_server_name": "docs"
+    }
+  ],
+  "mcp_servers": [
+    {
+      "type": "url",
+      "name": "docs",
+      "url": "https://mcp.example.com/mcp"
+    }
+  ],
+  "skills": [
+    {
+      "type": "custom",
+      "skill_id": "skill_test"
+    }
+  ],
+  "metadata": {
+    "team": "docs"
+  }
+}

@@ -1,0 +1,7 @@
+apiVersion: v2
+name: runtide
+description: Runtide Managed Agents API control plane and reference environment worker
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.27.0"

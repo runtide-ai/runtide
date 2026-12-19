@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: Apache-2.0
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: runtide
+      POSTGRES_PASSWORD: runtide
+      POSTGRES_DB: runtide
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U runtide -d runtide"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+  minio:
+    image: bitnamilegacy/minio:latest@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_DEFAULT_BUCKETS: runtide
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    volumes:
+      - minio-data:/bitnami/minio/data
+
+  minio-init:
+    image: bitnamilegacy/minio:latest@sha256:451fe6858cb770cc9d0e77ba811ce287420f781c7c1b806a386f6896471a349c
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MC_CONFIG_DIR: /tmp/mc
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        mc alias set local http://minio:9000 minioadmin minioadmin &&
+        mc mb --ignore-existing local/runtide
+    restart: "no"
+
+  # Local image build/smoke services. Development profile only; production
+  # deployments use the Helm chart (charts/runtide) and external Postgres/S3/
+  # Vault services. Use scripts/validate-production-deployment.sh against the
+  # target topology to verify the production profile.
+  # Start with: docker compose --profile app up --build migrate server
+  migrate:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: dev
+    image: runtide:dev
+    stop_grace_period: 15s
+    entrypoint: ["/usr/local/bin/ma-server"]
+    command: ["migrate"]
+    environment: &runtide-server-env
+      MA_DATABASE_URL: postgres://runtide:runtide@postgres:5432/runtide
+      MA_BIND_ADDR: 0.0.0.0:8080
+      MA_DEPLOYMENT_PROFILE: development
+      MA_KMS_PROVIDER: local
+      MA_KMS_MASTER_KEY: ${MA_KMS_MASTER_KEY:-local-dev-only-master-key}
+      MA_BLOB_BACKEND: local
+      MA_BLOB_DIR: /app/data/blobs
+      MA_AUTO_MIGRATE: "false"
+      MA_ANTHROPIC_API_KEY: ${MA_ANTHROPIC_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      MA_ANTHROPIC_BASE_URL: ${MA_ANTHROPIC_BASE_URL:-}
+      ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-}
+      MA_HARNESS_CONCURRENCY: ${MA_HARNESS_CONCURRENCY:-4}
+      RUST_LOG: ${RUST_LOG:-info,ma_server=debug}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  server:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: dev
+    image: runtide:dev
+    init: true
+    stop_grace_period: 30s
+    environment: *runtide-server-env
+    ports:
+      - "8080:8080"
+    volumes:
+      - blob-data:/app/data/blobs
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+
+  worker:
+    profiles: ["worker"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: dev
+    image: runtide:dev
+    init: true
+    stop_grace_period: 120s
+    entrypoint: ["/usr/local/bin/ma-worker"]
+    network_mode: "service:server"
+    command:
+      - --base-url
+      - http://127.0.0.1:8080
+      - --environment-id
+      - ${MA_WORKER_ENVIRONMENT_ID:-env_placeholder}
+    environment:
+      MA_DEPLOYMENT_PROFILE: development
+      MA_SANDBOX_PROVIDER: local
+      MA_WORKER_CONCURRENCY: ${MA_WORKER_CONCURRENCY:-1}
+      MA_WORKER_ENVIRONMENT_KEY: ${MA_WORKER_ENVIRONMENT_KEY:-}
+      RUST_LOG: ${RUST_LOG:-info,ma_worker=debug}
+    restart: "no"
+
+  # Optional Runtide Web console (../claude-managed-agents frontend). Only
+  # started with `--profile web`; the default stack and the app/worker
+  # profiles are unaffected, so `make quickstart` keeps zero extra
+  # dependencies. The frontend manages its own schema via drizzle-kit on
+  # startup (DB_PUSH_ON_START=1) inside a dedicated `runtide_web` database so
+  # its tables (session/user/...) never collide with Runtide's `runtide`
+  # database. Start with:
+  #   docker compose --profile app --profile worker --profile web up --build
+  web-db-init:
+    profiles: ["web"]
+    image: postgres:17-alpine
+    entrypoint: ["/bin/sh", "-c"]
+    environment:
+      PGHOST: postgres
+      PGUSER: runtide
+      PGPASSWORD: runtide
+    command:
+      - >
+        psql -d runtide -tAc "SELECT 1 FROM pg_database WHERE datname = 'runtide_web'" | grep -q 1 ||
+        psql -d runtide -c "CREATE DATABASE runtide_web"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  web:
+    profiles: ["web"]
+    build:
+      context: ${RUNTIDE_WEB_BUILD_CONTEXT:-../claude-managed-agents}
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_DEV_AUTH: "1"
+    image: ${RUNTIDE_WEB_IMAGE:-runtide-web:latest}
+    init: true
+    environment:
+      HOSTNAME: 0.0.0.0
+      PORT: "3000"
+      DATABASE_URL: postgres://runtide:runtide@postgres:5432/runtide_web
+      DB_PUSH_ON_START: "1"
+      # Runtide workspace API key (printed by `make quickstart` or
+      # `ma-server bootstrap`), NOT the upstream model provider key.
+      ANTHROPIC_API_KEY: ${RUNTIDE_WEB_API_KEY:-}
+      MA_BASE_URL: http://server:8080
+      # Development-only auth settings; set RUNTIDE_WEB_AUTH_SECRET for
+      # anything beyond local use.
+      BETTER_AUTH_SECRET: ${RUNTIDE_WEB_AUTH_SECRET:-local-dev-only-change-me}
+      BETTER_AUTH_URL: ${RUNTIDE_WEB_URL:-http://localhost:3000}
+      DEV_AUTH_ENABLED: "1"
+      MA_ENVIRONMENT_KEY: ${MA_ENVIRONMENT_KEY:-}
+      ANTHROPIC_AGENT_ID: ${ANTHROPIC_AGENT_ID:-}
+      ANTHROPIC_ENVIRONMENT_ID: ${ANTHROPIC_ENVIRONMENT_ID:-}
+    ports:
+      - "${RUNTIDE_WEB_PORT:-3000}:3000"
+    volumes:
+      - web-data:/app/.workflow-data
+    depends_on:
+      web-db-init:
+        condition: service_completed_successfully
+      server:
+        condition: service_started
+
+volumes:
+  postgres-data:
+  minio-data:
+  blob-data:
+  web-data:

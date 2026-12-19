@@ -1,0 +1,169 @@
+{{- include "runtide.validateValues" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "runtide.fullname" . }}-worker
+  labels:
+    {{- include "runtide.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  {{- if not .Values.worker.autoscaling.enabled }}
+  replicas: {{ .Values.worker.replicaCount }}
+  {{- end }}
+  {{- with .Values.worker.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- if .Values.worker.progressDeadlineSeconds }}
+  progressDeadlineSeconds: {{ .Values.worker.progressDeadlineSeconds }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "runtide.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: worker
+  template:
+    metadata:
+      labels:
+        {{- include "runtide.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: worker
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- $annotations := merge (dict "checksum/config" (include (print $.Template.BasePath "/configmap-worker.yaml") . | sha256sum)) .Values.worker.podAnnotations .Values.podAnnotations }}
+      {{- with $annotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- include "runtide.imagePullSecrets" . | nindent 6 }}
+      serviceAccountName: {{ include "runtide.serviceAccountName" . }}
+      automountServiceAccountToken: {{ or .Values.serviceAccount.automountServiceAccountToken (eq .Values.worker.sandbox.provider "kubernetes") }}
+      terminationGracePeriodSeconds: {{ .Values.worker.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.worker.podSecurityContext | nindent 8 }}
+      containers:
+        - name: ma-worker
+          image: {{ include "runtide.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - ma-worker
+            - --base-url
+            - {{ .Values.worker.serverUrl | quote }}
+            - --environment-id
+            - {{ .Values.worker.environmentId | quote }}
+            - --work-root
+            - {{ .Values.worker.workRoot | quote }}
+          {{- if .Values.worker.probe.enabled }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.worker.probe.port }}
+              protocol: TCP
+          {{- end }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "runtide.fullname" . }}-worker
+          env:
+            - name: MA_WORKER_ENVIRONMENT_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "runtide.secretName" . }}
+                  key: MA_WORKER_ENVIRONMENT_KEY
+                  optional: false
+            {{- if not .Values.worker.workerId }}
+            - name: MA_WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- end }}
+            {{- if eq .Values.worker.sandbox.provider "kubernetes" }}
+            - name: MA_SANDBOX_KUBERNETES_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- end }}
+            {{- with .Values.worker.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if .Values.worker.probe.enabled }}
+          {{- if .Values.worker.probe.startup.enabled }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            failureThreshold: {{ .Values.worker.probe.startup.failureThreshold }}
+            periodSeconds: {{ .Values.worker.probe.startup.periodSeconds }}
+          {{- end }}
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.worker.probe.liveness.path }}
+              port: metrics
+            initialDelaySeconds: {{ .Values.worker.probe.liveness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.worker.probe.liveness.periodSeconds }}
+            timeoutSeconds: {{ .Values.worker.probe.liveness.timeoutSeconds }}
+            failureThreshold: {{ .Values.worker.probe.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.worker.probe.readiness.path }}
+              port: metrics
+            initialDelaySeconds: {{ .Values.worker.probe.readiness.initialDelaySeconds }}
+            periodSeconds: {{ .Values.worker.probe.readiness.periodSeconds }}
+            timeoutSeconds: {{ .Values.worker.probe.readiness.timeoutSeconds }}
+            failureThreshold: {{ .Values.worker.probe.readiness.failureThreshold }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.worker.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: work
+              mountPath: {{ .Values.worker.workRoot | quote }}
+            {{- if .Values.worker.runtimeSocket.enabled }}
+            - name: runtime-socket
+              mountPath: {{ .Values.worker.runtimeSocket.path | quote }}
+            {{- end }}
+            {{- with .Values.worker.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if eq .Values.worker.workRootVolume.type "hostPath" }}
+        - name: work
+          hostPath:
+            path: {{ required "worker.workRootVolume.hostPath is required for hostPath work root volume" .Values.worker.workRootVolume.hostPath | quote }}
+            type: {{ .Values.worker.workRootVolume.hostPathType | quote }}
+        {{- else if eq .Values.worker.workRootVolume.type "pvc" }}
+        - name: work
+          persistentVolumeClaim:
+            claimName: {{ required "worker.workRootVolume.claimName is required for pvc work root volume" .Values.worker.workRootVolume.claimName | quote }}
+        {{- else }}
+        - name: work
+          emptyDir: {}
+        {{- end }}
+        {{- if .Values.worker.runtimeSocket.enabled }}
+        - name: runtime-socket
+          hostPath:
+            path: {{ .Values.worker.runtimeSocket.path | quote }}
+            type: {{ .Values.worker.runtimeSocket.type }}
+        {{- end }}
+        {{- with .Values.worker.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.worker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

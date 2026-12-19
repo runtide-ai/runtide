@@ -1,0 +1,21 @@
+{
+  "append_base_url": "http://127.0.0.1:18090",
+  "client_cpu_percent": 25.8,
+  "client_cpu_seconds": 0.0802,
+  "events_per_session": 50,
+  "mode": "sse",
+  "processes": 1,
+  "result": {
+    "count": 1600,
+    "elapsed_seconds": 0.3109,
+    "latency_ms": {
+      "max": 0.772,
+      "p50": 0.1,
+      "p95": 0.233,
+      "p99": 0.36
+    },
+    "throughput_per_second": 5145.84
+  },
+  "sessions": 8,
+  "subscribers_per_session": 4
+}

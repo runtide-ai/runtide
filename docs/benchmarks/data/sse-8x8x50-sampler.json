@@ -1,0 +1,12 @@
+{
+  "elapsed_seconds": 0.849,
+  "error_samples": [],
+  "errors": 0,
+  "interval_seconds": 0.1,
+  "peak_db_active": 1,
+  "peak_db_connections": 19,
+  "peak_fds": 97,
+  "peak_rss_kb": 25040,
+  "pid": 76708,
+  "samples": 6
+}

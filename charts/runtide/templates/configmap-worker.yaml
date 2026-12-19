@@ -1,0 +1,54 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "runtide.fullname" . }}-worker
+  labels:
+    {{- include "runtide.labels" . | nindent 4 }}
+data:
+  MA_DEPLOYMENT_PROFILE: {{ .Values.deploymentProfile | quote }}
+  MA_SANDBOX_PROVIDER: {{ .Values.worker.sandbox.provider | quote }}
+  MA_SANDBOX_CONTAINER_IMAGE: {{ .Values.worker.sandbox.container.image | quote }}
+  MA_SANDBOX_CONTAINER_RUNTIME: {{ .Values.worker.sandbox.container.runtime | quote }}
+  MA_SANDBOX_CONTAINER_CPUS: {{ .Values.worker.sandbox.container.cpus | quote }}
+  MA_SANDBOX_CONTAINER_MEMORY_MB: {{ .Values.worker.sandbox.container.memoryMb | quote }}
+  MA_SANDBOX_CONTAINER_PIDS_LIMIT: {{ .Values.worker.sandbox.container.pidsLimit | quote }}
+  MA_SANDBOX_CONTAINER_EGRESS: {{ .Values.worker.sandbox.container.egress | quote }}
+  MA_SANDBOX_CONTAINER_EGRESS_ALLOWLIST: {{ .Values.worker.sandbox.container.egressAllowlist | quote }}
+  MA_SANDBOX_CONTAINER_EGRESS_ALLOW_HTTP: {{ .Values.worker.sandbox.container.egressAllowHttp | quote }}
+  MA_SANDBOX_CONTAINER_EGRESS_DNS_TIMEOUT_SECONDS: {{ .Values.worker.sandbox.container.egressDnsTimeoutSeconds | quote }}
+  MA_SANDBOX_CONTAINER_EGRESS_CONNECT_TIMEOUT_SECONDS: {{ .Values.worker.sandbox.container.egressConnectTimeoutSeconds | quote }}
+  MA_SANDBOX_CONTAINER_EGRESS_REQUEST_TIMEOUT_SECONDS: {{ .Values.worker.sandbox.container.egressRequestTimeoutSeconds | quote }}
+  MA_SANDBOX_CONTAINER_EGRESS_MAX_CONNECTIONS: {{ .Values.worker.sandbox.container.egressMaxConnections | quote }}
+  MA_SANDBOX_CONTAINER_EGRESS_MAX_HEADER_BYTES: {{ .Values.worker.sandbox.container.egressMaxHeaderBytes | quote }}
+  MA_SANDBOX_CONTAINER_EGRESS_MAX_REQUEST_BYTES: {{ .Values.worker.sandbox.container.egressMaxRequestBytes | quote }}
+  MA_SANDBOX_CONTAINER_EGRESS_MAX_RESPONSE_BYTES: {{ .Values.worker.sandbox.container.egressMaxResponseBytes | quote }}
+  MA_SANDBOX_CONTAINER_EGRESS_CA_VALIDITY_SECONDS: {{ .Values.worker.sandbox.container.egressCaValiditySeconds | quote }}
+  MA_SANDBOX_CONTAINER_EGRESS_PROXY_PORT: {{ .Values.worker.sandbox.container.egressProxyPort | quote }}
+  MA_SANDBOX_CONTAINER_EGRESS_HOST_GATEWAY_FIREWALL_ACKNOWLEDGED: {{ .Values.worker.sandbox.container.egressHostGatewayFirewallAcknowledged | quote }}
+  {{- if eq .Values.worker.sandbox.provider "kubernetes" }}
+  MA_SANDBOX_KUBERNETES_IMAGE: {{ .Values.worker.sandbox.kubernetes.image | quote }}
+  MA_SANDBOX_KUBERNETES_NAMESPACE: {{ .Values.worker.sandbox.kubernetes.namespace | quote }}
+  MA_SANDBOX_KUBERNETES_API_URL: {{ .Values.worker.sandbox.kubernetes.apiUrl | quote }}
+  MA_SANDBOX_KUBERNETES_TOKEN_FILE: {{ .Values.worker.sandbox.kubernetes.tokenFile | quote }}
+  MA_SANDBOX_KUBERNETES_CA_CERT_FILE: {{ .Values.worker.sandbox.kubernetes.caCertFile | quote }}
+  MA_SANDBOX_KUBERNETES_WORK_VOLUME: {{ printf "%s:%s" .Values.worker.sandbox.kubernetes.workVolumeType .Values.worker.sandbox.kubernetes.workVolumeName | quote }}
+  MA_SANDBOX_KUBERNETES_QUOTA_ENFORCEMENT_ACKNOWLEDGED: {{ .Values.worker.sandbox.kubernetes.quotaEnforcementAcknowledged | quote }}
+  {{- end }}
+  MA_WORKER_CONCURRENCY: {{ .Values.worker.concurrency | quote }}
+  {{- if .Values.worker.workerId }}
+  MA_WORKER_ID: {{ .Values.worker.workerId | quote }}
+  {{- end }}
+  MA_WORKER_STREAM_CONNECT_TIMEOUT_SECONDS: {{ .Values.worker.streamConnectTimeoutSeconds | quote }}
+  MA_WORKER_STREAM_IDLE_TIMEOUT_SECONDS: {{ .Values.worker.streamIdleTimeoutSeconds | quote }}
+  MA_LOG_FORMAT: {{ .Values.worker.logFormat | quote }}
+  {{- if .Values.worker.runtimeSocket.enabled }}
+  DOCKER_HOST: {{ printf "unix://%s" .Values.worker.runtimeSocket.path | quote }}
+  {{- end }}
+  {{- if .Values.worker.probe.enabled }}
+  {{- $probeHost := printf "%v" .Values.worker.probe.bindHost }}
+  {{- if and (contains ":" $probeHost) (not (hasPrefix "[" $probeHost)) }}
+  {{- $probeHost = printf "[%s]" $probeHost }}
+  {{- end }}
+  MA_WORKER_PROBE_ADDR: {{ printf "%s:%v" $probeHost .Values.worker.probe.port | quote }}
+  {{- end }}
+  RUST_LOG: {{ .Values.worker.logFilter | quote }}

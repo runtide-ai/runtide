@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/runtide-ai/runtide/security/advisories/new
+    about: Privately report security issues (never open a public issue for vulnerabilities).
+  - name: Questions & Architecture Discussions
+    url: https://github.com/runtide-ai/runtide/discussions
+    about: Ask questions, share deployment feedback, or discuss design proposals.

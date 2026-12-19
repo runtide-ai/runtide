@@ -1,0 +1,124 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Scheduled logical backup set every 6 hours. WAL archiving provides the
+# 15-minute RPO; this job provides periodic dump+blob+metadata sets for
+# restore drills and baseline recovery.
+#
+# Before applying:
+#   - Create namespace-scoped secret `runtide-backup` with key `database-url`
+#     holding a role that can read all tables (non-superuser backup role or
+#     schema owner) and connect with a password/SSL policy you require.
+#   - Create `runtide-backup-config` (see configmap-backup.yaml) with the KMS
+#     key reference for the target environment.
+#   - Populate /backups/blob-export/runtide-blobs.tar from a blob snapshot
+#     matching the database schedule (local blob tree export or S3 snapshot
+#     export). For S3 versioning snapshots, replace --blobs-archive with
+#     --blobs-reference and pass the snapshot identifier from your snapshot
+#     automation; backup-set fails fast rather than recording a partial set.
+#   - Optional offsite staging, static encryption, and Prometheus textfile
+#     metrics come from runtide-backup-config (MA_BACKUP_OFFSITE_DIR,
+#     MA_BACKUP_ENCRYPTION_KEY_FILE, MA_BACKUP_METRICS_DIR); see README.md.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: runtide-backup-set
+  labels:
+    app.kubernetes.io/name: runtide
+    app.kubernetes.io/component: backup
+spec:
+  schedule: "0 */6 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: runtide
+            app.kubernetes.io/component: backup
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            fsGroup: 999
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: backup-set
+              image: runtide-backup:1.0
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -euo pipefail
+                  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+                  output_dir="/backups/sets/runtide-${stamp}"
+                  if [ ! -s /backups/blob-export/runtide-blobs.tar ]; then
+                    echo "blob archive missing: /backups/blob-export/runtide-blobs.tar" >&2
+                    exit 1
+                  fi
+                  /opt/runtide/scripts/backup-set.sh \
+                    --output-dir "$output_dir" \
+                    --blobs-archive /backups/blob-export/runtide-blobs.tar \
+                    --kms-reference "$MA_BACKUP_KMS_REFERENCE" \
+                    --commit "${RUNTIDE_COMMIT:?RUNTIDE_COMMIT must be baked into the backup image}"
+                  /opt/runtide/scripts/verify-backup-set.sh --backup-set "$output_dir"
+              env:
+                - name: MA_DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: runtide-backup
+                      key: database-url
+                - name: MA_BACKUP_KMS_REFERENCE
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_KMS_REFERENCE
+                - name: MA_BACKUP_OFFSITE_DIR
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_OFFSITE_DIR
+                - name: MA_BACKUP_ENCRYPTION_KEY_FILE
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_ENCRYPTION_KEY_FILE
+                - name: MA_BACKUP_METRICS_DIR
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_METRICS_DIR
+                - name: TMPDIR
+                  value: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: "1"
+                  memory: 512Mi
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: backups
+              persistentVolumeClaim:
+                claimName: runtide-backup-storage
+            - name: tmp
+              emptyDir: {}

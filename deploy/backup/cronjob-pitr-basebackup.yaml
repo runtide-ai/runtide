@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Daily PITR base backup. Continuous WAL archiving (see
+# postgresql-pitr.conf) plus these base backups provide the recovery chain for
+# the 15-minute RPO target. Requires a replication-capable role in secret
+# `runtide-backup` key `replication-url` and the same KMS reference ConfigMap
+# as cronjob-backup-set.yaml.
+#
+# Before applying, configure archive_mode/archive_command on the PostgreSQL
+# server, verify WAL segments are arriving in the archive, and copy base
+# backups offsite like backup sets (optional MA_BACKUP_OFFSITE_DIR,
+# MA_BACKUP_ENCRYPTION_KEY_FILE, and MA_BACKUP_METRICS_DIR come from
+# runtide-backup-config). Schedule this job outside the logical backup window
+# (both read the source database).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: runtide-pitr-basebackup
+  labels:
+    app.kubernetes.io/name: runtide
+    app.kubernetes.io/component: backup
+spec:
+  schedule: "15 2 * * *"
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 14400
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: runtide
+            app.kubernetes.io/component: backup
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            fsGroup: 999
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: pitr-basebackup
+              image: runtide-backup:1.0
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/bash", "-c"]
+              args:
+                - |
+                  set -euo pipefail
+                  stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+                  exec /opt/runtide/scripts/pitr-basebackup.sh \
+                    --output-dir "/backups/basebackups/runtide-${stamp}" \
+                    --kms-reference "$MA_BACKUP_KMS_REFERENCE" \
+                    --commit "${RUNTIDE_COMMIT:?RUNTIDE_COMMIT must be baked into the backup image}"
+              env:
+                - name: MA_DATABASE_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: runtide-backup
+                      key: replication-url
+                - name: MA_BACKUP_KMS_REFERENCE
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_KMS_REFERENCE
+                - name: MA_BACKUP_OFFSITE_DIR
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_OFFSITE_DIR
+                - name: MA_BACKUP_ENCRYPTION_KEY_FILE
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_ENCRYPTION_KEY_FILE
+                - name: MA_BACKUP_METRICS_DIR
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_METRICS_DIR
+                - name: TMPDIR
+                  value: /tmp
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: "2"
+                  memory: 1Gi
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: backups
+              persistentVolumeClaim:
+                claimName: runtide-backup-storage
+            - name: tmp
+              emptyDir: {}

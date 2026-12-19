@@ -1,0 +1,43 @@
+{
+  "append_base_url": "http://127.0.0.1:18091",
+  "batch": 4,
+  "error_samples": [],
+  "errors": 0,
+  "history_events": 20,
+  "history_replay": {
+    "catchup_ms": {
+      "max": 1.496,
+      "p50": 0.916,
+      "p95": 1.382,
+      "p99": 1.496,
+      "samples": 20
+    },
+    "first_frame_ms": {
+      "max": 1.408,
+      "p50": 0.828,
+      "p95": 1.297,
+      "p99": 1.408,
+      "samples": 20
+    }
+  },
+  "mode": "sse-resume",
+  "reconnect": {
+    "catchup_ms": {
+      "max": 1.605,
+      "p50": 0.781,
+      "p95": 1.283,
+      "p99": 1.605,
+      "samples": 20
+    },
+    "first_frame_ms": {
+      "max": 1.587,
+      "p50": 0.764,
+      "p95": 1.265,
+      "p99": 1.587,
+      "samples": 20
+    }
+  },
+  "sessions": 20,
+  "subscriber_base_url": "http://127.0.0.1:18090",
+  "succeeded": 20
+}

@@ -1,0 +1,229 @@
+# Release checklist
+
+## Release status & operator pre-production checklist
+
+`0.x` releases follow SemVer pre-1.0 rules while the upstream Anthropic
+`managed-agents-2026-04-01` beta surface continues to evolve. The `production` deployment profile
+guards in this build are implemented and satisfiable:
+`ma-server` requires `MA_KMS_PROVIDER=vault` with Vault Transit settings, `MA_BLOB_BACKEND=s3`, a
+separate privileged `MA_DATABASE_BACKGROUND_URL`, `MA_AUTO_MIGRATE=false`, and `https` for the
+server public base URL (`MA_SERVER_BASE_URL`), OIDC issuer/JWKS, Vault, S3, and OTLP endpoints;
+`ma-worker` requires `MA_SANDBOX_PROVIDER=container` with a sandbox image, an `https` server URL,
+and a reachable runtime socket/CLI, or `MA_SANDBOX_PROVIDER=kubernetes` with a namespace, image,
+shared work volume, https API URL, and quota/NetworkPolicy acknowledgement (ADR 0043); the local
+KMS, local blob directory, and local subprocess sandbox remain development-only.
+
+The implemented API surface covers 113 pinned operations across 14 resource groups (including
+`dreams`, `tunnels`, `user_profiles`, and `complete`); only `v1/messages` (8 operations) remains
+out of scope. Production hardening includes forced PostgreSQL
+RLS with request workspace context and a separate background role; workspace-scoped OIDC/JWT
+authentication, RBAC principals/service accounts, audit-log queries, and owner-credential
+safeguards; retention/tombstone sweeps; transactional outbox processing; structured JSON/text logs
+with redaction; Prometheus metrics and OTLP request spans; per-workspace limits/quotas and token
+usage/cost accounting; backup-set, verification, restore, restore-drill (JSON report/RPO/RTO), WAL
+archive/basebackup/PITR staging scripts and `deploy/backup/` templates; a multi-stage `Dockerfile`;
+a local compose app profile; a hardened Helm chart (`charts/runtide`) with `maxUnavailable: 0`
+rolling updates, PDBs, pre-upgrade migration hook Job, render-time production validation, public
+base URL and auth rate-limit wiring; production deployment validation and zero-downtime
+upgrade/rollback scripts; the production sandbox validation harness; Tier 2 official C#/Ruby/PHP
+SDK smokes wired into `release-gate`; the scheduled/manual upstream drift workflow; internal
+security-hardening fixes; SBOM/checksum/signing scripts; tag automation; and coverage ratchet
+baselines.
+
+### Operator pre-production verification
+
+Because every deployment uses a different PostgreSQL, Vault, S3, container runtime, and Kubernetes
+network topology, operators deploying into production should run and retain the bundled target
+verification scripts against their own cluster before cutting over traffic:
+
+- **Cluster & role verification**: run `scripts/validate-production-deployment.sh` against the
+  target Compose/Kubernetes deployment with the non-owner, non-BYPASSRLS application database role,
+  separate privileged background and migration roles, Vault Transit KMS, S3 blobs, and isolated
+  sandbox runtime ([`production-validation.md`](production-validation.md));
+- **Upgrade & rollback rehearsal**: exercise multi-replica rollout, migration hook, and rollback
+  using `scripts/upgrade-runtide.sh` with canary probing;
+- **Backup & PITR restore drill**: verify scheduled backup sets, WAL archiving, blob/KMS backup,
+  and run `scripts/restore-drill.sh` / `scripts/pitr-restore-drill.sh` to confirm RPO/RTO on the
+  target topology ([`backup-restore.md`](backup-restore.md),
+  [`deploy/backup/README.md`](../deploy/backup/README.md));
+- **Sandbox isolation verification**: run `scripts/validate-sandbox.sh` on the target node pool /
+  runtime to verify resource limits, read-only mounts, egress denial, path confinement, and
+  process cleanup ([`production-sandbox-validation.md`](production-sandbox-validation.md));
+- **Regulated-environment compliance**: the repository includes an internal security review
+  ([`security-review.md`](security-review.md)) and threat model
+  ([`threat-model-sandbox-egress.md`](threat-model-sandbox-egress.md)); organizations with
+  regulatory or internal audit policies (for example PCI, HIPAA, or SOC 2) should conduct their own
+  independent security assessment on the deployed topology.
+
+Tier 2 SDK smokes (`sdk-compat-tier2`) are wired into CI and `release-gate`; the scheduled/manual
+upstream drift workflow monitors live upstream SDK and OpenAPI versions relative to `spec/pins.md`
+(ADR 0032).
+
+The Helm chart defaults wire the production profile values cleanly; operators should still verify
+their target cluster's CNI NetworkPolicy enforcement, node runtime socket posture, and secrets
+backend using the checklist above ([`helm.md`](helm.md)).
+
+## Pull request gates
+
+Pull requests run the full CI matrix plus these gates in `.github/workflows/ci.yml`:
+
+- `repo-checks` checks commit subjects in the pull request range with
+  `scripts/check-conventional-commits.py`. Allowed types are `feat`, `fix`, `docs`, `test` (with
+  the legacy `tests` spelling accepted), `refactor`, `perf`, `build`, `ci`, `chore`, `revert`, and
+  `merge`; scope (`type(scope):`) and breaking-change (`!`) markers are supported, and merge commits
+  with multiple parents are skipped.
+- `build-server` compiles `ma-server` once and uploads the debug binary as a workflow artifact.
+  `sdk-compat-typescript`, `sdk-compat-clients`, `sdk-compat-tier2`, and `official-worker-compat`
+  download that binary instead of building the server themselves.
+- `container-sandbox-docker-api` runs the full `scripts/validate-sandbox.sh` harness against
+  `debian:bookworm-slim` with Docker, covering resource limits, read-only mounts, egress denial,
+  path confinement, timeout/cancellation process cleanup, and cleanup ownership.
+- `docker-build` builds the repository `Dockerfile`, verifies the runtime image has `git` 2.37 or
+  newer, and scans the image with Trivy `v0.77.0` (pinned via
+  `aquasecurity/trivy-action@v0.36.0`). The gate fails on `HIGH` or `CRITICAL` vulnerabilities in
+  OS packages and libraries that have a fixed version (`ignore-unfixed: true`); unfixed findings are
+  ignored so an unpatched base-image advisory does not block unrelated pull requests.
+
+## Automated tag gate
+
+The `v*` tag CI pipeline (`.github/workflows/ci.yml`) preserves every merge gate and adds release
+automation:
+
+- `release-check` verifies the tag matches `[workspace.package].version` in `Cargo.toml` and that
+  the required release documents exist (`SECURITY.md`, `CHANGELOG.md`, `LICENSE`, `README.md`,
+  `docs/compatibility.md`, `docs/architecture.md`, `docs/release-checklist.md`, `docs/upgrade.md`,
+  `docs/versioning.md`, `docs/helm.md`, `charts/runtide/Chart.yaml`).
+- `release-gate` requires every CI job: repository checks (license headers, env documentation,
+  documentation drift, pinned OpenAPI surface, pinned SDK/CLI/image consistency, test hygiene,
+  dependency hygiene, complexity ratchet, Helm lint/render), `build-server`, formatting, clippy,
+  full database test suite, rustdoc, cargo-deny, coverage (flat 80% line gate plus per-crate
+  ratchet), secrets scan, the Tier 1 official SDK matrix (TypeScript, Python, Go, Java), the Tier 2
+  official SDK matrix (`sdk-compat-tier2`: C#, Ruby, PHP), the Tier 1 official worker matrix
+  (Python/TypeScript/Go `EnvironmentWorker` and `ant` CLI), the real MinIO/S3 integration test, the
+  container sandbox Docker API validation harness (ADR 0032), and `docker-build` (Dockerfile build,
+  runtime git version check, and Trivy HIGH/CRITICAL scan). The scheduled upstream drift workflow
+  runs separately on its weekly schedule and manual dispatch, reporting SDK/OpenAPI drift and
+  failing on missing/unreachable upstream sources.
+- `release-publish` runs only after `release-gate` succeeds on a `v*` tag:
+  1. validates the tag again and generates `dist/sbom.cdx.json` with
+     `scripts/generate-sbom.py` (CycloneDX 1.5 from `Cargo.lock`, no network) and `dist/NOTICE`
+     with `scripts/generate-notice.py` (deterministic third-party license summary from locked
+     `cargo metadata`; no network beyond cargo metadata);
+  2. copies `CHANGELOG.md` and `spec/pins.md` into the release assets; `0.x` versions get release
+     notes prefixed with the pre-1.0 development-preview warning, while stable (`1.0`+) versions
+     use the changelog without the pre-1.0 label;
+  3. builds the multi-stage image with OCI labels and pushes
+     `ghcr.io/<repository>:<tag>` and `ghcr.io/<repository>:sha-<commit>`, recording the digest in
+     `dist/image-digest.txt`;
+  4. generates `dist/SHA256SUMS` and conditionally signs artifacts/image with repository secrets
+     (see "Release signing" below);
+  5. creates or updates a GitHub release and uploads `dist/*`; `0.x` and prerelease versions pass
+     `--prerelease`, while stable releases are published as normal releases.
+
+## Release signing
+
+Signing is conditional on repository secrets and never silently pretends to have signed:
+
+| Secret | Effect |
+| --- | --- |
+| `COSIGN_PRIVATE_KEY` (+ optional `COSIGN_PASSWORD`) | Installs pinned cosign in CI, signs each file with `cosign sign-blob`, and signs the pushed image digest with `cosign sign --key`. |
+| `SIGN_KEYLESS=true` | Uses cosign keyless OIDC signing (`id-token: write`); files get `.sig` + `.pem`, image is signed by digest. |
+| `GPG_PRIVATE_KEY` (+ optional `GPG_KEY_ID`) | Imports the key and creates armored detached `.asc` signatures for release artifacts. If `GPG_KEY_ID` is empty the CI step derives it from the imported secret key. |
+
+`scripts/release-sign.sh` always writes `SHA256SUMS`. If no signer env var is configured it prints
+`signing skipped: ...` and exits 0; with `--require-signing` or `REQUIRE_SIGNING=true` it exits 1.
+If a signer is configured but the tool/key is missing or signing produces no signature, it exits 1
+so the workflow fails. Locally:
+
+```sh
+python3 scripts/generate-sbom.py --output dist/sbom.cdx.json
+python3 scripts/generate-notice.py --output dist/NOTICE
+bash scripts/release-sign.sh --output-dir dist dist/sbom.cdx.json dist/NOTICE
+REQUIRE_SIGNING=true COSIGN_KEY=/path/to/cosign.key \
+  bash scripts/release-sign.sh --output-dir dist dist/sbom.cdx.json dist/NOTICE
+```
+
+## Coverage ratchet
+
+`coverage-thresholds.json` stores per-crate line coverage baselines, minimum percentages,
+time-bounded line waivers, and critical-file floors. `scripts/check-coverage-thresholds.py`
+enforces them from a `cargo-llvm-cov` JSON report. CI's `coverage` job (database mode) and
+`make coverage` when `MA_DATABASE_URL` is set run both the existing flat 80% gate and the
+per-crate ratchet. Offline `make coverage` without `MA_DATABASE_URL` keeps the existing flat 80%
+unit/conformance gate because per-crate baselines are calibrated on the full database suite.
+
+Update the ratchet only after an intentional coverage improvement:
+
+```sh
+export MA_DATABASE_URL=postgres://runtide:runtide@localhost:5432/runtide
+make migrate
+cargo llvm-cov --locked --workspace --all-features \
+  --json --summary-only --output-path target/coverage.json \
+  --ignore-filename-regex 'crates/.*/src/main\.rs'
+python3 scripts/check-coverage-thresholds.py target/coverage.json --update
+```
+
+`--update` records the measured baseline and raises each threshold to the floor of
+`measured - 0.5` percentage points; it never lowers an existing threshold and has no lower override.
+A known shortfall is represented by a `waivers` entry with `owner`, `reason`, `expires_on`, and
+`max_lines_below_threshold`; expired waivers fail. `critical_files` floors cover security-sensitive
+files and have no waiver. `measurement` records the tool, command, and database mode behind the
+report. Review diffs in `coverage-thresholds.json`; new workspace crates must be added to the
+report/config before CI passes.
+
+Inline `#[cfg(test)]` code in production source files is grandfathered in
+`scripts/inline-test-baseline.json`; `scripts/check-test-hygiene.sh` runs
+`scripts/check-inline-tests.py` so new tests go in `tests.rs` or `crates/*/tests/` instead of
+inflating source-file coverage.
+
+## Operator steps before publishing
+
+The release workflow automates image build/push, SBOM, NOTICE, checksums, conditional signing, and
+GitHub release upload once `release-gate` passes. The release operator still must:
+
+1. Confirm the release notes and artifacts accurately label pre-1.0 `0.x` versions as development
+   previews and `0.x`/prerelease versions as pre-releases, the remaining target evidence and
+   external-security-review blockers above are accurate, and no production support claim is made.
+   Stable (`1.0`+) releases must have all target evidence, external review, and production gates
+   recorded before publishing.
+   Confirm `dist/NOTICE` lists the third-party crates from the release `Cargo.lock` with their
+   license expressions; if `cargo-deny` or license metadata changed, review the generated NOTICE
+   before publishing.
+2. Create and verify the signed source tag `v<version>` at the green commit on the default branch.
+   Watch the `v*` pipeline through `release-gate` and `release-publish`. Review the latest
+   `upstream-drift` workflow report; the job is expected to exit non-zero while any Tier 1 or
+   Tier 2 SDK drift, pinned OpenAPI digest drift, or an unconfigured/unreachable upstream source is
+   present. Do not describe pins as current when drift is reported; triage the report and update
+   pins with `spec/pins.md`/compat manifests in a separate PR rather than silently ignoring drift.
+3. Verify the published image digest (`image-digest.txt`) and image signature when `COSIGN_*` is
+   configured (`cosign verify --certificate-identity ...` for keyless or
+   `cosign verify --key ...`); confirm the digest matches the release notes.
+4. Download `SHA256SUMS`, `sbom.cdx.json`, `NOTICE`, `pins.md`, and `CHANGELOG.md` from the
+   release; run `sha256sum -c SHA256SUMS` (or `shasum -a 256 -c SHA256SUMS`) in the download
+   directory and verify any `.sig`/`.asc` signatures with `cosign verify-blob` / `gpg --verify`.
+5. Confirm `0.x`/prerelease releases are marked pre-release and stable releases are not, and
+   attach/retain the SBOM, NOTICE, checksums, signatures, `CHANGELOG.md`, tested compatibility
+   versions from `spec/pins.md` (Tier 1 and Tier 2 SDKs, worker helpers, and `ant` CLI), the target
+   evidence reports (validation, upgrade/rollback, restore drill, sandbox validation), the external
+   security-review record when available, and the image digest. If signing was skipped because
+   secrets were absent, record that explicitly rather than claiming a signed release.
+6. Confirm `SECURITY.md` disclosure channel and supported-version statement are current, and
+   record the status of the internal security review in [`security-review.md`](security-review.md)
+   (an external third-party review remains a 1.0 blocker until recorded).
+7. Confirm the `v*` pipeline is green through `release-gate` and `release-publish`.
+
+## Chart and upgrade documentation
+
+- [`helm.md`](helm.md) — Helm chart prerequisites, values, migrations, sandbox runtime wiring, and
+  network policy defaults.
+- [`upgrade.md`](upgrade.md) — pre-upgrade checks, migrations, rollout, rollback, and
+  configuration/key-material caveats, including the `scripts/upgrade-runtide.sh` wrapper.
+- [`production-validation.md`](production-validation.md) — target deployment validation, database
+  roles, multi-replica evidence, and zero-downtime upgrade/rollback acceptance.
+- [`production-sandbox-validation.md`](production-sandbox-validation.md) — production container
+  sandbox validation harness, prerequisites, and evidence table.
+- [`backup-restore.md`](backup-restore.md) — backup sets, WAL/PITR, restore, restore drills, and
+  target evidence requirements.
+- [`security-review.md`](security-review.md) — internal security review findings/fixes and the
+  remaining external review requirement.
+- [`versioning.md`](versioning.md) — semantic versioning, deprecation policy, and release artifacts.

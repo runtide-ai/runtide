@@ -1,0 +1,11 @@
+{
+  "name": "runtide-compat-worker-typescript",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "smoke": "node smoke.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.21.0"
+  }
+}

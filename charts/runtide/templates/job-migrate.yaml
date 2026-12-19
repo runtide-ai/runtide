@@ -1,0 +1,82 @@
+{{- if .Values.migrations.enabled }}
+{{- include "runtide.validateValues" . }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "runtide.fullname" . }}-migrate
+  labels:
+    {{- include "runtide.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation
+    {{- with .Values.migrations.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrations.activeDeadlineSeconds }}
+  ttlSecondsAfterFinished: {{ .Values.migrations.ttlSecondsAfterFinished }}
+  template:
+    metadata:
+      labels:
+        {{- include "runtide.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: migrate
+    spec:
+      restartPolicy: Never
+      {{- include "runtide.imagePullSecrets" . | nindent 6 }}
+      # The pre-install/pre-upgrade hook runs before regular release resources, so the
+      # chart-managed ServiceAccount may not exist yet. The Job needs no Kubernetes API
+      # token; use the namespace default ServiceAccount with automount disabled.
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        {{- toYaml .Values.server.podSecurityContext | nindent 8 }}
+      containers:
+        - name: migrate
+          image: {{ include "runtide.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["migrate"]
+          env:
+            - name: MA_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "runtide.secretName" . }}
+                  key: MA_DATABASE_URL
+                  optional: false
+            - name: MA_DATABASE_MIGRATE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "runtide.secretName" . }}
+                  key: MA_DATABASE_MIGRATE_URL
+                  optional: {{ ne .Values.deploymentProfile "production" }}
+            - name: MA_DEPLOYMENT_PROFILE
+              value: {{ .Values.deploymentProfile | quote }}
+            - name: MA_LOG_FORMAT
+              value: {{ .Values.server.logFormat | quote }}
+            - name: RUST_LOG
+              value: {{ .Values.server.logFilter | quote }}
+          resources:
+            {{- toYaml .Values.migrations.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.server.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.server.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

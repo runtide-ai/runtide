@@ -1,0 +1,387 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Documented configuration-file keys and environment variable mappings.
+
+use super::*;
+
+/// One supported configuration-file key and its environment mapping.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SettingSpec {
+    pub(crate) key: &'static str,
+    pub(crate) env: &'static str,
+    pub(crate) aliases: &'static [&'static str],
+    pub(crate) secret: bool,
+    pub(crate) description: &'static str,
+}
+
+pub(crate) const SETTINGS: &[SettingSpec] = &[
+    SettingSpec {
+        key: "database_url",
+        env: ENV_DATABASE_URL,
+        aliases: &[],
+        secret: true,
+        description: "Primary Postgres connection string for the application role.",
+    },
+    SettingSpec {
+        key: "database_background_url",
+        env: ENV_DATABASE_BACKGROUND_URL,
+        aliases: &[],
+        secret: true,
+        description: "Optional privileged/BYPASSRLS connection string for background workers; required in production.",
+    },
+    SettingSpec {
+        key: "database_migrate_url",
+        env: ENV_DATABASE_MIGRATE_URL,
+        aliases: &[],
+        secret: true,
+        description: "Optional privileged connection string used by migrate and constraint validation.",
+    },
+    SettingSpec {
+        key: "database_listen_url",
+        env: ENV_DATABASE_LISTEN_URL,
+        aliases: &[],
+        secret: true,
+        description: "Direct Postgres URL used for LISTEN/NOTIFY; required with transaction_pooler.",
+    },
+    SettingSpec {
+        key: "database_pool_mode",
+        env: ENV_DATABASE_POOL_MODE,
+        aliases: &[],
+        secret: false,
+        description: "Postgres pool topology: direct or transaction_pooler.",
+    },
+    SettingSpec {
+        key: "retention_interval_seconds",
+        env: ENV_RETENTION_INTERVAL_SECONDS,
+        aliases: &[],
+        secret: false,
+        description: "Seconds between retention and tombstone sweep runs (must be positive).",
+    },
+    SettingSpec {
+        key: "bind_addr",
+        env: ENV_BIND_ADDR,
+        aliases: &[],
+        secret: false,
+        description: "HTTP listen socket address, for example 0.0.0.0:8080.",
+    },
+    SettingSpec {
+        key: "auto_migrate",
+        env: ENV_AUTO_MIGRATE,
+        aliases: &[],
+        secret: false,
+        description: "Apply pending migrations at startup; must be false in production.",
+    },
+    SettingSpec {
+        key: "lock_connections",
+        env: ENV_LOCK_CONNECTIONS,
+        aliases: &[],
+        secret: false,
+        description: "Size of the separate idempotency advisory-lock pool (must be positive).",
+    },
+    SettingSpec {
+        key: "max_connections",
+        env: ENV_MAX_CONNECTIONS,
+        aliases: &[],
+        secret: false,
+        description: "Maximum handler Postgres pool connections (must be positive).",
+    },
+    SettingSpec {
+        key: "database_acquire_timeout_ms",
+        env: ENV_DATABASE_ACQUIRE_TIMEOUT_MS,
+        aliases: &[],
+        secret: false,
+        description: "Postgres pool acquire timeout in milliseconds (must be positive).",
+    },
+    SettingSpec {
+        key: "max_body_bytes",
+        env: ENV_MAX_BODY_BYTES,
+        aliases: &[],
+        secret: false,
+        description: "Maximum HTTP request body size in bytes (must be positive).",
+    },
+    SettingSpec {
+        key: "kms_provider",
+        env: ENV_KMS_PROVIDER,
+        aliases: &[],
+        secret: false,
+        description: "KMS provider: local or vault; vault is required in production.",
+    },
+    SettingSpec {
+        key: "kms_master_key",
+        env: ENV_KMS_MASTER_KEY,
+        aliases: &[],
+        secret: true,
+        description: "Development KMS master secret; required when kms_provider is local.",
+    },
+    SettingSpec {
+        key: "vault_addr",
+        env: ENV_VAULT_ADDR,
+        aliases: &[],
+        secret: false,
+        description: "HashiCorp Vault base URL for the Transit KMS adapter.",
+    },
+    SettingSpec {
+        key: "vault_token",
+        env: ENV_VAULT_TOKEN,
+        aliases: &[],
+        secret: true,
+        description: "HashiCorp Vault token for the Transit KMS adapter.",
+    },
+    SettingSpec {
+        key: "vault_transit_key",
+        env: ENV_VAULT_TRANSIT_KEY,
+        aliases: &[],
+        secret: false,
+        description: "HashiCorp Vault Transit key name.",
+    },
+    SettingSpec {
+        key: "vault_namespace",
+        env: ENV_VAULT_NAMESPACE,
+        aliases: &[],
+        secret: false,
+        description: "Optional HashiCorp Vault namespace header.",
+    },
+    SettingSpec {
+        key: "dek_cache_ttl_seconds",
+        env: ENV_DEK_CACHE_TTL_SECONDS,
+        aliases: &[],
+        secret: false,
+        description: "TTL in seconds for the in-process DEK cache (0 disables caching).",
+    },
+    SettingSpec {
+        key: "deployment_profile",
+        env: ENV_DEPLOYMENT_PROFILE,
+        aliases: &[],
+        secret: false,
+        description: "Deployment profile: production or development.",
+    },
+    SettingSpec {
+        key: "blob_backend",
+        env: ENV_BLOB_BACKEND,
+        aliases: &[],
+        secret: false,
+        description: "Blob backend: local or s3; s3 is required in production.",
+    },
+    SettingSpec {
+        key: "blob_dir",
+        env: ENV_BLOB_DIR,
+        aliases: &[],
+        secret: false,
+        description: "Local blob root directory used when blob_backend is local.",
+    },
+    SettingSpec {
+        key: "s3_endpoint",
+        env: ENV_S3_ENDPOINT,
+        aliases: &[],
+        secret: false,
+        description: "S3-compatible endpoint URL; https is required in production.",
+    },
+    SettingSpec {
+        key: "s3_bucket",
+        env: ENV_S3_BUCKET,
+        aliases: &[],
+        secret: false,
+        description: "S3 bucket name.",
+    },
+    SettingSpec {
+        key: "s3_region",
+        env: ENV_S3_REGION,
+        aliases: &[],
+        secret: false,
+        description: "S3 signing region.",
+    },
+    SettingSpec {
+        key: "s3_access_key_id",
+        env: ENV_S3_ACCESS_KEY_ID,
+        aliases: &[],
+        secret: true,
+        description: "S3 access key id (redacted in reports).",
+    },
+    SettingSpec {
+        key: "s3_secret_access_key",
+        env: ENV_S3_SECRET_ACCESS_KEY,
+        aliases: &[],
+        secret: true,
+        description: "S3 secret access key (redacted in reports).",
+    },
+    SettingSpec {
+        key: "server_base_url",
+        env: ENV_SERVER_BASE_URL,
+        aliases: &[ENV_CLI_BASE_URL],
+        secret: false,
+        description: "Public base URL for absolute server URLs; falls back to MA_BASE_URL.",
+    },
+    SettingSpec {
+        key: "model_provider",
+        env: ENV_MODEL_PROVIDER,
+        aliases: &[],
+        secret: false,
+        description: "Default model provider id for bare model ids.",
+    },
+    SettingSpec {
+        key: "anthropic_api_key",
+        env: ENV_MA_ANTHROPIC_API_KEY,
+        aliases: &[ENV_ANTHROPIC_API_KEY],
+        secret: true,
+        description: "Server-side Anthropic API key; falls back to ANTHROPIC_API_KEY.",
+    },
+    SettingSpec {
+        key: "anthropic_base_url",
+        env: ENV_MA_ANTHROPIC_BASE_URL,
+        aliases: &[ENV_ANTHROPIC_BASE_URL],
+        secret: false,
+        description: "Anthropic Messages base URL; falls back to ANTHROPIC_BASE_URL.",
+    },
+    SettingSpec {
+        key: "harness_lease_ttl_seconds",
+        env: ENV_HARNESS_LEASE_TTL_SECONDS,
+        aliases: &[],
+        secret: false,
+        description: "Harness run lease TTL in seconds (minimum 3).",
+    },
+    SettingSpec {
+        key: "harness_max_model_attempts",
+        env: ENV_HARNESS_MAX_MODEL_ATTEMPTS,
+        aliases: &[],
+        secret: false,
+        description: "Maximum model attempts per harness step (must be positive).",
+    },
+    SettingSpec {
+        key: "harness_model_timeout_seconds",
+        env: ENV_HARNESS_MODEL_TIMEOUT_SECONDS,
+        aliases: &[],
+        secret: false,
+        description: "Per-attempt model timeout in seconds (must be positive).",
+    },
+    SettingSpec {
+        key: "harness_concurrency",
+        env: ENV_HARNESS_CONCURRENCY,
+        aliases: &[],
+        secret: false,
+        description: "Number of concurrent harness run workers (must be positive).",
+    },
+    SettingSpec {
+        key: "mcp_allowed_hosts",
+        env: ENV_MCP_ALLOWED_HOSTS,
+        aliases: &[],
+        secret: false,
+        description: "Comma-separated MCP hostnames allowed to resolve privately in production.",
+    },
+    SettingSpec {
+        key: "oidc_issuer",
+        env: ENV_OIDC_ISSUER,
+        aliases: &[],
+        secret: false,
+        description: "OIDC/JWT expected token issuer; set together with audience and JWKS URI.",
+    },
+    SettingSpec {
+        key: "oidc_audience",
+        env: ENV_OIDC_AUDIENCE,
+        aliases: &[],
+        secret: false,
+        description: "OIDC/JWT expected token audience.",
+    },
+    SettingSpec {
+        key: "oidc_jwks_uri",
+        env: ENV_OIDC_JWKS_URI,
+        aliases: &[],
+        secret: false,
+        description: "OIDC/JWT JWKS document URL used to fetch signing keys.",
+    },
+    SettingSpec {
+        key: "oidc_workspace_claim",
+        env: ENV_OIDC_WORKSPACE_CLAIM,
+        aliases: &[],
+        secret: false,
+        description: "OIDC claim name carrying the workspace identifier.",
+    },
+    SettingSpec {
+        key: "oidc_roles_claim",
+        env: ENV_OIDC_ROLES_CLAIM,
+        aliases: &[],
+        secret: false,
+        description: "OIDC claim name carrying role names.",
+    },
+    SettingSpec {
+        key: "oidc_subject_claim",
+        env: ENV_OIDC_SUBJECT_CLAIM,
+        aliases: &[],
+        secret: false,
+        description: "OIDC claim name carrying the external subject.",
+    },
+    SettingSpec {
+        key: "log_format",
+        env: ENV_LOG_FORMAT,
+        aliases: &[],
+        secret: false,
+        description: "Structured logging format: text or json.",
+    },
+    SettingSpec {
+        key: "metrics_token",
+        env: ENV_METRICS_TOKEN,
+        aliases: &[],
+        secret: true,
+        description: "Optional bearer token protecting GET /metrics (redacted in reports).",
+    },
+    SettingSpec {
+        key: "otel_exporter_otlp_endpoint",
+        env: ENV_OTEL_EXPORTER_OTLP_ENDPOINT,
+        aliases: &[],
+        secret: false,
+        description: "Optional OTLP/HTTP traces endpoint.",
+    },
+    SettingSpec {
+        key: "otel_service_name",
+        env: ENV_OTEL_SERVICE_NAME,
+        aliases: &[],
+        secret: false,
+        description: "Service name attached to exported spans.",
+    },
+    SettingSpec {
+        key: "otel_sample_rate",
+        env: ENV_OTEL_SAMPLE_RATE,
+        aliases: &[],
+        secret: false,
+        description: "Fraction of requests sampled for traces (0.0..=1.0).",
+    },
+    SettingSpec {
+        key: "auth_rate_limit_per_minute",
+        env: ENV_AUTH_RATE_LIMIT_PER_MINUTE,
+        aliases: &[],
+        secret: false,
+        description: "Per-client pre-auth request budget per minute.",
+    },
+    SettingSpec {
+        key: "auth_max_concurrent",
+        env: ENV_AUTH_MAX_CONCURRENT,
+        aliases: &[],
+        secret: false,
+        description: "Global concurrent pre-auth attempts.",
+    },
+    SettingSpec {
+        key: "acp_harnesses_json",
+        env: ENV_ACP_HARNESSES_JSON,
+        aliases: &[],
+        secret: false,
+        description: "JSON array of standard Zed ACP v1 harness drivers (rendered with secret fields redacted).",
+    },
+    SettingSpec {
+        key: "acp_allow_stdio_in_production",
+        env: ENV_ACP_ALLOW_STDIO_IN_PRODUCTION,
+        aliases: &[],
+        secret: false,
+        description: "Explicit operator opt-in for stdio ACP commands in production.",
+    },
+];
+
+/// Returns the setting specification for a documented configuration-file key.
+pub(crate) fn spec_for_key(key: &str) -> Option<&'static SettingSpec> {
+    SETTINGS.iter().find(|spec| spec.key == key)
+}
+
+/// Returns the setting specification for a canonical environment variable or alias.
+pub(crate) fn spec_for_env(name: &str) -> Option<&'static SettingSpec> {
+    SETTINGS
+        .iter()
+        .find(|spec| spec.env == name || spec.aliases.contains(&name))
+}

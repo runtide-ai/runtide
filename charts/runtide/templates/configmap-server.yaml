@@ -1,0 +1,49 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "runtide.fullname" . }}-server
+  labels:
+    {{- include "runtide.labels" . | nindent 4 }}
+data:
+  MA_DEPLOYMENT_PROFILE: {{ .Values.deploymentProfile | quote }}
+  MA_SERVER_BASE_URL: {{ .Values.server.publicBaseUrl | quote }}
+  {{- $bindHost := printf "%v" .Values.server.bindHost }}
+  {{- if and (contains ":" $bindHost) (not (hasPrefix "[" $bindHost)) }}
+  {{- $bindHost = printf "[%s]" $bindHost }}
+  {{- end }}
+  MA_BIND_ADDR: {{ printf "%s:%v" $bindHost .Values.server.port | quote }}
+  MA_AUTO_MIGRATE: {{ .Values.server.autoMigrate | quote }}
+  MA_DATABASE_MAX_CONNECTIONS: {{ .Values.server.database.maxConnections | quote }}
+  MA_IDEMPOTENCY_LOCK_CONNECTIONS: {{ .Values.server.database.lockConnections | quote }}
+  MA_DATABASE_ACQUIRE_TIMEOUT_MS: {{ .Values.server.database.acquireTimeoutMs | quote }}
+  MA_MAX_BODY_BYTES: {{ .Values.server.request.maxBodyBytes | quote }}
+  MA_AUTH_RATE_LIMIT_PER_MINUTE: {{ .Values.server.auth.rateLimitPerMinute | quote }}
+  MA_AUTH_MAX_CONCURRENT: {{ .Values.server.auth.maxConcurrent | quote }}
+  MA_KMS_PROVIDER: {{ .Values.server.kms.provider | quote }}
+  MA_VAULT_ADDR: {{ .Values.server.kms.vault.address | quote }}
+  MA_VAULT_TRANSIT_KEY: {{ .Values.server.kms.vault.transitKey | quote }}
+  MA_VAULT_NAMESPACE: {{ .Values.server.kms.vault.namespace | quote }}
+  MA_BLOB_BACKEND: {{ .Values.server.blob.backend | quote }}
+  MA_BLOB_DIR: {{ .Values.server.blob.localDir | quote }}
+  MA_S3_ENDPOINT: {{ .Values.server.blob.s3.endpoint | quote }}
+  MA_S3_BUCKET: {{ .Values.server.blob.s3.bucket | quote }}
+  MA_S3_REGION: {{ .Values.server.blob.s3.region | quote }}
+  MA_MODEL_PROVIDER: {{ .Values.server.model.provider | quote }}
+  MA_ANTHROPIC_BASE_URL: {{ .Values.server.model.anthropicBaseUrl | quote }}
+  MA_HARNESS_LEASE_TTL_SECONDS: {{ .Values.server.harness.leaseTtlSeconds | quote }}
+  MA_HARNESS_MAX_MODEL_ATTEMPTS: {{ .Values.server.harness.maxModelAttempts | quote }}
+  MA_HARNESS_MODEL_TIMEOUT_SECONDS: {{ .Values.server.harness.modelTimeoutSeconds | quote }}
+  MA_HARNESS_CONCURRENCY: {{ .Values.server.harness.concurrency | quote }}
+  MA_MCP_ALLOWED_HOSTS: {{ .Values.server.mcpAllowedHosts | quote }}
+  MA_OIDC_ISSUER: {{ .Values.server.oidc.issuer | quote }}
+  MA_OIDC_AUDIENCE: {{ .Values.server.oidc.audience | quote }}
+  MA_OIDC_JWKS_URI: {{ .Values.server.oidc.jwksUri | quote }}
+  MA_OIDC_WORKSPACE_CLAIM: {{ .Values.server.oidc.workspaceClaim | quote }}
+  MA_OIDC_ROLES_CLAIM: {{ .Values.server.oidc.rolesClaim | quote }}
+  MA_OIDC_SUBJECT_CLAIM: {{ .Values.server.oidc.subjectClaim | quote }}
+  MA_RETENTION_INTERVAL_SECONDS: {{ .Values.server.retentionIntervalSeconds | quote }}
+  MA_LOG_FORMAT: {{ .Values.server.logFormat | quote }}
+  MA_OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.server.observability.otelExporterOtlpEndpoint | quote }}
+  MA_OTEL_SERVICE_NAME: {{ .Values.server.observability.otelServiceName | quote }}
+  MA_OTEL_SAMPLE_RATE: {{ .Values.server.observability.otelSampleRate | quote }}
+  RUST_LOG: {{ .Values.server.logFilter | quote }}
