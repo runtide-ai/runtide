@@ -26,7 +26,7 @@ agent-client-protocol-schema = { version = "1.26", default-features = false }
 anyhow = "1.0"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart"] }
-base64 = "0.22"
+base64 = "0.23"
 bollard = { version = "0.22", default-features = false, features = ["pipe"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
