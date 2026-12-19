@@ -65,7 +65,7 @@ impl CliBackend {
         timeout: Option<Duration>,
     ) -> Result<std::process::Output, RuntimeError> {
         let mut command = self.command(args);
-        let child = command.spawn().map_err(|error| {
+        let child = spawn_with_busy_retry(&mut command).await.map_err(|error| {
             RuntimeError::Message(format!(
                 "container runtime {} failed to start: {error}",
                 self.options.runtime
@@ -206,7 +206,7 @@ impl CliBackend {
         // The exec client must stay attached until the in-container process tree is killed;
         // dropping the future alone must not orphan the in-container wrapper.
         command.kill_on_drop(false);
-        let mut child = command.spawn().map_err(|error| {
+        let mut child = spawn_with_busy_retry(&mut command).await.map_err(|error| {
             RuntimeError::Message(format!("container exec failed to start: {error}"))
         })?;
         let stdout = child.stdout.take();
@@ -303,6 +303,25 @@ pub(super) fn bounded_detail(bytes: &[u8]) -> String {
         end -= 1;
     }
     trimmed[..end].to_owned()
+}
+
+/// Retries `Command::spawn` briefly on Linux `ETXTBSY` (`ExecutableFileBusy`) when another thread
+/// concurrently forked while a freshly written script/binary descriptor was closing.
+async fn spawn_with_busy_retry(command: &mut Command) -> std::io::Result<tokio::process::Child> {
+    const MAX_ATTEMPTS: usize = 8;
+    for attempt in 0..MAX_ATTEMPTS {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt + 1 < MAX_ATTEMPTS =>
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    command.spawn()
 }
 
 async fn read_pipe<R: AsyncRead + Unpin>(

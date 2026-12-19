@@ -206,7 +206,7 @@ tree_kill() {
       p=${status#/proc/}
       p=${p%/status}
       parent=""
-      while IFS=' ' read -r key value _; do
+      while read -r key value _; do
         if [ "$key" = "PPid:" ]; then parent="$value"; break; fi
       done < "$status" 2>/dev/null
       if [ -n "$parent" ]; then
