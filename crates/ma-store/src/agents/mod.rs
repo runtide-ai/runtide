@@ -3,8 +3,12 @@
 //! Agent records and immutable version history.
 
 mod harness;
+mod roster;
 
 pub use harness::{AgentHarnessBinding, HarnessBinding};
+pub(crate) use roster::{
+    LockedAgent, lock_update_agents_tx, parse_roster_input, referenced_ids, resolve_roster_tx,
+};
 
 use serde_json::{Map, Value};
 use sqlx::FromRow;
@@ -107,12 +111,6 @@ struct AgentVersionRow {
     archived_at: Option<OffsetDateTime>,
     created_at: OffsetDateTime,
     config: Value,
-}
-
-#[derive(Debug, FromRow)]
-struct AgentLockRow {
-    latest_version: i32,
-    archived_at: Option<OffsetDateTime>,
 }
 
 impl Store {
@@ -218,16 +216,14 @@ impl Store {
     where
         F: FnOnce(&str, i32, &Value) -> Result<(), String>,
     {
+        let roster_entries = match &update.multiagent {
+            Some(Some(value)) => Some(parse_roster_input(value)?),
+            _ => None,
+        };
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        let lock = sqlx::query_as::<_, AgentLockRow>(
-            "SELECT latest_version, archived_at FROM agents \
-             WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
-        )
-        .bind(workspace_id)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(StoreError::NotFound)?;
+        let (lock, locked_members) =
+            lock_update_agents_tx(&mut tx, workspace_id, id, roster_entries.as_deref()).await?;
+        let lock = lock.ok_or(StoreError::NotFound)?;
         if lock.archived_at.is_some() {
             return Err(StoreError::Conflict("agent is archived".to_owned()));
         }
@@ -236,6 +232,7 @@ impl Store {
         {
             return Err(StoreError::Conflict("agent version mismatch".to_owned()));
         }
+        let new_version = lock.latest_version + 1;
         let (current_config, harness_id, harness_version): (Value, String, i32) = sqlx::query_as(
             "SELECT config, harness_id, harness_version FROM agent_versions \
              WHERE workspace_id = $1 AND agent_id = $2 AND version = $3",
@@ -293,7 +290,24 @@ impl Store {
             config.insert("metadata".to_owned(), merged);
         }
         if let Some(multiagent) = update.multiagent {
-            config.insert("multiagent".to_owned(), multiagent.unwrap_or(Value::Null));
+            let resolved = match multiagent {
+                None => Value::Null,
+                Some(_) => {
+                    let entries = roster_entries.as_deref().ok_or_else(|| {
+                        StoreError::Invalid("multiagent roster is invalid".to_owned())
+                    })?;
+                    resolve_roster_tx(
+                        &mut tx,
+                        workspace_id,
+                        id,
+                        new_version,
+                        entries,
+                        &locked_members,
+                    )
+                    .await?
+                }
+            };
+            config.insert("multiagent".to_owned(), resolved);
         }
         let config_value = Value::Object(config);
         validate_mcp_references(&config_value).map_err(StoreError::Invalid)?;
@@ -303,7 +317,6 @@ impl Store {
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| StoreError::Invalid("agent config requires name".to_owned()))?;
-        let new_version = lock.latest_version + 1;
         sqlx::query(
             "INSERT INTO agent_versions \
              (agent_id, version, workspace_id, config, harness_id, harness_version) \
@@ -353,6 +366,15 @@ impl Store {
         actor: &str,
     ) -> Result<AgentRecord, StoreError> {
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        let locked: Option<Option<OffsetDateTime>> = sqlx::query_scalar(
+            "SELECT archived_at FROM agents \
+             WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
+        )
+        .bind(workspace_id)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let _ = locked.ok_or(StoreError::NotFound)?;
         let row = sqlx::query_as::<_, AgentJoinedRow>(
             "WITH updated AS ( \
                UPDATE agents SET archived_at = COALESCE(archived_at, now()), updated_at = now() \

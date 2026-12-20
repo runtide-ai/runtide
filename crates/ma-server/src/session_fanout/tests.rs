@@ -41,6 +41,7 @@ fn stored_row(event_type: &str, seq: i64, data: serde_json::Value) -> SessionEve
         thread_id: Some("sthr_test".to_owned()),
         event_type: event_type.to_owned(),
         data,
+        primary_visible: true,
         created_at: time::OffsetDateTime::UNIX_EPOCH,
     }
 }
@@ -70,7 +71,7 @@ fn compacted_frame_strips_internal_checkpoint_fields() {
             "trigger": "auto"
         }),
     );
-    let frame = SessionEventFrame::from_row(&row);
+    let frame = SessionEventFrame::from_row(&row, Some("sthr_test"));
     assert_eq!(frame.event_type, "agent.thread_context_compacted");
     assert_eq!(frame.event_id.as_deref(), Some("evt_frame"));
     let text = std::str::from_utf8(&frame.frame).expect("utf8 frame");
@@ -107,7 +108,7 @@ fn normal_event_frame_keeps_full_payload() {
         "content": [{"type": "text", "text": "hello"}]
     });
     let row = stored_row("agent.message", 10, data.clone());
-    let frame = SessionEventFrame::from_row(&row);
+    let frame = SessionEventFrame::from_row(&row, Some("sthr_test"));
     assert_eq!(frame.event_type, "agent.message");
     assert_eq!(frame.event_id.as_deref(), Some("evt_frame"));
     let text = std::str::from_utf8(&frame.frame).expect("utf8 frame");
@@ -130,6 +131,7 @@ mod render_projection {
             thread_id: Some("sthr_test".to_owned()),
             event_type: event_type.to_owned(),
             data,
+            primary_visible: true,
             created_at: time::OffsetDateTime::UNIX_EPOCH,
         }
     }

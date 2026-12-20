@@ -16,7 +16,9 @@ use crate::client::{WorkItem, WorkerClient, WorkerError};
 use crate::resources::{HydratedResources, hydrate_resources};
 use crate::sandbox::{Sandbox, ToolExecution};
 
-use super::skills::{extract_skill_zip, reserve_skill_directory, sanitize_safe_segment};
+use super::skills::{
+    collect_session_skills, extract_skill_zip, reserve_skill_directory, sanitize_safe_segment,
+};
 use super::sse::{SessionEnd, StreamDisposition, ToolDrive};
 use super::tools::{SessionToolState, normalize_tool_output, tool_result_event_id};
 use super::{Worker, await_or_stop, sleep_or_stop, spawn_shutdown_bridge, wait_for_true};
@@ -320,12 +322,12 @@ impl Worker {
         &self,
         client: &WorkerClient,
         work: &WorkItem,
-        tool_use_id: &str,
+        call: &super::tools::ToolUseCall,
         execution: &ToolExecution,
         stop_rx: &mut watch::Receiver<bool>,
         stop_tx: &watch::Sender<bool>,
     ) -> Result<ToolDrive, WorkerError> {
-        let event_id = tool_result_event_id(tool_use_id);
+        let event_id = tool_result_event_id(&call.id);
         let content = normalize_tool_output(&execution.content, self.config.max_output_bytes);
         let mut backoff = Duration::from_millis(250);
         loop {
@@ -335,9 +337,9 @@ impl Worker {
             let posted = await_or_stop(
                 stop_rx,
                 client.post_tool_result(
-                    &work.session_id,
-                    work.session_token.expose_secret(),
-                    tool_use_id,
+                    work,
+                    &call.id,
+                    call.session_thread_id.as_deref(),
                     &event_id,
                     &content,
                     execution.is_error,
@@ -350,12 +352,12 @@ impl Worker {
             match posted {
                 Ok(()) => return Ok(ToolDrive::Continue),
                 Err(error) if error.is_permanent_tool_result_rejection() => {
-                    warn!(work_id = %work.id, tool_use_id, error = %error, "tool result permanently rejected; stopping work");
+                    warn!(work_id = %work.id, tool_use_id = %call.id, error = %error, "tool result permanently rejected; stopping work");
                     let _ = stop_tx.send(true);
                     return Ok(ToolDrive::Fatal);
                 }
                 Err(error) => {
-                    warn!(work_id = %work.id, tool_use_id, error = %error, "tool result post failed; retrying");
+                    warn!(work_id = %work.id, tool_use_id = %call.id, error = %error, "tool result post failed; retrying");
                     let mut stop_wait = stop_rx.clone();
                     tokio::select! {
                         () = wait_for_true(&mut stop_wait) => return Ok(ToolDrive::Continue),
@@ -493,56 +495,39 @@ impl Worker {
         if *stop_rx.borrow() {
             return Ok(hydrated);
         }
-        if let Some(skills) = session.pointer("/agent/skills").and_then(Value::as_array) {
-            let mut skill_directories: HashSet<String> = HashSet::new();
-            for skill in skills {
-                if *stop_rx.borrow() {
-                    return Ok(hydrated);
-                }
-                if skill.get("type").and_then(Value::as_str) == Some("anthropic") {
-                    continue;
-                }
-                let Some(skill_id) = skill.get("skill_id").and_then(Value::as_str) else {
-                    continue;
-                };
-                let version = match skill.get("version") {
-                    Some(Value::String(version)) => version.clone(),
-                    Some(Value::Number(number)) => number.to_string(),
-                    None | Some(Value::Null) => "latest".to_owned(),
-                    Some(_) => {
-                        return Err(WorkerError::InvalidResponse(
-                            "skill version must be a string".to_owned(),
-                        ));
-                    }
-                };
-                let metadata = match await_or_stop(
-                    stop_rx,
-                    client.get_skill_version(skill_id, &version, token),
-                )
-                .await
-                {
-                    Some(result) => result?,
-                    None => return Ok(hydrated),
-                };
-                let raw_directory = metadata
-                    .get("directory")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or("skill")
-                    .to_owned();
-                let directory = sanitize_safe_segment(&raw_directory);
-                reserve_skill_directory(&mut skill_directories, &directory)?;
-                let bytes = match await_or_stop(
-                    stop_rx,
-                    client.download_skill_content(skill_id, &version, token),
-                )
-                .await
-                {
-                    Some(result) => result?,
-                    None => return Ok(hydrated),
-                };
-                extract_skill_zip(bytes, &raw_directory, &directory, sandbox).await?;
+        let skills = collect_session_skills(session)?;
+        let mut skill_directories: HashSet<String> = HashSet::new();
+        for (skill_id, version) in skills {
+            if *stop_rx.borrow() {
+                return Ok(hydrated);
             }
+            let metadata = match await_or_stop(
+                stop_rx,
+                client.get_skill_version(&skill_id, &version, token),
+            )
+            .await
+            {
+                Some(result) => result?,
+                None => return Ok(hydrated),
+            };
+            let raw_directory = metadata
+                .get("directory")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .unwrap_or("skill")
+                .to_owned();
+            let directory = sanitize_safe_segment(&raw_directory);
+            reserve_skill_directory(&mut skill_directories, &directory)?;
+            let bytes = match await_or_stop(
+                stop_rx,
+                client.download_skill_content(&skill_id, &version, token),
+            )
+            .await
+            {
+                Some(result) => result?,
+                None => return Ok(hydrated),
+            };
+            extract_skill_zip(bytes, &raw_directory, &directory, sandbox).await?;
         }
         Ok(hydrated)
     }

@@ -14,8 +14,11 @@ async fn add_subthread(harness: &Harness, session_id: &str) -> String {
     let id = new_thread_id();
     sqlx::query(
         "INSERT INTO session_threads \
-         (id, workspace_id, session_id, parent_thread_id, status, agent_snapshot) \
-         SELECT $1, $2, $3, id, 'idle', agent_snapshot FROM session_threads \
+         (id, workspace_id, session_id, parent_thread_id, spawn_seq, status, agent_snapshot) \
+         SELECT $1, $2, $3, id, \
+                COALESCE((SELECT MAX(spawn_seq) FROM session_threads WHERE session_id = $3), 0) + 1, \
+                'idle', agent_snapshot \
+         FROM session_threads \
          WHERE session_id = $3 AND parent_thread_id IS NULL",
     )
     .bind(&id)
@@ -42,6 +45,50 @@ async fn primary_thread(harness: &Harness, session_id: &str) -> String {
         .as_str()
         .expect("primary thread")
         .to_owned()
+}
+
+async fn append_raw_event(
+    harness: &Harness,
+    session_id: &str,
+    thread_id: &str,
+    event_id: &str,
+    event_type: &str,
+    payload: Value,
+    primary_visible: bool,
+) {
+    let next_seq: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM session_events WHERE session_id = $1",
+    )
+    .bind(session_id)
+    .fetch_one(harness.store.pool())
+    .await
+    .expect("next seq");
+    sqlx::query(
+        "INSERT INTO session_events \
+         (workspace_id, session_id, seq, id, thread_id, type, data, primary_visible) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(&harness.workspace_id)
+    .bind(session_id)
+    .bind(next_seq)
+    .bind(event_id)
+    .bind(thread_id)
+    .bind(event_type)
+    .bind(payload)
+    .bind(primary_visible)
+    .execute(harness.store.pool())
+    .await
+    .unwrap_or_else(|error| panic!("insert {event_id}: {error}"));
+    let notice = serde_json::json!({
+        "workspace_id": harness.workspace_id,
+        "session_id": session_id,
+    })
+    .to_string();
+    sqlx::query("SELECT pg_notify('session_events', $1)")
+        .bind(notice)
+        .execute(harness.store.pool())
+        .await
+        .expect("notify");
 }
 
 async fn append_to_thread(harness: &Harness, session_id: &str, thread_id: &str, marker: &str) {
@@ -106,9 +153,39 @@ async fn thread_streams_deliver_only_their_own_thread_events() {
     assert_ne!(primary, subthread);
 
     append_to_thread(&harness, &session_id, &primary, "primary-1").await;
-    append_to_thread(&harness, &session_id, &subthread, "sub-1").await;
+    append_raw_event(
+        &harness,
+        &session_id,
+        &subthread,
+        "sevt_sub-msg-1",
+        "agent.message",
+        json!({
+            "id": "sevt_sub-msg-1",
+            "type": "agent.message",
+            "processed_at": "2026-12-19T00:00:00Z",
+            "content": [{"type": "text", "text": "hidden-child-msg"}]
+        }),
+        false,
+    )
+    .await;
+    append_raw_event(
+        &harness,
+        &session_id,
+        &subthread,
+        "sevt_sub-tool-1",
+        "agent.tool_use",
+        json!({
+            "id": "sevt_sub-tool-1",
+            "type": "agent.tool_use",
+            "processed_at": "2026-12-19T00:00:01Z",
+            "name": "bash",
+            "input": {"command": "echo hi"},
+            "evaluated_permission": "allow"
+        }),
+        true,
+    )
+    .await;
     append_to_thread(&harness, &session_id, &primary, "primary-2").await;
-    append_to_thread(&harness, &session_id, &subthread, "sub-2").await;
 
     let session_response = open(
         &harness,
@@ -127,56 +204,97 @@ async fn thread_streams_deliver_only_their_own_thread_events() {
     let mut thread_stream = common::SseReader::new(thread_response, FRAME_TIMEOUT);
 
     let replayed = thread_stream
-        .read_until(FRAME_TIMEOUT, |frame| frame.data["id"] == "sevt_sub-2")
+        .read_until(FRAME_TIMEOUT, |frame| frame.data["id"] == "sevt_sub-tool-1")
         .await;
     assert_eq!(
         delivered(&replayed),
-        vec!["sevt_sub-1".to_owned(), "sevt_sub-2".to_owned()],
+        vec!["sevt_sub-msg-1".to_owned(), "sevt_sub-tool-1".to_owned()],
         "thread replay must carry only that thread's events"
     );
+    assert!(
+        replayed[1].data.get("session_thread_id").is_none(),
+        "child stream omits session_thread_id on its own tool_use"
+    );
 
-    let all_replayed = session_stream
-        .read_until(FRAME_TIMEOUT, |frame| frame.data["id"] == "sevt_sub-2")
+    let primary_replayed = session_stream
+        .read_until(FRAME_TIMEOUT, |frame| frame.data["id"] == "sevt_primary-2")
         .await;
-    let mut all_ids = delivered(&all_replayed);
-    all_ids.sort();
     assert_eq!(
-        all_ids,
+        delivered(&primary_replayed),
         vec![
             "sevt_primary-1".to_owned(),
+            "sevt_sub-tool-1".to_owned(),
             "sevt_primary-2".to_owned(),
-            "sevt_sub-1".to_owned(),
-            "sevt_sub-2".to_owned()
         ],
-        "the session stream must carry every thread's events"
+        "session stream hides primary_visible=false child messages and cross-posts tool_use"
+    );
+    assert_eq!(
+        primary_replayed[1].data["session_thread_id"], subthread,
+        "session stream injects session_thread_id on cross-posted child tool_use"
     );
 
     // Live filtering must match the replay filtering.
+    append_raw_event(
+        &harness,
+        &session_id,
+        &subthread,
+        "sevt_sub-msg-2",
+        "agent.message",
+        json!({
+            "id": "sevt_sub-msg-2",
+            "type": "agent.message",
+            "processed_at": "2026-12-19T00:00:02Z",
+            "content": [{"type": "text", "text": "hidden-live"}]
+        }),
+        false,
+    )
+    .await;
+    append_raw_event(
+        &harness,
+        &session_id,
+        &subthread,
+        "sevt_sub-tool-2",
+        "agent.tool_use",
+        json!({
+            "id": "sevt_sub-tool-2",
+            "type": "agent.tool_use",
+            "processed_at": "2026-12-19T00:00:03Z",
+            "name": "read",
+            "input": {"file_path": "README.md"},
+            "evaluated_permission": "allow"
+        }),
+        true,
+    )
+    .await;
     append_to_thread(&harness, &session_id, &primary, "primary-3").await;
-    append_to_thread(&harness, &session_id, &subthread, "sub-3").await;
 
     let live_thread_frames = thread_stream
-        .read_until(FRAME_TIMEOUT, |frame| frame.data["id"] == "sevt_sub-3")
+        .read_until(FRAME_TIMEOUT, |frame| frame.data["id"] == "sevt_sub-tool-2")
         .await;
     assert_eq!(
         delivered(&live_thread_frames),
-        vec!["sevt_sub-3".to_owned()],
-        "a live push for another thread must not reach the thread stream"
+        vec!["sevt_sub-msg-2".to_owned(), "sevt_sub-tool-2".to_owned()],
+        "a live push for another thread must not reach the child thread stream"
+    );
+    assert!(
+        live_thread_frames[1]
+            .data
+            .get("session_thread_id")
+            .is_none()
     );
     thread_stream
         .assert_no_frame(common::SSE_ABSENCE_WINDOW, "thread stream")
         .await;
 
     let live_session_frames = session_stream
-        .read_until(FRAME_TIMEOUT, |frame| frame.data["id"] == "sevt_sub-3")
+        .read_until(FRAME_TIMEOUT, |frame| frame.data["id"] == "sevt_primary-3")
         .await;
-    let mut live_session_ids = delivered(&live_session_frames);
-    live_session_ids.sort();
     assert_eq!(
-        live_session_ids,
-        vec!["sevt_primary-3".to_owned(), "sevt_sub-3".to_owned()],
-        "the session stream tails live events from every thread"
+        delivered(&live_session_frames),
+        vec!["sevt_sub-tool-2".to_owned(), "sevt_primary-3".to_owned()],
+        "live session stream must match primary_visible projection"
     );
+    assert_eq!(live_session_frames[0].data["session_thread_id"], subthread);
 
     // Thread event listing is scoped the same way as the stream.
     let (status, listed) = send(
@@ -197,9 +315,15 @@ async fn thread_streams_deliver_only_their_own_thread_events() {
         .collect();
     assert_eq!(
         listed_ids,
-        vec!["sevt_sub-1", "sevt_sub-2", "sevt_sub-3"],
+        vec![
+            "sevt_sub-msg-1",
+            "sevt_sub-tool-1",
+            "sevt_sub-msg-2",
+            "sevt_sub-tool-2",
+        ],
         "{listed}"
     );
+    assert!(listed["data"][1].get("session_thread_id").is_none());
     let (status, primary_list) = send(
         &harness.router,
         "GET",
@@ -218,9 +342,16 @@ async fn thread_streams_deliver_only_their_own_thread_events() {
         .collect();
     assert_eq!(
         primary_ids,
-        vec!["sevt_primary-1", "sevt_primary-2", "sevt_primary-3"],
+        vec![
+            "sevt_primary-1",
+            "sevt_sub-tool-1",
+            "sevt_primary-2",
+            "sevt_sub-tool-2",
+            "sevt_primary-3",
+        ],
         "{primary_list}"
     );
+    assert_eq!(primary_list["data"][1]["session_thread_id"], subthread);
 }
 
 #[tokio::test]

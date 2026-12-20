@@ -15,8 +15,14 @@ use crate::StoredEvent;
 use crate::context::{AttemptState, MemoryStoreResource};
 use crate::mcp_types::McpDiscoveredTool;
 use crate::model::ModelUsage;
-use crate::policy::{EvaluatedPermission, PermissionPolicy, ToolCatalog, active_mcp_server_names};
+use crate::policy::{
+    EvaluatedPermission, PermissionPolicy, ToolCatalog, active_mcp_server_names,
+    is_delegation_tool_name,
+};
 use crate::provider::{ModelOutput, ModelProviderRoute, ProviderFailure};
+
+mod multiagent;
+use self::multiagent::{snapshot_has_multiagent, validate_resolved_multiagent_snapshot};
 
 /// Execution lane for a harness driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +79,7 @@ impl HarnessCapabilities {
             custom_tools: true,
             tool_confirmation: true,
             mcp_tools: true,
-            subagents: false,
+            subagents: true,
             compaction: true,
         }
     }
@@ -116,10 +122,13 @@ impl HarnessCapabilities {
     /// when `subagents` is `false` so multiagent configs are never silently ignored at runtime.
     pub fn validate_session_execution(&self, snapshot: &Value) -> Result<(), String> {
         self.validate_agent_snapshot(snapshot)?;
-        if !self.subagents && snapshot_has_multiagent(snapshot) {
-            return Err(
-                "selected harness does not support multiagent/subagent execution".to_owned(),
-            );
+        if snapshot_has_multiagent(snapshot) {
+            if !self.subagents {
+                return Err(
+                    "selected harness does not support multiagent/subagent execution".to_owned(),
+                );
+            }
+            validate_resolved_multiagent_snapshot(snapshot)?;
         }
         Ok(())
     }
@@ -150,11 +159,15 @@ impl HarnessCapabilities {
     /// cannot execute or confirm.
     pub fn filter_tool_catalog(&self, catalog: &mut ToolCatalog) {
         if !self.worker_tool_dispatch {
-            let custom = &catalog.custom;
-            let mcp_map = &catalog.mcp;
+            let (custom, mcp) = (&catalog.custom, &catalog.mcp);
+            catalog.policies.retain(|name, _| {
+                custom.contains_key(name) || mcp.contains_key(name) || is_delegation_tool_name(name)
+            });
+        }
+        if !self.subagents {
             catalog
                 .policies
-                .retain(|name, _| custom.contains_key(name) || mcp_map.contains_key(name));
+                .retain(|name, _| !is_delegation_tool_name(name));
         }
         if !self.custom_tools {
             let custom = &catalog.custom;
@@ -164,10 +177,8 @@ impl HarnessCapabilities {
             catalog.custom.clear();
         }
         if !self.mcp_tools {
-            let mcp_map = &catalog.mcp;
-            catalog
-                .policies
-                .retain(|name, _| !mcp_map.contains_key(name));
+            let mcp = &catalog.mcp;
+            catalog.policies.retain(|name, _| !mcp.contains_key(name));
             catalog.clear_mcp_toolsets();
         }
         if !self.tool_confirmation {
@@ -180,12 +191,6 @@ impl HarnessCapabilities {
             .tools
             .retain(|entry| policies.contains_key(entry.name()));
     }
-}
-
-fn snapshot_has_multiagent(snapshot: &Value) -> bool {
-    snapshot
-        .get("multiagent")
-        .is_some_and(|value| !value.is_null())
 }
 
 fn snapshot_requires_confirmation(snapshot: &Value, catalog: &ToolCatalog) -> bool {

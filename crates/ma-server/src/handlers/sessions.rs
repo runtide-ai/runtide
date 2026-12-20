@@ -146,9 +146,23 @@ pub(crate) async fn create(
         resources,
         initial_events,
     };
+    let harnesses = &state.harnesses;
     let row = state
         .store
-        .create_session(&input, state.kms.as_ref(), &actor(&context))
+        .create_session_with_admission(
+            &input,
+            state.kms.as_ref(),
+            &actor(&context),
+            |harness_id, harness_version, snapshot| {
+                let driver = harnesses
+                    .resolve(harness_id, harness_version)
+                    .map_err(|error| error.to_string())?;
+                driver
+                    .descriptor()
+                    .capabilities
+                    .validate_session_execution(snapshot)
+            },
+        )
         .await?;
     let resources = state
         .store

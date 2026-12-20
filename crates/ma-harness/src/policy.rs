@@ -7,6 +7,21 @@ use crate::model::{ToolDefinition, ToolEntry};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
+mod builtin;
+mod multiagent;
+use self::builtin::builtin_tools;
+pub use self::multiagent::{
+    DELEGATE_TO_AGENT_TOOL, RosterMember, delegation_tool_definition,
+    has_reserved_custom_tool_conflict, is_coordinator_snapshot, is_delegation_tool_name,
+    resolved_roster_members,
+};
+
+/// Returns whether `name` identifies a server-executed built-in web tool.
+#[must_use]
+pub fn is_web_tool_name(name: &str) -> bool {
+    matches!(name, "web_fetch" | "web_search")
+}
+
 /// Evaluated permission for one tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvaluatedPermission {
@@ -127,6 +142,9 @@ impl ToolCatalog {
                     let Some(name) = entry.get("name").and_then(Value::as_str) else {
                         continue;
                     };
+                    if is_delegation_tool_name(name) {
+                        continue;
+                    }
                     let description = entry
                         .get("description")
                         .and_then(Value::as_str)
@@ -187,6 +205,13 @@ impl ToolCatalog {
                 _ => {}
             }
         }
+        if let Some(definition) = delegation_tool_definition(snapshot) {
+            catalog.policies.insert(
+                DELEGATE_TO_AGENT_TOOL.to_owned(),
+                PermissionPolicy::AlwaysAllow,
+            );
+            catalog.tools.push(ToolEntry::Tool(Box::new(definition)));
+        }
         catalog.sort_tools_deterministically();
         catalog
     }
@@ -196,6 +221,11 @@ impl ToolCatalog {
         snapshot: &Value,
         discovered_mcp: &BTreeMap<String, Vec<McpDiscoveredTool>>,
     ) -> Result<Self, crate::HarnessError> {
+        if has_reserved_custom_tool_conflict(snapshot) {
+            return Err(crate::HarnessError::InvalidData(format!(
+                "reserved tool name collision: {DELEGATE_TO_AGENT_TOOL}"
+            )));
+        }
         let mut catalog = Self::from_snapshot(snapshot);
         for (server_name, discovered) in discovered_mcp {
             catalog.register_mcp_tools(server_name, discovered)?;
@@ -211,9 +241,9 @@ impl ToolCatalog {
     /// Returns whether the catalog enables at least one built-in worker tool.
     #[must_use]
     pub fn has_builtin_tools(&self) -> bool {
-        self.policies
-            .keys()
-            .any(|name| !self.is_custom(name) && !self.is_mcp(name))
+        self.policies.keys().any(|name| {
+            !self.is_custom(name) && !self.is_mcp(name) && !is_delegation_tool_name(name)
+        })
     }
 
     /// Registers discovered MCP tools for one configured server.
@@ -244,7 +274,9 @@ impl ToolCatalog {
                 continue;
             }
             let model_name = format!("{server_name}_{}", tool.name);
-            if self.policies.contains_key(&model_name)
+            if is_delegation_tool_name(&tool.name)
+                || is_delegation_tool_name(&model_name)
+                || self.policies.contains_key(&model_name)
                 || self.custom.contains_key(&model_name)
                 || self.mcp.contains_key(&model_name)
             {
@@ -408,77 +440,4 @@ fn parse_policy(value: Option<&Value>, fallback: PermissionPolicy) -> Permission
         Some("always_allow") => PermissionPolicy::AlwaysAllow,
         _ => fallback,
     }
-}
-
-fn builtin_tools() -> Vec<ToolDefinition> {
-    vec![
-        ToolDefinition::new(
-            "bash",
-            "Run a bash command in the workspace.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string"},
-                    "timeout_ms": {"type": "integer"}
-                },
-                "required": ["command"]
-            }),
-        ),
-        ToolDefinition::new(
-            "read",
-            "Read a file from the workspace.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "file_path": {"type": "string"},
-                    "view_range": {"type": "array", "items": {"type": "integer"}}
-                },
-                "required": ["file_path"]
-            }),
-        ),
-        ToolDefinition::new(
-            "write",
-            "Write a file in the workspace.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "file_path": {"type": "string"},
-                    "content": {"type": "string"}
-                },
-                "required": ["file_path", "content"]
-            }),
-        ),
-        ToolDefinition::new(
-            "edit",
-            "Edit a file in the workspace.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "file_path": {"type": "string"},
-                    "old_string": {"type": "string"},
-                    "new_string": {"type": "string"},
-                    "replace_all": {"type": "boolean"}
-                },
-                "required": ["file_path", "old_string", "new_string"]
-            }),
-        ),
-        ToolDefinition::new(
-            "glob",
-            "Find files matching a glob pattern.",
-            json!({
-                "type": "object",
-                "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
-                "required": ["pattern"]
-            }),
-        ),
-        ToolDefinition::new(
-            "grep",
-            "Search files for a regex pattern.",
-            json!({
-                "type": "object",
-                "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
-                "required": ["pattern"]
-            }),
-        ),
-    ]
 }

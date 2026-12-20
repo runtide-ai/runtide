@@ -16,11 +16,15 @@ a model and never writes `agent.*` events. It:
 1. polls one environment for work with the environment service key;
 2. decodes the poll-only `secret` and obtains the claim-bound `sessions_token`;
 3. acknowledges the work item, starts heartbeating, and keeps the lease alive;
-4. retrieves the claimed session and hydrates attached files, declared custom skills, and attached
-   memory stores into its sandbox workspace;
+4. retrieves the claimed session and hydrates attached files, declared custom skills (the
+   deduplicated union of coordinator and resolved multiagent roster skills for multiagent
+   sessions), and attached memory stores into its sandbox workspace;
 5. streams the session event log from the server (with replay/resume);
 6. executes open built-in `agent.tool_use` calls (`bash`, `read`, `write`, `edit`, `glob`, `grep`)
    through a `Sandbox` trait and submits `user.tool_result` events with deterministic event IDs;
+   `agent.tool_use` events for server-executed `web_fetch`/`web_search` (ADR 0044) and the
+   server-internal `delegate_to_agent` orchestration tool (ADR 0045) are ignored and never
+   dispatched to the sandbox;
 7. stops tool execution and cleans up when the server reports `stopping`/`stopped`, when its token
    is fenced (`412`) or revoked, or when the worker process shuts down.
 
@@ -80,9 +84,13 @@ occupying its slot until the session is archived, terminated, or its work is oth
   never re-executes a settled historical call.
 - `evaluated_permission = "ask"` calls wait for a matching `user.tool_confirmation` with
   `result = "allow"`; a deny never executes and is settled by the server. Auto-allowed calls execute
-  immediately.
+  immediately. Scheduling is per thread: an unconfirmed `ask` call blocks only later calls carrying
+  the same `session_thread_id` (primary calls without the field share the primary scope), so a
+  blocked child never head-of-line blocks another child or the primary thread.
 - Results are posted as `user.tool_result` with a deterministic `id` derived from the canonical
-  `tool_use_id` (`sevt_` + SHA-256 prefix), so retry after a lost response is idempotent. Tool output
+  `tool_use_id` (`sevt_` + SHA-256 prefix), so retry after a lost response is idempotent. The
+  worker echoes `session_thread_id` from a cross-posted child tool-use event when present; the
+  server also routes omitted fields by tool-call id for unmodified official workers. Tool output
   is normalized (empty output becomes `(no output)`, oversized output is truncated) and bounded by
   `max_output_bytes`; permanent 4xx rejections terminate the work rather than retrying forever.
 - A stale token (`401`/`403`/`404`/`412`) aborts the session work and cleans up the sandbox; the
@@ -188,10 +196,14 @@ session is fetched and before tool execution:
 
 - `file` resources: download `/v1/files/{file_id}/content` and write to the resource `mount_path`
   relative to the sandbox root.
-- custom skills declared in the session agent snapshot: fetch version metadata and zip content,
-  validate the zip, strip the archive's raw top-level directory (matching metadata `directory`),
-  sanitize the final directory name, and extract under `<root>/skills/<sanitized-directory>/`.
-  Built-in/non-custom skill entries are skipped.
+- custom skills declared in the session agent snapshot: for multiagent coordinator sessions,
+  collect the deduplicated union across `agent.skills` and resolved
+  `agent.multiagent.agents[].skills`; a `skill_id` mapped to conflicting versions, or two skills
+  resolving to the same target directory, fails hydration closed. Fetch version metadata and zip
+  content, validate the zip, strip the archive's raw top-level directory (matching metadata
+  `directory`), sanitize the final directory name, and extract under
+  `<root>/skills/<sanitized-directory>/`. Built-in/non-custom skill entries are skipped. Unmodified
+  official SDK/CLI workers hydrate only top-level `session.agent.skills`.
 - attached memory stores: list memories through the session token, convert each relative memory
   `path` to a file under the resource `mount_path` directory, and write its content. `read_write`
   mounts write sandbox changes back after each completed tool call and on clean session end or
@@ -225,7 +237,10 @@ against a partially hydrated workspace silently.
   → `user.tool_result` → canonical `agent.tool_result` → final model step → idle; plus file, custom
   skill, and memory hydration proof read through a bash tool, stop/cleanup behavior, hydration
   failure cleanup, shared work-root separation across workers, replay without duplicate execution,
-  and idempotent repeated deterministic tool-result event ids.
+  and idempotent repeated deterministic tool-result event ids. Multiagent coverage runs a
+  coordinator delegating to an `always_ask` child and an `always_allow` child in one turn, proving
+  the allow child executes and settles through the primary stream while the ask child waits for
+  `user.tool_confirmation` without head-of-line blocking and shared session work stays live.
 
 - Official worker compatibility smokes in `compat/worker` run the Python/TypeScript/Go
   `EnvironmentWorker` helpers and the `ant` CLI against the local server with a deterministic mock

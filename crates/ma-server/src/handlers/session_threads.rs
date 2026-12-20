@@ -14,7 +14,7 @@ use crate::error::{ApiFailure, ApiResult};
 use crate::extract::ApiRawQuery;
 use crate::handlers::session_events::resolve_stream_cursor;
 use crate::handlers::{
-    actor, list_body_nullable_next, parse_limit_page, require_read, require_write, split_page,
+    actor, list_body_nullable_next, parse_limit_page, require_read, require_write,
 };
 use crate::middleware::encode_page_cursor;
 use crate::render;
@@ -30,7 +30,7 @@ pub(crate) async fn list(
 ) -> ApiResult<Json<Value>> {
     require_read(&context)?;
     let (limit, after) = parse_limit_page(&query)?;
-    let rows = state
+    let mut rows = state
         .store
         .list_session_threads(
             context.workspace_id.as_str(),
@@ -39,7 +39,14 @@ pub(crate) async fn list(
             limit + 1,
         )
         .await?;
-    let (rows, next_page) = split_page(rows, limit, |row| row.id.as_str());
+    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+    let next_page = if rows.len() > limit_usize {
+        rows.truncate(limit_usize);
+        rows.last()
+            .map(|row| encode_page_cursor(&ma_store::sessions::thread_cursor_key(row)))
+    } else {
+        None
+    };
     let data = rows.iter().map(render::session_thread).collect();
     Ok(Json(list_body_nullable_next(data, next_page)))
 }

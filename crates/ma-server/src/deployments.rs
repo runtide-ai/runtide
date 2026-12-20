@@ -62,7 +62,24 @@ pub async fn execute_deployment_run(
                 .await;
         }
     };
-    match store.create_session(&input, kms, actor).await {
+    let registry = ma_harness::registry::HarnessRegistry::new();
+    match store
+        .create_session_with_admission(
+            &input,
+            kms,
+            actor,
+            |harness_id, harness_version, snapshot| {
+                let driver = registry
+                    .resolve(harness_id, harness_version)
+                    .map_err(|error| error.to_string())?;
+                driver
+                    .descriptor()
+                    .capabilities
+                    .validate_session_execution(snapshot)
+            },
+        )
+        .await
+    {
         Ok(session) => {
             store
                 .finalize_deployment_run(

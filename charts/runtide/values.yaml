@@ -148,6 +148,22 @@ server:
   # for MCP in production. Empty by default.
   mcpAllowedHosts: ""
 
+  # Server-side agent_toolset web_fetch/web_search settings (ADR 0044).
+  web:
+    # Comma-separated hostnames allowed to resolve non-global addresses in production.
+    allowedHosts: ""
+    timeoutSeconds: 30
+    fetchMaxBytes: 1048576
+    fetchMaxRedirects: 3
+    # Tavily-compatible JSON search endpoint; unset fails web_search closed.
+    # Production requires https. Put MA_WEB_SEARCH_API_KEY in the Secret.
+    searchEndpoint: ""
+
+  # Multiagent coordinator thread quotas (ADR 0045).
+  multiagent:
+    maxConcurrentThreads: 8
+    maxThreadsPerSession: 64
+
   extraEnv: []
 
   resources:
@@ -481,6 +497,7 @@ secrets:
     MA_ANTHROPIC_API_KEY: ""
     MA_DATABASE_BACKGROUND_URL: ""
     MA_METRICS_TOKEN: ""
+    MA_WEB_SEARCH_API_KEY: ""
     MA_WORKER_ENVIRONMENT_KEY: ""
 
 ingress:

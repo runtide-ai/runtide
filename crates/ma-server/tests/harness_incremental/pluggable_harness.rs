@@ -43,6 +43,7 @@ impl HarnessDriver for EchoPluggableDriver {
             description: "Synthetic pluggable driver for integration tests".to_owned(),
             capabilities: HarnessCapabilities {
                 tool_confirmation: self.allow_confirmation,
+                subagents: false,
                 ..HarnessCapabilities::native_v1()
             },
         }
@@ -599,9 +600,8 @@ async fn pluggable_harness_execution_rejects_multiagent_and_unsupported_capabili
     let admin_key = ctx.admin_key.clone();
     let workspace_id = ctx.workspace_id.clone();
     let env_id = create_environment(&router, &admin_key).await;
-
-    // Option A: `POST /v1/agents` stores `multiagent` on native@1 (Anthropic CRUD compatibility),
-    // but session execution fails closed when `subagents == false`.
+    // Agent CRUD stores resolved `multiagent` metadata; session creation fails closed for
+    // drivers that declare `subagents == false`.
     let (status, multi_agent) = send(
         &router,
         "POST",
@@ -610,38 +610,42 @@ async fn pluggable_harness_execution_rejects_multiagent_and_unsupported_capabili
         Some(json!({
             "name": "multi-agent",
             "model": "claude-sonnet-4-6",
-            "multiagent": {"type": "coordinator"}
+            "multiagent": {"type": "coordinator", "agents": [{"type": "self"}]}
         })),
         &[],
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{multi_agent}");
     let multi_id = multi_agent["id"].as_str().expect("multi agent id");
-    let multi_session = create_session(&router, &admin_key, multi_id, &env_id).await;
-    let route = ScriptedRoute::new(&ctx.store, &workspace_id, &multi_session, vec![], None);
-    let runtime = HarnessRuntime::new(
-        ctx.store.clone(),
-        Arc::new(ScriptedResolver(route)),
-        "multi-owner".to_owned(),
-        30,
-        1,
-        5,
+    let (status, bound) = send(
+        &router,
+        "PUT",
+        &format!("/v1/runtide/admin/agents/{multi_id}/harness"),
+        Auth::ApiKey(&admin_key),
+        Some(json!({"harness_id": "echo", "harness_version": 1})),
+        &[],
     )
-    .with_registry(Arc::clone(&allow_registry));
-    assert!(runtime.run_once(Some(&workspace_id)).await.expect("run"));
-    let multi_events = events(&router, &admin_key, &multi_session).await;
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bound}");
+    let (status, rejected) = send(
+        &router,
+        "POST",
+        "/v1/sessions",
+        Auth::ApiKey(&admin_key),
+        Some(json!({
+            "agent": multi_id,
+            "environment_id": env_id,
+            "initial_events": [{"type": "user.message", "content": [{"type": "text", "text": "run"}]}],
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
     assert!(
-        multi_events.iter().any(|ev| ev["type"] == "session.error"
-            && ev["error"]["message"]
-                .as_str()
-                .is_some_and(|msg| msg.contains("multiagent/subagent"))),
-        "{multi_events:?}"
-    );
-    assert!(
-        multi_events
-            .iter()
-            .any(|ev| ev["type"] == "session.status_terminated"),
-        "{multi_events:?}"
+        rejected["error"]["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("multiagent/subagent")),
+        "{rejected}"
     );
 
     // Execution-time capability rejection: session created when echo@1 allowed confirmation,

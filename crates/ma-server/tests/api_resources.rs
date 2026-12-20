@@ -77,7 +77,7 @@ async fn agents_crud_versioning_archive_and_isolation() {
             ],
             "mcp_servers": [{"type": "url", "name": "mcp", "url": "https://example.com"}],
             "skills": [{"type": "anthropic", "skill_id": "xlsx"}],
-            "multiagent": {"type": "coordinator"},
+            "multiagent": {"type": "coordinator", "agents": [{"type": "self"}]},
             "metadata": {"team": "docs"}
         })),
     )

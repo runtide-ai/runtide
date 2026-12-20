@@ -2,6 +2,8 @@
 
 //! Long-running server assembly, background workers, and shutdown handling.
 
+mod runtime;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,8 +11,6 @@ use anyhow::{Context, bail};
 use ma_harness::registry::HarnessRegistry;
 use ma_provider::{ProviderConfig, ProviderRouter};
 use ma_server::config::Config;
-use ma_server::harness::HarnessRuntime;
-use ma_server::harness::mcp_runtime::McpRuntime;
 use ma_server::harness::registry_loader;
 use ma_server::observability::{ObservabilitySettings, init as init_observability};
 use ma_server::session_fanout::SessionEventFanout;
@@ -113,23 +113,14 @@ pub(crate) async fn serve(config_path: Option<String>) -> anyhow::Result<()> {
     let mut state = build_state(&config, store.clone())?;
     state.harnesses = Arc::clone(&registry);
     let oidc = build_oidc_verifier(&config)?;
-    let runtime = HarnessRuntime::new(
-        background_store.clone(),
+    let runtime = runtime::build_harness_runtime(
+        &config,
+        &background_store,
         resolver,
-        format!("ma-server-{}", uuid::Uuid::now_v7().simple()),
-        config.harness_lease_ttl_seconds,
-        config.harness_max_model_attempts,
-        config.harness_model_timeout_seconds,
-    )
-    .with_registry(Arc::clone(&registry))
-    .with_preview_store(store.clone())
-    .with_mcp(Arc::new(McpRuntime::new(
-        background_store.clone(),
+        &registry,
+        &store,
         state.kms.clone(),
-        config.deployment_profile == "production",
-        config.mcp_allowed_hosts.clone(),
-        Duration::from_secs(config.harness_model_timeout_seconds.max(1)),
-    )));
+    )?;
     let maintenance_store = background_store.clone();
     let listener = TcpListener::bind(config.bind_addr)
         .await

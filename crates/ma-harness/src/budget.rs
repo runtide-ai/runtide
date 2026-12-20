@@ -72,7 +72,28 @@ pub enum OutputBudget {
 /// `span.model_request_start` in the same event slice.
 #[must_use]
 pub fn latest_usage_anchor(events: &[StoredEvent]) -> Option<UsageAnchorSource> {
+    latest_usage_anchor_filtered(events, None)
+}
+
+/// Finds the newest trustworthy usage anchor belonging to `thread_id`.
+#[must_use]
+pub fn latest_usage_anchor_for_thread(
+    events: &[StoredEvent],
+    thread_id: &str,
+) -> Option<UsageAnchorSource> {
+    latest_usage_anchor_filtered(events, Some(thread_id))
+}
+
+fn latest_usage_anchor_filtered(
+    events: &[StoredEvent],
+    thread_id: Option<&str>,
+) -> Option<UsageAnchorSource> {
     for (end_index, event) in events.iter().enumerate().rev() {
+        if let (Some(target), Some(event_thread)) = (thread_id, event.thread_id.as_deref())
+            && event_thread != target
+        {
+            continue;
+        }
         if event.event_type != "span.model_request_end" {
             continue;
         }
@@ -87,7 +108,10 @@ pub fn latest_usage_anchor(events: &[StoredEvent]) -> Option<UsageAnchorSource> 
             continue;
         };
         if let Some(start_event_index) = events.iter().take(end_index).position(|candidate| {
-            candidate.event_type == "span.model_request_start" && candidate.id == start_id
+            thread_id
+                .is_none_or(|target| candidate.thread_id.as_deref().is_none_or(|t| t == target))
+                && candidate.event_type == "span.model_request_start"
+                && candidate.id == start_id
         }) {
             return Some(UsageAnchorSource {
                 tokens,

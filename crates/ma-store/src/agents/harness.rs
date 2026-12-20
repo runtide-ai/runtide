@@ -5,7 +5,10 @@
 use serde_json::Value;
 use sqlx::FromRow;
 
-use super::{AgentJoinedRow, AgentRecord, AgentUpdate, validate_mcp_references};
+use super::{
+    AgentJoinedRow, AgentRecord, AgentUpdate, parse_roster_input, referenced_ids,
+    resolve_roster_tx, validate_mcp_references,
+};
 use crate::{Store, StoreError};
 
 /// Pinned `(harness_id, harness_version)` pair.
@@ -61,12 +64,46 @@ impl Store {
     where
         F: FnOnce(&str, i32, &Value) -> Result<(), String>,
     {
+        let multiagent = config.get("multiagent").filter(|value| !value.is_null());
+        let roster_entries = multiagent.map(parse_roster_input).transpose()?;
+        let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        let mut locked_members = std::collections::HashMap::new();
+        if let Some(entries) = roster_entries.as_deref() {
+            for member_id in referenced_ids(entries) {
+                if let Some((latest_version, archived_at)) =
+                    sqlx::query_as::<_, (i32, Option<time::OffsetDateTime>)>(
+                        "SELECT latest_version, archived_at FROM agents \
+                     WHERE workspace_id = $1 AND id = $2 FOR KEY SHARE",
+                    )
+                    .bind(workspace_id)
+                    .bind(&member_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                {
+                    locked_members.insert(
+                        member_id,
+                        super::LockedAgent {
+                            latest_version,
+                            archived_at,
+                        },
+                    );
+                }
+            }
+        }
+        let mut resolved_config = config.clone();
+        if let Some(entries) = roster_entries.as_deref() {
+            let resolved =
+                resolve_roster_tx(&mut tx, workspace_id, id, 1, entries, &locked_members).await?;
+            if let Some(object) = resolved_config.as_object_mut() {
+                object.insert("multiagent".to_owned(), resolved);
+            }
+        }
+        let config = &resolved_config;
         let name = config
             .get("name")
             .and_then(Value::as_str)
             .ok_or_else(|| StoreError::Invalid("agent config requires name".to_owned()))?;
         validate_mcp_references(config).map_err(StoreError::Invalid)?;
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let default_harness: Option<(String, i32)> = sqlx::query_as(
             "SELECT default_harness_id, default_harness_version \
              FROM workspaces WHERE id = $1 FOR KEY SHARE",

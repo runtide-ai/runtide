@@ -94,6 +94,93 @@ fn unknown_permission_fails_closed() {
 }
 
 #[test]
+fn web_tools_and_delegation_are_ignored_by_worker_tool_dispatch() {
+    let mut state = SessionToolState::default();
+    for (id, name) in [
+        ("sevt_fetch", "web_fetch"),
+        ("sevt_search", "web_search"),
+        ("sevt_delegate", "delegate_to_agent"),
+    ] {
+        state.apply(&json!({
+            "type": "agent.tool_use",
+            "id": id,
+            "name": name,
+            "input": {"url": "https://example.com"},
+            "evaluated_permission": "allow"
+        }));
+    }
+    assert!(state.next_eligible().is_none());
+    assert!(state.calls.is_empty());
+    assert!(state.order.is_empty());
+}
+
+#[test]
+fn child_ask_does_not_head_of_line_block_other_threads() {
+    let mut state = SessionToolState::default();
+    state.apply(&json!({
+        "type": "agent.tool_use",
+        "id": "sevt_child_a_ask",
+        "name": "bash",
+        "input": {"command": "echo a1"},
+        "evaluated_permission": "ask",
+        "session_thread_id": "sthr_child_a"
+    }));
+    state.apply(&json!({
+        "type": "agent.tool_use",
+        "id": "sevt_child_a_next",
+        "name": "bash",
+        "input": {"command": "echo a2"},
+        "evaluated_permission": "allow",
+        "session_thread_id": "sthr_child_a"
+    }));
+    state.apply(&json!({
+        "type": "agent.tool_use",
+        "id": "sevt_child_b_allow",
+        "name": "bash",
+        "input": {"command": "echo b1"},
+        "evaluated_permission": "allow",
+        "session_thread_id": "sthr_child_b"
+    }));
+    state.apply(&json!({
+        "type": "agent.tool_use",
+        "id": "sevt_primary_allow",
+        "name": "read",
+        "input": {"file_path": "x"},
+        "evaluated_permission": "allow"
+    }));
+
+    // Child B and primary proceed immediately while Child A waits on confirmation.
+    let first = state.next_eligible().expect("child B eligible");
+    assert_eq!(first.id, "sevt_child_b_allow");
+    assert_eq!(first.session_thread_id.as_deref(), Some("sthr_child_b"));
+    state.started.insert(first.id);
+
+    let second = state.next_eligible().expect("primary eligible");
+    assert_eq!(second.id, "sevt_primary_allow");
+    assert_eq!(second.session_thread_id, None);
+    state.started.insert(second.id);
+
+    // Child A's second call still respects per-thread ordering behind its own unconfirmed ask.
+    assert!(state.next_eligible().is_none());
+
+    // Confirming Child A unblocks Child A's ask call, then its follow-up call.
+    state.apply(&json!({
+        "type": "user.tool_confirmation",
+        "tool_use_id": "sevt_child_a_ask",
+        "result": "allow",
+        "session_thread_id": "sthr_child_a"
+    }));
+    let third = state.next_eligible().expect("child A ask unblocked");
+    assert_eq!(third.id, "sevt_child_a_ask");
+    assert_eq!(third.session_thread_id.as_deref(), Some("sthr_child_a"));
+    state.started.insert(third.id);
+
+    let fourth = state.next_eligible().expect("child A next unblocked");
+    assert_eq!(fourth.id, "sevt_child_a_next");
+    assert_eq!(fourth.session_thread_id.as_deref(), Some("sthr_child_a"));
+}
+
+#[test]
 fn deterministic_tool_result_event_id_is_stable() {
     let first = tool_result_event_id("sevt_tool");
     let second = tool_result_event_id("sevt_tool");

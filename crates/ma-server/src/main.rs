@@ -131,6 +131,8 @@ mod tests {
             auth_max_concurrent: 128,
             acp_harnesses: Vec::new(),
             acp_allow_stdio_in_production: false,
+            web: ma_server::config::WebConfig::default(),
+            multiagent: ma_server::config::MultiagentConfig::default(),
         }
     }
 

@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Typed configuration for the server-executed web tools.
+
+use std::fmt;
+
+use secrecy::SecretString;
+
+use super::env::{optional, parse_positive, parse_usize, validate_public_url};
+use super::{
+    ConfigError, DEFAULT_WEB_FETCH_MAX_BYTES, DEFAULT_WEB_FETCH_MAX_REDIRECTS,
+    DEFAULT_WEB_TIMEOUT_SECONDS, ENV_WEB_ALLOWED_HOSTS, ENV_WEB_FETCH_MAX_BYTES,
+    ENV_WEB_FETCH_MAX_REDIRECTS, ENV_WEB_SEARCH_API_KEY, ENV_WEB_SEARCH_ENDPOINT,
+    ENV_WEB_TIMEOUT_SECONDS, MAX_WEB_FETCH_MAX_REDIRECTS,
+};
+
+/// Runtime configuration for `web_fetch` and `web_search`.
+#[derive(Clone)]
+pub struct WebConfig {
+    /// Hostnames allowed to resolve to non-global addresses in production.
+    pub allowed_hosts: Vec<String>,
+    /// Per-operation timeout in seconds.
+    pub timeout_seconds: u64,
+    /// Maximum response bytes read for one fetch (larger bodies are truncated).
+    pub fetch_max_bytes: usize,
+    /// Maximum redirects followed by one fetch.
+    pub fetch_max_redirects: usize,
+    /// Optional Tavily-compatible JSON search endpoint; unset disables `web_search`.
+    pub search_endpoint: Option<String>,
+    /// Optional bearer API key for the search endpoint (never logged or emitted).
+    pub search_api_key: Option<SecretString>,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            allowed_hosts: Vec::new(),
+            timeout_seconds: DEFAULT_WEB_TIMEOUT_SECONDS,
+            fetch_max_bytes: DEFAULT_WEB_FETCH_MAX_BYTES,
+            fetch_max_redirects: DEFAULT_WEB_FETCH_MAX_REDIRECTS,
+            search_endpoint: None,
+            search_api_key: None,
+        }
+    }
+}
+
+impl fmt::Debug for WebConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WebConfig")
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .field("fetch_max_bytes", &self.fetch_max_bytes)
+            .field("fetch_max_redirects", &self.fetch_max_redirects)
+            .field("search_endpoint", &self.search_endpoint)
+            .field(
+                "search_api_key",
+                &self.search_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+pub(super) fn parse<F>(lookup: &F) -> Result<WebConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let allowed_hosts = optional(lookup, ENV_WEB_ALLOWED_HOSTS)
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let timeout_seconds = parse_positive::<u64>(
+        ENV_WEB_TIMEOUT_SECONDS,
+        optional(lookup, ENV_WEB_TIMEOUT_SECONDS),
+        DEFAULT_WEB_TIMEOUT_SECONDS,
+    )?;
+    let fetch_max_bytes = parse_positive::<usize>(
+        ENV_WEB_FETCH_MAX_BYTES,
+        optional(lookup, ENV_WEB_FETCH_MAX_BYTES),
+        DEFAULT_WEB_FETCH_MAX_BYTES,
+    )?;
+    let fetch_max_redirects = match optional(lookup, ENV_WEB_FETCH_MAX_REDIRECTS) {
+        None => DEFAULT_WEB_FETCH_MAX_REDIRECTS,
+        Some(value) => {
+            let parsed = parse_usize(ENV_WEB_FETCH_MAX_REDIRECTS, &value)?;
+            if parsed > MAX_WEB_FETCH_MAX_REDIRECTS {
+                return Err(ConfigError::Invalid {
+                    name: ENV_WEB_FETCH_MAX_REDIRECTS,
+                    reason: format!("must be at most {MAX_WEB_FETCH_MAX_REDIRECTS} redirects"),
+                });
+            }
+            parsed
+        }
+    };
+    let search_endpoint = optional(lookup, ENV_WEB_SEARCH_ENDPOINT);
+    if let Some(endpoint) = &search_endpoint {
+        validate_public_url(ENV_WEB_SEARCH_ENDPOINT, endpoint)?;
+    }
+    let search_api_key = optional(lookup, ENV_WEB_SEARCH_API_KEY).map(SecretString::from);
+    Ok(WebConfig {
+        allowed_hosts,
+        timeout_seconds,
+        fetch_max_bytes,
+        fetch_max_redirects,
+        search_endpoint,
+        search_api_key,
+    })
+}

@@ -373,13 +373,18 @@ canonical events in accordance with the official schema:
 - Server lifecycle: `session.status_running`, `session.status_rescheduled`,
   `session.status_idle`, `session.status_terminated`, `session.error`.
 - Model/tool output: `span.model_request_start`, `span.model_request_end`, `agent.message`,
-  `agent.thinking`, `agent.tool_use`, `agent.custom_tool_use`, `agent.tool_result`.
+  `agent.thinking`, `agent.tool_use`, `agent.custom_tool_use`, `agent.tool_result`,
+  `agent.mcp_tool_use`, `agent.mcp_tool_result`.
+- Multiagent thread events (ADR 0045): `session.thread_created`,
+  `session.thread_status_running`, `session.thread_status_idle`,
+  `session.thread_status_rescheduled`, `session.thread_status_terminated`,
+  `agent.thread_message_sent`, `agent.thread_message_received` using the strict official
+  envelopes (no extra fields).
 - Context compaction: `agent.thread_context_compacted` checkpoints recorded by `native@1` when
   output budgeting crosses the trigger or the provider reports context overflow (ADR 0039). The
   stored payload carries internal summary/boundary fields; public list and SSE streams render only
   the official `type`, `id`, and `processed_at` envelope.
-- Reserved for future phases: `agent.mcp_tool_use`, `agent.mcp_tool_result`, outcome evaluation
-  spans.
+- Reserved for future phases: outcome evaluation spans.
 
 Live preview frames are SSE-only and match the official preview schema:
 
@@ -409,8 +414,8 @@ Idle
   -> PersistingModelOutput
        -> ToolBatch
             -> DispatchingTools / WaitingForToolResults
-            -> WaitingForConfirmation
-            -> WaitingForCustomToolResult
+            -> WaitingForConfirmation / WaitingForCustomToolResult
+            -> WaitingForChildThreads
        -> NextStep (steering consumed only here)
   -> TurnEnded (session.status_idle or session.status_terminated)
 ```
@@ -478,11 +483,65 @@ Rules:
   config (`always_allow` or `always_ask`).
 - `always_ask` emits the tool-use event with the official `evaluated_permission` value and parks
   the call in `WaitingForConfirmation`.
-- `user.tool_confirmation` `allow` releases the call to the worker (or custom continuation).
+- `user.tool_confirmation` `allow` releases the call to the worker (or custom continuation), or
+  revalidates and executes a server-side web tool under the harness lease fence (ADR 0044).
   `deny` settles the call with an `agent.tool_result` error (`is_error: true`, using
   `deny_message` or the official default deny message) and returns it to the model.
 - Custom tools emit `agent.custom_tool_use` and wait for `user.custom_tool_result`; the harness
   materializes the canonical `agent.tool_result` event.
+- Built-in `web_fetch` and `web_search` calls use family `web` in `harness_tool_calls`, are
+  executed by the server harness with typed error results, and are never dispatched to workers.
+
+### Multiagent coordinator threads (ADR 0045)
+
+- `native@1` declares `subagents: true`; ACP and other drivers declaring `subagents: false` reject
+  multiagent sessions fail-closed at session creation. Agent `multiagent` rosters resolve to
+  versioned references at create/update; session creation snapshots full `SessionThreadAgent`
+  definitions (self uses the session-effective coordinator snapshot with `multiagent` removed).
+- Only a multiagent coordinator's primary thread receives the reserved server-internal
+  `delegate_to_agent` tool (permission always allow, no confirmation); child snapshots cannot spawn
+  and the store also rejects non-primary spawns. Input schema is `{agent_id, message}`; the catalog
+  description lists roster names/descriptions. The tool is not part of builtin/custom/MCP catalogs,
+  and snapshots/config updates declaring a reserved custom or MCP collision fail closed.
+- A mixed-call model output commits atomically: model events, every `agent.tool_use` event,
+  `harness_tool_calls` rows (family `subagent` for delegation), child `session_threads` and queued
+  `harness_runs` rows, and official thread events (`session.thread_created` on primary,
+  `agent.thread_message_sent` on primary, `agent.thread_message_received` on the child,
+  `session.thread_status_running` on the child). Delegation quota/validation failures append no
+  thread events and settle only that call with an `agent.tool_result` error. A failed commit rolls
+  back all rows/events.
+- Each child executes its own model/tool loop as an ordinary `harness_runs` row with
+  `lease.thread_id = child_id`, its thread snapshot and thread-filtered events, against the shared
+  session sandbox/resources. Child completion appends `session.thread_status_idle` (`end_turn`) on
+  the child, `agent.thread_message_sent` on the child to primary, and
+  `agent.thread_message_received` on primary from the child, then wakes the parent; the parent
+  settlement commit writes `agent.tool_result` with the child's final text (empty placeholder or
+  64 KiB truncation). Child failure emits `session.error` on the child stream only, sets idle
+  `retries_exhausted`, settles the parent call as an error, and does not terminate the session.
+- Wait-state priority for open calls is `waiting_confirmation` > `waiting_custom_tool` >
+  `waiting_worker` > `waiting_thread`. The parent run commits the highest state and releases its
+  lease; settlements re-derive the remaining open calls and only start the next model step when
+  every call is terminal. Recovery resolves `waiting_thread` calls from durable child state;
+  parent lease loss never cancels children.
+- Thread status drives aggregate session status (`running` > `rescheduling` > `idle`, terminal
+  `terminated`) and `requires_action` event-id unions. Thread `status`/`usage`/`stats` update from
+  harness commits for primary and child threads; usage snapshots completed model attempts on
+  idle/transition (null before first idle; stats null before first transition), primary
+  `startup_seconds` records time from thread creation to the first `running` transition (children
+  record `0`), and session usage aggregates all attempts. Session archive/termination terminates
+  every non-terminated child thread, including idle and `requires_action` children, emitting one
+  `session.thread_status_terminated` per child. Budget exhaustion terminates active child threads
+  (no non-schema thread idle stop reason) and settles the parent call with a budget error.
+- `user.interrupt` with `session_thread_id` targets one thread; broadcast interrupts are stored
+  once on primary without `session_thread_id` and observed by active non-archived thread runs.
+  Targeted primary interrupts (and primary failure/teardown) cancel only active child runs still
+  unsettled from that turn, leaving already-idle children intact; targeted child interrupts
+  terminate that child.
+- `ma-worker` ignores `delegate_to_agent`, schedules `always_ask` per thread so one child's
+  unconfirmed call never blocks another thread, echoes optional `session_thread_id` on
+  `user.tool_result`, and hydrates the union of coordinator and roster custom skills (failing on
+  version/directory conflicts). Unmodified official workers hydrate only top-level
+  `session.agent.skills`.
 
 ### Worker tool execution and fencing
 
@@ -515,6 +574,11 @@ Rules:
 - The official idle `requires_action` interrupt behavior is preserved: an interrupt against an
   idle `requires_action` session is accepted as a no-op and does not resolve pending event IDs.
 - An interrupt against an already normal-idle session is a no-op.
+- On multiagent sessions, a targeted `user.interrupt` applies only to the named thread and a
+  broadcast interrupt (no `session_thread_id`) is stored once on the primary thread and observed by
+  every active non-archived thread run. Cancelling a parent turn terminates only active child runs
+  still unsettled from that turn and settles their delegation calls with interrupted error results;
+  a child that already went idle is unaffected unless individually targeted.
 
 ### Retries and errors
 
@@ -541,12 +605,12 @@ The harness adds internal tables:
 
 ### `harness_runs`
 
-One durable run per turn, following `adk-managed`'s durable-run-per-turn model (the initial design executes the
-primary thread; the key includes `thread_id` for future parallel-thread support):
+One durable run per turn and thread, following `adk-managed`'s durable-run-per-turn model. The
+primary coordinator and every child thread each own an independently claimable run:
 
 - `id` (`hrun_...`), `workspace_id`, `session_id`, `thread_id`, `turn_start_seq`
 - `state`: `queued`, `running`, `waiting_confirmation`, `waiting_custom_tool`,
-  `waiting_worker`, `stopping`, terminal states `completed`, `cancelled`, `failed`
+  `waiting_worker`, `waiting_thread`, `stopping`, terminal states `completed`, `cancelled`, `failed`
 - `runnable` boolean and `wake_reason`
 - `cursor_seq` (optimization/checkpoint; correctness still derives from events)
 - `lease_owner`, `lease_epoch`, `lease_expires_at`
@@ -555,9 +619,9 @@ primary thread; the key includes `thread_id` for future parallel-thread support)
 A partial unique index allows at most one non-terminal run per
 `(workspace_id, session_id, thread_id)`. A turn opens a run when actionable input arrives; when
 the turn settles to idle `end_turn`, `retries_exhausted`, or `terminated`, the run becomes
-terminal and the next turn creates a new run. A turn parked in `requires_action` or
-`waiting_worker` keeps its non-terminal run so a later answer resumes the same run on any server
-instance.
+terminal and the next turn creates a new run. A turn parked in `requires_action`,
+`waiting_worker`, or `waiting_thread` keeps its non-terminal run so a later answer or child
+completion resumes the same run on any server instance.
 
 The row is a durable scheduler/lease record and rebuildable projection; lease fields are
 ephemeral and never part of the public API.
@@ -591,10 +655,11 @@ A transactional projection of canonical tool-call events (rebuildable from `sess
 
 - `tool_use_id` (canonical `agent.tool_use`/`agent.custom_tool_use` event id)
 - `workspace_id`, `session_id`, `thread_id`, `run_id`
-- `family` (`builtin`, `custom`, future `mcp`)
+- `family` (`builtin`, `custom`, `mcp`, `web`, `subagent`)
 - `name`, `state` (`pending_confirmation`, `dispatched`, `waiting_custom_result`,
-  `completed`, `cancelled`, `unknown`)
+  `waiting_thread`, `completed`, `cancelled`, `unknown`)
 - `work_id`/`claim_generation` when dispatched to a worker
+- `child_thread_id` for `subagent` calls (unique while `waiting_thread`)
 - `result_event_id`, timestamps
 
 The outbox is this durable tool-call projection combined with the `environment_work` worker claim; a tool call is
@@ -615,12 +680,18 @@ On acquiring a harness run lease, before any new model request:
    `waiting_worker`; if the work item is stopped/stopping or the claim was lost, close the call
    with an `agent.tool_result` error:
    `Tool outcome unknown: operation may have committed; another attempt requires explicit authorization.`
-   Never auto-rerun an uncertain tool call.
+   A server-executed `web` call left `dispatched` without a worker work id is closed the same way;
+   never auto-rerun an uncertain tool call.
 4. **Pending client action**: custom tool calls and confirmations remain parked in
    `requires_action` with the remaining event IDs.
-5. **Interrupt/stop request**: if a running turn was marked interrupted and the old owner lost
+5. **Open subagent delegation**: for a `waiting_thread` call, resolve durable child state:
+   child idle `end_turn` completes with the child result; child still queued/running/rescheduling or
+   idle `requires_action` keeps the parent parked and ensures the child run is runnable; child
+   terminated/archived/missing or idle `retries_exhausted` completes with an error. After any
+   settlement, re-derive remaining open calls under the wait-state priority.
+6. **Interrupt/stop request**: if a running turn was marked interrupted and the old owner lost
    its lease, the new owner finalizes the cancellation using the interrupt rules above.
-6. **Orphaned running status**: if the session is marked running with no unresolved tool calls,
+7. **Orphaned running status**: if the session is marked running with no unresolved tool calls,
    no pending model attempt, and no accepted input to process, emit `session.status_idle` with
    `end_turn` so a crash cannot strand a session.
 
@@ -656,6 +727,8 @@ All recovery transitions are fenced by the acquired lease epoch and are idempote
   - `MA_HARNESS_MAX_MODEL_ATTEMPTS` (default `3`)
   - `MA_HARNESS_MODEL_TIMEOUT_SECONDS` (default `300`)
   - `MA_HARNESS_CONCURRENCY` (default `4`)
+  - `MA_MULTIAGENT_MAX_CONCURRENT_THREADS` (default `8`, `1-25`)
+  - `MA_MULTIAGENT_MAX_THREADS_PER_SESSION` (default `64`, `1-1000`)
 - Provider/harness credentials and provider opaque state are never written to `session_events`,
   logs, or sandbox environments.
 
@@ -732,9 +805,11 @@ same event/worker contracts defined here.
 - **Worker-loop harnesses**: supporting third-party in-sandbox harnesses later requires a
   server-side adapter and security/egress decisions. The `HarnessDriver` contract and canonical
   event log keep that option open without allowing a second canonical writer.
-- **Single active session turn**: the schema keys runs by `(session_id, thread_id)` for
-  future parallel threads, while scheduling only the primary thread initially. Subagent concurrency is out
-  of scope.
+- **Per-thread concurrency**: runs are keyed by `(session_id, thread_id)` so the primary
+  coordinator and child threads execute independently. Child concurrency is bounded by
+  `MA_MULTIAGENT_MAX_CONCURRENT_THREADS` and total children by
+  `MA_MULTIAGENT_MAX_THREADS_PER_SESSION`; nested coordinators (depth > 1) and follow-up messages
+  to idle child threads remain out of scope.
 - **Retry/error vocabulary**: official error types and `retry_status` are mapped conservatively;
   unknown provider failures use `unknown_error` with an explicit retry status, never silent
   success.

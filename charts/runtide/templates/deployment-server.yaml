@@ -102,6 +102,12 @@ spec:
                   name: {{ include "runtide.secretName" . }}
                   key: MA_METRICS_TOKEN
                   optional: true
+            - name: MA_WEB_SEARCH_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "runtide.secretName" . }}
+                  key: MA_WEB_SEARCH_API_KEY
+                  optional: true
             {{- with .Values.server.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

@@ -393,3 +393,82 @@ async fn final_memory_sync_timeout_surfaces_as_a_memory_sync_error() {
         1
     );
 }
+
+#[tokio::test]
+async fn multiagent_roster_skills_hydrate_as_deduplicated_union() {
+    let session = json!({
+        "id": SESSION_ID,
+        "resources": [],
+        "agent": {
+            "skills": [{"type": "custom", "skill_id": "skill_a", "version": "1"}],
+            "multiagent": {
+                "type": "coordinator",
+                "agents": [{
+                    "id": "agt_sub",
+                    "name": "Sub",
+                    "skills": [
+                        {"type": "custom", "skill_id": "skill_a", "version": "1"},
+                        {"type": "custom", "skill_id": "skill_b", "version": "2"}
+                    ]
+                }]
+            }
+        }
+    });
+    let extra = vec![
+        route(
+            "GET",
+            "/v1/skills/skill_a/versions/1",
+            vec![Reply::json(200, json!({"directory": "skill_a"}))],
+        ),
+        route(
+            "GET",
+            "/v1/skills/skill_a/versions/1/content",
+            vec![Reply::Body(200, skill_zip("skill_a"))],
+        ),
+        route(
+            "GET",
+            "/v1/skills/skill_b/versions/2",
+            vec![Reply::json(200, json!({"directory": "skill_b"}))],
+        ),
+        route(
+            "GET",
+            "/v1/skills/skill_b/versions/2/content",
+            vec![Reply::Body(200, skill_zip("skill_b"))],
+        ),
+    ];
+    let (server, outcome, sandbox) = hydrate("multiagent-skills-union", session, extra).await;
+    assert_eq!(
+        outcome.expect("union hydration should succeed"),
+        "terminated"
+    );
+    assert_eq!(server.count("GET", "/v1/skills/skill_a/versions/1"), 1);
+    assert_eq!(server.count("GET", "/v1/skills/skill_b/versions/2"), 1);
+    assert!(sandbox.workdir().join("skills/skill_a/SKILL.md").exists());
+    assert!(sandbox.workdir().join("skills/skill_b/SKILL.md").exists());
+}
+
+#[tokio::test]
+async fn multiagent_roster_conflicting_skill_versions_fail_closed() {
+    let session = json!({
+        "id": SESSION_ID,
+        "resources": [],
+        "agent": {
+            "skills": [{"type": "custom", "skill_id": "skill_a", "version": "1"}],
+            "multiagent": {
+                "type": "coordinator",
+                "agents": [{
+                    "id": "agt_sub",
+                    "name": "Sub",
+                    "skills": [{"type": "custom", "skill_id": "skill_a", "version": "2"}]
+                }]
+            }
+        }
+    });
+    let (_server, outcome, sandbox) = hydrate("multiagent-skills-conflict", session, vec![]).await;
+    let error = outcome.expect_err("conflicting versions must fail closed");
+    assert!(
+        matches!(error, WorkerError::InvalidResponse(ref msg) if msg.contains("conflicting versions")),
+        "unexpected error: {error}"
+    );
+    assert!(!sandbox.workdir().join("skills").exists());
+}

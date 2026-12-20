@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ma_store::sessions::SessionEventRow;
+use ma_store::sessions::projection::{needs_primary_projection, project_event_payload};
 use ma_store::work::SessionFence;
 use ma_store::{Store, StoreError};
 use tokio::sync::{Notify, broadcast, watch};
@@ -38,36 +39,58 @@ pub struct SessionEventFrame {
     pub seq: i64,
     /// Thread association for filtering.
     pub thread_id: Option<String>,
+    /// Whether this event is visible on the session/primary stream.
+    pub primary_visible: bool,
     /// Canonical event type.
     pub event_type: String,
     /// Canonical event id, when present in the payload.
     pub event_id: Option<String>,
-    /// Serialized SSE frame (`event`, `id`, `data`).
+    /// Serialized SSE frame for the owning thread view.
     pub frame: Bytes,
+    /// Optional primary-projected SSE frame when cross-posted with `session_thread_id`.
+    pub primary_frame: Option<Bytes>,
 }
 
 impl SessionEventFrame {
     /// Serializes one stored event row into a canonical SSE frame.
     #[must_use]
-    pub fn from_row(row: &SessionEventRow) -> Self {
+    pub fn from_row(row: &SessionEventRow, primary_thread_id: Option<&str>) -> Self {
         let event_id = row
             .data
             .get("id")
             .and_then(|value| value.as_str())
             .map(str::to_owned);
+        let own_payload = project_event_payload(row, false, primary_thread_id);
         let frame = if row.event_type == ma_harness::events::THREAD_CONTEXT_COMPACTED_EVENT_TYPE {
-            let public = ma_harness::events::public_event_payload(&row.event_type, &row.data);
+            let public = ma_harness::events::public_event_payload(&row.event_type, &own_payload);
             canonical_frame(&row.event_type, row.seq, &public)
         } else {
-            canonical_frame(&row.event_type, row.seq, &row.data)
+            canonical_frame(&row.event_type, row.seq, &own_payload)
+        };
+        let primary_frame = if needs_primary_projection(row, primary_thread_id) {
+            let primary_payload = project_event_payload(row, true, primary_thread_id);
+            Some(canonical_frame(&row.event_type, row.seq, &primary_payload))
+        } else {
+            None
         };
         Self {
             seq: row.seq,
             thread_id: row.thread_id.clone(),
+            primary_visible: row.primary_visible,
             event_type: row.event_type.clone(),
             event_id,
             frame,
+            primary_frame,
         }
+    }
+
+    /// Returns the serialized frame bytes appropriate for the subscriber's view.
+    #[must_use]
+    pub fn frame_for(&self, primary_view: bool) -> Bytes {
+        if primary_view && let Some(primary) = &self.primary_frame {
+            return primary.clone();
+        }
+        self.frame.clone()
     }
 }
 
@@ -92,6 +115,7 @@ pub(crate) fn canonical_frame(event_type: &str, seq: i64, data: &serde_json::Val
 struct SessionChannel {
     workspace_id: String,
     session_id: String,
+    primary_thread_id: String,
     tx: broadcast::Sender<SessionEventFrame>,
     wake: Notify,
     published_seq: AtomicI64,
@@ -201,12 +225,24 @@ impl SessionEventFanout {
                 return Ok(channel.tx.subscribe());
             }
         }
+        let primary_thread_id = self
+            .store
+            .with_workspace_context(
+                workspace_id,
+                self.store
+                    .session_primary_thread_id(workspace_id, session_id),
+            )
+            .await
+            .map_err(|error| {
+                tracing::debug!(%error, "session fan-out primary thread lookup unavailable");
+                error
+            })?;
         let published_seq = self
             .store
             .with_workspace_context(
                 workspace_id,
                 self.store
-                    .max_session_event_seq(workspace_id, session_id, None),
+                    .max_session_event_seq_raw(workspace_id, session_id),
             )
             .await
             .map_err(|error| {
@@ -217,6 +253,7 @@ impl SessionEventFanout {
         let channel = Arc::new(SessionChannel {
             workspace_id: workspace_id.to_owned(),
             session_id: session_id.to_owned(),
+            primary_thread_id,
             tx,
             wake: Notify::new(),
             published_seq: AtomicI64::new(published_seq),
@@ -293,10 +330,9 @@ async fn run_session_pump(
             let rows = store
                 .with_workspace_context(
                     &channel.workspace_id,
-                    store.list_session_events_after(
+                    store.list_session_events_after_raw(
                         &channel.workspace_id,
                         &channel.session_id,
-                        None,
                         after,
                         FANOUT_PAGE_LIMIT,
                     ),
@@ -311,7 +347,8 @@ async fn run_session_pump(
                     let mut last_seq = after;
                     for row in rows {
                         last_seq = row.seq;
-                        let frame = SessionEventFrame::from_row(&row);
+                        let frame =
+                            SessionEventFrame::from_row(&row, Some(&channel.primary_thread_id));
                         crate::metrics::global().sse_fanout_frame();
                         if channel.tx.send(frame).is_err() {
                             return;

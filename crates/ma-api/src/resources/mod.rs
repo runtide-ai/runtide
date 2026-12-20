@@ -2,6 +2,7 @@
 
 //! Request bodies and validation rules for the resource endpoints.
 
+mod agent_tools;
 mod agents;
 mod common;
 mod complete;
@@ -10,6 +11,7 @@ mod deployments;
 mod dreams;
 mod environments;
 mod memory;
+mod multiagent;
 mod tunnels;
 mod user_profiles;
 mod vaults;
@@ -19,7 +21,7 @@ mod tests;
 
 pub use agents::{
     CreateAgentRequest, UpdateAgentRequest, normalize_model, validate_agent_mcp_references,
-    validate_mcp_servers, validate_model, validate_multiagent, validate_skills, validate_tools,
+    validate_mcp_servers, validate_model, validate_skills, validate_tools,
 };
 pub use common::{
     AGENT_MEMORY_BETA, DREAMING_BETA, ListParams, MANAGED_AGENTS_BETA, MCP_TUNNELS_BETA,
@@ -49,6 +51,7 @@ pub use memory::{
     UpdateMemoryStoreRequest, validate_content_sha256, validate_memory_path,
     validate_memory_path_prefix,
 };
+pub use multiagent::validate_multiagent;
 pub use tunnels::{
     CreateTunnelCertificateRequest, CreateTunnelRequest, MAX_TUNNEL_CERTIFICATE_BYTES,
     MAX_TUNNEL_CERTIFICATES, MAX_TUNNEL_DISPLAY_NAME_CHARS, MAX_TUNNEL_ROTATE_REASON_CHARS,

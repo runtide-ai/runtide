@@ -350,6 +350,7 @@ CREATE TABLE {SESSION_EVENTS_PART} (
     created_at timestamptz NOT NULL DEFAULT now(),
     schema_version smallint NOT NULL DEFAULT 1,
     provider_event_id text,
+    primary_visible boolean NOT NULL DEFAULT true,
     PRIMARY KEY (session_id, seq),
     UNIQUE (session_id, id)
 ) PARTITION BY HASH (session_id);
@@ -361,6 +362,9 @@ CREATE INDEX {SESSION_EVENTS_PART}_workspace_session_seq_idx
     ON {SESSION_EVENTS_PART} (workspace_id, session_id, seq);
 CREATE INDEX {SESSION_EVENTS_PART}_workspace_session_thread_seq_idx
     ON {SESSION_EVENTS_PART} (workspace_id, session_id, thread_id, seq);
+CREATE INDEX {SESSION_EVENTS_PART}_primary_visible_idx
+    ON {SESSION_EVENTS_PART} (workspace_id, session_id, seq)
+    WHERE primary_visible;
 ALTER TABLE {SESSION_EVENTS_PART}
     ADD CONSTRAINT {SESSION_EVENTS_PART}_workspace_fk
     FOREIGN KEY (workspace_id) REFERENCES workspaces (id) ON DELETE CASCADE;
@@ -408,9 +412,9 @@ def backfill(psql: Psql, database: str) -> dict:
         f"""
 INSERT INTO {SESSION_EVENTS_PART}
     (workspace_id, session_id, seq, id, thread_id, type, data, created_at,
-     schema_version, provider_event_id)
+     schema_version, provider_event_id, primary_visible)
 SELECT workspace_id, session_id, seq, id, thread_id, type, data, created_at,
-       schema_version, provider_event_id
+       schema_version, provider_event_id, primary_visible
 FROM {SESSION_EVENTS};
 INSERT INTO {USAGE_LEDGER_PART}
     (id, workspace_id, session_id, attempt_id, provider_id, model, input_tokens,
@@ -1112,6 +1116,8 @@ def cutover_statements(partitions: int) -> list[str]:
         "RENAME TO session_events_workspace_session_seq_idx;",
         f"ALTER INDEX {SESSION_EVENTS_PART}_workspace_session_thread_seq_idx "
         "RENAME TO session_events_workspace_session_thread_seq_idx;",
+        f"ALTER INDEX {SESSION_EVENTS_PART}_primary_visible_idx "
+        "RENAME TO session_events_primary_visible_idx;",
         f"ALTER TABLE {SESSION_EVENTS} RENAME CONSTRAINT "
         f"{SESSION_EVENTS_PART}_workspace_fk TO session_events_workspace_fk;",
         f"ALTER TABLE {SESSION_EVENTS} RENAME CONSTRAINT "
@@ -1298,14 +1304,15 @@ CREATE TABLE session_events_restored (
     created_at timestamptz NOT NULL DEFAULT now(),
     schema_version smallint NOT NULL DEFAULT 1,
     provider_event_id text,
+    primary_visible boolean NOT NULL DEFAULT true,
     PRIMARY KEY (session_id, seq),
     UNIQUE (session_id, id)
 );
 INSERT INTO session_events_restored
   (workspace_id, session_id, seq, id, thread_id, type, data, created_at,
-   schema_version, provider_event_id)
+   schema_version, provider_event_id, primary_visible)
 SELECT workspace_id, session_id, seq, id, thread_id, type, data, created_at,
-       schema_version, provider_event_id
+       schema_version, provider_event_id, primary_visible
 FROM {SESSION_EVENTS};
 CREATE INDEX session_events_restored_type_idx
   ON session_events_restored (session_id, type, seq);
@@ -1313,6 +1320,9 @@ CREATE INDEX session_events_restored_workspace_session_seq_idx
   ON session_events_restored (workspace_id, session_id, seq);
 CREATE INDEX session_events_restored_workspace_session_thread_seq_idx
   ON session_events_restored (workspace_id, session_id, thread_id, seq);
+CREATE INDEX session_events_restored_primary_visible_idx
+  ON session_events_restored (workspace_id, session_id, seq)
+  WHERE primary_visible;
 
 CREATE TABLE usage_ledger_restored (
     id bigserial,
@@ -1364,6 +1374,8 @@ ALTER INDEX session_events_restored_workspace_session_seq_idx
   RENAME TO session_events_workspace_session_seq_idx;
 ALTER INDEX session_events_restored_workspace_session_thread_seq_idx
   RENAME TO session_events_workspace_session_thread_seq_idx;
+ALTER INDEX session_events_restored_primary_visible_idx
+  RENAME TO session_events_primary_visible_idx;
 ALTER TABLE session_events ADD CONSTRAINT session_events_workspace_fk
   FOREIGN KEY (workspace_id) REFERENCES workspaces (id) ON DELETE CASCADE NOT VALID;
 ALTER TABLE session_events ADD CONSTRAINT session_events_workspace_session_fk

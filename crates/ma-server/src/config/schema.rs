@@ -372,6 +372,62 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
         secret: false,
         description: "Explicit operator opt-in for stdio ACP commands in production.",
     },
+    SettingSpec {
+        key: "web_allowed_hosts",
+        env: ENV_WEB_ALLOWED_HOSTS,
+        aliases: &[],
+        secret: false,
+        description: "Comma-separated web tool hostnames allowed to resolve privately in production.",
+    },
+    SettingSpec {
+        key: "web_timeout_seconds",
+        env: ENV_WEB_TIMEOUT_SECONDS,
+        aliases: &[],
+        secret: false,
+        description: "Per-operation timeout in seconds for web_fetch and web_search.",
+    },
+    SettingSpec {
+        key: "web_fetch_max_bytes",
+        env: ENV_WEB_FETCH_MAX_BYTES,
+        aliases: &[],
+        secret: false,
+        description: "Maximum response bytes read for one web_fetch request.",
+    },
+    SettingSpec {
+        key: "web_fetch_max_redirects",
+        env: ENV_WEB_FETCH_MAX_REDIRECTS,
+        aliases: &[],
+        secret: false,
+        description: "Maximum redirects followed by one web_fetch request.",
+    },
+    SettingSpec {
+        key: "web_search_endpoint",
+        env: ENV_WEB_SEARCH_ENDPOINT,
+        aliases: &[],
+        secret: false,
+        description: "Tavily-compatible JSON search endpoint for web_search; unset disables the tool.",
+    },
+    SettingSpec {
+        key: "web_search_api_key",
+        env: ENV_WEB_SEARCH_API_KEY,
+        aliases: &[],
+        secret: true,
+        description: "Optional bearer API key for the web_search endpoint (redacted in reports).",
+    },
+    SettingSpec {
+        key: "multiagent_max_concurrent_threads",
+        env: ENV_MULTIAGENT_MAX_CONCURRENT_THREADS,
+        aliases: &[],
+        secret: false,
+        description: "Maximum active unsettled child delegations per multiagent session (1-25).",
+    },
+    SettingSpec {
+        key: "multiagent_max_threads_per_session",
+        env: ENV_MULTIAGENT_MAX_THREADS_PER_SESSION,
+        aliases: &[],
+        secret: false,
+        description: "Maximum total child threads created per multiagent session (1-1000).",
+    },
 ];
 
 /// Returns the setting specification for a documented configuration-file key.

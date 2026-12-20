@@ -272,7 +272,7 @@ async fn settling_the_same_attempt_twice_books_usage_once() {
             session: None,
             run: HarnessRunUpdate::default(),
             attempts: vec![attempt(state, input, output)],
-            tool_calls: Vec::new(),
+            ..Default::default()
         };
 
         env.store

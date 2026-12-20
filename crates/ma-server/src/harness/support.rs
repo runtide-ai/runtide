@@ -8,7 +8,7 @@ use ma_harness::context::AttemptState;
 use ma_harness::events;
 use ma_harness::model::{AssistantMessage, ModelUsage};
 use ma_store::harness::{HarnessToolCallRow, HarnessToolCallWrite};
-use ma_store::sessions::{NewSessionEvent, SessionRow};
+use ma_store::sessions::NewSessionEvent;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -74,7 +74,7 @@ pub(super) fn work_generation_matches(call_generation: Option<i64>, work_generat
 pub(super) fn is_open_call(state: &str) -> bool {
     matches!(
         state,
-        "pending_confirmation" | "dispatched" | "waiting_custom_result"
+        "pending_confirmation" | "dispatched" | "waiting_custom_result" | "waiting_thread"
     )
 }
 
@@ -93,6 +93,7 @@ pub(super) fn completed_call(
         claim_generation: None,
         result_event_id: Some(result_event_id),
         mcp_snapshot_sha256: None,
+        child_thread_id: None,
     }
 }
 
@@ -107,35 +108,21 @@ pub(super) fn park_state(
             .find(|write| write.tool_use_id == tool_use_id)
             .map(|write| write.state.as_str())
     };
-    let pending_confirmation = writes
-        .iter()
-        .any(|call| call.state == "pending_confirmation")
-        || open_calls.iter().any(|call| {
-            call.state == "pending_confirmation" && written_state(&call.tool_use_id).is_none()
-        });
-    if pending_confirmation {
-        return "waiting_confirmation";
-    }
-    let waiting_custom_result = writes
-        .iter()
-        .any(|call| call.state == "waiting_custom_result")
-        || open_calls.iter().any(|call| {
-            call.state == "waiting_custom_result" && written_state(&call.tool_use_id).is_none()
-        });
-    if waiting_custom_result {
+    let has_state = |target: &str| {
+        writes.iter().any(|call| call.state == target)
+            || open_calls
+                .iter()
+                .any(|call| call.state == target && written_state(&call.tool_use_id).is_none())
+    };
+    if has_state("pending_confirmation") {
+        "waiting_confirmation"
+    } else if has_state("waiting_custom_result") {
         "waiting_custom_tool"
-    } else {
+    } else if has_state("dispatched") {
         "waiting_worker"
+    } else {
+        "waiting_thread"
     }
-}
-
-pub(super) fn stop_reason_type(session: &SessionRow) -> Option<String> {
-    session
-        .stop_reason
-        .as_ref()
-        .and_then(|value| value.get("type"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
 }
 
 pub(super) fn requires_action_reason(event_ids: &[String]) -> Value {
@@ -162,10 +149,10 @@ pub(super) fn find_user_result<'a>(
     events: &'a [StoredEvent],
     call: &HarnessToolCallRow,
 ) -> Option<&'a StoredEvent> {
-    let (event_type, field) = if call.family == "custom" {
-        ("user.custom_tool_result", "custom_tool_use_id")
-    } else {
-        ("user.tool_result", "tool_use_id")
+    let (event_type, field) = match call.family.as_str() {
+        "custom" => ("user.custom_tool_result", "custom_tool_use_id"),
+        "web" => return None,
+        _ => ("user.tool_result", "tool_use_id"),
     };
     events.iter().rev().find(|event| {
         event.event_type == event_type
@@ -183,15 +170,33 @@ pub(super) fn find_tool_confirmation<'a>(
     })
 }
 
-pub(super) fn has_unhandled_interrupt(events: &[StoredEvent], turn_start_seq: i64) -> bool {
+pub(super) fn has_unhandled_interrupt_for_thread(
+    events: &[StoredEvent],
+    thread_id: &str,
+    primary_thread_id: &str,
+    turn_start_seq: i64,
+) -> bool {
     let mut pending = false;
     for event in events.iter().filter(|event| event.seq >= turn_start_seq) {
-        match event.event_type.as_str() {
-            "user.interrupt" => pending = true,
-            "session.status_running" | "session.status_idle" | "session.status_terminated" => {
-                pending = false;
+        let ev_tid = event.thread_id.as_deref();
+        if ev_tid == Some(thread_id) || ev_tid.is_none() {
+            match event.event_type.as_str() {
+                "user.interrupt" => pending = true,
+                "session.status_running"
+                | "session.status_idle"
+                | "session.status_terminated"
+                | "session.thread_status_running"
+                | "session.thread_status_idle"
+                | "session.thread_status_terminated" => {
+                    pending = false;
+                }
+                _ => {}
             }
-            _ => {}
+        } else if ev_tid == Some(primary_thread_id)
+            && event.event_type == "user.interrupt"
+            && event.data.get("session_thread_id").is_none()
+        {
+            pending = true;
         }
     }
     pending

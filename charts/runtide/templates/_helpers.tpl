@@ -109,6 +109,9 @@ production guards documented in docs/helm.md.
 {{- if and .Values.server.observability.otelExporterOtlpEndpoint (not (hasPrefix "https://" .Values.server.observability.otelExporterOtlpEndpoint)) -}}
 {{- fail "deploymentProfile=production requires server.observability.otelExporterOtlpEndpoint to use https" -}}
 {{- end -}}
+{{- if and .Values.server.web.searchEndpoint (not (hasPrefix "https://" .Values.server.web.searchEndpoint)) -}}
+{{- fail "deploymentProfile=production requires server.web.searchEndpoint to use https" -}}
+{{- end -}}
 {{- if not (has .Values.worker.sandbox.provider (list "container" "kubernetes")) -}}
 {{- fail "deploymentProfile=production requires worker.sandbox.provider=container or kubernetes" -}}
 {{- end -}}

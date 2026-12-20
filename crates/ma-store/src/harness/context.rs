@@ -4,7 +4,7 @@
 
 use sqlx::{FromRow, Row};
 
-use crate::sessions::{SESSION_COLUMNS, SessionRow};
+use crate::sessions::{SESSION_COLUMNS, SessionRow, SessionThreadRow, THREAD_COLUMNS};
 use crate::{Store, StoreError};
 
 impl Store {
@@ -31,5 +31,29 @@ impl Store {
         let primary_thread_id: Option<String> = row.try_get("primary_thread_id")?;
         let primary = primary_thread_id.ok_or(StoreError::NotFound)?;
         Ok((session, primary))
+    }
+
+    /// Loads the session, the claimed run's executing thread row, and the primary thread id.
+    pub async fn harness_run_context(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        thread_id: &str,
+    ) -> Result<(SessionRow, SessionThreadRow, String), StoreError> {
+        let (session, primary) = self
+            .harness_session_context(workspace_id, session_id)
+            .await?;
+        let mut conn = self.scoped_conn(workspace_id).await?;
+        let thread = sqlx::query_as::<_, SessionThreadRow>(&format!(
+            "SELECT {THREAD_COLUMNS} FROM session_threads \
+             WHERE workspace_id = $1 AND session_id = $2 AND id = $3"
+        ))
+        .bind(workspace_id)
+        .bind(session_id)
+        .bind(thread_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        Ok((session, thread, primary))
     }
 }

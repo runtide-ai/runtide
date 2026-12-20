@@ -14,21 +14,23 @@ use ma_harness::driver::{
 use ma_harness::events;
 use ma_harness::provider::{ModelProviderRoute, ProviderFailure};
 use ma_store::harness::{
-    HarnessAttemptWrite, HarnessCommit, HarnessLease, HarnessRunUpdate, HarnessSessionUpdate,
-    INTERRUPT_PENDING_CONFLICT,
+    CancelChildrenMode, HarnessAttemptWrite, HarnessCommit, HarnessLease, HarnessRunUpdate,
+    HarnessSessionUpdate, INTERRUPT_PENDING_CONFLICT,
 };
 use ma_store::{SessionPreview, StoreError};
 use serde_json::{Value, json};
 
 use super::interrupt_hub::InterruptSubscription;
+use super::subagent::ThreadContext;
 use super::support::{add_usage, model_usage, new_event, request_manifest};
 use super::{HarnessError, HarnessRuntime};
 
 pub(super) struct ServerHarnessHost<'a> {
     runtime: &'a HarnessRuntime,
     lease: &'a HarnessLease,
+    ctx: &'a ThreadContext,
     interrupt: &'a InterruptSubscription,
-    session_status: Mutex<String>,
+    thread_status: Mutex<String>,
     session_usage: Mutex<Value>,
 }
 
@@ -36,16 +38,16 @@ impl<'a> ServerHarnessHost<'a> {
     pub(super) fn new(
         runtime: &'a HarnessRuntime,
         lease: &'a HarnessLease,
+        ctx: &'a ThreadContext,
         interrupt: &'a InterruptSubscription,
-        initial_status: String,
-        initial_usage: Value,
     ) -> Self {
         Self {
             runtime,
             lease,
+            ctx,
             interrupt,
-            session_status: Mutex::new(initial_status),
-            session_usage: Mutex::new(initial_usage),
+            thread_status: Mutex::new(ctx.effective_status().to_owned()),
+            session_usage: Mutex::new(ctx.session.usage.clone()),
         }
     }
 
@@ -65,14 +67,14 @@ impl<'a> ServerHarnessHost<'a> {
     }
 
     fn current_status(&self) -> String {
-        match self.session_status.lock() {
+        match self.thread_status.lock() {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
     }
 
     fn set_status(&self, status: &str) {
-        let mut guard = match self.session_status.lock() {
+        let mut guard = match self.thread_status.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
@@ -96,9 +98,10 @@ impl HarnessHost for ServerHarnessHost<'_> {
         match self
             .runtime
             .store
-            .has_unhandled_interrupt(
+            .has_unhandled_interrupt_for_thread(
                 &self.lease.workspace_id,
                 &self.lease.session_id,
+                &self.lease.thread_id,
                 self.lease.turn_start_seq,
             )
             .await
@@ -164,7 +167,7 @@ impl HarnessHost for ServerHarnessHost<'_> {
         );
         let mut start_events = Vec::new();
         if status_needed {
-            start_events.push(new_event(events::status_running(&ts)));
+            start_events.push(self.ctx.status_event("running", None, &ts));
         }
         start_events.push(new_event(start_draft));
         let mut start_commit = HarnessCommit {
@@ -187,11 +190,8 @@ impl HarnessHost for ServerHarnessHost<'_> {
             ..Default::default()
         };
         if status_needed {
-            start_commit.session = Some(HarnessSessionUpdate {
-                status: Some("running".to_owned()),
-                stop_reason: Some(Value::Null),
-                usage: None,
-            });
+            self.ctx
+                .apply_status_to_commit(&mut start_commit, "running", Some(Value::Null), false);
         }
         match self.runtime.commit(self.lease, start_commit).await {
             Ok(_) => {
@@ -244,22 +244,17 @@ impl HarnessHost for ServerHarnessHost<'_> {
         let evs = vec![
             new_event(end),
             new_event(error_event),
-            new_event(events::status_rescheduled(&ts_err)),
+            self.ctx.status_event("rescheduling", None, &ts_err),
         ];
+        let mut commit = HarnessCommit {
+            events: evs,
+            attempts: vec![attempt_write],
+            ..Default::default()
+        };
+        self.ctx
+            .apply_status_to_commit(&mut commit, "rescheduling", None, false);
         self.runtime
-            .commit(
-                self.lease,
-                HarnessCommit {
-                    events: evs,
-                    session: Some(HarnessSessionUpdate {
-                        status: Some("rescheduling".to_owned()),
-                        stop_reason: None,
-                        usage: None,
-                    }),
-                    attempts: vec![attempt_write],
-                    ..Default::default()
-                },
-            )
+            .commit(self.lease, commit)
             .await
             .map_err(|error| DriverError::Host(error.to_string()))?;
         self.set_status("rescheduling");
@@ -286,6 +281,7 @@ impl HarnessHost for ServerHarnessHost<'_> {
             object.insert("trigger".to_owned(), json!(compaction.trigger.as_str()));
             object.insert("tokens_before".to_owned(), json!(compaction.tokens_before));
         }
+        let usage_delta = usage.clone();
         let attempt = HarnessAttemptWrite {
             id: new_id(IdPrefix::ModelAttempt),
             start_event_id: checkpoint_event_id,
@@ -302,11 +298,7 @@ impl HarnessHost for ServerHarnessHost<'_> {
                 self.lease,
                 HarnessCommit {
                     events: vec![new_event(draft)],
-                    session: Some(HarnessSessionUpdate {
-                        status: None,
-                        stop_reason: None,
-                        usage: Some(next_session_usage.clone()),
-                    }),
+                    usage_delta: Some(usage_delta),
                     attempts: vec![attempt],
                     ..Default::default()
                 },
@@ -322,10 +314,11 @@ impl HarnessRuntime {
     pub(super) async fn commit_driver_failure(
         &self,
         lease: &HarnessLease,
+        ctx: &ThreadContext,
         failed: DriverStepFailure,
     ) -> Result<(), HarnessError> {
         let Some(attempt) = failed.attempt else {
-            return self.fail_terminal(lease, &failed.failure).await;
+            return self.fail_terminal(lease, ctx, &failed.failure).await;
         };
         let ts_err = events::now_timestamp();
         let usage = model_usage(None);
@@ -356,43 +349,37 @@ impl HarnessRuntime {
                 "retryable": failed.failure.retryable,
             })),
         };
-        let (terminal_event, session_status, stop_reason) = if failed.exhausted {
-            let reason = events::stop_reason("retries_exhausted");
-            (
-                events::status_idle(reason.clone(), &ts_err),
-                "idle",
-                Some(reason),
-            )
+        let (next_status, stop_reason) = if ctx.is_child || failed.exhausted {
+            ("idle", Some(events::stop_reason("retries_exhausted")))
         } else {
-            (
-                events::status_terminated(&ts_err),
-                "terminated",
-                Some(Value::Null),
-            )
+            ("terminated", Some(Value::Null))
         };
-        self.commit(
-            lease,
-            HarnessCommit {
-                events: vec![
-                    new_event(end),
-                    new_event(error_event),
-                    new_event(terminal_event),
-                ],
-                session: Some(HarnessSessionUpdate {
-                    status: Some(session_status.to_owned()),
-                    stop_reason,
-                    usage: None,
-                }),
-                run: HarnessRunUpdate {
-                    state: Some("failed".to_owned()),
-                    release_lease: true,
-                    ..Default::default()
-                },
-                attempts: vec![attempt_write],
+        let terminal_event = ctx.status_event(next_status, stop_reason.clone(), &ts_err);
+        let mut commit = HarnessCommit {
+            events: vec![new_event(end), new_event(error_event), terminal_event],
+            run: HarnessRunUpdate {
+                state: Some("failed".to_owned()),
+                release_lease: true,
                 ..Default::default()
             },
-        )
-        .await?;
+            attempts: vec![attempt_write],
+            wake_parent_run: ctx.is_child,
+            cancel_children: if !ctx.is_child && ctx.is_multiagent {
+                CancelChildrenMode::AllActive
+            } else {
+                CancelChildrenMode::None
+            },
+            ..Default::default()
+        };
+        ctx.apply_status_to_commit(&mut commit, next_status, stop_reason, next_status == "idle");
+        if !ctx.is_child && next_status == "terminated" && ctx.is_multiagent {
+            commit.session = Some(HarnessSessionUpdate {
+                status: Some("terminated".to_owned()),
+                stop_reason: Some(Value::Null),
+                usage: None,
+            });
+        }
+        self.commit(lease, commit).await?;
         Ok(())
     }
 }

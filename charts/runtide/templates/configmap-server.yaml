@@ -35,6 +35,13 @@ data:
   MA_HARNESS_MODEL_TIMEOUT_SECONDS: {{ .Values.server.harness.modelTimeoutSeconds | quote }}
   MA_HARNESS_CONCURRENCY: {{ .Values.server.harness.concurrency | quote }}
   MA_MCP_ALLOWED_HOSTS: {{ .Values.server.mcpAllowedHosts | quote }}
+  MA_WEB_ALLOWED_HOSTS: {{ .Values.server.web.allowedHosts | quote }}
+  MA_WEB_TIMEOUT_SECONDS: {{ .Values.server.web.timeoutSeconds | quote }}
+  MA_WEB_FETCH_MAX_BYTES: {{ .Values.server.web.fetchMaxBytes | quote }}
+  MA_WEB_FETCH_MAX_REDIRECTS: {{ .Values.server.web.fetchMaxRedirects | quote }}
+  MA_WEB_SEARCH_ENDPOINT: {{ .Values.server.web.searchEndpoint | quote }}
+  MA_MULTIAGENT_MAX_CONCURRENT_THREADS: {{ .Values.server.multiagent.maxConcurrentThreads | quote }}
+  MA_MULTIAGENT_MAX_THREADS_PER_SESSION: {{ .Values.server.multiagent.maxThreadsPerSession | quote }}
   MA_OIDC_ISSUER: {{ .Values.server.oidc.issuer | quote }}
   MA_OIDC_AUDIENCE: {{ .Values.server.oidc.audience | quote }}
   MA_OIDC_JWKS_URI: {{ .Values.server.oidc.jwksUri | quote }}

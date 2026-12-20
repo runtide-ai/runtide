@@ -143,3 +143,194 @@ async fn mcp_references_validate_merged_updates_and_session_overrides() {
     .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
 }
+
+#[tokio::test]
+async fn multiagent_roster_resolves_pins_and_fails_closed() {
+    let (router, _workspace, key) = setup().await;
+    let (other_router, _other_workspace, other_key) = setup().await;
+    let (status, member) = send(
+        &router,
+        "POST",
+        "/v1/agents",
+        &key,
+        Some(json!({
+            "name": "researcher",
+            "model": "claude-sonnet-4-6",
+            "system": "research"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{member}");
+    let member_id = member["id"].as_str().expect("member id").to_owned();
+
+    let (status, coordinator) = send(
+        &router,
+        "POST",
+        "/v1/agents",
+        &key,
+        Some(json!({
+            "name": "coordinator",
+            "model": "claude-sonnet-4-6",
+            "multiagent": {
+                "type": "coordinator",
+                "agents": [member_id.clone(), {"type": "self"}]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{coordinator}");
+    let coordinator_id = coordinator["id"]
+        .as_str()
+        .expect("coordinator id")
+        .to_owned();
+    assert_eq!(
+        coordinator["multiagent"],
+        json!({
+            "type": "coordinator",
+            "agents": [
+                {"type": "agent", "id": member_id, "version": 1},
+                {"type": "agent", "id": coordinator_id, "version": 1}
+            ]
+        })
+    );
+
+    let (status, frozen) = send(
+        &router,
+        "POST",
+        &format!("/v1/agents/{coordinator_id}"),
+        &key,
+        Some(json!({"system": "coordinator v2"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{frozen}");
+    assert_eq!(frozen["version"], 2);
+    assert_eq!(frozen["multiagent"], coordinator["multiagent"]);
+
+    let (status, rer_resolved) = send(
+        &router,
+        "POST",
+        &format!("/v1/agents/{coordinator_id}"),
+        &key,
+        Some(json!({
+            "multiagent": {
+                "type": "coordinator",
+                "agents": [member_id.clone(), {"type": "self"}]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rer_resolved}");
+    assert_eq!(rer_resolved["version"], 3);
+    assert_eq!(
+        rer_resolved["multiagent"]["agents"][1],
+        json!({"type": "agent", "id": coordinator_id, "version": 3})
+    );
+
+    let (status, fetched) = send(
+        &router,
+        "GET",
+        &format!("/v1/agents/{coordinator_id}"),
+        &key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fetched}");
+    assert_eq!(fetched["multiagent"], rer_resolved["multiagent"]);
+
+    let (status, other_member) = send(
+        &other_router,
+        "POST",
+        "/v1/agents",
+        &other_key,
+        Some(json!({"name": "foreign", "model": "claude-sonnet-4-6"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{other_member}");
+    let foreign_id = other_member["id"].as_str().expect("foreign id").to_owned();
+
+    let (status, archived_member) = send(
+        &router,
+        "POST",
+        "/v1/agents",
+        &key,
+        Some(json!({"name": "archived", "model": "claude-sonnet-4-6"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{archived_member}");
+    let archived_id = archived_member["id"]
+        .as_str()
+        .expect("archived id")
+        .to_owned();
+    let (status, _) = send(
+        &router,
+        "POST",
+        &format!("/v1/agents/{archived_id}/archive"),
+        &key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    for (name, agents) in [
+        ("duplicate", json!([member_id, member_id])),
+        ("double-self", json!([{"type": "self"}, {"type": "self"}])),
+        ("missing", json!(["agt_missing"])),
+        ("archived", json!([archived_id])),
+        ("cross-workspace", json!([foreign_id])),
+        (
+            "nested",
+            json!([{"type": "agent", "id": coordinator_id, "version": 1}]),
+        ),
+    ] {
+        let (status, rejected) = send(
+            &router,
+            "POST",
+            "/v1/agents",
+            &key,
+            Some(json!({
+                "name": format!("bad-{name}"),
+                "model": "claude-sonnet-4-6",
+                "multiagent": {"type": "coordinator", "agents": agents}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {rejected}");
+        assert_eq!(
+            rejected["error"]["type"], "invalid_request_error",
+            "{name}: {rejected}"
+        );
+    }
+
+    let (status, environment) = send(
+        &router,
+        "POST",
+        "/v1/environments",
+        &key,
+        Some(json!({"name": "multiagent-admission"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{environment}");
+    let environment_id = environment["id"].as_str().expect("environment id");
+    let (status, session) = send(
+        &router,
+        "POST",
+        "/v1/sessions",
+        &key,
+        Some(json!({
+            "agent": coordinator_id,
+            "environment_id": environment_id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let roster = session["agent"]["multiagent"]["agents"]
+        .as_array()
+        .expect("session roster definitions");
+    assert_eq!(roster.len(), 2);
+    assert_eq!(roster[0]["id"], member_id);
+    assert_eq!(roster[0]["name"], "researcher");
+    assert!(roster[0].get("multiagent").is_none());
+    assert_eq!(roster[1]["id"], coordinator_id);
+    assert_eq!(roster[1]["version"], rer_resolved["version"]);
+    assert!(roster[1].get("multiagent").is_none());
+}

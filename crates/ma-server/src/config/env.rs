@@ -15,7 +15,10 @@ fn parse_log_format_value(value: Option<String>) -> Result<LogFormat, ConfigErro
     }
 }
 
-fn validate_public_url(name: &'static str, value: &str) -> Result<url::Url, ConfigError> {
+pub(super) fn validate_public_url(
+    name: &'static str,
+    value: &str,
+) -> Result<url::Url, ConfigError> {
     let parsed = url::Url::parse(value).map_err(|error| ConfigError::Invalid {
         name,
         reason: error.to_string(),
@@ -282,6 +285,8 @@ impl Config {
                 None => false,
                 Some(value) => parse_bool(ENV_ACP_ALLOW_STDIO_IN_PRODUCTION, &value)?,
             };
+        let web = web::parse(&lookup)?;
+        let multiagent = multiagent::parse(&lookup)?;
         let (anthropic_base_url, anthropic_base_url_env) =
             match optional(&lookup, ENV_MA_ANTHROPIC_BASE_URL) {
                 Some(value) => (value, ENV_MA_ANTHROPIC_BASE_URL),
@@ -381,11 +386,13 @@ impl Config {
             auth_max_concurrent,
             acp_harnesses,
             acp_allow_stdio_in_production,
+            web,
+            multiagent,
         })
     }
 }
 
-fn optional<F>(lookup: &F, name: &'static str) -> Option<String>
+pub(super) fn optional<F>(lookup: &F, name: &'static str) -> Option<String>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -415,7 +422,7 @@ fn parse_u32(name: &'static str, value: &str) -> Result<u32, ConfigError> {
         })
 }
 
-fn parse_positive<T>(
+pub(super) fn parse_positive<T>(
     name: &'static str,
     value: Option<String>,
     default: T,
@@ -440,7 +447,7 @@ where
     }
 }
 
-fn parse_usize(name: &'static str, value: &str) -> Result<usize, ConfigError> {
+pub(super) fn parse_usize(name: &'static str, value: &str) -> Result<usize, ConfigError> {
     value
         .trim()
         .parse::<usize>()

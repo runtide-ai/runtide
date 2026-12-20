@@ -181,7 +181,49 @@ fn execution_objects_reject_unknown_fields() {
         })))
         .is_err()
     );
-    assert!(validate_multiagent(Some(&serde_json::json!({"type": "coordinator"}))).is_ok());
+}
+
+#[test]
+fn multiagent_roster_structure_is_strict_and_distinct() {
+    assert!(validate_multiagent(None).is_ok());
+    for valid in [
+        serde_json::json!({"type": "coordinator", "agents": ["agent_a"]}),
+        serde_json::json!({
+            "type": "coordinator",
+            "agents": [{"type": "agent", "id": "agent_a", "version": 2}, {"type": "self"}]
+        }),
+    ] {
+        assert!(validate_multiagent(Some(&valid)).is_ok(), "{valid}");
+    }
+    for invalid in [
+        serde_json::json!({"type": "coordinator"}),
+        serde_json::json!({"type": "coordinator", "agents": []}),
+        serde_json::json!({"type": "coordinator", "agents": ["a", "a"]}),
+        serde_json::json!({
+            "type": "coordinator",
+            "agents": ["a", {"type": "agent", "id": "a", "version": 1}]
+        }),
+        serde_json::json!({
+            "type": "coordinator",
+            "agents": [{"type": "self"}, {"type": "self"}]
+        }),
+        serde_json::json!({
+            "type": "coordinator",
+            "agents": [{"type": "agent", "id": "a", "version": 0}]
+        }),
+        serde_json::json!({
+            "type": "coordinator",
+            "agents": [{"type": "agent", "id": "a", "version": 1, "extra": true}]
+        }),
+        serde_json::json!({
+            "type": "coordinator",
+            "agents": [{"type": "swarm"}]
+        }),
+        serde_json::json!({"type": "coordinator", "agents": [""]}),
+        serde_json::json!({"type": "swarm", "agents": ["a"]}),
+    ] {
+        assert!(validate_multiagent(Some(&invalid)).is_err(), "{invalid}");
+    }
 }
 
 #[test]
@@ -570,3 +612,4 @@ fn oauth_refresh_create_and_update_rules() {
     assert!(validate_credential_auth(&partial, false).is_ok());
     assert!(validate_credential_auth(&partial, true).is_err());
 }
+mod web_tools;

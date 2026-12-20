@@ -47,26 +47,53 @@ fn native_v1_capabilities_admit_standard_agent_snapshots() {
     assert!(caps.validate_agent_snapshot(&snapshot).is_ok());
     assert!(caps.validate_session_execution(&snapshot).is_ok());
 
-    let multiagent_snapshot = json!({
+    let unresolved_multiagent_snapshot = json!({
         "name": "coord",
         "model": "claude-sonnet-4-6",
         "multiagent": {"type": "coordinator"}
     });
-    // Option A: Anthropic `/v1/agents` CRUD can still store `multiagent` on native@1,
-    // while session execution fails closed when `subagents == false`.
+    let multiagent_snapshot = json!({
+        "name": "coord",
+        "model": "claude-sonnet-4-6",
+        "multiagent": {
+            "type": "coordinator",
+            "agents": [{
+                "type": "agent",
+                "id": "agt_member",
+                "version": 1,
+                "name": "Member",
+                "model": {"id": "claude-sonnet-4-6"},
+                "system": "help",
+                "tools": []
+            }]
+        }
+    });
+    // `native@1` supports multiagent execution (`subagents == true`); drivers with
+    // `subagents == false` (such as ACP) still allow agent CRUD while failing closed at session
+    // execution. Legacy unresolved snapshots fail closed even on a capable driver.
     assert!(caps.validate_agent_snapshot(&multiagent_snapshot).is_ok());
     assert!(
         caps.validate_session_execution(&multiagent_snapshot)
-            .expect_err("multiagent execution must fail closed on native@1")
-            .contains("multiagent/subagent")
+            .is_ok()
+    );
+    assert!(
+        caps.validate_session_execution(&unresolved_multiagent_snapshot)
+            .expect_err("unresolved multiagent snapshot must fail closed")
+            .contains("unresolved roster")
     );
 
-    let mut subagent_caps = caps;
-    subagent_caps.subagents = true;
+    let mut no_subagents = caps;
+    no_subagents.subagents = false;
     assert!(
-        subagent_caps
-            .validate_session_execution(&multiagent_snapshot)
+        no_subagents
+            .validate_agent_snapshot(&multiagent_snapshot)
             .is_ok()
+    );
+    assert!(
+        no_subagents
+            .validate_session_execution(&multiagent_snapshot)
+            .expect_err("multiagent execution must fail closed when subagents == false")
+            .contains("multiagent/subagent")
     );
 }
 

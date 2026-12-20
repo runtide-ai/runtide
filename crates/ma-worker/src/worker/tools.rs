@@ -21,6 +21,11 @@ pub(super) struct ToolUseCall {
     pub(super) name: String,
     pub(super) input: Value,
     pub(super) evaluated_permission: Option<String>,
+    pub(super) session_thread_id: Option<String>,
+}
+
+pub(super) fn is_worker_tool(name: &str) -> bool {
+    matches!(name, "bash" | "read" | "write" | "edit" | "glob" | "grep")
 }
 
 #[derive(Debug, Default)]
@@ -45,7 +50,7 @@ impl SessionToolState {
                 let Some(name) = event.get("name").and_then(Value::as_str) else {
                     return false;
                 };
-                if self.calls.contains_key(id) {
+                if self.calls.contains_key(id) || !is_worker_tool(name) {
                     return false;
                 }
                 let input = event
@@ -56,6 +61,11 @@ impl SessionToolState {
                     .get("evaluated_permission")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
+                let session_thread_id = event
+                    .get("session_thread_id")
+                    .and_then(Value::as_str)
+                    .filter(|tid| !tid.is_empty())
+                    .map(str::to_owned);
                 self.order.push(id.to_owned());
                 self.calls.insert(
                     id.to_owned(),
@@ -64,6 +74,7 @@ impl SessionToolState {
                         name: name.to_owned(),
                         input,
                         evaluated_permission,
+                        session_thread_id,
                     },
                 );
                 false
@@ -89,19 +100,30 @@ impl SessionToolState {
     }
 
     pub(super) fn next_eligible(&self) -> Option<ToolUseCall> {
+        // An unconfirmed `ask` blocks only subsequent calls belonging to the same thread so
+        // concurrent subagent threads (and the primary thread) never suffer head-of-line blocking.
+        let mut blocked_threads: HashSet<Option<&str>> = HashSet::new();
         for id in &self.order {
             if self.settled.contains(id) || self.started.contains(id) {
                 continue;
             }
             let call = self.calls.get(id)?;
+            let thread_key = call.session_thread_id.as_deref();
+            if blocked_threads.contains(&thread_key) {
+                continue;
+            }
             match call.evaluated_permission.as_deref() {
                 Some("allow") => return Some(call.clone()),
                 Some("ask") => match self.confirmations.get(id) {
                     Some(true) => return Some(call.clone()),
                     Some(false) => continue,
-                    None => return None,
+                    None => {
+                        blocked_threads.insert(thread_key);
+                    }
                 },
-                None | Some(_) => return None,
+                None | Some(_) => {
+                    blocked_threads.insert(thread_key);
+                }
             }
         }
         None
@@ -156,7 +178,7 @@ impl Worker {
                 return Ok(ToolDrive::Continue);
             }
             if matches!(
-                self.post_result_with_retry(client, work, &call.id, &execution, stop_rx, stop_tx)
+                self.post_result_with_retry(client, work, &call, &execution, stop_rx, stop_tx)
                     .await?,
                 ToolDrive::Fatal
             ) {

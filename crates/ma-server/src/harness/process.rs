@@ -11,17 +11,18 @@ use ma_harness::events;
 use ma_harness::policy::ToolCatalog;
 use ma_harness::retry::MAX_RETRY_AFTER_DELAY;
 use ma_store::harness::{
-    ClaimedRun, HarnessAttemptWrite, HarnessCommit, HarnessLease, HarnessRunUpdate,
-    HarnessSessionUpdate, HarnessToolCallRow,
+    CancelChildrenMode, ClaimedRun, HarnessAttemptWrite, HarnessCommit, HarnessLease,
+    HarnessRunUpdate, HarnessSessionUpdate, HarnessThreadUpdate, HarnessToolCallRow,
 };
 use serde_json::{Value, json};
 
 use super::history::HarnessHistory;
 use super::host::ServerHarnessHost;
 use super::recovery::RecoveryAction;
+use super::subagent::ThreadContext;
 use super::support::{
-    attempt_map, has_unhandled_interrupt, is_open_call, model_usage, new_event, route_result_parts,
-    stop_reason_type,
+    attempt_map, has_unhandled_interrupt_for_thread, is_open_call, model_usage, new_event,
+    park_state, route_result_parts,
 };
 use super::{HarnessError, HarnessRuntime, McpDiscoveryOutcome};
 
@@ -75,46 +76,48 @@ impl HarnessRuntime {
             {
                 return Ok(());
             }
-            let (mut session, primary) = self
+            let (session, thread, primary) = self
                 .store
-                .harness_session_context(&lease.workspace_id, &lease.session_id)
+                .harness_run_context(&lease.workspace_id, &lease.session_id, &lease.thread_id)
                 .await?;
-            if session.archived_at.is_some() {
+            if session.archived_at.is_some() || thread.archived_at.is_some() {
                 return Ok(());
             }
-            let Some(driver) = self.resolve_admitted_driver(&lease, &session).await? else {
+            let mut ctx = ThreadContext::new(session, thread, primary);
+            let Some(driver) = self.resolve_admitted_driver(&lease, &ctx).await? else {
                 return Ok(());
             };
             history.refresh(&self.store, &lease).await?;
-            let all_calls = self
+            let open_calls: Vec<HarnessToolCallRow> = self
                 .store
                 .list_session_tool_calls(&lease.workspace_id, &lease.session_id)
-                .await?;
-            let open_calls: Vec<HarnessToolCallRow> = all_calls
+                .await?
                 .into_iter()
-                .filter(|call| is_open_call(&call.state))
+                .filter(|call| call.thread_id == lease.thread_id && is_open_call(&call.state))
                 .collect();
 
             if self.close_stale_attempts(&lease, &mut history).await? {
                 continue;
             }
 
-            let stop_type = stop_reason_type(&session);
-            let idle_requires_action =
-                session.status == "idle" && stop_type.as_deref() == Some("requires_action");
-            let interrupt_applies = matches!(session.status.as_str(), "running" | "rescheduling");
-            if has_unhandled_interrupt(history.events(), lease.turn_start_seq)
-                && interrupt_applies
+            let idle_requires_action = ctx.idle_requires_action();
+            let interrupt_applies = matches!(ctx.effective_status(), "running" | "rescheduling");
+            if has_unhandled_interrupt_for_thread(
+                history.events(),
+                &lease.thread_id,
+                &ctx.primary_thread_id,
+                lease.turn_start_seq,
+            ) && interrupt_applies
                 && !idle_requires_action
             {
-                self.cancel_for_interrupt(&lease, &session, &open_calls, history.events())
+                self.cancel_for_interrupt(&lease, &ctx, &open_calls, history.events())
                     .await?;
                 return Ok(());
             }
 
             match Box::pin(self.settle_open_calls(
                 &lease,
-                &session,
+                &ctx,
                 &open_calls,
                 history.events(),
                 idle_requires_action,
@@ -127,24 +130,25 @@ impl HarnessRuntime {
             }
 
             if !open_calls.is_empty() {
-                self.park_open_calls(&lease, &open_calls).await?;
+                self.park(&lease, park_state(&open_calls, &[])).await?;
                 return Ok(());
             }
 
-            if self.enforce_token_budget(&lease).await? {
+            if self.enforce_token_budget(&lease, &ctx).await? {
                 return Ok(());
             }
 
             let capabilities = driver.descriptor().capabilities;
+            let effective_session = ctx.effective_session_for_thread();
             let discovered_mcp = if capabilities.mcp_tools {
-                match Box::pin(self.discover_mcp_tools(&lease, &session)).await? {
+                match Box::pin(self.discover_mcp_tools(&lease, &effective_session)).await? {
                     McpDiscoveryOutcome::Ready(tools) => tools,
                     McpDiscoveryOutcome::Interrupted => {
-                        self.cancel_after_interrupt(&lease, &session).await?;
+                        self.cancel_after_interrupt(&lease, &ctx).await?;
                         return Ok(());
                     }
                     McpDiscoveryOutcome::Failed(failure) => {
-                        self.fail_mcp_terminal(&lease, &failure).await?;
+                        self.fail_mcp_terminal(&lease, &ctx, &failure).await?;
                         return Ok(());
                     }
                 }
@@ -152,38 +156,33 @@ impl HarnessRuntime {
                 BTreeMap::new()
             };
             let tools = match capabilities
-                .authoritative_tool_catalog(&session.agent_snapshot, &discovered_mcp)
+                .authoritative_tool_catalog(&ctx.thread.agent_snapshot, &discovered_mcp)
             {
                 Ok(tools) => tools,
                 Err(error) => {
-                    self.terminate_harness_error(&lease, &error.to_string())
+                    self.terminate_harness_error(&lease, &ctx, &error.to_string())
                         .await?;
                     return Ok(());
                 }
             };
 
             let memory_stores = self.load_memory_store_resources(&lease).await?;
+            let thread_attempts = history.attempts_for_thread(&lease.thread_id);
             let input = DriverStepInput {
                 workspace_id: lease.workspace_id.clone(),
-                session_id: session.id.clone(),
-                thread_id: primary,
-                session_status: session.status.clone(),
+                session_id: ctx.session.id.clone(),
+                thread_id: lease.thread_id.clone(),
+                session_status: ctx.effective_status().to_owned(),
                 idle_requires_action,
-                agent_snapshot: session.agent_snapshot.clone(),
-                events: history.stored_events_arc(),
-                attempts: attempt_map(history.attempts()),
+                agent_snapshot: ctx.thread.agent_snapshot.clone(),
+                events: history.thread_events_arc(&lease.thread_id),
+                attempts: attempt_map(&thread_attempts),
                 discovered_mcp,
                 memory_stores,
                 max_attempts: self.max_model_attempts,
                 step_timeout: self.model_timeout,
             };
-            let host = ServerHarnessHost::new(
-                self,
-                &lease,
-                &interrupt,
-                session.status.clone(),
-                session.usage.clone(),
-            );
+            let host = ServerHarnessHost::new(self, &lease, &ctx, &interrupt);
             let step_timeout = self.driver_step_timeout(capabilities.compaction);
             let outcome = match tokio::time::timeout(
                 step_timeout,
@@ -193,15 +192,15 @@ impl HarnessRuntime {
             {
                 Ok(result) => result?,
                 Err(_) => {
-                    self.terminate_harness_error(&lease, "harness driver step timed out")
+                    self.terminate_harness_error(&lease, &ctx, "harness driver step timed out")
                         .await?;
                     return Ok(());
                 }
             };
-            session.usage = host.current_usage();
+            ctx.session.usage = host.current_usage();
             if Box::pin(self.apply_driver_outcome(
                 &lease,
-                &session,
+                &ctx,
                 &tools,
                 &open_calls,
                 &mut history,
@@ -234,31 +233,37 @@ impl HarnessRuntime {
     async fn resolve_admitted_driver(
         &self,
         lease: &HarnessLease,
-        session: &ma_store::sessions::SessionRow,
+        ctx: &ThreadContext,
     ) -> Result<Option<std::sync::Arc<dyn ma_harness::driver::HarnessDriver>>, HarnessError> {
         let driver = match self
             .registry
-            .resolve(&session.harness_id, session.harness_version)
+            .resolve(&ctx.session.harness_id, ctx.session.harness_version)
         {
             Ok(driver) => driver,
             Err(_) => {
                 self.terminate_harness_error(
                     lease,
+                    ctx,
                     &format!(
                         "unsupported harness {}@{}; driver is not registered",
-                        session.harness_id, session.harness_version
+                        ctx.session.harness_id, ctx.session.harness_version
                     ),
                 )
                 .await?;
                 return Ok(None);
             }
         };
+        let snapshot_to_validate = if ctx.is_child {
+            &ctx.thread.agent_snapshot
+        } else {
+            &ctx.session.agent_snapshot
+        };
         if let Err(reason) = driver
             .descriptor()
             .capabilities
-            .validate_session_execution(&session.agent_snapshot)
+            .validate_session_execution(snapshot_to_validate)
         {
-            self.terminate_harness_error(lease, &reason).await?;
+            self.terminate_harness_error(lease, ctx, &reason).await?;
             return Ok(None);
         }
         Ok(Some(driver))
@@ -267,29 +272,44 @@ impl HarnessRuntime {
     async fn terminate_harness_error(
         &self,
         lease: &HarnessLease,
+        ctx: &ThreadContext,
         message: &str,
     ) -> Result<(), HarnessError> {
         let ts = events::now_timestamp();
+        let (next_status, stop_reason) = if ctx.is_child {
+            ("idle", Some(events::stop_reason("retries_exhausted")))
+        } else {
+            ("terminated", Some(Value::Null))
+        };
         let err = events::session_error("model_request_failed_error", message, "terminal", &ts);
-        let evs = vec![new_event(err), new_event(events::status_terminated(&ts))];
-        self.commit(
-            lease,
-            HarnessCommit {
-                events: evs,
-                session: Some(HarnessSessionUpdate {
-                    status: Some("terminated".to_owned()),
-                    stop_reason: Some(Value::Null),
-                    usage: None,
-                }),
-                run: HarnessRunUpdate {
-                    state: Some("failed".to_owned()),
-                    release_lease: true,
-                    ..Default::default()
-                },
+        let evs = vec![
+            new_event(err),
+            ctx.status_event(next_status, stop_reason.clone(), &ts),
+        ];
+        let mut commit = HarnessCommit {
+            events: evs,
+            run: HarnessRunUpdate {
+                state: Some("failed".to_owned()),
+                release_lease: true,
                 ..Default::default()
             },
-        )
-        .await?;
+            wake_parent_run: ctx.is_child,
+            cancel_children: if !ctx.is_child && ctx.is_multiagent {
+                CancelChildrenMode::AllActive
+            } else {
+                CancelChildrenMode::None
+            },
+            ..Default::default()
+        };
+        ctx.apply_status_to_commit(&mut commit, next_status, stop_reason, next_status == "idle");
+        if !ctx.is_child && ctx.is_multiagent {
+            commit.session = Some(HarnessSessionUpdate {
+                status: Some("terminated".to_owned()),
+                stop_reason: Some(Value::Null),
+                usage: None,
+            });
+        }
+        self.commit(lease, commit).await?;
         Ok(())
     }
 
@@ -298,13 +318,13 @@ impl HarnessRuntime {
         lease: &HarnessLease,
         history: &mut HarnessHistory,
     ) -> Result<bool, HarnessError> {
-        if !history.has_stale_attempts() {
+        if !history.has_stale_attempts_for_thread(&lease.thread_id) {
             return Ok(false);
         }
         let ts = events::now_timestamp();
         let mut evs = Vec::new();
         let mut attempts = Vec::new();
-        for attempt in history.stale_attempts() {
+        for attempt in history.stale_attempts_for_thread(&lease.thread_id) {
             let end =
                 events::model_request_end(&attempt.start_event_id, true, &model_usage(None), &ts);
             evs.push(new_event(end));
@@ -332,42 +352,35 @@ impl HarnessRuntime {
             },
         )
         .await?;
-        history.mark_stale_attempts_aborted();
+        history.mark_stale_attempts_aborted_for_thread(&lease.thread_id);
         Ok(true)
     }
 
-    async fn park_open_calls(
+    async fn enforce_token_budget(
         &self,
         lease: &HarnessLease,
-        open_calls: &[HarnessToolCallRow],
-    ) -> Result<(), HarnessError> {
-        let blocking: Vec<&HarnessToolCallRow> = open_calls
-            .iter()
-            .filter(|call| {
-                matches!(
-                    call.state.as_str(),
-                    "pending_confirmation" | "waiting_custom_result"
-                )
-            })
-            .collect();
-        let state = if blocking.is_empty() {
-            "waiting_worker"
-        } else if blocking
-            .iter()
-            .any(|call| call.state == "pending_confirmation")
-        {
-            "waiting_confirmation"
-        } else {
-            "waiting_custom_tool"
-        };
-        self.park(lease, state).await
-    }
-
-    async fn enforce_token_budget(&self, lease: &HarnessLease) -> Result<bool, HarnessError> {
+        ctx: &ThreadContext,
+    ) -> Result<bool, HarnessError> {
         if !self.store.token_budget_reached(&lease.workspace_id).await? {
             return Ok(false);
         }
         let ts = events::now_timestamp();
+        if ctx.is_child {
+            let budget = events::stop_reason("budget_reached");
+            let mut commit = HarnessCommit {
+                events: vec![ctx.status_event("terminated", None, &ts)],
+                run: HarnessRunUpdate {
+                    state: Some("cancelled".to_owned()),
+                    release_lease: true,
+                    ..Default::default()
+                },
+                wake_parent_run: true,
+                ..Default::default()
+            };
+            ctx.apply_status_to_commit(&mut commit, "terminated", Some(budget), false);
+            self.commit(lease, commit).await?;
+            return Ok(true);
+        }
         let reason = events::stop_reason("budget_reached");
         let idle = events::status_idle(reason.clone(), &ts);
         self.commit(
@@ -376,9 +389,19 @@ impl HarnessRuntime {
                 events: vec![new_event(idle)],
                 session: Some(HarnessSessionUpdate {
                     status: Some("idle".to_owned()),
-                    stop_reason: Some(reason),
+                    stop_reason: Some(reason.clone()),
                     usage: None,
                 }),
+                thread: Some(HarnessThreadUpdate {
+                    status: Some("idle".to_owned()),
+                    stop_reason: Some(reason),
+                    snapshot_usage: true,
+                }),
+                cancel_children: if ctx.is_multiagent {
+                    CancelChildrenMode::AllActive
+                } else {
+                    CancelChildrenMode::None
+                },
                 run: HarnessRunUpdate {
                     state: Some("completed".to_owned()),
                     release_lease: true,
@@ -418,7 +441,7 @@ impl HarnessRuntime {
     async fn apply_driver_outcome(
         &self,
         lease: &HarnessLease,
-        session: &ma_store::sessions::SessionRow,
+        ctx: &ThreadContext,
         tools: &ToolCatalog,
         open_calls: &[HarnessToolCallRow],
         history: &mut HarnessHistory,
@@ -428,7 +451,7 @@ impl HarnessRuntime {
             DriverStepOutcome::Completed(step) => {
                 Box::pin(self.commit_model_output(
                     lease,
-                    session,
+                    ctx,
                     tools,
                     &route_result_parts(&step.attempt.provider_id, &step.attempt.wire_model),
                     &step.attempt.start_id,
@@ -443,13 +466,14 @@ impl HarnessRuntime {
             }
             DriverStepOutcome::InterruptedBeforeAttempt => {
                 history.refresh_events(&self.store, lease).await?;
-                self.cancel_for_interrupt(lease, session, open_calls, history.events())
+                self.cancel_for_interrupt(lease, ctx, open_calls, history.events())
                     .await?;
                 Ok(false)
             }
             DriverStepOutcome::InterruptedAttempt(attempt) => {
                 self.abort_interrupted_stream(
                     lease,
+                    ctx,
                     open_calls,
                     &attempt.start_id,
                     &attempt.attempt_id,
@@ -461,7 +485,7 @@ impl HarnessRuntime {
                 Ok(false)
             }
             DriverStepOutcome::Failed(failed) => {
-                self.commit_driver_failure(lease, *failed).await?;
+                self.commit_driver_failure(lease, ctx, *failed).await?;
                 Ok(false)
             }
         }

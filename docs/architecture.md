@@ -24,7 +24,7 @@ flowchart LR
 | `crates/ma-store`   | Postgres pools (handler pool + idempotency lock pool), migrations, resource/work/credential queries, harness persistence/leases, audit log, idempotency locks, `BlobStore` on the `object_store` crate (local filesystem + S3-compatible), `Kms` trait + local KMS, AES-256-GCM envelope helpers. |
 | `crates/ma-harness` | Provider-neutral harness core: canonical event builders, model context derivation, tool policy, MCP Streamable HTTP client and tool registration, retries, provider port, executable `HarnessDriver`/`HarnessHost` pluggable contract (ADR 0036), built-in `NativeHarnessDriver` (`native@1`) with layered context compaction checkpoints (ADR 0039), `HarnessRegistry`, and the optional `local-runner` embedded host/runner feature (ADR 0039). |
 | `crates/ma-provider` | Provider routing and Anthropic Messages adapter over pinned `opencode-ai`, plus the configured Anthropic-compatible Models and legacy complete API clients. |
-| `crates/ma-server`  | axum application: typed config with optional `runtide.toml` file and `config check`/`doctor` diagnostics, request pipeline (pre-auth rate limit, body limit, strict headers, credential dispatch, idempotency, no-store), HTTP handlers across all 14 implemented resource groups (including dreams/tunnels/user_profiles/complete), MCP runtime/vault resolver and OAuth refresh service, deployment scheduler, harness scheduler, SSE streaming (shared per-session fan-out + LISTEN/NOTIFY wakeups + polling fallback + local lossy preview frames), `/healthz`, `/readyz`, `migrate`/`bootstrap` and admin HTTP client subcommands. |
+| `crates/ma-server`  | axum application: typed config with optional `runtide.toml` file and `config check`/`doctor` diagnostics, request pipeline (pre-auth rate limit, body limit, strict headers, credential dispatch, idempotency, no-store), HTTP handlers across all 14 implemented resource groups (including dreams/tunnels/user_profiles/complete), MCP runtime/vault resolver and OAuth refresh service, server-side web tool runtime (`web_fetch`/`web_search`, ADR 0044), deployment scheduler, harness scheduler, SSE streaming (shared per-session fan-out + LISTEN/NOTIFY wakeups + polling fallback + local lossy preview frames), `/healthz`, `/readyz`, `migrate`/`bootstrap` and admin HTTP client subcommands. |
 | `crates/ma-worker`  | Separate official-protocol reference worker binary/library: poll/claim/heartbeat/stop, session event streaming, hydration of files/skills/memory stores/GitHub repositories, memory write-back, and `Sandbox` tools with local (development), container, and Kubernetes Pod (production) providers (persistent claim-labeled session containers/Pods; read-only resources mirrored outside the writable workdir). |
 
 Dependency rule: `ma-api`, `ma-domain`, and `ma-tls` are leaves; `ma-store` depends on `ma-domain` and
@@ -183,6 +183,117 @@ configuration:
   }
 ]
 ```
+
+## Multiagent coordinator and session threads
+
+ADR 0045 defines the `coordinator` multiagent topology on `native@1` (`HarnessCapabilities::subagents`
+is `true`; ACP and other drivers declaring `subagents: false` reject multiagent sessions at session
+creation). Agent create/update validates the roster shape and resolves `{type:"agent",id}`/string and
+`{type:"self"}` entries against workspace agent versions in one transaction, locking referenced rows
+deterministically (`FOR KEY SHARE`, plus `FOR UPDATE` on the coordinator during updates) and
+persisting only versioned `{type:"agent",id,version}` references. An update that omits `multiagent`
+keeps the previous resolved roster (including a frozen `self` version); unresolved legacy rosters
+remain readable but fail closed at session creation, as do archived/missing/nested members,
+mixed-harness rosters, and conflicting roster skill versions. Session creation re-resolves the roster
+into full `SessionThreadAgent` definitions in `sessions.agent_snapshot.multiagent` (using the
+session-effective coordinator snapshot for `self`, including `agent_with_overrides`) while
+`SessionThread.agent` strips `multiagent`. Coordinator and roster snapshots that declare the reserved
+`delegate_to_agent` name as a custom tool or MCP toolset configuration fail closed at session
+creation and on session tool updates.
+
+Threads are durable rows in `session_threads` (one primary thread plus spawned children with
+monotonic `spawn_seq`, `parent_thread_id`, `spawn_tool_use_id`, status, agent snapshot, internal
+`stop_reason`, cumulative `usage`, timing `stats`, and `archived_at`). `GET /v1/sessions/{id}/threads`
+lists the primary first, then children in ascending `spawn_seq` with an opaque cursor; get, archive,
+thread events, and thread streams render `SessionThread` without internal fields. Archiving a child
+thread requires write, rejects archived sessions, cancels its active run/tool calls, settles the
+parent delegation call with an error result, wakes the waiting parent, emits a cross-posted
+`session.thread_status_terminated`, freezes duration stats, and is idempotent; archiving the primary
+thread returns `409 conflict_error`; session archive/termination cancels active thread runs and
+terminates every non-terminated child thread—including idle and `requires_action` children—emitting
+one `session.thread_status_terminated` per child (archived children are already terminated and
+receive no second event), while session deletion removes the session and its cascaded thread/run
+rows.
+
+One session log stores thread events once with `session_events.primary_visible` set at insert.
+Primary/session reads and SSE return rows where `primary_visible = true`; child reads/streams return
+rows owned by that thread. Child `agent.tool_use`, `agent.mcp_tool_use` (when `ask`),
+`agent.custom_tool_use`, status events, tool results, and routed settle events are visible on the
+primary stream; the primary projection adds `session_thread_id` to cross-posted child tool-use
+events while child views omit it, and the stored child payload is never mutated. Child messages,
+thinking, MCP results, errors, spans, and child-directed `user.*` events other than settles stay on
+the child stream. Routed child settle events (`user.tool_confirmation`, `user.tool_result`,
+`user.custom_tool_result`) accept optional `session_thread_id` (matching official write schemas),
+resolve the owning thread from `harness_tool_calls` when omitted, are stored with
+`primary_visible = true` and `session_thread_id` in both views, and reject missing/archived/mismatched
+targets fail-closed. `user.interrupt` with `session_thread_id` targets one thread; without it, a
+single broadcast interrupt is stored on the primary thread and observed by every active non-archived
+thread run; targeted interrupts on an idle `requires_action` thread preserve the existing no-op
+behavior.
+
+`native@1` exposes the server-internal `delegate_to_agent` tool only on a coordinator's primary
+thread when capabilities declare `subagents: true`. Delegation validation runs before the atomic
+mixed-call commit; invalid calls settle as error tool results without spawning. One transaction
+persists the model output, tool-use events, built-in/custom/MCP/web/subagent tool-call rows, spawned
+child rows/runs, and official thread lifecycle/message events; a failed commit rolls back completely.
+Each child is a durable `harness_runs` row with its own lease/epoch fencing, snapshot, and thread
+event context, capped by `MA_MULTIAGENT_MAX_CONCURRENT_THREADS` (1-25, default 8) and
+`MA_MULTIAGENT_MAX_THREADS_PER_SESSION` (1-1000, default 64). Parent mixed-call turns park in the
+highest-priority wait state (`waiting_confirmation` > `waiting_custom_tool` > `waiting_worker` >
+`waiting_thread`), release their lease, and settle each call independently, starting the next model
+step only after every call is terminal. Child completion emits idle/status/message events, wakes the
+parent, and settles the delegation tool result with the child's final text (bounded to 64 KiB);
+child failures emit child-stream errors and settle the parent call with a bounded error without
+terminating the parent. Recovery resolves open delegation calls from durable child state, and a
+parent lease loss never cancels children.
+
+All threads share the session environment, worker sandbox, attached resources, and vault
+credentials. `environment_work` is owned by the session aggregate: the first built-in call from any
+thread creates/reuses it and automatic stop is suppressed while another non-archived thread still
+needs work. `ma-worker` executes built-in tool calls from cross-posted child events, blocks an
+unconfirmed `always_ask` call only for its own `session_thread_id`, and echoes `session_thread_id`
+on `user.tool_result` while servers also route results by tool-call id when it is omitted. Worker
+hydration loads the deduplicated union of coordinator and resolved roster custom skills and fails
+closed on version or directory conflicts; unmodified official Python/TypeScript/Go and `ant`
+workers hydrate only top-level `session.agent.skills`. Thread `status`/`usage`/`stats` are updated
+from harness commits for both primary and child threads; usage snapshots cumulative model attempts
+on first idle/transition, `stats` is null before the first status transition, `startup_seconds`
+records elapsed time from thread creation to the primary thread's first `running` transition (and
+`0` for child threads, which start immediately), and archived or terminated child stats freeze
+`duration_seconds` and `active_seconds`. Session usage aggregates all attempts; workspace budget
+exhaustion terminates active child threads and settles their parent calls with a budget error while
+the session pauses at `budget_reached`.
+
+## Server-side web tools
+
+`agent_toolset_20260401` includes `web_fetch` and `web_search` alongside the six worker sandbox
+tools (ADR 0044). The server harness executes them in-process: it never dispatches them to
+`environment_work` or a worker sandbox, and workers ignore `agent.tool_use` events for those tool
+names. Calls use canonical `agent.tool_use`/`agent.tool_result` events and persist
+`harness_tool_calls` rows with family `web` (`work_id` always null).
+
+`web_fetch` fetches one HTTP(S) URL with a 2048-character URL limit, manual redirects bounded by
+`MA_WEB_FETCH_MAX_REDIRECTS` (default 3, maximum 10), a total operation timeout of
+`MA_WEB_TIMEOUT_SECONDS` (default 30), and chunked body reads truncated at
+`MA_WEB_FETCH_MAX_BYTES` (default 1 MiB). Every hop resolves the host with a bounded timeout,
+rejects embedded credentials, and pins the client to addresses checked by
+`ma_domain::net::is_global_ip`; in the `production` profile non-global addresses are rejected
+unless the host is in `MA_WEB_ALLOWED_HOSTS`. Text-like content types only are accepted; results
+include final URL, status, content type, truncation flag, and body. `web_search` posts
+`{"query", "max_results"}` JSON to the configured `MA_WEB_SEARCH_ENDPOINT` (Tavily-compatible
+`results` response) with optional `Authorization: Bearer` from `MA_WEB_SEARCH_API_KEY`, returning
+up to five canonical `search_result` content blocks. In production the search endpoint must use
+HTTPS. An unset search endpoint fails closed with a typed `web_search_error: unavailable` tool
+result. Failed web calls always return an `agent.tool_result` error (`is_error: true`) formatted
+`web_fetch_error: <code>: <message>` or `web_search_error: <code>: <message>` using official
+error-code spellings; credentials and upstream response bodies are never included.
+
+`always_allow` web calls commit a `dispatched` call row before the request and execute under lease
+and interrupt fencing; `always_ask` calls park as `pending_confirmation`/`requires_action` and are
+revalidated against the current agent snapshot when confirmed. Lease loss leaves the call
+dispatched and recovery closes it with the standard unknown-outcome error; interrupts close open
+web calls with the standard interrupted result. Managed Agents usage events have no web-request
+counter fields, so no synthetic usage is recorded.
 
 ## Request pipeline
 
@@ -429,6 +540,14 @@ checks as environment values, and secrets are never logged or printed.
 | `auth_max_concurrent` | `MA_AUTH_MAX_CONCURRENT` |
 | `acp_harnesses_json` | `MA_ACP_HARNESSES_JSON` |
 | `acp_allow_stdio_in_production` | `MA_ACP_ALLOW_STDIO_IN_PRODUCTION` |
+| `web_allowed_hosts` | `MA_WEB_ALLOWED_HOSTS` |
+| `web_timeout_seconds` | `MA_WEB_TIMEOUT_SECONDS` |
+| `web_fetch_max_bytes` | `MA_WEB_FETCH_MAX_BYTES` |
+| `web_fetch_max_redirects` | `MA_WEB_FETCH_MAX_REDIRECTS` |
+| `web_search_endpoint` | `MA_WEB_SEARCH_ENDPOINT` |
+| `web_search_api_key` | `MA_WEB_SEARCH_API_KEY` |
+| `multiagent_max_concurrent_threads` | `MA_MULTIAGENT_MAX_CONCURRENT_THREADS` |
+| `multiagent_max_threads_per_session` | `MA_MULTIAGENT_MAX_THREADS_PER_SESSION` |
 
 Example `runtide.toml`:
 
@@ -514,6 +633,14 @@ the command exits nonzero when any check fails.
 | `MA_ACP_HARNESSES_JSON` | no | empty | JSON array of standard Zed ACP v1 harness drivers (id, version, description, transport with absolute stdio `cwd`, `permission_mode` deny/allow_once, optional pool settings `max_processes` default 1, `max_sessions_per_process` default 16 (`0` = ephemeral), `idle_ttl_seconds` default 300, `ephemeral` default false, `shared_trusted_execution_domain` default false, capabilities); stdio env is explicit or selected via `env_allowlist`; production HTTP URLs require HTTPS and reject loopback/private/link-local hosts |
 | `MA_ACP_ALLOW_STDIO_IN_PRODUCTION` | no | `false` | Explicit operator opt-in for stdio ACP commands in the `production` deployment profile; commands and `cwd` must be absolute paths |
 | `MA_MCP_ALLOWED_HOSTS` | no | empty | Optional comma-separated allowlist of MCP hostnames permitted to resolve to loopback, link-local, or private addresses in the `production` deployment profile; HTTPS is still required |
+| `MA_WEB_ALLOWED_HOSTS` | no | empty | Optional comma-separated allowlist of `web_fetch`/`web_search` target hostnames permitted to resolve to non-global addresses in the `production` deployment profile |
+| `MA_WEB_TIMEOUT_SECONDS` | no | `30` | Per-operation timeout in seconds for `web_fetch` and `web_search` (must be positive) |
+| `MA_WEB_FETCH_MAX_BYTES` | no | `1048576` | Maximum response bytes read for one `web_fetch` request; larger bodies are truncated and flagged (must be positive) |
+| `MA_WEB_FETCH_MAX_REDIRECTS` | no | `3` | Maximum redirects followed by one `web_fetch` request (0-10); each hop is revalidated |
+| `MA_WEB_SEARCH_ENDPOINT` | no | — | Tavily-compatible JSON endpoint for `web_search`; unset fails closed with `unavailable`; production requires https and rejects embedded credentials/query/fragment |
+| `MA_WEB_SEARCH_API_KEY` | no | — | Optional bearer key for the search endpoint (secret; never logged or emitted in events) |
+| `MA_MULTIAGENT_MAX_CONCURRENT_THREADS` | no | `8` | Maximum unsettled active child delegations per multiagent session (`1-25`, ADR 0045) |
+| `MA_MULTIAGENT_MAX_THREADS_PER_SESSION` | no | `64` | Maximum total child threads created over a multiagent session's lifetime (`1-1000`, archived/terminated children still count, ADR 0045) |
 | `MA_WORKER_ENVIRONMENT_KEY` | worker CLI | — | Environment service key for `ma-worker` when `--environment-key-file` is not used |
 | `MA_WORKER_ID` | no | random per process | Stable worker identity (unique among concurrently live workers; `--worker-id` takes precedence). A stable identity reused after restart lets startup reconciliation remove that worker's stale session containers; empty/omitted is unique live but cannot reconcile a crashed prior process |
 | `MA_WORKER_CONCURRENCY` | no | `1` | Concurrent work slots inside one `ma-worker` process; each slot creates and cleans up its own claim-labeled sandbox and session container |
@@ -533,7 +660,9 @@ Session control-plane surfaces (sessions, append-only events, SSE streams, threa
 self-hosted environment work queue (claims, leases, stop lifecycle, poll-only base64url
 `sessions_token` secret, env keys, admin credential routes, CLI wrappers), the native
 server-side harness (`harness_runs`/`harness_model_attempts`/`harness_tool_calls` projections,
-fenced commits, provider adapter over `opencode-ai`, scheduler, SSE preview frames), the
+fenced commits, provider adapter over `opencode-ai`, scheduler, SSE preview frames, and
+server-side `web_fetch`/`web_search` execution per ADR 0044, and multiagent coordinator
+threads/delegation per ADR 0045), the
 reference worker (`ma-worker`: official protocol client, resumable event streaming, hydration,
 local/container/Kubernetes sandbox tools, heartbeat/stop/cleanup), and MCP/resource mounting
 (Streamable HTTP execution with vault credentials, worker GitHub clone/checkout through the

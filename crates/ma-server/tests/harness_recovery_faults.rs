@@ -745,10 +745,8 @@ fn completed_write(
         family: family.to_owned(),
         name: name.to_owned(),
         state: "completed".to_owned(),
-        work_id: None,
-        claim_generation: None,
         result_event_id: Some(result_event_id.to_owned()),
-        mcp_snapshot_sha256: None,
+        ..Default::default()
     }
 }
 
@@ -814,7 +812,7 @@ async fn seed_crashed_model_stream(
                     }),
                     error: None,
                 }],
-                tool_calls: Vec::new(),
+                ..Default::default()
             },
         )
         .await?;

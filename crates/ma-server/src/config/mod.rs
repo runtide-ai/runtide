@@ -72,6 +72,14 @@ const ENV_AUTH_RATE_LIMIT_PER_MINUTE: &str = "MA_AUTH_RATE_LIMIT_PER_MINUTE";
 const ENV_AUTH_MAX_CONCURRENT: &str = "MA_AUTH_MAX_CONCURRENT";
 const ENV_ACP_HARNESSES_JSON: &str = "MA_ACP_HARNESSES_JSON";
 const ENV_ACP_ALLOW_STDIO_IN_PRODUCTION: &str = "MA_ACP_ALLOW_STDIO_IN_PRODUCTION";
+const ENV_WEB_ALLOWED_HOSTS: &str = "MA_WEB_ALLOWED_HOSTS";
+const ENV_WEB_TIMEOUT_SECONDS: &str = "MA_WEB_TIMEOUT_SECONDS";
+const ENV_WEB_FETCH_MAX_BYTES: &str = "MA_WEB_FETCH_MAX_BYTES";
+const ENV_WEB_FETCH_MAX_REDIRECTS: &str = "MA_WEB_FETCH_MAX_REDIRECTS";
+const ENV_WEB_SEARCH_ENDPOINT: &str = "MA_WEB_SEARCH_ENDPOINT";
+const ENV_WEB_SEARCH_API_KEY: &str = "MA_WEB_SEARCH_API_KEY";
+const ENV_MULTIAGENT_MAX_CONCURRENT_THREADS: &str = "MA_MULTIAGENT_MAX_CONCURRENT_THREADS";
+const ENV_MULTIAGENT_MAX_THREADS_PER_SESSION: &str = "MA_MULTIAGENT_MAX_THREADS_PER_SESSION";
 const DEFAULT_KMS_PROVIDER: &str = "local";
 const DEFAULT_DEK_CACHE_TTL_SECONDS: u64 = ma_store::DEFAULT_DEK_CACHE_TTL_SECONDS;
 const DEFAULT_MODEL_PROVIDER: &str = "anthropic";
@@ -89,6 +97,14 @@ const DEFAULT_OTEL_SERVICE_NAME: &str = "ma-server";
 const DEFAULT_OTEL_SAMPLE_RATE: f64 = 1.0;
 const DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE: u32 = 600;
 const DEFAULT_AUTH_MAX_CONCURRENT: u32 = 128;
+const DEFAULT_WEB_TIMEOUT_SECONDS: u64 = 30;
+const DEFAULT_WEB_FETCH_MAX_BYTES: usize = 1024 * 1024;
+const DEFAULT_WEB_FETCH_MAX_REDIRECTS: usize = 3;
+const MAX_WEB_FETCH_MAX_REDIRECTS: usize = 10;
+const DEFAULT_MULTIAGENT_MAX_CONCURRENT_THREADS: u32 = 8;
+const MAX_MULTIAGENT_MAX_CONCURRENT_THREADS: u32 = 25;
+const DEFAULT_MULTIAGENT_MAX_THREADS_PER_SESSION: u32 = 64;
+const MAX_MULTIAGENT_MAX_THREADS_PER_SESSION: u32 = 1000;
 
 /// Log output format selected by `MA_LOG_FORMAT`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -267,6 +283,10 @@ pub struct Config {
     pub acp_harnesses: Vec<AcpHarnessConfig>,
     /// Explicit operator confirmation allowing stdio ACP drivers in production.
     pub acp_allow_stdio_in_production: bool,
+    /// Server-side `web_fetch`/`web_search` configuration.
+    pub web: WebConfig,
+    /// Multiagent coordinator thread quota configuration (ADR 0045).
+    pub multiagent: MultiagentConfig,
 }
 
 fn redacted<T>(value: &Option<T>) -> Option<&'static str> {
@@ -353,6 +373,8 @@ impl fmt::Debug for Config {
                 "acp_allow_stdio_in_production",
                 &self.acp_allow_stdio_in_production,
             )
+            .field("web", &self.web)
+            .field("multiagent", &self.multiagent)
             .finish()
     }
 }
@@ -382,12 +404,16 @@ mod check;
 mod env;
 mod file;
 mod load;
+mod multiagent;
 mod schema;
 #[cfg(test)]
 mod tests;
 mod validate;
+mod web;
 
 pub use acp::{AcpHarnessConfig, AcpHarnessTransportConfig};
 pub use check::{config_error_remediation, render_config_error, render_config_report};
 pub use env::{admin_cli_defaults, log_format_from_env};
 pub use load::{LoadedConfig, ValueSource, log_format_from_env_and_file};
+pub use multiagent::MultiagentConfig;
+pub use web::WebConfig;

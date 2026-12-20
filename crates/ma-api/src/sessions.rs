@@ -786,6 +786,32 @@ pub fn parse_send_events(request: &SendEventsRequest) -> Result<Vec<ParsedEvent>
     Ok(parsed)
 }
 
+fn parse_optional_thread_id(
+    object: &Map<String, Value>,
+    canonical: &mut Map<String, Value>,
+    path: &str,
+) -> Result<(), ApiError> {
+    if let Some(thread) = object.get("session_thread_id") {
+        match thread {
+            Value::Null => {}
+            Value::String(id) if !id.is_empty() && id.len() <= 128 => {
+                canonical.insert("session_thread_id".to_owned(), Value::String(id.clone()));
+            }
+            Value::String(id) if !id.is_empty() => {
+                return Err(invalid(format!(
+                    "{path}.session_thread_id must be at most 128 characters"
+                )));
+            }
+            _ => {
+                return Err(invalid(format!(
+                    "{path}.session_thread_id must be a non-empty string or null"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn parse_event_params(value: &Value, path: &str) -> Result<ParsedEvent, ApiError> {
     let object = require_object(value, path)?;
@@ -806,24 +832,19 @@ pub(crate) fn parse_event_params(value: &Value, path: &str) -> Result<ParsedEven
         "user.interrupt" => {
             reject_unknown_keys(object, &["type", "id", "session_thread_id"], path)?;
             canonical.insert("type".to_owned(), json!("user.interrupt"));
-            if let Some(thread) = object.get("session_thread_id") {
-                match thread {
-                    Value::Null => {}
-                    Value::String(id) if !id.is_empty() => {
-                        canonical.insert("session_thread_id".to_owned(), Value::String(id.clone()));
-                    }
-                    _ => {
-                        return Err(invalid(format!(
-                            "{path}.session_thread_id must be a non-empty string or null"
-                        )));
-                    }
-                }
-            }
+            parse_optional_thread_id(object, &mut canonical, path)?;
         }
         "user.tool_confirmation" => {
             reject_unknown_keys(
                 object,
-                &["type", "id", "tool_use_id", "result", "deny_message"],
+                &[
+                    "type",
+                    "id",
+                    "tool_use_id",
+                    "result",
+                    "deny_message",
+                    "session_thread_id",
+                ],
                 path,
             )?;
             let tool_use_id = require_non_empty(object, "tool_use_id", path)?;
@@ -839,6 +860,7 @@ pub(crate) fn parse_event_params(value: &Value, path: &str) -> Result<ParsedEven
             canonical.insert("type".to_owned(), json!("user.tool_confirmation"));
             canonical.insert("tool_use_id".to_owned(), Value::String(tool_use_id));
             canonical.insert("result".to_owned(), Value::String(result.clone()));
+            parse_optional_thread_id(object, &mut canonical, path)?;
             if let Some(message) = object.get("deny_message") {
                 match message {
                     Value::Null => {}
@@ -866,7 +888,14 @@ pub(crate) fn parse_event_params(value: &Value, path: &str) -> Result<ParsedEven
             };
             reject_unknown_keys(
                 object,
-                &["type", "id", id_field, "content", "is_error"],
+                &[
+                    "type",
+                    "id",
+                    id_field,
+                    "content",
+                    "is_error",
+                    "session_thread_id",
+                ],
                 path,
             )?;
             let use_id = require_non_empty(object, id_field, path)?;
@@ -877,6 +906,7 @@ pub(crate) fn parse_event_params(value: &Value, path: &str) -> Result<ParsedEven
             }
             canonical.insert("type".to_owned(), Value::String(event_type.clone()));
             canonical.insert(id_field.to_owned(), Value::String(use_id));
+            parse_optional_thread_id(object, &mut canonical, path)?;
             if let Some(content) = object.get("content") {
                 let blocks = validate_content_blocks_value(
                     content,
@@ -1126,163 +1156,4 @@ fn validate_rubric(value: &Value, path: &str) -> Result<(), ApiError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn agent_reference_accepts_short_and_override_forms() {
-        assert_eq!(
-            parse_agent_reference(&json!("agent_1")).expect("short").id,
-            "agent_1"
-        );
-        let parsed = parse_agent_reference(&json!({
-            "type": "agent_with_overrides",
-            "id": "agent_1",
-            "version": 2,
-            "system": null
-        }))
-        .expect("override");
-        assert_eq!(parsed.version, Some(2));
-        assert!(parsed.overrides.is_some());
-    }
-
-    #[test]
-    fn event_batch_enforces_system_message_rules() {
-        let request = SendEventsRequest {
-            events: vec![
-                json!({"type": "user.message", "content": [{"type": "text", "text": "hi"}]}),
-                json!({"type": "system.message", "content": [{"type": "text", "text": "ctx"}]}),
-            ],
-        };
-        assert!(parse_send_events(&request).is_ok());
-        let bad = SendEventsRequest {
-            events: vec![
-                json!({"type": "system.message", "content": [{"type": "text", "text": "ctx"}]}),
-                json!({"type": "user.message", "content": [{"type": "text", "text": "hi"}]}),
-            ],
-        };
-        assert!(parse_send_events(&bad).is_err());
-    }
-
-    #[test]
-    fn lifecycle_events_are_not_sendable() {
-        let request = SendEventsRequest {
-            events: vec![json!({"type": "session.status_running"})],
-        };
-        assert!(parse_send_events(&request).is_err());
-    }
-
-    #[test]
-    fn github_url_requires_https_host_and_no_credentials() {
-        for valid in [
-            "https://github.com/example/repo.git",
-            "https://github.enterprise.example/team/repo",
-        ] {
-            assert!(validate_github_url(valid).is_ok(), "{valid}");
-        }
-        for invalid_url in [
-            "http://github.com/example/repo.git",
-            "ssh://git@github.com/example/repo.git",
-            "git://github.com/example/repo.git",
-            "git@github.com:example/repo.git",
-            "https://user:token@github.com/example/repo.git",
-            "https://github.com/example/repo.git#main",
-            "https:///example/repo.git",
-            "https://",
-            "not a url",
-        ] {
-            assert!(
-                validate_github_url(invalid_url).is_err(),
-                "{invalid_url} should be rejected"
-            );
-        }
-        let resource = serde_json::from_value::<SessionResourceParams>(json!({
-            "type": "github_repository",
-            "url": "http://github.com/example/repo.git",
-            "authorization_token": "ghp_token"
-        }))
-        .expect("shape");
-        assert!(resource.validate().is_err());
-    }
-
-    #[test]
-    fn resource_validation_is_discriminated() {
-        let file = serde_json::from_value::<SessionResourceParams>(json!({
-            "type": "file",
-            "file_id": "file_1"
-        }))
-        .expect("file");
-        assert!(file.validate().is_ok());
-        let bad = serde_json::from_value::<SessionResourceParams>(json!({
-            "type": "file",
-            "file_id": "file_1",
-            "url": "https://example.com"
-        }))
-        .expect("shape");
-        assert!(bad.validate().is_err());
-        for mount_path in [".", "..", "/workspace/repo.", "/workspace/..."] {
-            let resource = serde_json::from_value::<SessionResourceParams>(json!({
-                "type": "file",
-                "file_id": "file_1",
-                "mount_path": mount_path
-            }))
-            .expect("shape");
-            assert!(resource.validate().is_err(), "{mount_path}");
-        }
-    }
-
-    #[test]
-    fn session_title_and_metadata_counts_are_characters() {
-        let request: CreateSessionRequest = serde_json::from_value(json!({
-            "agent": "agent_1",
-            "environment_id": "env_1",
-            "title": "é".repeat(500),
-            "metadata": {"k".repeat(64): "é".repeat(512)}
-        }))
-        .expect("deserialize");
-        assert!(request.validate().is_ok());
-        let request: CreateSessionRequest = serde_json::from_value(json!({
-            "agent": "agent_1",
-            "environment_id": "env_1",
-            "title": "é".repeat(501)
-        }))
-        .expect("deserialize");
-        assert!(request.validate().is_err());
-        let request: UpdateSessionRequest = serde_json::from_value(json!({
-            "title": "é".repeat(500)
-        }))
-        .expect("deserialize");
-        assert!(request.validate().is_ok());
-        let request: UpdateSessionRequest = serde_json::from_value(json!({
-            "metadata": {"k".repeat(65): "v"}
-        }))
-        .expect("deserialize");
-        assert!(request.validate().is_err());
-        let request: UpdateSessionRequest = serde_json::from_value(json!({
-            "metadata": {"k": "é".repeat(513)}
-        }))
-        .expect("deserialize");
-        assert!(request.validate().is_err());
-    }
-
-    #[test]
-    fn agent_override_rejects_dangling_mcp_references() {
-        assert!(
-            parse_agent_reference(&json!({
-                "type": "agent_with_overrides",
-                "id": "agent_1",
-                "tools": [{"type": "mcp_toolset", "mcp_server_name": "missing"}],
-                "mcp_servers": []
-            }))
-            .is_err()
-        );
-        let request: UpdateSessionRequest = serde_json::from_value(json!({
-            "agent": {
-                "tools": [{"type": "mcp_toolset", "mcp_server_name": "missing"}],
-                "mcp_servers": []
-            }
-        }))
-        .expect("deserialize");
-        assert!(request.validate().is_err());
-    }
-}
+mod tests;

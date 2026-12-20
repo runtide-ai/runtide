@@ -55,19 +55,46 @@ def message_end(stop_reason: str) -> list[bytes]:
     ]
 
 
-def tool_use_stream(model: str) -> bytes:
-    input_json = json.dumps({"command": MARKER_COMMAND}, separators=(",", ":"))
+def tool_use_stream(model: str, probe_unknown_tools: bool = False) -> bytes:
     chunks = message_start(model)
-    chunks += [
+    index = 0
+    if probe_unknown_tools:
+        for tool_id, name, payload in (
+            (
+                "toolu_probe_delegate",
+                "delegate_to_agent",
+                {"agent_id": "agt_probe", "message": "probe unknown delegation tool"},
+            ),
+            (
+                "toolu_probe_web_search",
+                "web_search",
+                {"query": "runtide official worker probe"},
+            ),
+        ):
+            chunks += tool_use_block(index, tool_id, name, payload)
+            index += 1
+    chunks += tool_use_block(
+        index,
+        "toolu_official_worker",
+        "bash",
+        {"command": MARKER_COMMAND},
+    )
+    chunks += message_end("tool_use")
+    return b"".join(chunks)
+
+
+def tool_use_block(index: int, tool_id: str, name: str, payload: dict) -> list[bytes]:
+    input_json = json.dumps(payload, separators=(",", ":"))
+    return [
         sse(
             "content_block_start",
             {
                 "type": "content_block_start",
-                "index": 0,
+                "index": index,
                 "content_block": {
                     "type": "tool_use",
-                    "id": "toolu_official_worker",
-                    "name": "bash",
+                    "id": tool_id,
+                    "name": name,
                     "input": {},
                 },
             },
@@ -76,14 +103,12 @@ def tool_use_stream(model: str) -> bytes:
             "content_block_delta",
             {
                 "type": "content_block_delta",
-                "index": 0,
+                "index": index,
                 "delta": {"type": "input_json_delta", "partial_json": input_json},
             },
         ),
-        sse("content_block_stop", {"type": "content_block_stop", "index": 0}),
+        sse("content_block_stop", {"type": "content_block_stop", "index": index}),
     ]
-    chunks += message_end("tool_use")
-    return b"".join(chunks)
 
 
 def text_stream(model: str, text: str) -> bytes:
@@ -123,6 +148,7 @@ def has_tool_result(request: dict) -> bool:
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    probe_unknown_tools = False
 
     def log_message(self, format, *args):  # noqa: A002
         return
@@ -150,7 +176,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         model = request.get("model", "claude-sonnet-4-6")
-        body = text_stream(model, FINAL_TEXT) if has_tool_result(request) else tool_use_stream(model)
+        body = (
+            text_stream(model, FINAL_TEXT)
+            if has_tool_result(request)
+            else tool_use_stream(model, self.probe_unknown_tools)
+        )
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
         self.send_header("cache-control", "no-cache")
@@ -163,7 +193,13 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=18081)
+    parser.add_argument(
+        "--probe-unknown-tools",
+        action="store_true",
+        help="Emit delegate_to_agent and web_search tool_use blocks before bash to probe worker handling",
+    )
     args = parser.parse_args()
+    Handler.probe_unknown_tools = args.probe_unknown_tools
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"mock provider listening on http://{args.host}:{args.port}", flush=True)
     try:

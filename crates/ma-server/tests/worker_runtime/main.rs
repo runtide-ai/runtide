@@ -19,6 +19,7 @@ mod git;
 mod hydration;
 mod mcp;
 mod memory;
+mod multiagent;
 mod recovery;
 mod support;
 mod tools;

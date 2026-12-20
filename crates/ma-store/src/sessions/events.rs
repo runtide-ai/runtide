@@ -8,6 +8,8 @@ use serde_json::Value;
 use sqlx::{Postgres, QueryBuilder, Row, Transaction};
 use time::OffsetDateTime;
 
+use super::projection::{is_primary_visible, project_event_payload};
+use super::routing::{resolve_user_events_tx, wake_threads_on_events_tx};
 use super::{EVENT_COLUMNS, NewSessionEvent, SessionEventRow, StoreError};
 use crate::Store;
 use crate::work::SessionFence;
@@ -35,7 +37,7 @@ impl Store {
         Ok(rows.into_iter().map(|row| (row.id.clone(), row)).collect())
     }
 
-    fn normalized_payloads_equal(left: &Value, right: &Value) -> bool {
+    pub(super) fn normalized_payloads_equal(left: &Value, right: &Value) -> bool {
         match (left.as_object(), right.as_object()) {
             (Some(left), Some(right)) => {
                 let is_ignored = |key: &str| matches!(key, "processed_at" | "outcome_id");
@@ -67,6 +69,7 @@ impl Store {
         workspace_id: &str,
         session_id: &str,
         primary_thread: &str,
+        default_thread: &str,
         events: &[NewSessionEvent],
         existing: &HashMap<String, SessionEventRow>,
         next_seq: &mut i64,
@@ -77,7 +80,7 @@ impl Store {
         let requested_threads: Vec<&str> = events
             .iter()
             .filter_map(|event| event.thread_id.as_deref())
-            .filter(|thread_id| *thread_id != primary_thread)
+            .filter(|thread_id| *thread_id != primary_thread && *thread_id != default_thread)
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
@@ -96,7 +99,8 @@ impl Store {
             .into_iter()
             .collect()
         };
-        let mut pending: Vec<(i64, &NewSessionEvent, &str)> = Vec::with_capacity(events.len());
+        let mut pending: Vec<(i64, &NewSessionEvent, &str, bool)> =
+            Vec::with_capacity(events.len());
         let mut pending_by_id: HashMap<&str, &NewSessionEvent> =
             HashMap::with_capacity(events.len());
         for event in events {
@@ -120,6 +124,7 @@ impl Store {
             }
             if let Some(thread_id) = event.thread_id.as_deref()
                 && thread_id != primary_thread
+                && thread_id != default_thread
                 && !existing_threads.contains(thread_id)
             {
                 return Err(StoreError::Invalid(format!(
@@ -127,8 +132,13 @@ impl Store {
                 )));
             }
             *next_seq += 1;
-            let thread_id = event.thread_id.as_deref().unwrap_or(primary_thread);
-            pending.push((*next_seq, event, thread_id));
+            let thread_id = event.thread_id.as_deref().unwrap_or(default_thread);
+            let primary_visible = is_primary_visible(
+                thread_id == primary_thread,
+                &event.event_type,
+                &event.payload,
+            );
+            pending.push((*next_seq, event, thread_id, primary_visible));
             pending_by_id.insert(event.id.as_str(), event);
             new_count += 1;
             if matches!(
@@ -148,17 +158,21 @@ impl Store {
         if !pending.is_empty() {
             let mut builder = QueryBuilder::<Postgres>::new(
                 "INSERT INTO session_events \
-                 (workspace_id, session_id, seq, id, thread_id, type, data) ",
+                 (workspace_id, session_id, seq, id, thread_id, type, data, primary_visible) ",
             );
-            builder.push_values(pending.iter(), |mut row, (seq, event, thread_id)| {
-                row.push_bind(workspace_id)
-                    .push_bind(session_id)
-                    .push_bind(*seq)
-                    .push_bind(&event.id)
-                    .push_bind(*thread_id)
-                    .push_bind(&event.event_type)
-                    .push_bind(&event.payload);
-            });
+            builder.push_values(
+                pending.iter(),
+                |mut row, (seq, event, thread_id, primary_visible)| {
+                    row.push_bind(workspace_id)
+                        .push_bind(session_id)
+                        .push_bind(*seq)
+                        .push_bind(&event.id)
+                        .push_bind(*thread_id)
+                        .push_bind(&event.event_type)
+                        .push_bind(&event.payload)
+                        .push_bind(*primary_visible);
+                },
+            );
             builder.push(format!(" RETURNING {EVENT_COLUMNS}"));
             results = builder
                 .build_query_as::<SessionEventRow>()
@@ -200,7 +214,7 @@ impl Store {
 
     /// Rebuilds response rows by moving stored rows instead of cloning their
     /// payloads; only repeated event IDs within the request clone a row.
-    fn ordered_event_rows_owned(
+    pub(super) fn ordered_event_rows_owned(
         events: &[NewSessionEvent],
         mut existing: HashMap<String, SessionEventRow>,
         new_rows: Vec<SessionEventRow>,
@@ -325,38 +339,30 @@ impl Store {
             Value::Array(items) => items,
             _ => Vec::new(),
         };
-        for event in events {
-            if existing_events.contains_key(&event.id) {
-                continue;
-            }
-            if matches!(
-                event.event_type.as_str(),
-                "user.tool_result" | "user.custom_tool_result"
-            ) {
-                Self::validate_worker_tool_result_tx(
-                    &mut tx,
-                    workspace_id,
-                    session_id,
-                    fence,
-                    &event.event_type,
-                    &event.payload,
-                )
-                .await?;
-            }
-        }
-        let (new_rows, new_count, new_actionable) = Self::append_event_rows(
+        let resolved_events = resolve_user_events_tx(
             &mut tx,
             workspace_id,
             session_id,
             &primary,
             events,
             &existing_events,
+            fence,
+        )
+        .await?;
+        let (new_rows, new_count, new_actionable) = Self::append_event_rows(
+            &mut tx,
+            workspace_id,
+            session_id,
+            &primary,
+            &primary,
+            &resolved_events,
+            &existing_events,
             &mut next_seq,
             &mut outcomes,
         )
         .await?;
         if new_count > 0 {
-            Self::wake_harness_on_events_tx(
+            wake_threads_on_events_tx(
                 &mut tx,
                 workspace_id,
                 session_id,
@@ -445,6 +451,20 @@ impl Store {
                 return Err(StoreError::NotFound);
             }
         }
+        let primary_thread: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM session_threads \
+             WHERE workspace_id = $1 AND session_id = $2 AND parent_thread_id IS NULL \
+             ORDER BY created_at ASC, id ASC LIMIT 1",
+        )
+        .bind(workspace_id)
+        .bind(session_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let primary_view = match (thread_id, primary_thread.as_deref()) {
+            (None, _) => true,
+            (Some(tid), Some(primary)) => tid == primary,
+            (Some(_), None) => false,
+        };
         let descending = order == "desc";
         let mut builder = QueryBuilder::<Postgres>::new(format!(
             "SELECT {EVENT_COLUMNS} FROM session_events WHERE workspace_id = "
@@ -452,7 +472,9 @@ impl Store {
         builder.push_bind(workspace_id);
         builder.push(" AND session_id = ");
         builder.push_bind(session_id);
-        if let Some(thread_id) = thread_id {
+        if primary_view {
+            builder.push(" AND primary_visible = true");
+        } else if let Some(thread_id) = thread_id {
             builder.push(" AND thread_id = ");
             builder.push_bind(thread_id);
         }
@@ -492,11 +514,14 @@ impl Store {
         }
         builder.push(" LIMIT ");
         builder.push_bind(limit);
-        builder
+        let mut rows = builder
             .build_query_as::<SessionEventRow>()
             .fetch_all(&mut *conn)
-            .await
-            .map_err(Into::into)
+            .await?;
+        for row in &mut rows {
+            row.data = project_event_payload(row, primary_view, primary_thread.as_deref());
+        }
+        Ok(rows)
     }
 
     /// Returns the current maximum sequence for a session or thread.
@@ -507,27 +532,46 @@ impl Store {
         thread_id: Option<&str>,
     ) -> Result<i64, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        let exists: Option<String> =
-            sqlx::query_scalar("SELECT id FROM sessions WHERE workspace_id = $1 AND id = $2")
-                .bind(workspace_id)
-                .bind(session_id)
-                .fetch_optional(&mut *conn)
-                .await?;
-        if exists.is_none() {
-            return Err(StoreError::NotFound);
-        }
-        let seq: i64 = if let Some(thread_id) = thread_id {
-            let thread_exists: Option<String> = sqlx::query_scalar(
-                "SELECT id FROM session_threads WHERE workspace_id = $1 AND session_id = $2 AND id = $3",
+        let primary: Option<String> = sqlx::query_scalar(
+            "SELECT (SELECT id FROM session_threads \
+                     WHERE workspace_id = $1 AND session_id = $2 AND parent_thread_id IS NULL \
+                     ORDER BY created_at ASC, id ASC LIMIT 1) \
+             FROM sessions WHERE workspace_id = $1 AND id = $2",
+        )
+        .bind(workspace_id)
+        .bind(session_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        let primary_view = match (thread_id, primary.as_deref()) {
+            (None, _) => true,
+            (Some(tid), Some(primary_id)) => tid == primary_id,
+            (Some(_), None) => false,
+        };
+        if let Some(tid) = thread_id {
+            let exists: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM session_threads \
+                 WHERE workspace_id = $1 AND session_id = $2 AND id = $3",
             )
             .bind(workspace_id)
             .bind(session_id)
-            .bind(thread_id)
+            .bind(tid)
             .fetch_optional(&mut *conn)
             .await?;
-            if thread_exists.is_none() {
+            if exists.is_none() {
                 return Err(StoreError::NotFound);
             }
+        }
+        let seq: i64 = if primary_view {
+            sqlx::query_scalar(
+                "SELECT COALESCE(MAX(seq), 0) FROM session_events \
+                 WHERE workspace_id = $1 AND session_id = $2 AND primary_visible = true",
+            )
+            .bind(workspace_id)
+            .bind(session_id)
+            .fetch_one(&mut *conn)
+            .await?
+        } else {
             sqlx::query_scalar(
                 "SELECT COALESCE(MAX(seq), 0) FROM session_events \
                  WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3",
@@ -537,20 +581,11 @@ impl Store {
             .bind(thread_id)
             .fetch_one(&mut *conn)
             .await?
-        } else {
-            sqlx::query_scalar(
-                "SELECT COALESCE(MAX(seq), 0) FROM session_events \
-                 WHERE workspace_id = $1 AND session_id = $2",
-            )
-            .bind(workspace_id)
-            .bind(session_id)
-            .fetch_one(&mut *conn)
-            .await?
         };
         Ok(seq)
     }
 
-    /// Returns events with `seq > after_seq` in ascending order.
+    /// Returns events with `seq > after_seq` in ascending order, projected for the requested stream.
     pub async fn list_session_events_after(
         &self,
         workspace_id: &str,
@@ -560,6 +595,20 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<SessionEventRow>, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
+        let primary: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM session_threads \
+             WHERE workspace_id = $1 AND session_id = $2 AND parent_thread_id IS NULL \
+             ORDER BY created_at ASC, id ASC LIMIT 1",
+        )
+        .bind(workspace_id)
+        .bind(session_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let primary_view = match (thread_id, primary.as_deref()) {
+            (None, _) => true,
+            (Some(tid), Some(primary_id)) => tid == primary_id,
+            (Some(_), None) => false,
+        };
         let mut builder = QueryBuilder::<Postgres>::new(format!(
             "SELECT {EVENT_COLUMNS} FROM session_events WHERE workspace_id = "
         ));
@@ -568,109 +617,21 @@ impl Store {
         builder.push_bind(session_id);
         builder.push(" AND seq > ");
         builder.push_bind(after_seq);
-        if let Some(thread_id) = thread_id {
+        if primary_view {
+            builder.push(" AND primary_visible = true");
+        } else if let Some(tid) = thread_id {
             builder.push(" AND thread_id = ");
-            builder.push_bind(thread_id);
+            builder.push_bind(tid);
         }
         builder.push(" ORDER BY seq ASC LIMIT ");
         builder.push_bind(limit);
-        builder
+        let mut rows = builder
             .build_query_as::<SessionEventRow>()
             .fetch_all(&mut *conn)
-            .await
-            .map_err(Into::into)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn new_event(id: &str, event_type: &str, payload: Value) -> NewSessionEvent {
-        NewSessionEvent {
-            id: id.to_owned(),
-            event_type: event_type.to_owned(),
-            payload,
-            thread_id: None,
-            outcome: None,
+            .await?;
+        for row in &mut rows {
+            row.data = project_event_payload(row, primary_view, primary.as_deref());
         }
-    }
-
-    fn stored_row(id: &str, seq: i64, event_type: &str, data: Value) -> SessionEventRow {
-        SessionEventRow {
-            workspace_id: "ws".to_owned(),
-            session_id: "sess".to_owned(),
-            seq,
-            id: id.to_owned(),
-            thread_id: None,
-            event_type: event_type.to_owned(),
-            data,
-            created_at: OffsetDateTime::UNIX_EPOCH,
-        }
-    }
-
-    #[test]
-    fn payload_equivalence_ignores_only_top_level_settle_fields() {
-        let left = json!({
-            "type": "assistant.message",
-            "processed_at": "2026-01-01T00:00:00Z",
-            "outcome_id": "out_1",
-            "nested": {"processed_at": "kept"}
-        });
-        let right = json!({
-            "type": "assistant.message",
-            "nested": {"processed_at": "kept"}
-        });
-        assert!(Store::normalized_payloads_equal(&left, &right));
-
-        let nested_changed = json!({
-            "type": "assistant.message",
-            "nested": {"processed_at": "changed"}
-        });
-        assert!(!Store::normalized_payloads_equal(&left, &nested_changed));
-
-        let extra = json!({
-            "type": "assistant.message",
-            "nested": {"processed_at": "kept"},
-            "content": []
-        });
-        assert!(!Store::normalized_payloads_equal(&left, &extra));
-    }
-
-    #[test]
-    fn owned_ordering_matches_replay_and_duplicate_semantics() {
-        let events = vec![
-            new_event("existing_a", "user.message", json!({"v": 1})),
-            new_event("new_b", "system.message", json!({"v": 2})),
-            new_event("existing_a", "user.message", json!({"v": 1})),
-            new_event("new_b", "system.message", json!({"v": 2})),
-            new_event("new_c", "system.message", json!({"v": 3})),
-        ];
-        let existing = HashMap::from([(
-            "existing_a".to_owned(),
-            stored_row("existing_a", 1, "user.message", json!({"v": 1})),
-        )]);
-        let new_rows = vec![
-            stored_row("new_b", 2, "system.message", json!({"v": 2})),
-            stored_row("new_c", 3, "system.message", json!({"v": 3})),
-        ];
-        let legacy = Store::ordered_event_rows(&events, &existing, &new_rows);
-        let owned = Store::ordered_event_rows_owned(&events, existing, new_rows);
-        let legacy_shape: Vec<(String, i64)> =
-            legacy.iter().map(|row| (row.id.clone(), row.seq)).collect();
-        let owned_shape: Vec<(String, i64)> =
-            owned.iter().map(|row| (row.id.clone(), row.seq)).collect();
-        assert_eq!(owned_shape, legacy_shape);
-        assert_eq!(
-            owned_shape,
-            vec![
-                ("existing_a".to_owned(), 1),
-                ("new_b".to_owned(), 2),
-                ("existing_a".to_owned(), 1),
-                ("new_b".to_owned(), 2),
-                ("new_c".to_owned(), 3),
-            ]
-        );
+        Ok(rows)
     }
 }

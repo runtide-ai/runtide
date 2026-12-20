@@ -289,8 +289,8 @@ async fn commit_harness_termination_cancels_other_runs_and_revokes_tokens() {
     let other_run = unique("hrun_other");
     sqlx::query(
         "INSERT INTO session_threads \
-         (id, workspace_id, session_id, parent_thread_id, status, agent_snapshot) \
-         VALUES ($1, $2, $3, $4, 'idle', '{}'::jsonb)",
+         (id, workspace_id, session_id, parent_thread_id, spawn_seq, status, agent_snapshot) \
+         VALUES ($1, $2, $3, $4, 1, 'idle', '{}'::jsonb)",
     )
     .bind(&child_thread)
     .bind(&workspace_id)

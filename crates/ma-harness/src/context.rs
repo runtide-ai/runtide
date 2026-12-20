@@ -276,8 +276,8 @@ pub fn derive_model_context_with_resources_and_checkpoint(
         }
         None => events,
     };
-    let results = tool_results(slice);
-    let mut anchor_source = crate::budget::latest_usage_anchor(slice);
+    let results = tool_results(slice, thread_id);
+    let mut anchor_source = crate::budget::latest_usage_anchor_for_thread(slice, thread_id);
     if let (Some(source), Some(floor)) = (&anchor_source, anchor_floor_seq) {
         let post_checkpoint = slice
             .get(source.start_event_index)
@@ -317,6 +317,18 @@ pub fn derive_model_context_with_resources_and_checkpoint(
                 }
                 index += 1;
             }
+            "agent.thread_message_received" => {
+                // Only child threads receive delegated prompts (from_agent_name is omitted when
+                // the sender is the primary thread); primary-thread received messages are
+                // excluded because the matching delegate_to_agent tool_result carries the output.
+                if event.data.get("from_agent_name").is_none() {
+                    let texts = user_message_texts(&event.data);
+                    if !texts.is_empty() {
+                        messages.push(Message::user_parts(user_content(&texts)));
+                    }
+                }
+                index += 1;
+            }
             "system.message" => {
                 let text = content_text(event.data.get("content"));
                 if !text.is_empty() {
@@ -329,6 +341,7 @@ pub fn derive_model_context_with_resources_and_checkpoint(
                     slice,
                     index,
                     event.id.as_str(),
+                    thread_id,
                     attempts,
                     route_provider,
                     route_model,

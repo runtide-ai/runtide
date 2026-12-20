@@ -1167,7 +1167,7 @@ async fn session_token_route_scopes_and_resource_access() {
     sqlx::query(
         "INSERT INTO harness_tool_calls \
          (tool_use_id, workspace_id, session_id, thread_id, run_id, family, name, state, work_id, claim_generation) \
-         VALUES ($6, $1, $2, $2, $3, 'builtin', 'bash', 'dispatched', $4, $5)",
+         VALUES ($6, $1, $2, (SELECT id FROM session_threads WHERE workspace_id = $1 AND session_id = $2 AND parent_thread_id IS NULL), $3, 'builtin', 'bash', 'dispatched', $4, $5)",
     )
     .bind(&workspace_id)
     .bind(&session_id)

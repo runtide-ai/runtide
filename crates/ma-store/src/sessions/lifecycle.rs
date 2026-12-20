@@ -8,84 +8,16 @@ use serde_json::{Map, Value, json};
 use sqlx::{Postgres, QueryBuilder, Transaction};
 use time::OffsetDateTime;
 
+use super::snapshot::reject_reserved_tool_names;
 use super::{
-    AgentSelection, NewSession, SESSION_COLUMNS, SessionFilters, SessionRow, SessionThreadRow,
-    SessionUpdate, StoreError, THREAD_COLUMNS, ensure_session_work_idle, now_rfc3339,
-    parse_domain_status, resource_id_for, validate_agent_mcp_references,
+    NewSession, SESSION_COLUMNS, SessionFilters, SessionRow, SessionThreadRow, SessionUpdate,
+    StoreError, THREAD_COLUMNS, ensure_session_work_idle, now_rfc3339, parse_domain_status,
+    resolve_session_agent, resource_id_for, validate_agent_mcp_references,
 };
 use crate::kms::Kms;
 use crate::{Store, map_session_write_error, merge_metadata};
 
 impl Store {
-    async fn resolve_agent(
-        tx: &mut Transaction<'_, Postgres>,
-        workspace_id: &str,
-        selection: &AgentSelection,
-    ) -> Result<(String, i32, Value, String, i32), StoreError> {
-        let agent: Option<(String, Option<OffsetDateTime>, i32)> = sqlx::query_as(
-            "SELECT name, archived_at, latest_version FROM agents \
-             WHERE workspace_id = $1 AND id = $2 FOR SHARE",
-        )
-        .bind(workspace_id)
-        .bind(&selection.id)
-        .fetch_optional(&mut **tx)
-        .await?;
-        let (name, archived_at, latest_version) = agent.ok_or(StoreError::NotFound)?;
-        if archived_at.is_some() {
-            return Err(StoreError::Invalid(
-                "agent is archived and cannot start a session".to_owned(),
-            ));
-        }
-        let version = selection.version.unwrap_or(latest_version);
-        let config: Option<(Value, String, i32)> = sqlx::query_as(
-            "SELECT config, harness_id, harness_version FROM agent_versions \
-             WHERE agent_id = $1 AND version = $2",
-        )
-        .bind(&selection.id)
-        .bind(version)
-        .fetch_optional(&mut **tx)
-        .await?;
-        let (config, harness_id, harness_version) = config.ok_or(StoreError::NotFound)?;
-        let mut config = config.as_object().cloned().unwrap_or_default();
-        if let Some(overrides) = &selection.overrides
-            && let Some(overrides) = overrides.as_object()
-        {
-            for key in ["model", "system", "tools", "mcp_servers", "skills"] {
-                if let Some(value) = overrides.get(key) {
-                    if key == "system" && value.is_null() {
-                        config.insert("system".to_owned(), json!(""));
-                    } else if key == "model"
-                        && let Some(id) = value.as_str()
-                    {
-                        config.insert("model".to_owned(), json!({"id": id}));
-                    } else {
-                        config.insert(key.to_owned(), value.clone());
-                    }
-                }
-            }
-        }
-        let snapshot = json!({
-            "type": "agent",
-            "id": selection.id.clone(),
-            "version": version,
-            "name": config.get("name").cloned().unwrap_or(Value::String(name)),
-            "description": config.get("description").cloned().unwrap_or(Value::Null),
-            "model": config.get("model").cloned().unwrap_or(Value::Null),
-            "system": config.get("system").cloned().unwrap_or(json!("")),
-            "tools": config.get("tools").cloned().unwrap_or(json!([])),
-            "mcp_servers": config.get("mcp_servers").cloned().unwrap_or(json!([])),
-            "skills": config.get("skills").cloned().unwrap_or(json!([])),
-            "multiagent": config.get("multiagent").cloned().unwrap_or(Value::Null),
-        });
-        Ok((
-            selection.id.clone(),
-            version,
-            snapshot,
-            harness_id,
-            harness_version,
-        ))
-    }
-
     pub(crate) async fn primary_thread_id(
         tx: &mut Transaction<'_, Postgres>,
         session_id: &str,
@@ -101,13 +33,28 @@ impl Store {
     }
 
     /// Creates a session with its primary thread, resources, and initial events.
-    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     pub async fn create_session(
         &self,
         input: &NewSession,
         kms: &dyn Kms,
         actor: &str,
     ) -> Result<SessionRow, StoreError> {
+        self.create_session_with_admission(input, kms, actor, |_, _, _| Ok(()))
+            .await
+    }
+
+    /// Creates a session after validating resolved multiagent snapshots for admission.
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+    pub async fn create_session_with_admission<F>(
+        &self,
+        input: &NewSession,
+        kms: &dyn Kms,
+        actor: &str,
+        validate_multiagent: F,
+    ) -> Result<SessionRow, StoreError>
+    where
+        F: Fn(&str, i32, &Value) -> Result<(), String>,
+    {
         let needs_dek = input
             .resources
             .iter()
@@ -149,8 +96,24 @@ impl Store {
                 ));
             }
         }
-        let (agent_id, agent_version, agent_snapshot, harness_id, harness_version) =
-            Self::resolve_agent(&mut tx, &input.workspace_id, &input.agent).await?;
+        let resolved = resolve_session_agent(&mut tx, &input.workspace_id, &input.agent).await?;
+        let agent_id = resolved.id;
+        let agent_version = resolved.version;
+        let agent_snapshot = resolved.snapshot;
+        let harness_id = resolved.harness_id;
+        let harness_version = resolved.harness_version;
+        if let Some(agents) = agent_snapshot
+            .get("multiagent")
+            .and_then(|value| value.get("agents"))
+            .and_then(Value::as_array)
+        {
+            validate_multiagent(&harness_id, harness_version, &agent_snapshot)
+                .map_err(StoreError::Invalid)?;
+            for member in agents {
+                validate_multiagent(&harness_id, harness_version, member)
+                    .map_err(StoreError::Invalid)?;
+            }
+        }
         let environment: Option<Option<OffsetDateTime>> = sqlx::query_scalar(
             "SELECT archived_at FROM environments \
              WHERE workspace_id = $1 AND id = $2 FOR SHARE",
@@ -255,6 +218,7 @@ impl Store {
             &mut tx,
             &input.workspace_id,
             &input.id,
+            &input.primary_thread_id,
             &input.primary_thread_id,
             &input.initial_events,
             &HashMap::new(),
@@ -478,6 +442,7 @@ impl Store {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             validate_agent_mcp_references(tools, servers).map_err(StoreError::Invalid)?;
+            reject_reserved_tool_names(&agent_snapshot, "session agent snapshot")?;
             sqlx::query(
                 "UPDATE session_threads SET agent_snapshot = $3, updated_at = now() \
                  WHERE workspace_id = $1 AND session_id = $2 AND parent_thread_id IS NULL",
@@ -552,6 +517,11 @@ impl Store {
         .bind(session_id)
         .execute(&mut **tx)
         .await?;
+        let terminated_children =
+            super::threads::terminate_child_threads_tx(tx, workspace_id, session_id).await?;
+        if terminated_children > 0 {
+            Self::notify_session(tx, workspace_id, session_id).await?;
+        }
         Ok(())
     }
 

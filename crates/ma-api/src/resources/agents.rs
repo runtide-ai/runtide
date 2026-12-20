@@ -10,10 +10,12 @@ use serde_json::{Map, Value};
 use crate::error::ApiError;
 use crate::sessions::Present;
 
+use super::agent_tools::{validate_tool_configs, validate_tool_default_config};
 use super::common::{
     deserialize_null_default_string, invalid, reject_unknown_keys, require_limited_string,
     require_non_empty, require_object, validate_metadata,
 };
+use super::multiagent::validate_multiagent;
 
 const MAX_AGENT_TOOLS: usize = 128;
 const MAX_AGENT_MCP_SERVERS: usize = 20;
@@ -71,61 +73,6 @@ pub fn validate_model(model: &Value) -> Result<(), ApiError> {
     normalize_model(model).map(|_| ())
 }
 
-fn validate_permission_policy(value: &Value, path: &str) -> Result<(), ApiError> {
-    if value.is_null() {
-        return Ok(());
-    }
-    let object = require_object(value, path)?;
-    reject_unknown_keys(object, &["type"], path)?;
-    let kind = require_non_empty(object, "type", path)?;
-    if !matches!(kind.as_str(), "always_allow" | "always_ask") {
-        return Err(invalid(format!("{path}.type {kind:?} is not supported")));
-    }
-    Ok(())
-}
-
-fn validate_tool_default_config(object: &Map<String, Value>, path: &str) -> Result<(), ApiError> {
-    if let Some(enabled) = object.get("enabled")
-        && !enabled.is_boolean()
-        && !enabled.is_null()
-    {
-        return Err(invalid(format!("{path}.enabled must be a boolean")));
-    }
-    if let Some(policy) = object.get("permission_policy") {
-        validate_permission_policy(policy, &format!("{path}.permission_policy"))?;
-    }
-    Ok(())
-}
-
-fn validate_tool_configs(object: &Map<String, Value>, path: &str) -> Result<(), ApiError> {
-    let Some(configs) = object.get("configs") else {
-        return Ok(());
-    };
-    let array = configs
-        .as_array()
-        .ok_or_else(|| invalid(format!("{path}.configs must be an array")))?;
-    for (index, entry) in array.iter().enumerate() {
-        let entry_path = format!("{path}.configs[{index}]");
-        let entry_object = require_object(entry, &entry_path)?;
-        reject_unknown_keys(
-            entry_object,
-            &["name", "enabled", "permission_policy"],
-            &entry_path,
-        )?;
-        require_limited_string(entry_object, "name", &entry_path, 128, true)?;
-        if let Some(enabled) = entry_object.get("enabled")
-            && !enabled.is_boolean()
-            && !enabled.is_null()
-        {
-            return Err(invalid(format!("{entry_path}.enabled must be a boolean")));
-        }
-        if let Some(policy) = entry_object.get("permission_policy") {
-            validate_permission_policy(policy, &format!("{entry_path}.permission_policy"))?;
-        }
-    }
-    Ok(())
-}
-
 /// Validates the agent `tools` array.
 pub fn validate_tools(tools: &[Value]) -> Result<(), ApiError> {
     let mut declared_tools = 0usize;
@@ -148,7 +95,7 @@ pub fn validate_tools(tools: &[Value]) -> Result<(), ApiError> {
                     )?;
                     validate_tool_default_config(config_object, &format!("{path}.default_config"))?;
                 }
-                validate_tool_configs(object, &path)?;
+                validate_tool_configs(object, &path, true)?;
             }
             "mcp_toolset" => {
                 reject_unknown_keys(
@@ -169,7 +116,7 @@ pub fn validate_tools(tools: &[Value]) -> Result<(), ApiError> {
                     )?;
                     validate_tool_default_config(config_object, &format!("{path}.default_config"))?;
                 }
-                validate_tool_configs(object, &path)?;
+                validate_tool_configs(object, &path, false)?;
             }
             "custom" => {
                 reject_unknown_keys(
@@ -296,67 +243,6 @@ pub fn validate_skills(skills: &[Value]) -> Result<(), ApiError> {
                 if !version.is_empty() && version.chars().count() <= 64 => {}
             Some(_) => {
                 return Err(invalid(format!("{path}.version must be 1-64 characters")));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Validates the optional agent `multiagent` object.
-pub fn validate_multiagent(multiagent: Option<&Value>) -> Result<(), ApiError> {
-    let Some(value) = multiagent else {
-        return Ok(());
-    };
-    let object = require_object(value, "multiagent")?;
-    reject_unknown_keys(object, &["type", "agents"], "multiagent")?;
-    let kind = require_non_empty(object, "type", "multiagent")?;
-    if kind != "coordinator" {
-        return Err(invalid(format!(
-            "multiagent.type {kind:?} is not supported"
-        )));
-    }
-    if let Some(agents) = object.get("agents") {
-        let array = agents
-            .as_array()
-            .ok_or_else(|| invalid("multiagent.agents must be an array"))?;
-        if array.is_empty() || array.len() > 20 {
-            return Err(invalid("multiagent.agents must contain 1-20 entries"));
-        }
-        for (index, entry) in array.iter().enumerate() {
-            let path = format!("multiagent.agents[{index}]");
-            match entry {
-                Value::String(id) if !id.is_empty() => {}
-                Value::Object(entry_object) => {
-                    reject_unknown_keys(entry_object, &["type", "id", "version"], &path)?;
-                    let entry_type = require_non_empty(entry_object, "type", &path)?;
-                    match entry_type.as_str() {
-                        "self" => {
-                            if entry_object.len() != 1 {
-                                return Err(invalid(format!(
-                                    "{path} self entry must only contain type"
-                                )));
-                            }
-                        }
-                        "agent" => {
-                            require_limited_string(entry_object, "id", &path, 255, true)?;
-                            if let Some(version) = entry_object.get("version")
-                                && !version.as_u64().is_some_and(|value| value >= 1)
-                            {
-                                return Err(invalid(format!(
-                                    "{path}.version must be a positive integer"
-                                )));
-                            }
-                        }
-                        other => {
-                            return Err(invalid(format!("{path}.type {other:?} is not supported")));
-                        }
-                    }
-                }
-                _ => {
-                    return Err(invalid(format!(
-                        "{path} must be an agent id or roster entry"
-                    )));
-                }
             }
         }
     }

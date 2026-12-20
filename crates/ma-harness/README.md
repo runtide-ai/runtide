@@ -61,7 +61,7 @@ envelope) and `tokio` (the async runtime the driver contract is built on).
 | `context`                | always        | Projects stored events into a provider-neutral `ModelContext`, honoring compaction checkpoints.    |
 | `model`                  | always        | Provider-neutral request/message/tool/usage/streaming types — the anti-corruption boundary.         |
 | `provider`               | always        | `ModelProviderRoute` / `ModelRouteResolver` port and stream-to-output extraction.                   |
-| `policy`                 | always        | Tool catalog from the agent snapshot, built-in tool definitions, permission evaluation.             |
+| `policy`                 | always        | Tool catalog from the agent snapshot, built-in tool definitions (including `web_fetch`/`web_search`), permission evaluation. |
 | `retry`                  | always        | Provider error classification and bounded retry/backoff policy.                                     |
 | `budget`                 | always        | Usage-anchored output token budgeting against the model context window.                             |
 | `cache`                  | always        | Deterministic prompt-cache breakpoint placement.                                                    |

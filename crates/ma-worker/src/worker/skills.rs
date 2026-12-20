@@ -2,12 +2,68 @@
 
 //! Skill archive extraction and target directory sanitization.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::client::WorkerError;
 use crate::sandbox::Sandbox;
+
+/// Collects the deduplicated union of custom skills from the session coordinator and all
+/// resolved multiagent roster members, failing closed if the same `skill_id` appears with
+/// conflicting versions.
+pub(super) fn collect_session_skills(
+    session: &Value,
+) -> Result<Vec<(String, String)>, WorkerError> {
+    let mut sources: Vec<&[Value]> = Vec::new();
+    if let Some(skills) = session.pointer("/agent/skills").and_then(Value::as_array) {
+        sources.push(skills.as_slice());
+    }
+    if let Some(members) = session
+        .pointer("/agent/multiagent/agents")
+        .and_then(Value::as_array)
+    {
+        for member in members {
+            if let Some(skills) = member.get("skills").and_then(Value::as_array) {
+                sources.push(skills.as_slice());
+            }
+        }
+    }
+    let mut ordered: Vec<(String, String)> = Vec::new();
+    let mut seen_versions: HashMap<String, String> = HashMap::new();
+    for skills in sources {
+        for skill in skills {
+            if skill.get("type").and_then(Value::as_str) == Some("anthropic") {
+                continue;
+            }
+            let Some(skill_id) = skill.get("skill_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let version = match skill.get("version") {
+                Some(Value::String(version)) => version.clone(),
+                Some(Value::Number(number)) => number.to_string(),
+                None | Some(Value::Null) => "latest".to_owned(),
+                Some(_) => {
+                    return Err(WorkerError::InvalidResponse(
+                        "skill version must be a string".to_owned(),
+                    ));
+                }
+            };
+            if let Some(existing) = seen_versions.get(skill_id) {
+                if existing != &version {
+                    return Err(WorkerError::InvalidResponse(format!(
+                        "conflicting versions for skill {skill_id:?}: {existing} vs {version}"
+                    )));
+                }
+                continue;
+            }
+            seen_versions.insert(skill_id.to_owned(), version.clone());
+            ordered.push((skill_id.to_owned(), version));
+        }
+    }
+    Ok(ordered)
+}
 
 pub(super) fn reserve_skill_directory(
     directories: &mut HashSet<String>,

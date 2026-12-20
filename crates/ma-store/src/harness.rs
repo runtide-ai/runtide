@@ -7,14 +7,21 @@ use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 
 use crate::sessions::{NewSessionEvent, SessionEventRow};
-use crate::work::SessionFence;
 use crate::{Store, StoreError};
 
+mod aggregate;
 mod claims;
 mod context;
 mod interrupt;
+mod multiagent;
+mod multiagent_queries;
 
+pub(crate) use self::aggregate::recompute_session_aggregate_tx;
 pub use self::claims::CLAIM_BATCH_MAX;
+pub use self::multiagent::{
+    CancelChildrenMode, ChildThreadSpawn, HarnessThreadUpdate, MultiagentQuota,
+};
+pub use self::multiagent_queries::ChildDelegationState;
 
 const RUN_COLUMNS: &str = "id, workspace_id, session_id, thread_id, turn_start_seq, state, \
     runnable, wake_reason, cursor_seq, lease_owner, lease_epoch, lease_expires_at, \
@@ -24,7 +31,7 @@ const ATTEMPT_COLUMNS: &str = "id, workspace_id, session_id, thread_id, run_id, 
     started_at, ended_at";
 const TOOL_CALL_COLUMNS: &str = "tool_use_id, workspace_id, session_id, thread_id, run_id, \
     family, name, state, work_id, claim_generation, result_event_id, mcp_snapshot_sha256, \
-    created_at, updated_at";
+    child_thread_id, created_at, updated_at";
 
 /// Conflict message returned when `commit_harness` would append
 /// `session.status_running` over an unhandled `user.interrupt`.
@@ -138,6 +145,8 @@ pub struct HarnessToolCallRow {
     pub result_event_id: Option<String>,
     /// Digest of the agent snapshot when an MCP confirmation was requested.
     pub mcp_snapshot_sha256: Option<String>,
+    /// Spawned child thread id for `subagent` delegation tool calls.
+    pub child_thread_id: Option<String>,
     /// Created time.
     pub created_at: OffsetDateTime,
     /// Updated time.
@@ -213,7 +222,7 @@ pub struct HarnessAttemptWrite {
 }
 
 /// Tool-call projection write/update.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct HarnessToolCallWrite {
     /// Canonical tool-use event id.
     pub tool_use_id: String,
@@ -231,6 +240,8 @@ pub struct HarnessToolCallWrite {
     pub result_event_id: Option<String>,
     /// Digest of the agent snapshot when an MCP confirmation was requested.
     pub mcp_snapshot_sha256: Option<String>,
+    /// Spawned child thread id for `subagent` delegation tool calls.
+    pub child_thread_id: Option<String>,
 }
 
 /// One atomic harness commit.
@@ -240,6 +251,22 @@ pub struct HarnessCommit {
     pub events: Vec<NewSessionEvent>,
     /// Session projection update.
     pub session: Option<HarnessSessionUpdate>,
+    /// Executing thread status/stats/usage update.
+    pub thread: Option<HarnessThreadUpdate>,
+    /// Atomic usage delta to add to `sessions.usage` under the session lock.
+    pub usage_delta: Option<Value>,
+    /// Child threads and runs to spawn atomically with this commit.
+    pub spawns: Vec<ChildThreadSpawn>,
+    /// Quota enforced when spawning child threads.
+    pub spawn_quota: Option<MultiagentQuota>,
+    /// Cancel active child threads during primary interrupt/failure/budget commits.
+    pub cancel_children: CancelChildrenMode,
+    /// Specific child thread ids to cancel when `cancel_children == UnsettledFromTurn`.
+    pub cancel_child_thread_ids: Vec<String>,
+    /// Wake the parent thread run when a child thread finishes/fails.
+    pub wake_parent_run: bool,
+    /// Recompute aggregate session status/stop_reason from `session_threads`.
+    pub recompute_session_aggregate: bool,
     /// Run projection update.
     pub run: HarnessRunUpdate,
     /// Attempts to upsert.
@@ -388,6 +415,7 @@ impl Store {
                     AND w.id = c.work_id \
                    WHERE c.workspace_id = hr.workspace_id \
                      AND c.session_id = hr.session_id \
+                     AND c.thread_id = hr.thread_id \
                      AND c.state = 'dispatched' \
                      AND ( \
                          w.id IS NULL \
@@ -463,7 +491,8 @@ impl Store {
     ) -> Result<Vec<SessionEventRow>, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
         sqlx::query_as::<_, SessionEventRow>(
-            "SELECT workspace_id, session_id, seq, id, thread_id, type AS event_type, data, created_at \
+            "SELECT workspace_id, session_id, seq, id, thread_id, type AS event_type, \
+                    data, primary_visible, created_at \
              FROM session_events WHERE workspace_id = $1 AND session_id = $2 \
              ORDER BY seq ASC",
         )
@@ -483,7 +512,8 @@ impl Store {
     ) -> Result<Vec<SessionEventRow>, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
         sqlx::query_as::<_, SessionEventRow>(
-            "SELECT workspace_id, session_id, seq, id, thread_id, type AS event_type, data, created_at \
+            "SELECT workspace_id, session_id, seq, id, thread_id, type AS event_type, \
+                    data, primary_visible, created_at \
              FROM session_events WHERE workspace_id = $1 AND session_id = $2 AND seq > $3 \
              ORDER BY seq ASC",
         )
@@ -545,7 +575,7 @@ impl Store {
         sqlx::query_as::<_, HarnessToolCallRow>(&format!(
             "SELECT {TOOL_CALL_COLUMNS} FROM harness_tool_calls \
              WHERE workspace_id = $1 AND session_id = $2 \
-               AND state IN ('pending_confirmation', 'dispatched', 'waiting_custom_result') \
+               AND state IN ('pending_confirmation', 'dispatched', 'waiting_custom_result', 'waiting_thread') \
              ORDER BY created_at ASC, tool_use_id ASC"
         ))
         .bind(workspace_id)
@@ -596,36 +626,39 @@ impl Store {
         {
             return Err(StoreError::HarnessLeaseLost);
         }
-        if commit
-            .events
-            .iter()
-            .any(|event| event.event_type == "session.status_running")
-        {
-            let last_lifecycle: Option<String> = sqlx::query_scalar(
-                "SELECT type FROM session_events \
-                 WHERE workspace_id = $1 AND session_id = $2 AND seq >= $3 \
-                   AND type IN ('user.interrupt', 'session.status_running', \
-                                'session.status_idle', 'session.status_terminated') \
-                 ORDER BY seq DESC LIMIT 1",
-            )
-            .bind(&lease.workspace_id)
-            .bind(&lease.session_id)
-            .bind(run.turn_start_seq)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if last_lifecycle.as_deref() == Some("user.interrupt") {
-                let idle_requires_action = session.status == "idle"
-                    && session
-                        .stop_reason
-                        .as_ref()
-                        .and_then(|value| value.get("type"))
-                        .and_then(Value::as_str)
-                        == Some("requires_action");
-                if !idle_requires_action {
-                    return Err(StoreError::Conflict(INTERRUPT_PENDING_CONFLICT.to_owned()));
-                }
-            }
-        }
+        let starting_running = commit.events.iter().any(|event| {
+            event
+                .thread_id
+                .as_deref()
+                .is_none_or(|thread_id| thread_id == lease.thread_id)
+                && matches!(
+                    event.event_type.as_str(),
+                    "session.status_running" | "session.thread_status_running"
+                )
+        });
+        interrupt::check_thread_active_and_interrupt_tx(
+            &mut tx,
+            &lease.workspace_id,
+            &lease.session_id,
+            &lease.thread_id,
+            run.turn_start_seq,
+            starting_running,
+            &session.status,
+            session.stop_reason.as_ref(),
+        )
+        .await?;
+        let primary_thread = Self::primary_thread_id(&mut tx, &lease.session_id).await?;
+        multiagent::insert_child_threads_tx(
+            &mut tx,
+            &lease.workspace_id,
+            &lease.session_id,
+            &primary_thread,
+            &lease.thread_id,
+            &commit.spawns,
+            commit.spawn_quota,
+            now,
+        )
+        .await?;
         let existing = Self::load_existing_events(
             &mut tx,
             &lease.workspace_id,
@@ -648,6 +681,7 @@ impl Store {
             &mut tx,
             &lease.workspace_id,
             &lease.session_id,
+            &primary_thread,
             &lease.thread_id,
             &commit.events,
             &existing,
@@ -655,41 +689,15 @@ impl Store {
             &mut outcomes,
         )
         .await?;
-        let rows = Self::ordered_event_rows(&commit.events, &existing, &new_rows);
-        let session_update = commit.session.unwrap_or_default();
-        let session_changed = session_update.status.is_some()
-            || session_update.stop_reason.is_some()
-            || session_update.usage.is_some();
-        let status = session_update.status.as_deref().unwrap_or(&session.status);
-        let stop_reason = session_update
-            .stop_reason
-            .or_else(|| session.stop_reason.clone());
-        let usage = session_update
-            .usage
-            .unwrap_or_else(|| session.usage.clone());
-        if new_count > 0 || session_changed {
-            sqlx::query(
-                "UPDATE sessions SET status = $3, stop_reason = $4, usage = $5, \
-                    outcome_evaluations = $6, revision = revision + 1, updated_at = now() \
-                 WHERE workspace_id = $1 AND id = $2",
-            )
-            .bind(&lease.workspace_id)
-            .bind(&lease.session_id)
-            .bind(status)
-            .bind(&stop_reason)
-            .bind(&usage)
-            .bind(Value::Array(outcomes))
-            .execute(&mut *tx)
-            .await?;
-        }
-        if status == "terminated" {
-            Self::stop_session_work_and_revoke_tokens(
-                &mut tx,
-                &lease.workspace_id,
-                &lease.session_id,
-            )
-            .await?;
-        }
+        let mut rows = Self::ordered_event_rows(&commit.events, &existing, &new_rows);
+        multiagent::insert_child_runs_tx(
+            &mut tx,
+            &lease.workspace_id,
+            &lease.session_id,
+            &commit.spawns,
+            &rows,
+        )
+        .await?;
         for attempt in &commit.attempts {
             let terminal = attempt.state != "started";
             sqlx::query(
@@ -738,13 +746,14 @@ impl Store {
             sqlx::query(
                 "INSERT INTO harness_tool_calls \
                  (tool_use_id, workspace_id, session_id, thread_id, run_id, family, name, state, \
-                  work_id, claim_generation, result_event_id, mcp_snapshot_sha256) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) \
+                  work_id, claim_generation, result_event_id, mcp_snapshot_sha256, child_thread_id) \
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) \
                  ON CONFLICT (tool_use_id) DO UPDATE SET \
                     state = EXCLUDED.state, work_id = COALESCE(EXCLUDED.work_id, harness_tool_calls.work_id), \
                     claim_generation = COALESCE(EXCLUDED.claim_generation, harness_tool_calls.claim_generation), \
                     result_event_id = COALESCE(EXCLUDED.result_event_id, harness_tool_calls.result_event_id), \
                     mcp_snapshot_sha256 = COALESCE(EXCLUDED.mcp_snapshot_sha256, harness_tool_calls.mcp_snapshot_sha256), \
+                    child_thread_id = COALESCE(EXCLUDED.child_thread_id, harness_tool_calls.child_thread_id), \
                     updated_at = now()",
             )
             .bind(&call.tool_use_id)
@@ -759,9 +768,32 @@ impl Store {
             .bind(call.claim_generation)
             .bind(&call.result_event_id)
             .bind(&call.mcp_snapshot_sha256)
+            .bind(&call.child_thread_id)
             .execute(&mut *tx)
             .await?;
         }
+        let (status_owned, extra_events) = aggregate::finalize_commit_session_tx(
+            &mut tx,
+            lease,
+            &primary_thread,
+            &session.status,
+            session.stop_reason.as_ref(),
+            &session.usage,
+            commit.thread.as_ref(),
+            commit.session.unwrap_or_default(),
+            commit.usage_delta.as_ref(),
+            commit.cancel_children,
+            &commit.cancel_child_thread_ids,
+            commit.wake_parent_run,
+            commit.recompute_session_aggregate,
+            new_count,
+            &mut next_seq,
+            &mut outcomes,
+            &mut rows,
+            now,
+        )
+        .await?;
+        let status = status_owned.as_str();
         let run_update = commit.run;
         if run_update.state.is_some()
             || run_update.runnable.is_some()
@@ -813,81 +845,10 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
-        if new_count > 0 {
+        if new_count > 0 || extra_events > 0 {
             Self::notify_session(&mut tx, &lease.workspace_id, &lease.session_id).await?;
         }
         tx.commit().await?;
         Ok(rows)
-    }
-
-    /// Validates a worker-supplied tool result against open calls and claim fencing.
-    pub(crate) async fn validate_worker_tool_result_tx(
-        tx: &mut Transaction<'_, Postgres>,
-        workspace_id: &str,
-        session_id: &str,
-        fence: Option<&SessionFence>,
-        event_type: &str,
-        payload: &Value,
-    ) -> Result<(), StoreError> {
-        let Some(fence) = fence else {
-            return Ok(());
-        };
-        let (id_field, family, expected_state) = if event_type == "user.tool_result" {
-            ("tool_use_id", "builtin", "dispatched")
-        } else {
-            ("custom_tool_use_id", "custom", "waiting_custom_result")
-        };
-        let Some(tool_use_id) = payload.get(id_field).and_then(Value::as_str) else {
-            return Err(StoreError::Invalid("tool result id is missing".to_owned()));
-        };
-        let row: Option<(String, String, Option<String>, Option<i64>)> = sqlx::query_as(
-            "SELECT family, state, work_id, claim_generation FROM harness_tool_calls \
-             WHERE tool_use_id = $1 AND workspace_id = $2 AND session_id = $3 FOR UPDATE",
-        )
-        .bind(tool_use_id)
-        .bind(workspace_id)
-        .bind(session_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-        let Some((row_family, state, work_id, claim_generation)) = row else {
-            return Err(StoreError::Invalid(
-                "tool result does not match an open tool call".to_owned(),
-            ));
-        };
-        let confirmed = if state == "pending_confirmation" && expected_state == "dispatched" {
-            sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS( \
-                    SELECT 1 FROM session_events \
-                    WHERE workspace_id = $1 AND session_id = $2 \
-                      AND type = 'user.tool_confirmation' \
-                      AND data->>'tool_use_id' = $3 \
-                      AND data->>'result' = 'allow')",
-            )
-            .bind(workspace_id)
-            .bind(session_id)
-            .bind(tool_use_id)
-            .fetch_one(&mut **tx)
-            .await?
-        } else {
-            false
-        };
-        if row_family != family || (state != expected_state && !confirmed) {
-            return Err(StoreError::Invalid(
-                "tool result does not match an open tool call".to_owned(),
-            ));
-        }
-        if let Some(row_work) = work_id {
-            if row_work != fence.work_id {
-                return Err(StoreError::SessionTokenStale);
-            }
-            let generation_ok = claim_generation.is_none_or(|generation| {
-                generation == fence.claim_generation
-                    || (generation == 0 && fence.claim_generation == 1)
-            });
-            if !generation_ok {
-                return Err(StoreError::SessionTokenStale);
-            }
-        }
-        Ok(())
     }
 }

@@ -35,6 +35,7 @@ mod local_runner;
 mod loop_guard;
 #[cfg(feature = "mcp")]
 mod mcp;
+mod multiagent;
 #[cfg(feature = "local-runner")]
 mod native_failures;
 #[cfg(feature = "local-runner")]
@@ -42,6 +43,7 @@ mod native_retry;
 #[cfg(feature = "local-runner")]
 mod native_streaming;
 mod truncation;
+mod web;
 
 fn event(seq: i64, id: &str, event_type: &str, data: Value) -> StoredEvent {
     StoredEvent {

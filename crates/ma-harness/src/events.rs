@@ -9,6 +9,9 @@ use time::OffsetDateTime;
 
 use crate::EventDraft;
 
+mod threads;
+pub use self::threads::*;
+
 /// Returns the current RFC 3339 millisecond timestamp used on wire events.
 #[must_use]
 pub fn now_timestamp() -> String {
@@ -288,11 +291,11 @@ pub fn agent_mcp_tool_result(
     draft("agent.mcp_tool_result", map)
 }
 
-/// Builds `agent.tool_result`.
+/// Builds `agent.tool_result` from canonical tool-result content blocks.
 #[must_use]
-pub fn agent_tool_result(
+pub fn agent_tool_result_blocks(
     tool_use_id: &str,
-    content_text: &str,
+    content: &[Value],
     is_error: bool,
     timestamp: &str,
 ) -> EventDraft {
@@ -302,15 +305,28 @@ pub fn agent_tool_result(
         "tool_use_id".to_owned(),
         Value::String(tool_use_id.to_owned()),
     );
-    map.insert(
-        "content".to_owned(),
-        json!([{"type": "text", "text": content_text}]),
-    );
+    if content.is_empty() {
+        map.insert("content".to_owned(), Value::Array(Vec::new()));
+    } else {
+        map.insert("content".to_owned(), Value::Array(content.to_vec()));
+    }
     map.insert("is_error".to_owned(), Value::Bool(is_error));
     draft("agent.tool_result", map)
 }
 
-/// Extracts text blocks from a canonical content array.
+/// Builds `agent.tool_result`.
+#[must_use]
+pub fn agent_tool_result(
+    tool_use_id: &str,
+    content_text: &str,
+    is_error: bool,
+    timestamp: &str,
+) -> EventDraft {
+    let content = [json!({"type": "text", "text": content_text})];
+    agent_tool_result_blocks(tool_use_id, &content, is_error, timestamp)
+}
+
+/// Extracts text blocks and search-result text from a canonical content array.
 #[must_use]
 pub fn content_text(content: Option<&Value>) -> String {
     let Some(Value::Array(blocks)) = content else {
@@ -320,6 +336,30 @@ pub fn content_text(content: Option<&Value>) -> String {
     for block in blocks {
         if let Some(text) = block.get("text").and_then(Value::as_str) {
             parts.push(text.to_owned());
+            continue;
+        }
+        if block.get("type").and_then(Value::as_str) != Some("search_result") {
+            continue;
+        }
+        let mut sections = Vec::new();
+        for field in ["title", "source"] {
+            if let Some(value) = block.get(field).and_then(Value::as_str)
+                && !value.is_empty()
+            {
+                sections.push(value.to_owned());
+            }
+        }
+        if let Some(Value::Array(inner)) = block.get("content") {
+            for text in inner
+                .iter()
+                .filter_map(|entry| entry.get("text").and_then(Value::as_str))
+                .filter(|text| !text.is_empty())
+            {
+                sections.push(text.to_owned());
+            }
+        }
+        if !sections.is_empty() {
+            parts.push(sections.join("\n"));
         }
     }
     parts.join("\n")

@@ -15,8 +15,8 @@ Postgres, S3/blob storage, Vault Transit KMS, or an ingress controller.
   (`runtide.validateValues`) fails
   `helm template`/`install`/`upgrade` early when the production profile is combined with
   development-only KMS/blob/sandbox settings, an `http` worker URL, a non-`https` Vault/S3 endpoint,
-  a non-`https` `server.publicBaseUrl`, `server.model.anthropicBaseUrl`, OIDC issuer/JWKS, or
-  OTLP endpoint values,
+  a non-`https` `server.publicBaseUrl`, `server.model.anthropicBaseUrl`, OIDC issuer/JWKS,
+  OTLP endpoint, or `server.web.searchEndpoint` values,
   `server.autoMigrate=true`, a Docker container sandbox without
   `worker.runtimeSocket.enabled=true` and a `hostPath` work root matching `worker.workRoot`, an
   invalid Kubernetes sandbox provider combination (missing namespace/image/work volume, `proxied`
@@ -277,6 +277,13 @@ the required production overrides.
 | `model.provider` | `anthropic` | `MA_MODEL_PROVIDER` |
 | `model.anthropicBaseUrl` | `https://api.anthropic.com` | `MA_ANTHROPIC_BASE_URL`; must use https in production and rejects embedded credentials/query/fragment |
 | `mcpAllowedHosts` | `""` | `MA_MCP_ALLOWED_HOSTS` |
+| `web.allowedHosts` | `""` | `MA_WEB_ALLOWED_HOSTS`; hostnames allowed to resolve non-global in production for server-side web tools |
+| `web.timeoutSeconds` | `30` | `MA_WEB_TIMEOUT_SECONDS`; per-operation `web_fetch`/`web_search` timeout |
+| `web.fetchMaxBytes` | `1048576` | `MA_WEB_FETCH_MAX_BYTES` |
+| `web.fetchMaxRedirects` | `3` | `MA_WEB_FETCH_MAX_REDIRECTS` (`0-10`) |
+| `web.searchEndpoint` | `""` | `MA_WEB_SEARCH_ENDPOINT` (Tavily-compatible; must use `https` in production; unset fails `web_search` closed); key via Secret key `MA_WEB_SEARCH_API_KEY` |
+| `multiagent.maxConcurrentThreads` | `8` | `MA_MULTIAGENT_MAX_CONCURRENT_THREADS` (`1-25`, ADR 0045) |
+| `multiagent.maxThreadsPerSession` | `64` | `MA_MULTIAGENT_MAX_THREADS_PER_SESSION` (`1-1000`, ADR 0045) |
 | `oidc.issuer` | `""` | `MA_OIDC_ISSUER` (empty disables OIDC; rejects embedded credentials/query/fragment) |
 | `oidc.audience` | `""` | `MA_OIDC_AUDIENCE` |
 | `oidc.jwksUri` | `""` | `MA_OIDC_JWKS_URI` (required with issuer/audience when OIDC is enabled; rejects embedded credentials/query/fragment) |
@@ -324,7 +331,8 @@ workers), `MA_DATABASE_MIGRATE_URL` (privileged schema-owner/BYPASSRLS role for 
 constraint validation), `MA_METRICS_TOKEN` (optional bearer token for `/metrics`),
 `MA_KMS_MASTER_KEY` (optional for local
 development), `MA_VAULT_TOKEN` (required in production), `MA_S3_ACCESS_KEY_ID` and
-`MA_S3_SECRET_ACCESS_KEY` (required in production), `MA_ANTHROPIC_API_KEY` (optional). Non-secret
+`MA_S3_SECRET_ACCESS_KEY` (required in production), `MA_ANTHROPIC_API_KEY` (optional),
+`MA_WEB_SEARCH_API_KEY` (optional, for server-side `web_search`). Non-secret
 settings are rendered into the `<fullname>-server` ConfigMap. In the production profile the
 Secret references for `MA_VAULT_TOKEN`, `MA_S3_ACCESS_KEY_ID`, `MA_S3_SECRET_ACCESS_KEY`, and
 `MA_DATABASE_BACKGROUND_URL` are `optional: false`; in the development profile they remain

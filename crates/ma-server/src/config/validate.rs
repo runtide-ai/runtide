@@ -117,6 +117,9 @@ impl Config {
         if let Some(endpoint) = self.otel_exporter_otlp_endpoint.as_deref() {
             require_https(ENV_OTEL_EXPORTER_OTLP_ENDPOINT, endpoint)?;
         }
+        if let Some(endpoint) = self.web.search_endpoint.as_deref() {
+            require_https(ENV_WEB_SEARCH_ENDPOINT, endpoint)?;
+        }
         Ok(())
     }
 

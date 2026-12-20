@@ -304,6 +304,58 @@ fn push_provider_rows(rows: &mut Vec<SettingRow>, config: &Config, loaded: &Load
         "acp_allow_stdio_in_production",
         config.acp_allow_stdio_in_production.to_string(),
     );
+    let web_hosts = if config.web.allowed_hosts.is_empty() {
+        UNSET.to_owned()
+    } else {
+        config.web.allowed_hosts.join(",")
+    };
+    push_plain(rows, loaded, "web_allowed_hosts", web_hosts);
+    push_plain(
+        rows,
+        loaded,
+        "web_timeout_seconds",
+        config.web.timeout_seconds.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "web_fetch_max_bytes",
+        config.web.fetch_max_bytes.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "web_fetch_max_redirects",
+        config.web.fetch_max_redirects.to_string(),
+    );
+    push_optional(
+        rows,
+        loaded,
+        "web_search_endpoint",
+        config.web.search_endpoint.clone(),
+    );
+    push_secret(
+        rows,
+        loaded,
+        "web_search_api_key",
+        optional_secret(&config.web.search_api_key),
+    );
+    push_multiagent_rows(rows, config, loaded);
+}
+
+fn push_multiagent_rows(rows: &mut Vec<SettingRow>, config: &Config, loaded: &LoadedConfig) {
+    push_plain(
+        rows,
+        loaded,
+        "multiagent_max_concurrent_threads",
+        config.multiagent.max_concurrent_threads.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "multiagent_max_threads_per_session",
+        config.multiagent.max_threads_per_session.to_string(),
+    );
 }
 
 fn push_observability_rows(rows: &mut Vec<SettingRow>, config: &Config, loaded: &LoadedConfig) {

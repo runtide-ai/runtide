@@ -279,7 +279,7 @@ async fn sessions_crud_threads_and_archive() {
     assert_eq!(thread_events["data"].as_array().expect("events").len(), 1);
     assert_eq!(thread_events["data"][0]["type"], "user.message");
 
-    let (status, archived_thread) = send(
+    let (status, primary_archive_rejected) = send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/threads/{thread_id}/archive"),
@@ -287,8 +287,7 @@ async fn sessions_crud_threads_and_archive() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{archived_thread}");
-    assert!(archived_thread["archived_at"].is_string());
+    assert_eq!(status, StatusCode::CONFLICT, "{primary_archive_rejected}");
 
     let (status, archived) = send(
         &router,
@@ -456,7 +455,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
         ]})),
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid_thread}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{invalid_thread}");
 
     let (status, outcome) = send(
         &router,

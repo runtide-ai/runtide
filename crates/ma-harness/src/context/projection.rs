@@ -14,9 +14,17 @@ use serde_json::Value;
 
 use super::AttemptState;
 
-pub(super) fn tool_results(events: &[StoredEvent]) -> HashMap<String, (bool, String)> {
+pub(super) fn tool_results(
+    events: &[StoredEvent],
+    thread_id: &str,
+) -> HashMap<String, (bool, String)> {
     let mut results = HashMap::new();
     for event in events {
+        if let Some(thread) = &event.thread_id
+            && thread != thread_id
+        {
+            continue;
+        }
         let id = match event.event_type.as_str() {
             "agent.tool_result" => data_str(&event.data, "tool_use_id"),
             "agent.mcp_tool_result" => data_str(&event.data, "mcp_tool_use_id"),
@@ -50,6 +58,7 @@ pub(super) fn project_span(
     events: &[StoredEvent],
     index: usize,
     start_id: &str,
+    thread_id: &str,
     attempts: &HashMap<String, AttemptState>,
     route_provider: &str,
     route_model: &str,
@@ -58,7 +67,11 @@ pub(super) fn project_span(
     let mut end_index = index + 1;
     while end_index < events.len() {
         let candidate = &events[end_index];
-        if candidate.event_type == "span.model_request_end"
+        if candidate
+            .thread_id
+            .as_deref()
+            .is_none_or(|t| t == thread_id)
+            && candidate.event_type == "span.model_request_end"
             && data_str(&candidate.data, "model_request_start_id") == Some(start_id)
         {
             break;
@@ -84,6 +97,11 @@ pub(super) fn project_span(
     }
     let mut calls: Vec<(String, String)> = Vec::new();
     for inner in &events[index + 1..end_index.min(events.len())] {
+        if let Some(thread) = &inner.thread_id
+            && thread != thread_id
+        {
+            continue;
+        }
         match inner.event_type.as_str() {
             "agent.message" => {
                 let texts = user_message_texts(&inner.data);

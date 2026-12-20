@@ -523,3 +523,222 @@ async fn server_side_http_failure_is_a_connection_error_not_an_authentication_er
 
 #[path = "tool_content.rs"]
 mod content;
+
+#[tokio::test]
+async fn child_mcp_ask_routes_from_primary_stream_without_session_thread_id() {
+    let (addr, state, mcp_task) = MockMcp::start(None, false).await;
+    let server = setup().await;
+    let mcp_url = format!("http://{addr}/mcp");
+    let child_id = create_agent(
+        &server,
+        "p5-multiagent-child",
+        &mcp_url,
+        auto_ask_toolset("always_ask"),
+    )
+    .await;
+    let (status, coordinator) = send(
+        &server.router,
+        "POST",
+        "/v1/agents",
+        &server.admin_key,
+        Some(json!({
+            "name": "p5-multiagent-coord",
+            "model": "claude-sonnet-4-6",
+            "multiagent": {"type": "coordinator", "agents": [child_id]}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{coordinator}");
+    let coordinator_id = coordinator["id"]
+        .as_str()
+        .expect("coordinator id")
+        .to_owned();
+    let env_id = create_environment(&server).await;
+    let session_id = create_session(&server, &coordinator_id, &env_id, Vec::new()).await;
+    let route = MockRoute::new(vec![
+        MockReply::Tool {
+            name: "delegate_to_agent".to_owned(),
+            input: json!({"agent_id": child_id, "message": "use mcp"}),
+        },
+        MockReply::Tool {
+            name: "docs_echo".to_owned(),
+            input: json!({"text": "hello"}),
+        },
+        MockReply::Text("child mcp done".to_owned()),
+        MockReply::Text("parent mcp done".to_owned()),
+    ]);
+    let runtime = make_runtime(
+        &server.store,
+        &route,
+        &format!("p5-multiagent-{}", new_id(IdPrefix::Event)),
+        30,
+    );
+    assert!(
+        runtime
+            .run_once(Some(&server.workspace_id))
+            .await
+            .expect("spawn")
+    );
+    assert!(
+        runtime
+            .run_once(Some(&server.workspace_id))
+            .await
+            .expect("child ask")
+    );
+
+    let listing = events(&server, &session_id).await;
+    let tool_use = listing
+        .iter()
+        .find(|event| event["type"] == "agent.mcp_tool_use")
+        .expect("child mcp tool use");
+    assert_eq!(tool_use["evaluated_permission"], "ask");
+    let child_thread_id = tool_use["session_thread_id"]
+        .as_str()
+        .expect("child projection")
+        .to_owned();
+    let tool_id = tool_use["id"].as_str().expect("tool id").to_owned();
+    let (status, threads) = send(
+        &server.router,
+        "GET",
+        &format!("/v1/sessions/{session_id}/threads"),
+        &server.admin_key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{threads}");
+    let primary_thread_id = threads["data"][0]["id"]
+        .as_str()
+        .expect("primary thread")
+        .to_owned();
+    assert_eq!(threads["data"][1]["id"], child_thread_id);
+    let (status, child_events) = send(
+        &server.router,
+        "GET",
+        &format!("/v1/sessions/{session_id}/threads/{child_thread_id}/events"),
+        &server.admin_key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{child_events}");
+    let own_use = child_events["data"]
+        .as_array()
+        .expect("child events")
+        .iter()
+        .find(|event| event["id"] == tool_id)
+        .expect("child own mcp use");
+    assert!(own_use.get("session_thread_id").is_none());
+
+    for (event, expected) in [
+        (
+            json!({
+                "type": "user.tool_confirmation",
+                "tool_use_id": tool_id,
+                "result": "allow",
+                "session_thread_id": primary_thread_id
+            }),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({
+                "type": "user.tool_confirmation",
+                "tool_use_id": tool_id,
+                "result": "allow",
+                "session_thread_id": "sthr_missing"
+            }),
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let (status, rejected) = send(
+            &server.router,
+            "POST",
+            &format!("/v1/sessions/{session_id}/events"),
+            &server.admin_key,
+            Some(json!({"events": [event]})),
+        )
+        .await;
+        assert_eq!(status, expected, "{rejected}");
+    }
+    let (status, confirmed) = send(
+        &server.router,
+        "POST",
+        &format!("/v1/sessions/{session_id}/events"),
+        &server.admin_key,
+        Some(json!({"events": [{
+            "type": "user.tool_confirmation",
+            "tool_use_id": tool_id,
+            "result": "allow"
+        }]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{confirmed}");
+    assert_eq!(confirmed["data"][0]["session_thread_id"], child_thread_id);
+    let confirmation_id = confirmed["data"][0]["id"]
+        .as_str()
+        .expect("confirmation id")
+        .to_owned();
+    let (status, child_after) = send(
+        &server.router,
+        "GET",
+        &format!("/v1/sessions/{session_id}/threads/{child_thread_id}/events"),
+        &server.admin_key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{child_after}");
+    assert_eq!(
+        child_after["data"]
+            .as_array()
+            .expect("child events")
+            .iter()
+            .find(|event| event["id"] == confirmation_id)
+            .expect("child routed confirmation")["session_thread_id"],
+        child_thread_id
+    );
+
+    assert!(
+        runtime
+            .run_once(Some(&server.workspace_id))
+            .await
+            .expect("child result")
+    );
+    assert!(
+        runtime
+            .run_once(Some(&server.workspace_id))
+            .await
+            .expect("parent final")
+    );
+    let final_events = events(&server, &session_id).await;
+    assert_eq!(state.call_calls.load(Ordering::SeqCst), 1);
+    assert!(final_events.iter().any(|event| {
+        event["type"] == "agent.message" && event["content"][0]["text"] == "parent mcp done"
+    }));
+    let confirmation = final_events
+        .iter()
+        .find(|event| event["id"] == confirmation_id)
+        .expect("primary routed confirmation");
+    assert_eq!(confirmation["session_thread_id"], child_thread_id);
+    assert!(
+        !final_events
+            .iter()
+            .any(|event| event["type"] == "agent.mcp_tool_result"),
+        "child MCP results stay on the child stream"
+    );
+    let (status, child_final) = send(
+        &server.router,
+        "GET",
+        &format!("/v1/sessions/{session_id}/threads/{child_thread_id}/events"),
+        &server.admin_key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{child_final}");
+    let child_result = child_final["data"]
+        .as_array()
+        .expect("child events")
+        .iter()
+        .find(|event| event["type"] == "agent.mcp_tool_result")
+        .expect("child mcp result");
+    assert_eq!(child_result["content"][0]["text"], "mcp:hello");
+    mcp_task.abort();
+    server.stop().await;
+}

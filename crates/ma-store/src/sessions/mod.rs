@@ -12,17 +12,32 @@ use crate::StoreError;
 
 mod events;
 mod lifecycle;
+pub mod projection;
 mod resources;
+pub(crate) mod routing;
+mod snapshot;
 mod threads;
+mod util;
+
+use snapshot::resolve_session_agent;
+pub use threads::thread_cursor_key;
+use util::{
+    mount_paths_overlap, normalize_mount_path, repo_name, resource_id_for, slugify,
+    validate_mount_path,
+};
+
+#[cfg(test)]
+mod tests;
 
 pub(crate) const SESSION_COLUMNS: &str = "id, workspace_id, environment_id, deployment_id, agent_id, \
     agent_version, agent_snapshot, title, metadata, status, stop_reason, vault_ids, \
     outcome_evaluations, usage, revision, archived_at, created_at, updated_at, harness_id, \
     harness_version";
-const THREAD_COLUMNS: &str = "id, workspace_id, session_id, parent_thread_id, status, \
-    agent_snapshot, usage, stats, archived_at, created_at, updated_at, harness_id, harness_version";
+pub(crate) const THREAD_COLUMNS: &str = "id, workspace_id, session_id, parent_thread_id, status, \
+    agent_snapshot, usage, stats, archived_at, created_at, updated_at, harness_id, \
+    harness_version, spawn_tool_use_id, spawn_seq, stop_reason, active_since, active_seconds";
 const EVENT_COLUMNS: &str = "workspace_id, session_id, seq, id, thread_id, type AS event_type, \
-    data, created_at";
+    data, primary_visible, created_at";
 const RESOURCE_COLUMNS: &str = "id, workspace_id, session_id, type, file_id, memory_store_id, \
     mount_path, access, name, description, instructions, url, checkout, token_nonce, \
     token_ciphertext, token_dek_version, created_at, updated_at";
@@ -101,6 +116,16 @@ pub struct SessionThreadRow {
     pub harness_id: String,
     /// Harness protocol version pinned at creation.
     pub harness_version: i32,
+    /// Parent delegation tool-use id for child threads; null for primary.
+    pub spawn_tool_use_id: Option<String>,
+    /// Per-session monotonic child spawn order; null for primary.
+    pub spawn_seq: Option<i64>,
+    /// Internal thread-level stop reason (rendered via status events, not SessionThread wire).
+    pub stop_reason: Option<Value>,
+    /// Start of the current active interval, if running.
+    pub active_since: Option<OffsetDateTime>,
+    /// Cumulative active seconds recorded before the current interval.
+    pub active_seconds: f64,
 }
 
 /// Stored session event.
@@ -120,6 +145,8 @@ pub struct SessionEventRow {
     pub event_type: String,
     /// Wire event JSON.
     pub data: Value,
+    /// Whether the event is visible on the session/primary stream.
+    pub primary_visible: bool,
     /// Creation timestamp.
     pub created_at: OffsetDateTime,
 }
@@ -302,56 +329,6 @@ pub(super) fn now_rfc3339() -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
 
-pub(super) fn slugify(value: &str) -> String {
-    let mut out = String::new();
-    for ch in value.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
-            out.push(ch.to_ascii_lowercase());
-        } else if ch.is_whitespace() && !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    // Trim dot and hyphen separators so generated path segments are never
-    // dot-only, trailing-dot, or empty traversal-like names.
-    let trimmed = out.trim_matches(|ch| ch == '-' || ch == '.');
-    if trimmed.is_empty() {
-        "store".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-pub(super) fn repo_name(url: &str) -> String {
-    let trimmed = url.trim_end_matches('/');
-    let last = trimmed.rsplit('/').next().unwrap_or("repo");
-    let name = last.strip_suffix(".git").unwrap_or(last);
-    slugify(name)
-}
-
-/// Validates a resource mount path with the same rules as the API boundary.
-pub(super) fn validate_mount_path(mount_path: &str) -> Result<(), StoreError> {
-    if mount_path.is_empty() || mount_path.chars().count() > 4096 {
-        return Err(StoreError::Invalid(
-            "mount_path must be 1-4096 characters".to_owned(),
-        ));
-    }
-    if mount_path == "/"
-        || !mount_path.starts_with('/')
-        || mount_path.ends_with('/')
-        || mount_path.contains('\0')
-        || mount_path
-            .split('/')
-            .skip(1)
-            .any(|segment| segment.is_empty() || segment.ends_with('.'))
-    {
-        return Err(StoreError::Invalid(
-            "mount_path must be an absolute non-root path without empty, traversal, or trailing-dot segments"
-                .to_owned(),
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) fn validate_agent_mcp_references(
     tools: &[Value],
     servers: &[Value],
@@ -411,100 +388,4 @@ pub(super) async fn ensure_session_work_idle(
         return Err(StoreError::Invalid(message.to_owned()));
     }
     Ok(())
-}
-
-pub(super) fn resource_id_for(_input: &SessionResourceInput) -> String {
-    format!("sesrsc_{}", uuid::Uuid::now_v7().simple())
-}
-
-pub(super) fn normalize_mount_path(path: &str) -> String {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        "/".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-pub(super) fn mount_paths_overlap(left: &str, right: &str) -> bool {
-    let left = normalize_mount_path(left);
-    let right = normalize_mount_path(right);
-    if left == "/" || right == "/" {
-        return true;
-    }
-    left == right
-        || left
-            .strip_prefix(&right)
-            .is_some_and(|rest| rest.starts_with('/'))
-        || right
-            .strip_prefix(&left)
-            .is_some_and(|rest| rest.starts_with('/'))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn slugify_sanitizes_dot_and_trailing_dot_segments() {
-        for name in [".", "..", "...", "-.-", "foo.", "foo..", "..foo..", " -.- "] {
-            let slug = slugify(name);
-            assert!(!slug.is_empty(), "{name:?}");
-            assert!(!slug.ends_with('.'), "{name:?} -> {slug:?}");
-            assert!(validate_mount_path(&format!("/mnt/memory/{slug}")).is_ok());
-            assert!(validate_mount_path(&format!("/workspace/{slug}")).is_ok());
-        }
-        assert_eq!(slugify("."), "store");
-        assert_eq!(slugify(".."), "store");
-        assert_eq!(slugify("foo."), "foo");
-        assert_eq!(slugify("..foo.."), "foo");
-        assert_eq!(slugify("User Preferences"), "user-preferences");
-        assert_eq!(repo_name("https://github.com/acme/widgets.git"), "widgets");
-        assert_eq!(repo_name("https://github.com/acme/..git"), "store");
-    }
-
-    #[test]
-    fn mount_path_validation_rejects_non_absolute_and_bad_segments() {
-        for valid in ["/workspace/repo", "/mnt/memory/store", "/a/b.c"] {
-            assert!(validate_mount_path(valid).is_ok(), "{valid}");
-        }
-        for invalid in [
-            "",
-            "/",
-            "relative/path",
-            "/workspace/repo/",
-            "/workspace//repo",
-            "/workspace/./repo",
-            "/workspace/../repo",
-            "/workspace/..",
-            "/workspace/.",
-            "/workspace/repo.",
-            "/workspace/repo\0x",
-            "/a/...",
-        ] {
-            assert!(validate_mount_path(invalid).is_err(), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn mcp_reference_validation_matches_merged_snapshot_rules() {
-        let tools = vec![serde_json::json!({
-            "type": "mcp_toolset",
-            "mcp_server_name": "docs"
-        })];
-        let servers = vec![serde_json::json!({
-            "type": "url",
-            "name": "docs",
-            "url": "https://mcp.example.com"
-        })];
-        assert!(validate_agent_mcp_references(&tools, &servers).is_ok());
-        assert!(
-            validate_agent_mcp_references(&tools, &[]).is_err(),
-            "toolset naming an absent server must fail"
-        );
-        assert!(
-            validate_agent_mcp_references(&[], &servers).is_err(),
-            "unreferenced server must fail"
-        );
-    }
 }

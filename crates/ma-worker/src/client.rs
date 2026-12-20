@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use ma_api::{MANAGED_AGENTS_BETA, SUPPORTED_ANTHROPIC_VERSION};
 use ma_tls::ensure_crypto_provider;
 use reqwest::{Method, Response};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use thiserror::Error;
 
@@ -653,34 +653,33 @@ impl WorkerClient {
         parse_latest_event_seq(&value)
     }
 
-    /// Posts one `user.tool_result` event.
+    /// Posts one `user.tool_result` event, echoing `session_thread_id` when present.
     pub async fn post_tool_result(
         &self,
-        session_id: &str,
-        token: &str,
+        work: &WorkItem,
         tool_use_id: &str,
+        session_thread_id: Option<&str>,
         event_id: &str,
         content: &str,
         is_error: bool,
     ) -> Result<(), WorkerError> {
-        let body = json!({
-            "events": [{
-                "type": "user.tool_result",
-                "id": event_id,
-                "tool_use_id": tool_use_id,
-                "content": [{"type": "text", "text": content}],
-                "is_error": is_error,
-            }]
+        let mut event = json!({
+            "type": "user.tool_result",
+            "id": event_id,
+            "tool_use_id": tool_use_id,
+            "content": [{"type": "text", "text": content}],
+            "is_error": is_error,
         });
-        Self::send_checked(
-            self.request(
-                Method::POST,
-                &format!("/v1/sessions/{}/events", encode_path_segment(session_id)),
-                token,
-            )
-            .json(&body),
-        )
-        .await?;
+        if let Some(tid) = session_thread_id {
+            event["session_thread_id"] = json!(tid);
+        }
+        let session = encode_path_segment(&work.session_id);
+        let req = self.request(
+            Method::POST,
+            &format!("/v1/sessions/{session}/events"),
+            work.session_token.expose_secret(),
+        );
+        Self::send_checked(req.json(&json!({"events": [event]}))).await?;
         Ok(())
     }
 }

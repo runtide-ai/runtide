@@ -541,8 +541,46 @@ async fn zed_acp_default_capabilities_admission_is_fail_closed() {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{name}: {response}");
     }
-    let agent = create_agent(&router, &ctx.admin_key, "text-agent", json!([])).await;
+    let (status, multiagent) = send(
+        &router,
+        "POST",
+        "/v1/agents",
+        Auth::ApiKey(&ctx.admin_key),
+        Some(json!({
+            "name": "acp-multiagent",
+            "model": "claude-sonnet-4-6",
+            "multiagent": {"type": "coordinator", "agents": [{"type": "self"}]}
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{multiagent}");
+    let multiagent_id = multiagent["id"]
+        .as_str()
+        .expect("multiagent agent id")
+        .to_owned();
     let env = create_environment(&router, &ctx.admin_key).await;
+    let (status, rejected) = send(
+        &router,
+        "POST",
+        "/v1/sessions",
+        Auth::ApiKey(&ctx.admin_key),
+        Some(json!({
+            "agent": multiagent_id,
+            "environment_id": env
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("multiagent/subagent")),
+        "{rejected}"
+    );
+
+    let agent = create_agent(&router, &ctx.admin_key, "text-agent", json!([])).await;
     let session = create_session(&router, &ctx.admin_key, &agent, &env, "run").await;
     let runtime = acp_runtime(&ctx, registry, &session, Duration::from_secs(5));
     assert!(

@@ -4,6 +4,7 @@
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0002](0002-wire-contract-and-conventions.md), [ADR 0004](0004-events-and-state.md), [ADR 0009](0009-provisioning-and-clarifications.md)
 - **Amends**: [ADR 0002](0002-wire-contract-and-conventions.md) (`anthropic-version` acceptance)
+- **Amended by**: [ADR 0045](0045-multiagent-coordinator-and-subagent-threads.md) (session thread list order becomes primary-first then spawn order for coordinator sessions; primary/cross-posted event projection)
 
 ## Context
 

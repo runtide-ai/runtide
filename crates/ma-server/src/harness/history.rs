@@ -24,7 +24,7 @@ use time::OffsetDateTime;
 /// commit) update the cached row directly.
 pub(super) struct HarnessHistory {
     stored_events: Vec<StoredEvent>,
-    stored_events_snapshot: Option<Arc<[StoredEvent]>>,
+    thread_events_cache: Option<(String, Arc<[StoredEvent]>)>,
     event_watermark: i64,
     events_loaded: bool,
     attempt_rows: Vec<HarnessModelAttemptRow>,
@@ -36,7 +36,7 @@ impl HarnessHistory {
     pub(super) fn new() -> Self {
         Self {
             stored_events: Vec::new(),
-            stored_events_snapshot: None,
+            thread_events_cache: None,
             event_watermark: 0,
             events_loaded: false,
             attempt_rows: Vec::new(),
@@ -89,7 +89,7 @@ impl HarnessHistory {
         }
         self.stored_events
             .extend(fetched.into_iter().map(stored_event));
-        self.stored_events_snapshot = None;
+        self.thread_events_cache = None;
     }
 
     /// Refreshes model attempts, loading all attempts once and then fetching
@@ -135,37 +135,52 @@ impl HarnessHistory {
         &self.stored_events
     }
 
-    pub(super) fn stored_events_arc(&mut self) -> Arc<[StoredEvent]> {
-        if let Some(snapshot) = &self.stored_events_snapshot {
+    pub(super) fn thread_events_arc(&mut self, thread_id: &str) -> Arc<[StoredEvent]> {
+        if let Some((cached_tid, snapshot)) = &self.thread_events_cache
+            && cached_tid == thread_id
+        {
             return Arc::clone(snapshot);
         }
-        let snapshot: Arc<[StoredEvent]> = Arc::from(self.stored_events.as_slice());
-        self.stored_events_snapshot = Some(Arc::clone(&snapshot));
+        let filtered: Vec<StoredEvent> = self
+            .stored_events
+            .iter()
+            .filter(|event| event.thread_id.as_deref().is_none_or(|t| t == thread_id))
+            .cloned()
+            .collect();
+        let snapshot: Arc<[StoredEvent]> = Arc::from(filtered);
+        self.thread_events_cache = Some((thread_id.to_owned(), Arc::clone(&snapshot)));
         snapshot
     }
 
-    pub(super) fn attempts(&self) -> &[HarnessModelAttemptRow] {
-        &self.attempt_rows
-    }
-
-    /// Whether any cached attempt is still marked `started`.
-    pub(super) fn has_stale_attempts(&self) -> bool {
+    pub(super) fn attempts_for_thread(&self, thread_id: &str) -> Vec<HarnessModelAttemptRow> {
         self.attempt_rows
             .iter()
-            .any(|attempt| attempt.state == "started")
+            .filter(|attempt| attempt.thread_id == thread_id)
+            .cloned()
+            .collect()
     }
 
-    /// Cached attempts still marked `started` from a dead owner.
-    pub(super) fn stale_attempts(&self) -> impl Iterator<Item = &HarnessModelAttemptRow> {
+    /// Whether any cached attempt for `thread_id` is still marked `started`.
+    pub(super) fn has_stale_attempts_for_thread(&self, thread_id: &str) -> bool {
         self.attempt_rows
             .iter()
-            .filter(|attempt| attempt.state == "started")
+            .any(|attempt| attempt.thread_id == thread_id && attempt.state == "started")
     }
 
-    /// Mirrors a successful stale-attempt abort commit into the cache.
-    pub(super) fn mark_stale_attempts_aborted(&mut self) {
+    /// Cached attempts for `thread_id` still marked `started` from a dead owner.
+    pub(super) fn stale_attempts_for_thread<'a>(
+        &'a self,
+        thread_id: &'a str,
+    ) -> impl Iterator<Item = &'a HarnessModelAttemptRow> {
+        self.attempt_rows
+            .iter()
+            .filter(move |attempt| attempt.thread_id == thread_id && attempt.state == "started")
+    }
+
+    /// Mirrors a successful stale-attempt abort commit for `thread_id` into the cache.
+    pub(super) fn mark_stale_attempts_aborted_for_thread(&mut self, thread_id: &str) {
         for attempt in &mut self.attempt_rows {
-            if attempt.state == "started" {
+            if attempt.thread_id == thread_id && attempt.state == "started" {
                 attempt.state = "aborted".to_owned();
             }
         }
@@ -198,6 +213,7 @@ mod tests {
             thread_id: Some("thr_test".to_owned()),
             event_type: "user.message".to_owned(),
             data: json!({"type": "user.message", "id": format!("sevt_{seq}")}),
+            primary_visible: true,
             created_at: OffsetDateTime::UNIX_EPOCH,
         }
     }
@@ -226,20 +242,16 @@ mod tests {
     fn event_cache_appends_and_advances_watermark() {
         let mut history = HarnessHistory::new();
         assert!(history.events().is_empty());
-        assert!(history.stored_events_arc().is_empty());
+        assert!(history.thread_events_arc("thr_test").is_empty());
 
         history.apply_event_rows(vec![event_row(1), event_row(2)]);
         assert_eq!(history.event_watermark, 2);
         assert_eq!(
-            history
-                .events()
-                .iter()
-                .map(|row| row.seq)
-                .collect::<Vec<_>>(),
+            history.events().iter().map(|r| r.seq).collect::<Vec<_>>(),
             vec![1, 2]
         );
-        let events = history.stored_events_arc();
-        assert!(Arc::ptr_eq(&events, &history.stored_events_arc()));
+        let events = history.thread_events_arc("thr_test");
+        assert!(Arc::ptr_eq(&events, &history.thread_events_arc("thr_test")));
         assert_eq!(
             events
                 .iter()
@@ -261,7 +273,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 2, 3]
         );
-        assert_eq!(history.stored_events_arc().len(), 3);
+        assert_eq!(history.thread_events_arc("thr_test").len(), 3);
 
         // An empty refresh keeps both the watermark and the cached rows intact.
         history.apply_event_rows(Vec::new());
@@ -283,16 +295,13 @@ mod tests {
         );
         assert_eq!(
             history
-                .attempts()
+                .attempts_for_thread("thr_test")
                 .iter()
                 .map(|row| row.id.as_str())
                 .collect::<Vec<_>>(),
             vec!["matt_a", "matt_b"]
         );
 
-        // Incremental refresh starts at the watermark: an updated row sharing
-        // the newest timestamp replaces its cached entry, while new rows at
-        // the same or later timestamps are inserted in sorted order.
         history.apply_attempt_rows(vec![
             attempt_at("matt_b", 20, "aborted"),
             attempt_at("matt_c", 20, "completed"),
@@ -302,7 +311,7 @@ mod tests {
             history.attempt_watermark,
             OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(30)
         );
-        let rows = history.attempts();
+        let rows = history.attempts_for_thread("thr_test");
         assert_eq!(
             rows.iter()
                 .map(|row| (row.id.as_str(), row.state.as_str()))
@@ -315,7 +324,6 @@ mod tests {
             ]
         );
 
-        // Rows older than the watermark never lower it.
         history.apply_attempt_rows(vec![attempt_at("matt_old", 5, "completed")]);
         assert_eq!(
             history.attempt_watermark,
@@ -323,7 +331,7 @@ mod tests {
         );
         assert_eq!(
             history
-                .attempts()
+                .attempts_for_thread("thr_test")
                 .iter()
                 .map(|row| row.id.as_str())
                 .collect::<Vec<_>>(),
@@ -339,21 +347,27 @@ mod tests {
             attempt_at("matt_b", 20, "failed"),
             attempt_at("matt_c", 30, "started"),
         ]);
-        assert!(history.has_stale_attempts());
+        assert!(history.has_stale_attempts_for_thread("thr_test"));
+        assert!(!history.has_stale_attempts_for_thread("thr_other"));
         assert_eq!(
             history
-                .stale_attempts()
+                .stale_attempts_for_thread("thr_test")
                 .map(|row| row.id.as_str())
                 .collect::<Vec<_>>(),
             vec!["matt_a", "matt_c"]
         );
 
-        history.mark_stale_attempts_aborted();
-        assert!(!history.has_stale_attempts());
-        assert!(history.stale_attempts().next().is_none());
+        history.mark_stale_attempts_aborted_for_thread("thr_test");
+        assert!(!history.has_stale_attempts_for_thread("thr_test"));
+        assert!(
+            history
+                .stale_attempts_for_thread("thr_test")
+                .next()
+                .is_none()
+        );
         assert_eq!(
             history
-                .attempts()
+                .attempts_for_thread("thr_test")
                 .iter()
                 .map(|row| (row.id.as_str(), row.state.as_str()))
                 .collect::<Vec<_>>(),
@@ -365,8 +379,8 @@ mod tests {
         );
 
         let mut empty = HarnessHistory::new();
-        assert!(!empty.has_stale_attempts());
-        empty.mark_stale_attempts_aborted();
-        assert!(empty.attempts().is_empty());
+        assert!(!empty.has_stale_attempts_for_thread("thr_test"));
+        empty.mark_stale_attempts_aborted_for_thread("thr_test");
+        assert!(empty.attempts_for_thread("thr_test").is_empty());
     }
 }

@@ -5,6 +5,7 @@
 
 mod dispatcher;
 mod interrupt_hub;
+mod web_runtime;
 
 use super::HarnessError;
 use ma_store::StoreError;

@@ -12,7 +12,10 @@ mod model;
 mod process;
 mod recovery;
 pub mod registry_loader;
+mod subagent;
 mod support;
+mod web;
+pub mod web_runtime;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -25,11 +28,12 @@ use ma_harness::registry::HarnessRegistry;
 use ma_store::SessionEventNotice;
 use ma_store::Store;
 use ma_store::StoreError;
-use ma_store::harness::{HarnessCommit, HarnessLease};
+use ma_store::harness::{HarnessCommit, HarnessLease, MultiagentQuota};
 use ma_store::sessions::SessionEventRow;
 use serde_json::Value;
 
 use self::mcp_runtime::{McpRuntime, McpRuntimeFailure};
+use self::web_runtime::WebRuntime;
 
 /// Errors returned by the harness runtime.
 #[derive(Debug, thiserror::Error)]
@@ -81,6 +85,12 @@ pub(super) struct ConfirmedMcpCall {
     pub(super) input: Value,
 }
 
+pub(super) struct ConfirmedWebCall {
+    pub(super) tool_use_id: String,
+    pub(super) name: String,
+    pub(super) input: Value,
+}
+
 /// Pluggable harness runtime configured with a driver registry and provider resolver.
 #[derive(Clone)]
 pub struct HarnessRuntime {
@@ -89,10 +99,12 @@ pub struct HarnessRuntime {
     resolver: Arc<dyn ModelRouteResolver>,
     registry: Arc<HarnessRegistry>,
     mcp: Option<Arc<McpRuntime>>,
+    web: Option<Arc<WebRuntime>>,
     owner_id: String,
     lease_ttl_seconds: i64,
     max_model_attempts: u32,
     model_timeout: Duration,
+    multiagent_quota: MultiagentQuota,
     interrupt_hub: Arc<interrupt_hub::InterruptHub>,
 }
 
@@ -104,6 +116,7 @@ impl std::fmt::Debug for HarnessRuntime {
             .field("lease_ttl_seconds", &self.lease_ttl_seconds)
             .field("max_model_attempts", &self.max_model_attempts)
             .field("model_timeout", &self.model_timeout)
+            .field("web_configured", &self.web.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -125,12 +138,24 @@ impl HarnessRuntime {
             resolver,
             registry: Arc::new(HarnessRegistry::new()),
             mcp: None,
+            web: None,
             owner_id,
             lease_ttl_seconds,
             max_model_attempts: max_model_attempts.max(1),
             model_timeout: Duration::from_secs(model_timeout_seconds.max(1)),
+            multiagent_quota: MultiagentQuota {
+                max_concurrent_threads: 8,
+                max_threads_per_session: 64,
+            },
             interrupt_hub: Arc::new(interrupt_hub::InterruptHub::new()),
         }
+    }
+
+    /// Configures per-session multiagent thread quotas enforced on delegation spawns.
+    #[must_use]
+    pub fn with_multiagent_quota(mut self, quota: MultiagentQuota) -> Self {
+        self.multiagent_quota = quota;
+        self
     }
 
     /// Overrides the per-attempt model timeout (intended for fine-grained scheduling and tests).
@@ -159,6 +184,13 @@ impl HarnessRuntime {
     #[must_use]
     pub fn with_mcp(mut self, mcp: Arc<McpRuntime>) -> Self {
         self.mcp = Some(mcp);
+        self
+    }
+
+    /// Configures the server-side web tools runtime.
+    #[must_use]
+    pub fn with_web(mut self, web: Arc<WebRuntime>) -> Self {
+        self.web = Some(web);
         self
     }
 

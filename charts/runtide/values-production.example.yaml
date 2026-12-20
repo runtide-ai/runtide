@@ -28,8 +28,9 @@ image:
 # Secrets stay in an externally managed Secret referenced by name. Create
 # runtide-secrets with the MA_DATABASE_URL, MA_DATABASE_BACKGROUND_URL,
 # MA_DATABASE_MIGRATE_URL, MA_VAULT_TOKEN, MA_S3_ACCESS_KEY_ID,
-# MA_S3_SECRET_ACCESS_KEY, MA_ANTHROPIC_API_KEY, and MA_WORKER_ENVIRONMENT_KEY
-# keys before installing (see the Quick install section in docs/helm.md for the
+# MA_S3_SECRET_ACCESS_KEY, MA_ANTHROPIC_API_KEY, MA_WEB_SEARCH_API_KEY (optional),
+# and MA_WORKER_ENVIRONMENT_KEY keys before installing (see the Quick install
+# section in docs/helm.md for the
 # exact commands). Never commit secret values into a values file.
 secrets:
   create: false

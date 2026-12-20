@@ -21,8 +21,18 @@ mod idle_interrupt;
 mod interrupt_next_turn;
 #[path = "harness_incremental/interrupt_stream.rs"]
 mod interrupt_stream;
+#[path = "harness_incremental/multiagent.rs"]
+mod multiagent;
+#[path = "harness_incremental/multiagent_events.rs"]
+mod multiagent_events;
+#[path = "harness_incremental/multiagent_interrupts.rs"]
+mod multiagent_interrupts;
+#[path = "harness_incremental/multiagent_lifecycle.rs"]
+mod multiagent_lifecycle;
 #[path = "harness_incremental/pluggable_harness.rs"]
 mod pluggable_harness;
+#[path = "harness_incremental/web_tools.rs"]
+mod web_tools;
 #[path = "harness_incremental/worker_result_fencing.rs"]
 mod worker_result_fencing;
 
@@ -500,6 +510,57 @@ async fn multi_round_tool_loop_merges_worker_result_and_incremental_events() {
     assert!(
         third_request.contains("Invalid tool arguments"),
         "incremental event refresh must expose the invalid tool result: {third_request}"
+    );
+}
+
+#[tokio::test]
+async fn single_agent_primary_thread_reports_live_status_usage_and_stats() {
+    let (router, store, workspace_id, admin_key) = setup().await;
+    let agent_id = create_agent(&router, &admin_key).await;
+    let env_id = create_environment(&router, &admin_key).await;
+    let session_id = create_session(&router, &admin_key, &agent_id, &env_id).await;
+    sqlx::query(
+        "UPDATE session_threads SET created_at = now() - interval '3 seconds' \
+         WHERE workspace_id = $1 AND session_id = $2 AND parent_thread_id IS NULL",
+    )
+    .bind(&workspace_id)
+    .bind(&session_id)
+    .execute(store.pool())
+    .await
+    .expect("backdate primary thread");
+
+    let route = ScriptedRoute::new(
+        &store,
+        &workspace_id,
+        &session_id,
+        vec![ScriptedReply::Text("done".to_owned())],
+        None,
+    );
+    let runtime = scripted_runtime(&store, &route);
+    assert!(runtime.run_once(Some(&workspace_id)).await.expect("run"));
+
+    let (status, listing) = send(
+        &router,
+        "GET",
+        &format!("/v1/sessions/{session_id}/threads"),
+        Auth::ApiKey(&admin_key),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listing}");
+    let threads = listing["data"].as_array().expect("threads");
+    assert_eq!(threads.len(), 1);
+    let primary = &threads[0];
+    assert!(primary["parent_thread_id"].is_null());
+    assert_eq!(primary["status"], "idle");
+    assert!(primary["usage"]["input_tokens"].as_i64().unwrap_or(0) > 0);
+    assert!(primary["stats"]["duration_seconds"].as_f64().is_some());
+    assert!(
+        primary["stats"]["startup_seconds"]
+            .as_f64()
+            .is_some_and(|seconds| seconds >= 3.0),
+        "single-agent primary startup_seconds must be live: {primary}"
     );
 }
 

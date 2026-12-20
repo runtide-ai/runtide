@@ -21,6 +21,8 @@ use ma_store::sessions::{AgentSelection, NewSession, SessionResourceInput, Sessi
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
+#[path = "store_consistency/multiagent_roster.rs"]
+mod multiagent_roster;
 #[path = "store_consistency/session_lifecycle.rs"]
 mod session_lifecycle;
 

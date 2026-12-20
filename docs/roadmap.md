@@ -33,7 +33,10 @@ TypeScript, Python, and Java, which must not be represented as all pins current.
   `budget_reached` is set. The server is the single writer of agent and status lifecycle events.
 - `GET /v1/sessions/{id}/events` cursor pagination and `GET /v1/sessions/{id}/events/stream` SSE
   delivering only events emitted after open, with the documented resume extension.
-- Session threads: list, get, archive, thread events list, thread stream.
+- Session threads: list (primary first, then children in spawn order), get, archive (child
+  threads), thread events list, thread stream, and the ADR 0045 multiagent coordinator thread
+  surface (durable child runs, official thread lifecycle/message events, primary/cross-post
+  projection, cross-thread settle routing, targeted/broadcast interrupts, and quotas).
 - Session resources: attach, list, get, update, delete for `file`, `memory_store`,
   `github_repository`.
 - Idempotency and revision CAS as specified in ADR 0004.
@@ -81,6 +84,9 @@ routes.
 - Model provider abstraction with an Anthropic Messages API implementation (configurable base URL
   and API key on the server or through an egress gateway), implemented in `ma-provider` over the
   pinned `opencode-ai` crate; `MA_MODEL_PROVIDER` / `MA_ANTHROPIC_*` server configuration.
+- Multiagent coordinator execution on `native@1` (ADR 0045): resolved roster snapshots, the
+  server-internal `delegate_to_agent` tool, per-thread durable runs/leases, mixed-call wait-state
+  priority, thread status/usage aggregation, and `MA_MULTIAGENT_MAX_*` quotas.
 - Session loop semantics: `requires_action` and custom tools, `user.tool_confirmation`,
   `user.tool_result`, `user.interrupt`, mid-run `user.message` steering, retries, and an execution
   outbox with lease fencing. Implemented with `harness_runs`, `harness_model_attempts`,
@@ -89,8 +95,9 @@ routes.
 ### Reference worker (implemented)
 
 - `ma-worker` crate: official-protocol worker that claims work, fetches the claimed session,
-  streams events, executes tools through a `Sandbox` trait, hydrates files/custom skills/memory
-  stores, renews leases, and stops cleanly. Local sandbox implementation for development and tests:
+  streams events, executes tools through a `Sandbox` trait (per-thread `always_ask` scheduling and
+  optional `session_thread_id` result echo), hydrates files/custom skills (coordinator + roster
+  union)/memory stores, renews leases, and stops cleanly. Local sandbox implementation for development and tests:
   bash (process-group timeout/cancellation, sanitized env), read, write, edit, glob, grep with
   workspace-root path confinement.
 - End-to-end coverage runs `ma-server` + harness + `ma-worker` with a mock provider; the
