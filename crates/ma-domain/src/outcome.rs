@@ -46,14 +46,15 @@ pub fn is_outcome_feedback_message(data: &Value) -> bool {
     if blocks.len() != 1 {
         return false;
     }
-    let Some(block) = blocks.first() else {
-        return false;
-    };
+    let block = &blocks[0];
     if block.get("type").and_then(Value::as_str) != Some("text") {
         return false;
     }
-    let Some(text) = block.get("text").and_then(Value::as_str) else {
-        return false;
-    };
-    text.starts_with(OUTCOME_FEEDBACK_PREFIX) && text.trim_end().ends_with(OUTCOME_FEEDBACK_SUFFIX)
+    match block.get("text").and_then(Value::as_str) {
+        Some(text) => {
+            text.starts_with(OUTCOME_FEEDBACK_PREFIX)
+                && text.trim_end().ends_with(OUTCOME_FEEDBACK_SUFFIX)
+        }
+        None => false,
+    }
 }

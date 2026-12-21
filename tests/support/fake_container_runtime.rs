@@ -205,7 +205,8 @@ fn shell_quote(path: &Path) -> String {
 const SCRIPT: &str = r#"#!/bin/sh
 STATE='__STATE__'
 LOG='__LOG__'
-{ printf '%s\n' "$*" | tr '\n' ' '; printf '\n'; } >> "$LOG"
+log_line=$(printf '%s\n' "$*" | tr '\n' ' ')
+printf '%s\n' "$log_line" >> "$LOG"
 cmd="$1"
 shift
 tree_kill() {

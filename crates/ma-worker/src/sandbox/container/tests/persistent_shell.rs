@@ -155,10 +155,7 @@ async fn timeout_and_cancel_kill_process_tree_and_keep_healthy_container() {
 
     sandbox.cleanup().await.expect("cleanup");
     assert!(runtime.container_names().is_empty());
-    assert!(
-        runtime.count("rm ") <= 1,
-        "cleanup must not remove the container more than once"
-    );
+    assert_eq!(runtime.count("rm "), 1);
     runtime.cleanup();
     let _ = std::fs::remove_dir_all(base);
 }

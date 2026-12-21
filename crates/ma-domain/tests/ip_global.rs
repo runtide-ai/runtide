@@ -7,6 +7,8 @@
 use std::net::IpAddr;
 
 use ma_domain::net::is_global_ip;
+use ma_domain::outcome::{is_outcome_feedback_message, outcome_feedback_text};
+use serde_json::json;
 
 fn parse(ip: &str) -> IpAddr {
     ip.parse().expect("valid IP address")
@@ -93,5 +95,32 @@ fn accepts_public_ipv6_addresses() {
         "::ffff:8.8.8.8",
     ] {
         assert!(is_global_ip(parse(allowed)), "{allowed} should be global");
+    }
+}
+
+#[test]
+fn outcome_feedback_message_requires_single_valid_text_block() {
+    let valid = json!({
+        "type": "user.message",
+        "content": [{"type": "text", "text": outcome_feedback_text(2, "tighten the report")}],
+    });
+    assert!(is_outcome_feedback_message(&valid));
+    assert!(outcome_feedback_text(1, "   ").contains("(no explanation)"));
+
+    for invalid in [
+        json!({"type": "agent.message", "content": [{"type": "text", "text": "x"}]}),
+        json!({"type": "user.message", "content": "not-an-array"}),
+        json!({"type": "user.message", "content": []}),
+        json!({
+            "type": "user.message",
+            "content": [
+                {"type": "text", "text": outcome_feedback_text(1, "one")},
+                {"type": "text", "text": outcome_feedback_text(1, "two")},
+            ],
+        }),
+        json!({"type": "user.message", "content": [{"type": "image", "text": "x"}]}),
+        json!({"type": "user.message", "content": [{"type": "text"}]}),
+    ] {
+        assert!(!is_outcome_feedback_message(&invalid), "{invalid}");
     }
 }
