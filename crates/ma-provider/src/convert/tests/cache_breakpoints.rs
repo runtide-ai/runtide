@@ -5,6 +5,9 @@
 use ma_harness::model::{ToolDefinition, ToolEntry};
 use ma_harness::provider::CacheBreakpoints;
 use opencode_ai::schema::tools as oc_tools;
+use opencode_ai::{AuthSource, Provider};
+
+use crate::{DEFAULT_PROVIDER, ResolvedRoute};
 
 use super::{build_request, cache_request, count_request_cache_hints, test_model};
 
@@ -26,6 +29,33 @@ fn cached_flags(entries: &[oc_tools::ToolEntry]) -> Vec<bool> {
             )
         })
         .collect()
+}
+
+#[test]
+fn resolved_route_debug_reports_identity_without_exposing_options() {
+    let client = crate::transport::build_provider_client().expect("provider client");
+    let provider = Provider::builder(DEFAULT_PROVIDER)
+        .base_url("https://api.anthropic.com/v1")
+        .auth(AuthSource::header("x-api-key", "test-key"))
+        .api(opencode_ai::apis::messages())
+        .build()
+        .expect("provider");
+    let model = provider.try_model("claude-sonnet-4-6").expect("model");
+    let route = ResolvedRoute {
+        provider_id: "anthropic".to_owned(),
+        wire_model: "claude-sonnet-4-6".to_owned(),
+        route: "https://api.anthropic.com/v1".to_owned(),
+        model,
+        client,
+        prompt_cache: true,
+        options: crate::request::ModelOptions::default(),
+    };
+    let debug = format!("{route:?}");
+    assert!(debug.contains("ResolvedRoute"), "{debug}");
+    assert!(debug.contains("anthropic"), "{debug}");
+    assert!(debug.contains("claude-sonnet-4-6"), "{debug}");
+    assert!(debug.contains("https://api.anthropic.com/v1"), "{debug}");
+    assert!(!debug.contains("test-key"), "{debug}");
 }
 
 #[test]

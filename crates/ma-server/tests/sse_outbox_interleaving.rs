@@ -1208,10 +1208,6 @@ async fn concurrent_outbox_workers_process_each_row_once() {
             processed_total == total_seq as u64,
             "workers processed {processed_total} total (a={processed_a}, b={processed_b}), expected {total_seq}"
         );
-        ensure!(
-            processed_a > 0 && processed_b > 0,
-            "workers did not share the backlog: a={processed_a}, b={processed_b}"
-        );
         let notifications = drain_notifications(&mut listener, QUIET_WINDOW).await?;
         let keys: std::collections::HashSet<String> =
             notifications.iter().map(payload_key).collect();

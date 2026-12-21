@@ -209,7 +209,7 @@ async fn seed_workspace_core_rows(
         "INSERT INTO harness_mcp_tool_state \
          (workspace_id, session_id, thread_id, mode, server_modes, deferred_summary, \
           active_tools, baseline_fingerprint) \
-         VALUES ($1, $2, $3, 'auto', '{\"docs\":\"deferred\"}'::jsonb, $4, \
+         VALUES ($1, $2, $3, 'deferred', '{\"docs\":\"deferred\"}'::jsonb, $4, \
                  '[\"docs_search\"]'::jsonb, $5)",
     )
     .bind(workspace_id)
@@ -444,7 +444,7 @@ async fn core_tables_enforce_workspace_rls_under_application_role() {
             sqlx::query(
                 "INSERT INTO harness_mcp_tool_state \
                  (workspace_id, session_id, thread_id, mode, baseline_fingerprint) \
-                 VALUES ($1, $2, $3, 'auto', 'cross')"
+                 VALUES ($1, $2, $3, 'deferred', 'cross')"
             )
             .bind(&ws_a)
             .bind(&seeded_a.session_id)
@@ -509,8 +509,8 @@ async fn core_tables_enforce_workspace_rls_under_application_role() {
             .bind(&ws_a)
             .bind("e".repeat(64))
         );
-        if rejected != 11 {
-            return Err(format!("expected 11 rejected cross-workspace inserts, got {rejected}"));
+        if rejected != 12 {
+            return Err(format!("expected 12 rejected cross-workspace inserts, got {rejected}"));
         }
 
         // Cross-workspace updates match zero rows instead of failing loudly.

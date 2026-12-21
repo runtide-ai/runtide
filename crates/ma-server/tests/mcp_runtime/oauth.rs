@@ -544,7 +544,11 @@ async fn discovery_cache_invalidates_after_authentication_failure() {
             .await
             .expect("run")
     );
-    assert_eq!(mcp_state.list_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        mcp_state.list_calls.load(Ordering::SeqCst),
+        2,
+        "authentication failure must invalidate the cache before the next step rediscovery"
+    );
     let first_listing = events(&server, &session_id).await;
     assert!(
         first_listing
@@ -576,7 +580,7 @@ async fn discovery_cache_invalidates_after_authentication_failure() {
     assert_eq!(
         mcp_state.list_calls.load(Ordering::SeqCst),
         2,
-        "authentication failure must invalidate the cached discovery result"
+        "the rediscovered catalog must be cached for the next turn"
     );
     mcp_task.abort();
     server.stop().await;
