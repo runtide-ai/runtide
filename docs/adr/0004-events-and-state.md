@@ -3,7 +3,7 @@
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0001](0001-official-worker-compatibility.md), [ADR 0003](0003-tenancy-and-auth.md)
-- **Amended by**: [ADR 0009](0009-provisioning-and-clarifications.md) (SSE resume extension contract), [ADR 0019](0019-event-log-outbox-and-cursor.md) (canonical event log, outbox, versioning, cursor boundary)
+- **Amended by**: [ADR 0009](0009-provisioning-and-clarifications.md) (SSE resume extension contract), [ADR 0019](0019-event-log-outbox-and-cursor.md) (canonical event log, outbox, versioning, cursor boundary), [ADR 0047](0047-outcome-evaluation-loop.md) (outcome evaluation spans, server feedback `user.message`, and `outcome_evaluations` projection), [ADR 0048](0048-session-deleted-event-and-stream-termination.md) (`session.deleted` sentinel and terminal SSE close on session and thread streams)
 
 ## Context
 

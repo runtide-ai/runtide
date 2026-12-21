@@ -636,6 +636,48 @@ async fn new_operation_tables_enforce_rls_under_application_role() {
         if contexts != (1, 0) {
             return Err(format!("unexpected RLS context counts: {contexts:?}"));
         }
+        let attempt_id = unique("compl_rls");
+        app_store
+            .record_usage(
+                &ws_a,
+                "sys:v1/complete",
+                &attempt_id,
+                "mock",
+                "mock-model",
+                TokenUsage {
+                    input_tokens: 100_000,
+                    output_tokens: 50_000,
+                    cache_read_input_tokens: 0,
+                    cache_creation_input_tokens: 0,
+                },
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let report_a = app_store
+            .usage_cost_report(&ws_a, None, None)
+            .await
+            .map_err(|error| error.to_string())?;
+        let report_b = app_store
+            .usage_cost_report(&ws_b, None, None)
+            .await
+            .map_err(|error| error.to_string())?;
+        if report_a.totals.requests != 1
+            || report_a.totals.total_tokens() != 150_000
+            || report_a.totals.cost_micros != 2
+            || report_b.totals.requests != 0
+        {
+            return Err(format!(
+                "record_usage must price and isolate under RLS: a={:?} b={:?}",
+                report_a.totals, report_b.totals
+            ));
+        }
+        let leaked_ledger: i64 = sqlx::query_scalar("SELECT count(*) FROM usage_ledger")
+            .fetch_one(app_store.pool())
+            .await
+            .map_err(|error| error.to_string())?;
+        if leaked_ledger != 0 {
+            return Err("record_usage must not leak session workspace context".to_owned());
+        }
         let cross_write = app_store
             .with_workspace_context(&ws_b, async {
                 sqlx::query(

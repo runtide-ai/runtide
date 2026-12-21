@@ -3,6 +3,8 @@
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0005](0005-storage-secrets-and-migrations.md), [ADR 0015](0015-key-management-and-envelope-format.md)
+- **Amended by**: [ADR 0048](0048-session-deleted-event-and-stream-termination.md) (deletion emits a durable `session.deleted` sentinel before hard delete; bounded sentinel retention and restore cleanup)
+- **Implementation note**: Retention automation for the files/blobs and revoked API/environment-key rows in the table above has not landed; remaining work is tracked in [`docs/roadmap.md`](../roadmap.md).
 
 ## Context
 

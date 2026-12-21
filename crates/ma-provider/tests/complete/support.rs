@@ -282,6 +282,7 @@ pub(super) fn cached_request() -> ModelRequest {
         cache: CacheBreakpoints {
             system: true,
             tools: true,
+            stable_tool_index: None,
             message_index: Some(1),
         },
     }

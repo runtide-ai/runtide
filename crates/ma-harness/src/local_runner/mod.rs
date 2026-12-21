@@ -2,7 +2,8 @@
 
 //! Embedded Rust harness base for local tools, durable replay, and HITL confirmation.
 
-mod host;
+pub(crate) mod confirmation;
+pub(crate) mod host;
 mod runner;
 
 pub use self::host::{CancelToken, InMemoryHost, PreviewFrame, RecordedUsage, UsageKind};

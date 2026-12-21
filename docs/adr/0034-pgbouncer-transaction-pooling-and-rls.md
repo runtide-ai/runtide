@@ -2,12 +2,12 @@
 
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
-- **Related**: [ADR 0016](0016-tenancy-and-isolation.md), [ADR 0020](0020-performance-fanout-notifications-and-previews.md)
+- **Related**: [ADR 0016](0016-tenancy-identity-and-isolation.md), [ADR 0020](0020-performance-fanout-notifications-and-previews.md)
 - **Amended by**: none
 
 ## Context
 
-[ADR 0016](0016-tenancy-and-isolation.md) enforces forced PostgreSQL row-level security (RLS) on every workspace-owned table by comparing `workspace_id` against `current_setting('app.workspace_id', true)`. The initial `ma-store` pool hooks implemented this by executing session-scoped `SELECT set_config('app.workspace_id', $1, false)` in `before_acquire` and `after_connect` on every pool (including `lock_pool`, `background_store`, and `migration_store`), while leaving sqlx's prepared statement cache enabled and reusing `MA_DATABASE_URL` for `PgListener`.
+[ADR 0016](0016-tenancy-identity-and-isolation.md) enforces forced PostgreSQL row-level security (RLS) on every workspace-owned table by comparing `workspace_id` against `current_setting('app.workspace_id', true)`. The initial `ma-store` pool hooks implemented this by executing session-scoped `SELECT set_config('app.workspace_id', $1, false)` in `before_acquire` and `after_connect` on every pool (including `lock_pool`, `background_store`, and `migration_store`), while leaving sqlx's prepared statement cache enabled and reusing `MA_DATABASE_URL` for `PgListener`.
 
 That design is incompatible with transaction-mode connection poolers such as PgBouncer (`pool_mode = transaction`) and wastes database roundtrips even on direct connections:
 

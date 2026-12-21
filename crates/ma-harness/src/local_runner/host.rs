@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -85,7 +85,7 @@ pub struct RecordedUsage {
     pub kind: UsageKind,
 }
 
-struct Inner {
+pub(crate) struct Inner {
     events: Vec<StoredEvent>,
     attempts: HashMap<String, AttemptState>,
     status: String,
@@ -94,10 +94,10 @@ struct Inner {
 /// In-memory [`HarnessHost`] with an append-only event log, preview channel, and cancel token.
 pub struct InMemoryHost {
     route: Arc<dyn ModelProviderRoute>,
-    inner: Mutex<Inner>,
+    pub(crate) inner: Mutex<Inner>,
     preview_tx: broadcast::Sender<PreviewFrame>,
     cancel: CancelToken,
-    usage_ledger: Mutex<Vec<RecordedUsage>>,
+    pub(crate) usage_ledger: Mutex<Vec<RecordedUsage>>,
 }
 
 impl std::fmt::Debug for InMemoryHost {
@@ -134,22 +134,28 @@ impl InMemoryHost {
         }
     }
 
+    fn lock_inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn lock_usage(&self) -> MutexGuard<'_, Vec<RecordedUsage>> {
+        self.usage_ledger
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Returns a snapshot of the append-only event log.
     #[must_use]
     pub fn events(&self) -> Vec<StoredEvent> {
-        self.inner
-            .lock()
-            .map(|inner| inner.events.clone())
-            .unwrap_or_default()
+        self.lock_inner().events.clone()
     }
 
     /// Returns a snapshot of replayable model attempt states keyed by start event id.
     #[must_use]
     pub fn attempts(&self) -> HashMap<String, AttemptState> {
-        self.inner
-            .lock()
-            .map(|inner| inner.attempts.clone())
-            .unwrap_or_default()
+        self.lock_inner().attempts.clone()
     }
 
     /// Subscribes to best-effort preview frames.
@@ -167,23 +173,12 @@ impl InMemoryHost {
     /// Returns recorded usage entries in commit order.
     #[must_use]
     pub fn usage_ledger(&self) -> Vec<RecordedUsage> {
-        self.usage_ledger
-            .lock()
-            .map(|ledger| ledger.clone())
-            .unwrap_or_default()
+        self.lock_usage().clone()
     }
 
     /// Appends a draft event to the in-memory log, assigning the next sequence number.
     pub fn append_draft(&self, draft: EventDraft) -> StoredEvent {
-        let mut inner = match self.inner.lock() {
-            Ok(inner) => inner,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        push_draft(&mut inner, draft)
-    }
-
-    fn append_draft_locked(inner: &mut Inner, draft: EventDraft) -> StoredEvent {
-        push_draft(inner, draft)
+        push_draft(&mut self.lock_inner(), draft)
     }
 
     /// Records a completed conversation attempt and its usage.
@@ -192,16 +187,14 @@ impl InMemoryHost {
         attempt: &DriverAttemptRef,
         output: &crate::provider::ModelOutput,
     ) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.attempts.insert(
-                attempt.start_id.clone(),
-                AttemptState {
-                    provider_id: attempt.provider_id.clone(),
-                    wire_model: attempt.wire_model.clone(),
-                    message: Some(output.provider_message.clone()),
-                },
-            );
-        }
+        self.lock_inner().attempts.insert(
+            attempt.start_id.clone(),
+            AttemptState {
+                provider_id: attempt.provider_id.clone(),
+                wire_model: attempt.wire_model.clone(),
+                message: Some(output.provider_message.clone()),
+            },
+        );
         self.record_usage(
             attempt.attempt_id.clone(),
             attempt.provider_id.clone(),
@@ -219,11 +212,7 @@ impl InMemoryHost {
         usage: ModelUsage,
         kind: UsageKind,
     ) {
-        let mut ledger = match self.usage_ledger.lock() {
-            Ok(ledger) => ledger,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        ledger.push(RecordedUsage {
+        self.lock_usage().push(RecordedUsage {
             attempt_id,
             provider_id,
             wire_model,
@@ -233,7 +222,27 @@ impl InMemoryHost {
     }
 }
 
+pub(crate) fn model_usage_json(usage: Option<&ModelUsage>) -> Value {
+    json!({
+        "input_tokens": usage.and_then(|usage| usage.input_tokens).unwrap_or(0) as i64,
+        "output_tokens": usage.and_then(|usage| usage.output_tokens).unwrap_or(0) as i64,
+        "cache_creation_input_tokens": usage
+            .and_then(|usage| usage.cache_write_input_tokens)
+            .unwrap_or(0) as i64,
+        "cache_read_input_tokens": usage
+            .and_then(|usage| usage.cache_read_input_tokens)
+            .unwrap_or(0) as i64,
+    })
+}
+
 fn push_draft(inner: &mut Inner, draft: EventDraft) -> StoredEvent {
+    match draft.event_type.as_str() {
+        "session.status_running" => inner.status = "running".to_owned(),
+        "session.status_rescheduled" => inner.status = "rescheduling".to_owned(),
+        "session.status_idle" => inner.status = "idle".to_owned(),
+        "session.status_terminated" => inner.status = "terminated".to_owned(),
+        _ => {}
+    }
     let seq = inner
         .events
         .last()
@@ -292,15 +301,12 @@ impl HarnessHost for InMemoryHost {
             "tool_count": start.tool_count,
         });
         {
-            let mut inner = match self.inner.lock() {
-                Ok(inner) => inner,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut inner = self.lock_inner();
             if inner.status != "running" {
                 let running = events::status_running(&ts);
-                Self::append_draft_locked(&mut inner, running);
+                push_draft(&mut inner, running);
             }
-            Self::append_draft_locked(&mut inner, start_draft);
+            push_draft(&mut inner, start_draft);
             inner.attempts.insert(
                 start_id.clone(),
                 AttemptState {
@@ -309,7 +315,6 @@ impl HarnessHost for InMemoryHost {
                     message: None,
                 },
             );
-            inner.status = "running".to_owned();
         }
         Ok(AttemptStartOutcome::Started(DriverAttemptRef {
             start_id,
@@ -322,12 +327,7 @@ impl HarnessHost for InMemoryHost {
 
     async fn record_attempt_retry(&self, retry: DriverAttemptRetry) -> Result<(), DriverError> {
         let ts = events::now_timestamp();
-        let usage = json!({
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "cache_creation_input_tokens": 0,
-            "cache_read_input_tokens": 0,
-        });
+        let usage = model_usage_json(None);
         let drafts = [
             events::model_request_end(&retry.attempt.start_id, true, &usage, &ts),
             events::session_error(
@@ -342,17 +342,13 @@ impl HarnessHost for InMemoryHost {
             ),
             events::status_rescheduled(&ts),
         ];
-        let mut inner = match self.inner.lock() {
-            Ok(inner) => inner,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut inner = self.lock_inner();
         for draft in drafts {
-            Self::append_draft_locked(&mut inner, draft);
+            push_draft(&mut inner, draft);
         }
         if let Some(attempt) = inner.attempts.get_mut(&retry.attempt.start_id) {
             attempt.message = None;
         }
-        inner.status = "rescheduling".to_owned();
         Ok(())
     }
 

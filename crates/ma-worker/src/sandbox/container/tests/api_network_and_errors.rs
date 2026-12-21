@@ -14,7 +14,7 @@ use tokio::sync::watch;
 
 use super::*;
 use crate::sandbox::container::api::DockerApiBackend;
-use crate::sandbox::container::backend::{ContainerRuntime, ExecChunk, ExecSpec};
+use crate::sandbox::container::backend::{ContainerRuntime, ExecChunk};
 use crate::sandbox::runtime::{ContainerRuntimeAvailability, ContainerRuntimeUnavailableReason};
 
 type Handler = Arc<dyn Fn(&str, &str) -> (u16, String, Vec<u8>) + Send + Sync>;
@@ -447,11 +447,11 @@ async fn docker_api_exec_stderr_and_inspect_errors_and_ping_ok() {
     assert_eq!(containers[1].name, "cid_2");
 
     // start_exec fails on /exec/<id>/start 500.
-    let spec_fail = ExecSpec::tool("fail-start", "1000:1000", "/workspace", vec![], "echo hi");
+    let spec_fail = tool_exec_spec("fail-start", "1000:1000", "/workspace", vec![], "echo hi");
     assert!(backend.start_exec(&spec_fail).await.is_err());
 
     // start_exec reads stdout + stderr chunks and surfaces 404 on inspect_exec after running=true.
-    let spec_gone = ExecSpec::tool("gone-exec", "1000:1000", "/workspace", vec![], "echo hi");
+    let spec_gone = tool_exec_spec("gone-exec", "1000:1000", "/workspace", vec![], "echo hi");
     let mut proc_gone = backend.start_exec(&spec_gone).await.expect("start gone");
     let mut chunks = Vec::new();
     while let Some(item) = proc_gone.output.next().await {
@@ -463,7 +463,7 @@ async fn docker_api_exec_stderr_and_inspect_errors_and_ping_ok() {
     assert!(proc_gone.exit.await.is_err());
 
     // start_exec surfaces 500 on inspect_exec.
-    let spec_err = ExecSpec::tool("err-inspect", "1000:1000", "/workspace", vec![], "echo hi");
+    let spec_err = tool_exec_spec("err-inspect", "1000:1000", "/workspace", vec![], "echo hi");
     let mut proc_err = backend.start_exec(&spec_err).await.expect("start err");
     while let Some(item) = proc_err.output.next().await {
         let _ = item.expect("chunk");

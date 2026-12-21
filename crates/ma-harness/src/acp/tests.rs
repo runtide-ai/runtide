@@ -14,6 +14,8 @@ mod pool;
 mod retry_backoff;
 #[path = "tests/standard.rs"]
 mod standard;
+#[path = "tests/timeouts.rs"]
+mod timeouts;
 #[path = "tests/upstream_fixtures.rs"]
 mod upstream_fixtures;
 #[path = "tests/usage.rs"]
@@ -109,6 +111,7 @@ fn sample_input() -> DriverStepInput {
         events: Arc::from(events),
         attempts: HashMap::new(),
         discovered_mcp: discovered,
+        mcp_exposure: crate::policy::McpExposurePlan::default(),
         memory_stores: vec![MemoryStoreResource {
             name: "notes".to_owned(),
             description: Some("notes".to_owned()),
@@ -116,6 +119,7 @@ fn sample_input() -> DriverStepInput {
             access: "read_only".to_owned(),
             instructions: None,
         }],
+        skills: Vec::new(),
         max_attempts: 1,
         step_timeout: Duration::from_secs(1),
     }
@@ -444,7 +448,12 @@ fn permission_parser_tolerates_evolved_tool_call_payloads() {
 
 #[test]
 fn render_acp_prompt_contains_system_memory_and_history() {
-    let input = sample_input();
+    let mut input = sample_input();
+    input.skills = vec![crate::context::SkillResource {
+        name: "acp-skill".to_owned(),
+        description: "must stay internal".to_owned(),
+        location: "skills/acp/SKILL.md".to_owned(),
+    }];
     let first = render_acp_prompt(&input).expect("render");
     let second = render_acp_prompt(&input).expect("render again");
     assert_eq!(first, second);
@@ -456,6 +465,10 @@ fn render_acp_prompt_contains_system_memory_and_history() {
     assert!(text.contains("notes"), "{text}");
     assert!(text.contains("hello"), "{text}");
     assert!(text.contains("ok"), "{text}");
+    assert!(
+        !text.contains("available_skills") && !text.contains("acp-skill"),
+        "ACP drivers keep their own skill handling: {text}"
+    );
 }
 
 #[test]

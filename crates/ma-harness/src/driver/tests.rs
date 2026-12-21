@@ -107,6 +107,7 @@ fn restricted_capabilities_fail_closed_for_custom_confirmation_and_mcp() {
         custom_tools: false,
         tool_confirmation: false,
         mcp_tools: false,
+        mcp_tool_exposure: false,
         subagents: false,
         compaction: false,
     };
@@ -171,6 +172,19 @@ fn restricted_capabilities_fail_closed_for_custom_confirmation_and_mcp() {
         "tools": [{"type": "agent_toolset_20260401"}]
     });
     assert!(minimal.validate_agent_snapshot(&basic_snapshot).is_ok());
+
+    let eager_only = HarnessCapabilities {
+        mcp_tools: true,
+        mcp_tool_exposure: false,
+        ..minimal.clone()
+    };
+    assert!(
+        eager_only
+            .validate_agent_snapshot(&mcp_only_snapshot)
+            .is_ok(),
+        "drivers without exposure support remain eager legacy instead of rejecting snapshots"
+    );
+    assert!(HarnessCapabilities::native_v1().mcp_tool_exposure);
 
     let no_worker_dispatch = HarnessCapabilities {
         worker_tool_dispatch: false,
@@ -330,7 +344,23 @@ fn registry_pins_native_and_registers_custom_drivers() {
     assert!(
         registry
             .register(Arc::new(crate::registry::NativeHarnessDriver::default()))
-            .is_ok()
+            .expect_err("built-in native@1 duplicate must fail")
+            .to_string()
+            .contains("already registered")
+    );
+    assert!(
+        registry
+            .register(Arc::new(TestDriver))
+            .expect_err("duplicate custom driver must fail")
+            .to_string()
+            .contains("already registered")
+    );
+    assert_eq!(
+        registry
+            .resolve("test-driver", 7)
+            .expect("original registration stays pinned")
+            .version(),
+        7
     );
 }
 
@@ -388,6 +418,7 @@ fn authoritative_tool_catalog_enforces_driver_capabilities_fail_closed() {
         custom_tools: false,
         tool_confirmation: false,
         mcp_tools: false,
+        mcp_tool_exposure: false,
         subagents: false,
         compaction: false,
     }

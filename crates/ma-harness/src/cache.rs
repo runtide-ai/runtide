@@ -32,18 +32,33 @@ pub fn stable_message_breakpoint(messages: &[Message]) -> Option<usize> {
 
 /// Computes the provider-neutral breakpoints for one projected model request.
 ///
-/// Order is fixed by the request shape: the system block, the tool catalog boundary, and
-/// one message boundary. Empty system or tool catalogs are skipped; the result never
-/// exceeds [`MAX_PROMPT_CACHE_BREAKPOINTS`].
+/// The tool region uses one breakpoint on the final tool, plus one on the last stable-base
+/// tool when an active deferred MCP segment follows a non-empty stable base. Empty system or
+/// tool catalogs are skipped and out-of-range stable-base counts are treated as contiguous;
+/// the result never exceeds [`MAX_PROMPT_CACHE_BREAKPOINTS`].
+#[must_use]
+pub fn request_cache_breakpoints_with_stable_base(
+    system: &str,
+    tools: &[ToolEntry],
+    messages: &[Message],
+    stable_base_tool_count: usize,
+) -> CacheBreakpoints {
+    let stable_base = stable_base_tool_count.min(tools.len());
+    let stable_tool_index = (stable_base > 0 && stable_base < tools.len()).then(|| stable_base - 1);
+    CacheBreakpoints {
+        system: !system.is_empty(),
+        tools: !tools.is_empty(),
+        stable_tool_index,
+        message_index: stable_message_breakpoint(messages),
+    }
+}
+
+/// Computes breakpoints for a contiguous tool catalog with no active deferred segment.
 #[must_use]
 pub fn request_cache_breakpoints(
     system: &str,
     tools: &[ToolEntry],
     messages: &[Message],
 ) -> CacheBreakpoints {
-    CacheBreakpoints {
-        system: !system.is_empty(),
-        tools: !tools.is_empty(),
-        message_index: stable_message_breakpoint(messages),
-    }
+    request_cache_breakpoints_with_stable_base(system, tools, messages, tools.len())
 }

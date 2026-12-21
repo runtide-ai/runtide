@@ -15,14 +15,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
 use thiserror::Error;
+use tokio::io::AsyncWrite;
 
 use super::super::runtime::ContainerRuntimeAvailability;
 use super::super::session::ObservedContainer;
 use super::options::KubernetesWorkVolume;
 
-/// Wrapper that records the exec root pid, runs the user command, and removes the pid file.
-const EXEC_WRAPPER: &str =
-    r#"printf '%s\n' "$$" > "$1"; /bin/bash -lc "$2"; status=$?; rm -f "$1"; exit "$status""#;
+/// Launcher that records the persistent shell pid and execs `/bin/bash --noprofile --norc`.
+pub(super) const SHELL_LAUNCHER: &str =
+    r#"printf '%s\n' "$$" > "$1"; shift; exec /bin/bash --noprofile --norc"#;
 
 /// Kills the process tree rooted at the pid recorded in `$1` (TERM then KILL).
 const KILL_TREE_SCRIPT: &str = r#"
@@ -133,30 +134,31 @@ pub struct PodExecSpec {
     pub env: Option<Vec<String>>,
     /// Pod-local pid file for the command process tree.
     pub pid_file: String,
+    /// Whether the exec requests the `stdin` WebSocket channel.
+    pub stdin: bool,
 }
 
 impl PodExecSpec {
-    /// Tool execution spec running `command` through the process-tree wrapper.
-    pub(crate) fn tool(
+    /// Persistent shell spec running an interactive `/bin/bash` via the pid-file launcher.
+    pub(crate) fn shell(
         pod: impl Into<String>,
         working_dir: impl Into<String>,
         env: Vec<String>,
-        command: &str,
+        pid_file: &str,
     ) -> Self {
-        let pid_file = format!("/tmp/.runtide-exec-{}.pid", uuid::Uuid::now_v7().simple());
         Self {
             pod: pod.into(),
             command: vec![
                 "/bin/bash".to_owned(),
-                "-lc".to_owned(),
-                EXEC_WRAPPER.to_owned(),
-                "runtide-exec".to_owned(),
-                pid_file.clone(),
-                command.to_owned(),
+                "-c".to_owned(),
+                SHELL_LAUNCHER.to_owned(),
+                "runtide-shell".to_owned(),
+                pid_file.to_owned(),
             ],
             working_dir: Some(working_dir.into()),
             env: Some(env),
-            pid_file,
+            pid_file: pid_file.to_owned(),
+            stdin: true,
         }
     }
 
@@ -174,6 +176,7 @@ impl PodExecSpec {
             working_dir: None,
             env: None,
             pid_file: pid_file.to_owned(),
+            stdin: false,
         }
     }
 }
@@ -199,6 +202,8 @@ pub struct PodExecProcess {
     pub output: PodOutputStream,
     /// Future resolving to the process exit code.
     pub exit: PodExitFuture,
+    /// Writable stdin stream when the exec requested `stdin`.
+    pub stdin: Option<Pin<Box<dyn AsyncWrite + Send>>>,
 }
 
 impl Debug for PodExecProcess {
@@ -241,7 +246,11 @@ pub trait PodRuntime: Send + Sync + Debug {
         let spec = PodExecSpec::kill(pod, pid_file);
         let process = self.start_exec(&spec).await?;
         let drained = async {
-            let PodExecProcess { mut output, exit } = process;
+            let PodExecProcess {
+                mut output,
+                exit,
+                stdin: _,
+            } = process;
             let drain = async { while output.next().await.is_some() {} };
             let ((), status) = tokio::join!(drain, exit);
             status.map(|_| ())

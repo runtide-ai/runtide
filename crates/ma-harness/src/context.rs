@@ -7,13 +7,17 @@ use std::collections::{BTreeMap, HashMap};
 use crate::model::{AssistantMessage, Message};
 use serde_json::Value;
 
-use crate::events::{content_text, data_str, user_message_texts};
-use crate::policy::ToolCatalog;
+use crate::events::{content_text, data_str};
+use crate::media::ResolvedMediaFile;
+use crate::policy::{McpExposurePlan, ToolCatalog};
 use crate::{HarnessError, StoredEvent};
 
 mod projection;
+mod skills;
 
 use self::projection::{project_span, tool_results, user_content};
+pub use self::skills::SkillResource;
+use self::skills::render_skill_section;
 
 /// Internal provider attempt replay state keyed by model request start event id.
 #[derive(Debug, Clone)]
@@ -105,17 +109,16 @@ fn latest_compaction_checkpoint_entry(
     None
 }
 
-fn render_system(snapshot: &Value, memory_stores: &[MemoryStoreResource]) -> String {
-    let mut system = snapshot
-        .get("system")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    if memory_stores.is_empty() {
-        return system;
-    }
+fn append_system_section(system: &mut String, section: &str) {
     if !system.is_empty() {
         system.push_str("\n\n");
+    }
+    system.push_str(section);
+}
+
+fn render_memory_stores(memory_stores: &[MemoryStoreResource]) -> Option<String> {
+    if memory_stores.is_empty() {
+        return None;
     }
     let mut ordered: Vec<&MemoryStoreResource> = memory_stores.iter().collect();
     ordered.sort_by(|left, right| {
@@ -134,35 +137,59 @@ fn render_system(snapshot: &Value, memory_stores: &[MemoryStoreResource]) -> Str
                 right.instructions.as_deref(),
             ))
     });
-    system.push_str("# Memory Stores\n\n");
-    system.push_str("The following memory stores are attached to this session:\n");
+    let mut section = String::from(
+        "# Memory Stores\n\nThe following memory stores are attached to this session:\n",
+    );
     for store in ordered {
-        system.push_str("\n## ");
-        system.push_str(&store.name);
-        system.push('\n');
-        system.push_str("Name: ");
-        system.push_str(&store.name);
-        system.push('\n');
+        section.push_str("\n## ");
+        section.push_str(&store.name);
+        section.push('\n');
+        section.push_str("Name: ");
+        section.push_str(&store.name);
+        section.push('\n');
         if let Some(description) = &store.description
             && !description.is_empty()
         {
-            system.push_str("Description: ");
-            system.push_str(description);
-            system.push('\n');
+            section.push_str("Description: ");
+            section.push_str(description);
+            section.push('\n');
         }
-        system.push_str("Mount path: ");
-        system.push_str(&store.mount_path);
-        system.push('\n');
-        system.push_str("Access: ");
-        system.push_str(&store.access);
-        system.push('\n');
+        section.push_str("Mount path: ");
+        section.push_str(&store.mount_path);
+        section.push('\n');
+        section.push_str("Access: ");
+        section.push_str(&store.access);
+        section.push('\n');
         if let Some(instructions) = &store.instructions
             && !instructions.is_empty()
         {
-            system.push_str("Instructions: ");
-            system.push_str(instructions);
-            system.push('\n');
+            section.push_str("Instructions: ");
+            section.push_str(instructions);
+            section.push('\n');
         }
+    }
+    Some(section)
+}
+
+fn render_system(
+    snapshot: &Value,
+    memory_stores: &[MemoryStoreResource],
+    skills: &[SkillResource],
+    deferred_summary: &str,
+) -> String {
+    let mut system = snapshot
+        .get("system")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if let Some(section) = render_skill_section(skills) {
+        append_system_section(&mut system, &section);
+    }
+    if let Some(section) = render_memory_stores(memory_stores) {
+        append_system_section(&mut system, &section);
+    }
+    if !deferred_summary.is_empty() {
+        append_system_section(&mut system, deferred_summary);
     }
     system
 }
@@ -234,11 +261,12 @@ pub fn derive_model_context_with_resources(
         route_model,
         discovered_mcp,
         memory_stores,
+        &[],
         None,
     )
 }
 
-/// Derives the next model request using an explicit checkpoint override.
+/// Derives the next model request using explicit resources and checkpoint override.
 ///
 /// When `checkpoint` is `None`, the newest `agent.thread_context_compacted` event in
 /// `events` defines the projection boundary. Summarized events stay stored and immutable;
@@ -253,10 +281,86 @@ pub fn derive_model_context_with_resources_and_checkpoint(
     route_model: &str,
     discovered_mcp: &BTreeMap<String, Vec<crate::mcp_types::McpDiscoveredTool>>,
     memory_stores: &[MemoryStoreResource],
+    skills: &[SkillResource],
     checkpoint: Option<&CompactionCheckpoint>,
 ) -> Result<ModelContext, HarnessError> {
-    let system = render_system(snapshot, memory_stores);
-    let tools = ToolCatalog::from_snapshot_with_mcp(snapshot, discovered_mcp)?;
+    derive_model_context_with_resources_checkpoint_and_media(
+        events,
+        snapshot,
+        thread_id,
+        attempts,
+        route_provider,
+        route_model,
+        discovered_mcp,
+        memory_stores,
+        skills,
+        checkpoint,
+        &HashMap::new(),
+    )
+}
+
+/// Derives the next model request with workspace-scoped resolved file media.
+///
+/// Keeps the eager legacy catalog and no deferred summary by default; use
+/// [`derive_model_context_with_mcp_exposure`] to apply a frozen exposure plan.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_model_context_with_resources_checkpoint_and_media(
+    events: &[StoredEvent],
+    snapshot: &Value,
+    thread_id: &str,
+    attempts: &HashMap<String, AttemptState>,
+    route_provider: &str,
+    route_model: &str,
+    discovered_mcp: &BTreeMap<String, Vec<crate::mcp_types::McpDiscoveredTool>>,
+    memory_stores: &[MemoryStoreResource],
+    skills: &[SkillResource],
+    checkpoint: Option<&CompactionCheckpoint>,
+    resolved_files: &HashMap<String, ResolvedMediaFile>,
+) -> Result<ModelContext, HarnessError> {
+    derive_model_context_with_mcp_exposure(
+        events,
+        snapshot,
+        thread_id,
+        attempts,
+        route_provider,
+        route_model,
+        discovered_mcp,
+        memory_stores,
+        skills,
+        checkpoint,
+        resolved_files,
+        &McpExposurePlan::default(),
+    )
+}
+
+/// Derives the next model request with resolved file media and a frozen MCP exposure plan.
+///
+/// Applies [`ToolCatalog::apply_mcp_exposure`] so only exposed MCP tools reach the model
+/// (plus internal meta-tools when any server is deferred), and appends the plan's
+/// deterministic deferred summary to the end of the system prompt when non-empty.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_model_context_with_mcp_exposure(
+    events: &[StoredEvent],
+    snapshot: &Value,
+    thread_id: &str,
+    attempts: &HashMap<String, AttemptState>,
+    route_provider: &str,
+    route_model: &str,
+    discovered_mcp: &BTreeMap<String, Vec<crate::mcp_types::McpDiscoveredTool>>,
+    memory_stores: &[MemoryStoreResource],
+    skills: &[SkillResource],
+    checkpoint: Option<&CompactionCheckpoint>,
+    resolved_files: &HashMap<String, ResolvedMediaFile>,
+    mcp_exposure: &McpExposurePlan,
+) -> Result<ModelContext, HarnessError> {
+    let system = render_system(
+        snapshot,
+        memory_stores,
+        skills,
+        &mcp_exposure.deferred_summary,
+    );
+    let mut tools = ToolCatalog::from_snapshot_with_mcp(snapshot, discovered_mcp)?;
+    tools.apply_mcp_exposure(mcp_exposure);
     let (checkpoint, anchor_floor_seq) = match checkpoint {
         // An explicit override is used right after committing a checkpoint in this step; every
         // event in `events` predates it, so any reported usage anchor counts summarized context.
@@ -276,7 +380,7 @@ pub fn derive_model_context_with_resources_and_checkpoint(
         }
         None => events,
     };
-    let results = tool_results(slice, thread_id);
+    let results = tool_results(slice, thread_id, resolved_files);
     let mut anchor_source = crate::budget::latest_usage_anchor_for_thread(slice, thread_id);
     if let (Some(source), Some(floor)) = (&anchor_source, anchor_floor_seq) {
         let post_checkpoint = slice
@@ -311,9 +415,15 @@ pub fn derive_model_context_with_resources_and_checkpoint(
         }
         match event.event_type.as_str() {
             "user.message" => {
-                let texts = user_message_texts(&event.data);
-                if !texts.is_empty() {
-                    messages.push(Message::user_parts(user_content(&texts)));
+                let content = user_content(event.data.get("content"), resolved_files);
+                if !content.is_empty() {
+                    messages.push(Message::user_parts(content));
+                }
+                index += 1;
+            }
+            "user.define_outcome" => {
+                if let Some(text) = crate::outcome::render_outcome_message(&event.data) {
+                    messages.push(Message::user(text));
                 }
                 index += 1;
             }
@@ -322,9 +432,9 @@ pub fn derive_model_context_with_resources_and_checkpoint(
                 // the sender is the primary thread); primary-thread received messages are
                 // excluded because the matching delegate_to_agent tool_result carries the output.
                 if event.data.get("from_agent_name").is_none() {
-                    let texts = user_message_texts(&event.data);
-                    if !texts.is_empty() {
-                        messages.push(Message::user_parts(user_content(&texts)));
+                    let content = user_content(event.data.get("content"), resolved_files);
+                    if !content.is_empty() {
+                        messages.push(Message::user_parts(content));
                     }
                 }
                 index += 1;

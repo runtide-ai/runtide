@@ -5,6 +5,23 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
 #[test]
+fn skill_directories_are_sanitized_consistently() {
+    assert_eq!(sanitize_skill_directory("my-skill"), "my-skill");
+    assert_eq!(sanitize_skill_directory("A.b_c-1"), "A.b_c-1");
+    assert_eq!(sanitize_skill_directory(""), "skill");
+    assert_eq!(sanitize_skill_directory("."), "skill");
+    assert_eq!(sanitize_skill_directory(".."), "skill");
+    let sanitized = sanitize_skill_directory("My Skill!");
+    assert!(sanitized.starts_with("My_Skill_-"), "{sanitized}");
+    assert!(!sanitized.contains(' '), "{sanitized}");
+    assert_ne!(
+        sanitize_skill_directory("a b"),
+        sanitize_skill_directory("a?b"),
+        "distinct raw directories must not collide after sanitization"
+    );
+}
+
+#[test]
 fn model_accepts_string_and_object() {
     assert!(validate_model(&serde_json::json!("claude-sonnet-4-6")).is_ok());
     assert!(
@@ -12,6 +29,66 @@ fn model_accepts_string_and_object() {
     );
     assert!(validate_model(&serde_json::json!({"id": "x", "bogus": 1})).is_err());
     assert!(validate_model(&serde_json::json!("")).is_err());
+}
+
+#[test]
+fn model_normalizes_effort_and_speed_forms() {
+    for level in ["low", "medium", "high", "xhigh", "max"] {
+        let bare = normalize_model(&serde_json::json!({
+            "id": "claude-sonnet-4-6",
+            "effort": level,
+            "speed": "fast",
+        }))
+        .expect("bare effort");
+        assert_eq!(
+            bare,
+            serde_json::json!({
+                "id": "claude-sonnet-4-6",
+                "effort": {"type": level},
+                "speed": "fast",
+            })
+        );
+        let object = normalize_model(&serde_json::json!({
+            "id": "claude-sonnet-4-6",
+            "effort": {"type": level},
+        }))
+        .expect("object effort");
+        assert_eq!(
+            object,
+            serde_json::json!({
+                "id": "claude-sonnet-4-6",
+                "effort": {"type": level},
+            })
+        );
+    }
+    assert_eq!(
+        normalize_model(&serde_json::json!({"id": "x", "speed": "standard"})).expect("standard"),
+        serde_json::json!({"id": "x", "speed": "standard"})
+    );
+    assert_eq!(
+        normalize_model(&serde_json::json!({
+            "id": "x",
+            "effort": null,
+            "speed": null,
+        }))
+        .expect("null options omitted"),
+        serde_json::json!({"id": "x"})
+    );
+    for invalid in [
+        serde_json::json!({"id": "x", "effort": "none"}),
+        serde_json::json!({"id": "x", "effort": "minimal"}),
+        serde_json::json!({"id": "x", "effort": 7}),
+        serde_json::json!({"id": "x", "effort": {}}),
+        serde_json::json!({"id": "x", "effort": {"type": "ultra"}}),
+        serde_json::json!({"id": "x", "effort": {"type": "high", "extra": true}}),
+        serde_json::json!({"id": "x", "speed": "turbo"}),
+        serde_json::json!({"id": "x", "speed": true}),
+    ] {
+        assert!(
+            normalize_model(&invalid).is_err(),
+            "{invalid} must be rejected"
+        );
+    }
 }
 
 #[test]
@@ -612,4 +689,5 @@ fn oauth_refresh_create_and_update_rules() {
     assert!(validate_credential_auth(&partial, false).is_ok());
     assert!(validate_credential_auth(&partial, true).is_err());
 }
+mod tool_collisions;
 mod web_tools;

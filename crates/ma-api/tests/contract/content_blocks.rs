@@ -411,3 +411,174 @@ fn content_is_required_where_a_message_needs_it() {
         .is_ok()
     );
 }
+
+#[test]
+fn media_sources_validate_base64_media_types_urls_and_bounds() {
+    assert_eq!(
+        reject_user_block(json!({
+            "type": "image",
+            "source": {"type": "base64", "data": "", "media_type": "image/png"}
+        })),
+        "events[0].content[0].source.data must not be empty"
+    );
+    assert_eq!(
+        reject_user_block(json!({
+            "type": "image",
+            "source": {"type": "base64", "data": "not base64!", "media_type": "image/png"}
+        })),
+        "events[0].content[0].source.data must be valid base64"
+    );
+    assert_eq!(
+        reject_user_block(json!({
+            "type": "image",
+            "source": {"type": "base64", "data": "aGk=", "media_type": "application/pdf"}
+        })),
+        "events[0].content[0].source.media_type must be a supported image MIME type"
+    );
+    assert_eq!(
+        reject_user_block(json!({
+            "type": "document",
+            "source": {"type": "base64", "data": "aGk=", "media_type": "application/msword"}
+        })),
+        "events[0].content[0].source.media_type must be application/pdf or text/plain"
+    );
+    assert_eq!(
+        reject_user_block(json!({
+            "type": "document",
+            "source": {"type": "text", "data": "", "media_type": "text/plain"}
+        })),
+        "events[0].content[0].source.data must not be empty"
+    );
+    assert_eq!(
+        reject_user_block(json!({
+            "type": "image",
+            "source": {"type": "url", "url": "file:///etc/passwd"}
+        })),
+        "events[0].content[0].source.url must use http or https"
+    );
+    assert_eq!(
+        reject_user_block(json!({
+            "type": "image",
+            "source": {"type": "url", "url": "https://user:pass@example.com/a.png"}
+        })),
+        "events[0].content[0].source.url must not contain embedded credentials"
+    );
+    assert_eq!(
+        reject_user_block(json!({
+            "type": "image",
+            "source": {"type": "url", "url": format!("https://example.com/{}", "a".repeat(4096))}
+        })),
+        "events[0].content[0].source.url is too long"
+    );
+    assert_eq!(
+        reject_user_block(json!({
+            "type": "image",
+            "source": {"type": "file", "file_id": "f".repeat(129)}
+        })),
+        "events[0].content[0].source.file_id must be at most 128 characters"
+    );
+    for media_type in ["image/jpg", "image/JPEG", "image/gif", "image/webp"] {
+        assert_eq!(
+            accepted_block(
+                "user.message",
+                json!({
+                    "type": "image",
+                    "source": {"type": "base64", "data": "aGk=", "media_type": media_type}
+                })
+            )
+            .len(),
+            1,
+            "{media_type}"
+        );
+    }
+    assert_eq!(
+        accepted_block(
+            "user.tool_result",
+            json!({
+                "type": "document",
+                "source": {"type": "base64", "data": "JVBERi0=", "media_type": "application/pdf"}
+            })
+        )
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn media_base64_rejects_mixed_alphabets_and_noncanonical_trailing_bits() {
+    for data in ["a+b_cd", "a-b/cd", "aG==", "aGl=", "aGl"] {
+        assert_eq!(
+            reject_user_block(json!({
+                "type": "image",
+                "source": {"type": "base64", "data": data, "media_type": "image/png"}
+            })),
+            "events[0].content[0].source.data must be valid base64",
+            "{data}"
+        );
+    }
+    for data in ["aGk=", "aGk", "/+8=", "/+8", "_-8=", "_-8"] {
+        assert_eq!(
+            accepted_block(
+                "user.message",
+                json!({
+                    "type": "image",
+                    "source": {"type": "base64", "data": data, "media_type": "image/png"}
+                })
+            )
+            .len(),
+            1,
+            "{data}"
+        );
+    }
+}
+
+#[test]
+fn media_blocks_enforce_per_source_and_per_content_limits() {
+    let oversized = "A".repeat(ma_api::media::MAX_MEDIA_IMAGE_BYTES.div_ceil(3) * 4 + 4);
+    assert_eq!(
+        reject_user_block(json!({
+            "type": "image",
+            "source": {"type": "base64", "data": oversized, "media_type": "image/png"}
+        })),
+        "events[0].content[0].source.data exceeds the maximum media size"
+    );
+    let blocks: Vec<Value> = (0..=ma_api::media::MAX_MEDIA_BLOCKS_PER_CONTENT)
+        .map(|_| json!({"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}))
+        .collect();
+    let request = SendEventsRequest {
+        events: vec![json!({"type": "user.message", "content": blocks})],
+    };
+    match parse_send_events(&request) {
+        Err(ApiError::InvalidRequest(message)) => assert_eq!(
+            message,
+            format!(
+                "events[0].content must contain at most {} media blocks",
+                ma_api::media::MAX_MEDIA_BLOCKS_PER_CONTENT
+            )
+        ),
+        other => panic!("expected media block limit rejection, got {other:?}"),
+    }
+}
+
+#[test]
+fn ordered_mixed_media_blocks_are_preserved_verbatim() {
+    let content = vec![
+        text("describe these"),
+        json!({
+            "type": "image",
+            "source": {"type": "base64", "data": "aGVsbG8=", "media_type": "image/png"}
+        }),
+        json!({
+            "type": "document",
+            "source": {"type": "text", "data": "log line", "media_type": "text/plain"},
+            "title": "run.log",
+            "context": "latest build"
+        }),
+        text("end"),
+    ];
+    let request = SendEventsRequest {
+        events: vec![json!({"type": "user.message", "content": content})],
+    };
+    let parsed = parse_send_events(&request).expect("mixed media accepted");
+    assert_eq!(parsed[0].params["content"], json!(content));
+}

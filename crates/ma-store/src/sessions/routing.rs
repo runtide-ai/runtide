@@ -401,6 +401,7 @@ pub(crate) async fn wake_threads_on_events_tx(
         if matches!(
             row.event_type.as_str(),
             "user.message"
+                | "user.define_outcome"
                 | "user.tool_result"
                 | "user.custom_tool_result"
                 | "user.tool_confirmation"
@@ -442,7 +443,9 @@ pub(crate) async fn wake_threads_on_events_tx(
                            AND st.session_id = hr.session_id \
                            AND st.id = hr.thread_id \
                            AND st.archived_at IS NULL \
-                           AND st.status IN ('running', 'rescheduling')",
+                           AND (st.status IN ('running', 'rescheduling') \
+                                OR (st.status = 'idle' \
+                                    AND st.stop_reason->>'type' = 'requires_action'))",
                     )
                     .bind(workspace_id)
                     .bind(session_id)
@@ -479,6 +482,8 @@ pub(crate) async fn wake_threads_on_events_tx(
                AND st.id = hr.thread_id \
                AND st.archived_at IS NULL \
                AND (st.status IN ('running', 'rescheduling') \
+                    OR (st.status = 'idle' \
+                        AND st.stop_reason->>'type' = 'requires_action') \
                     OR (st.parent_thread_id IS NULL AND $3 IN ('running', 'rescheduling')))",
         )
         .bind(workspace_id)

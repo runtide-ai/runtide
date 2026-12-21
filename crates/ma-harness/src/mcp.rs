@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, ClientConfig, ContentBlock};
+use rmcp::model::{CallToolRequestParams, ClientConfig};
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
 };
@@ -16,6 +16,16 @@ use thiserror::Error;
 use url::Url;
 
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub(crate) mod content;
+mod discovery;
+
+pub use discovery::{
+    DEFAULT_MCP_DISCOVERY_TIMEOUT_SECONDS, DEFAULT_MCP_MAX_CATALOG_BYTES,
+    DEFAULT_MCP_MAX_CURSOR_BYTES, DEFAULT_MCP_MAX_DESCRIPTION_CHARS, DEFAULT_MCP_MAX_LIST_PAGES,
+    DEFAULT_MCP_MAX_PAGE_RESPONSE_BYTES, DEFAULT_MCP_MAX_TOOL_NAME_BYTES,
+    DEFAULT_MCP_MAX_TOOL_SCHEMA_BYTES, DEFAULT_MCP_MAX_TOOLS, McpDiscoveryLimits,
+};
 
 /// Classification of an MCP boundary failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,7 +304,8 @@ async fn connect(
     Ok(client)
 }
 
-/// Lists all tools exposed by one Streamable HTTP MCP server.
+/// Lists all tools exposed by one Streamable HTTP MCP server using default
+/// bounded discovery limits.
 pub async fn list_tools(
     url: &str,
     bearer: Option<&str>,
@@ -302,28 +313,23 @@ pub async fn list_tools(
     production: bool,
     allowed_hosts: &[String],
 ) -> Result<Vec<McpDiscoveredTool>, McpError> {
-    let client = connect(url, bearer, timeout, production, allowed_hosts).await?;
-    let result = tokio::time::timeout(timeout, client.list_all_tools()).await;
-    let tools = match result {
-        Ok(Ok(tools)) => tools,
-        Ok(Err(error)) => {
-            let _ = tokio::time::timeout(CANCEL_TIMEOUT, client.cancel()).await;
-            return Err(map_service_error(error));
-        }
-        Err(_) => {
-            let _ = tokio::time::timeout(CANCEL_TIMEOUT, client.cancel()).await;
-            return Err(McpError::connection("MCP tool discovery timed out"));
-        }
+    let limits = McpDiscoveryLimits {
+        timeout,
+        ..McpDiscoveryLimits::default()
     };
-    let _ = tokio::time::timeout(CANCEL_TIMEOUT, client.cancel()).await;
-    Ok(tools
-        .into_iter()
-        .map(|tool| McpDiscoveredTool {
-            name: tool.name.to_string(),
-            description: tool.description.as_deref().unwrap_or("").to_owned(),
-            input_schema: Value::Object((*tool.input_schema).clone()),
-        })
-        .collect())
+    list_tools_with_limits(url, bearer, production, allowed_hosts, &limits).await
+}
+
+/// Lists all tools exposed by one Streamable HTTP MCP server with explicit
+/// fail-closed discovery limits (ADR 0053).
+pub async fn list_tools_with_limits(
+    url: &str,
+    bearer: Option<&str>,
+    production: bool,
+    allowed_hosts: &[String],
+    limits: &McpDiscoveryLimits,
+) -> Result<Vec<McpDiscoveredTool>, McpError> {
+    discovery::list_tools(url, bearer, production, allowed_hosts, limits).await
 }
 
 /// Calls one tool on one Streamable HTTP MCP server.
@@ -360,19 +366,7 @@ pub async fn call_tool(
         }
     };
     let _ = tokio::time::timeout(CANCEL_TIMEOUT, client.cancel()).await;
-    let mut content = Vec::new();
-    for block in result.content {
-        match block {
-            ContentBlock::Text(text) => {
-                content.push(json!({"type": "text", "text": text.text}));
-            }
-            other => {
-                let text = serde_json::to_string(&other)
-                    .unwrap_or_else(|_| "unsupported MCP content".to_owned());
-                content.push(json!({"type": "text", "text": text}));
-            }
-        }
-    }
+    let mut content: Vec<Value> = content::blocks_to_canonical(result.content);
     if content.is_empty()
         && let Some(structured) = result.structured_content
     {

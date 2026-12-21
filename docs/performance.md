@@ -44,7 +44,9 @@ Harness streaming interrupt checks are event-driven: each active run registers a
 subscription with the process interrupt hub, notification payloads mark the matching session dirty,
 broadcast lag marks every active session dirty, and observed listener readiness transitions
 (best-effort on reconnect; bounded by the 5-second fallback because the watch channel can coalesce
-rapid transitions) invalidate active sessions. The RAII subscription unregisters on every exit
+rapid transitions) invalidate active sessions. Multiple concurrent runs for one session (for
+example primary and child threads) keep independent subscriptions; notifications and reconnects
+fan out to all of them, and the RAII subscription unregisters only its own entry on every exit
 path. While notifications are healthy, the fast path is an atomic dirty/fallback check with no
 database query; otherwise the streaming loop's existing 250 ms tick queries
 `has_unhandled_interrupt`, bounded by a 5-second fallback query. Notification only decides whether
@@ -53,8 +55,9 @@ the next 250 ms tick queries Postgres, so interrupt latency remains roughly 125 
 or reconnecting, checks safely fall back to direct queries. MCP discovery/tool waits still use
 their existing 250 ms periodic `has_unhandled_interrupt` database check, which records into the
 same interrupt metrics counters. The harness run's canonical event history is cached once as
-`StoredEvent` entries (no parallel `SessionEventRow` copy) and shared with the driver as an
-immutable snapshot. The harness runtime publishes ephemeral preview frames through the request
+`StoredEvent` entries (no parallel `SessionEventRow` copy); each thread's filtered view is tracked
+incrementally and shared with the driver as an immutable snapshot that stays shared across
+appends belonging to other threads. The harness runtime publishes ephemeral preview frames through the request
 store handle so local SSE subscribers receive streaming deltas while durable writes stay on the
 background pool.
 

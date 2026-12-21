@@ -16,6 +16,7 @@ use ma_api::resources::{
     TunnelResponse, TunnelTokenResponse, TunnelTokenType, TunnelType, UpdateUserProfileRequest,
     UserProfileListOrder, UserProfileListResponse, UserProfileRelationship, UserProfileResponse,
     UserProfileTrustGrant, UserProfileType, parse_tunnel_certificate_pem,
+    parse_tunnel_certificate_pem_at,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -179,7 +180,7 @@ fn der_set(parts: &[Vec<u8>]) -> Vec<u8> {
     der_tlv(0x31, &content)
 }
 
-fn test_certificate_der() -> Vec<u8> {
+fn test_certificate_der_with_validity(not_before: (u8, &str), not_after: (u8, &str)) -> Vec<u8> {
     let sha256_rsa = der_sequence(&[
         der_tlv(
             0x06,
@@ -197,8 +198,8 @@ fn test_certificate_der() -> Vec<u8> {
         sha256_rsa.clone(),
         name.clone(),
         der_sequence(&[
-            der_tlv(0x17, b"260101000000Z"),
-            der_tlv(0x17, b"270101000000Z"),
+            der_tlv(not_before.0, not_before.1.as_bytes()),
+            der_tlv(not_after.0, not_after.1.as_bytes()),
         ]),
         name,
         der_sequence(&[
@@ -215,8 +216,12 @@ fn test_certificate_der() -> Vec<u8> {
     der_sequence(&[tbs, sha256_rsa, der_tlv(0x03, &[0x00, 0x03, 0x04])])
 }
 
-fn test_certificate_pem() -> String {
-    let der = test_certificate_der();
+fn test_certificate_der() -> Vec<u8> {
+    test_certificate_der_with_validity((0x17, "000101000000Z"), (0x17, "491231235959Z"))
+}
+
+fn test_certificate_pem_with_validity(not_before: (u8, &str), not_after: (u8, &str)) -> String {
+    let der = test_certificate_der_with_validity(not_before, not_after);
     let encoded = STANDARD.encode(&der);
     let mut out = String::from("-----BEGIN CERTIFICATE-----\n");
     for chunk in encoded.as_bytes().chunks(64) {
@@ -225,6 +230,10 @@ fn test_certificate_pem() -> String {
     }
     out.push_str("-----END CERTIFICATE-----\n");
     out
+}
+
+fn test_certificate_pem() -> String {
+    test_certificate_pem_with_validity((0x17, "000101000000Z"), (0x17, "491231235959Z"))
 }
 
 #[test]
@@ -275,7 +284,7 @@ fn tunnel_certificate_parser_validates_pem_der_and_fingerprint() {
     );
     assert_eq!(
         parsed.expires_at,
-        Some(OffsetDateTime::parse("2027-01-01T00:00:00Z", &Rfc3339).expect("parse"))
+        Some(OffsetDateTime::parse("2049-12-31T23:59:59Z", &Rfc3339).expect("parse"))
     );
 
     let request: CreateTunnelCertificateRequest =
@@ -318,6 +327,90 @@ fn tunnel_certificate_parser_validates_pem_der_and_fingerprint() {
             "expected rejection for {bad:.20}"
         );
     }
+}
+
+#[test]
+fn tunnel_certificate_validity_window_is_inclusive_and_timezone_aware() {
+    let pem = test_certificate_pem();
+    let at = |timestamp: &str| OffsetDateTime::parse(timestamp, &Rfc3339).expect("parse timestamp");
+    let expected_expiry = Some(at("2049-12-31T23:59:59Z"));
+    for instant in [
+        "2000-01-01T00:00:00Z",
+        "2000-01-01T08:00:00+08:00",
+        "2049-12-31T23:59:59Z",
+        "2049-12-31T23:59:59.000000000Z",
+    ] {
+        let parsed = parse_tunnel_certificate_pem_at(&pem, at(instant))
+            .unwrap_or_else(|error| panic!("{instant} must be valid: {error}"));
+        assert_eq!(parsed.expires_at, expected_expiry);
+    }
+
+    assert_eq!(
+        parse_tunnel_certificate_pem_at(&pem, at("1999-12-31T23:59:59Z"))
+            .expect_err("before notBefore"),
+        ApiError::InvalidRequest("ca_certificate_pem is not yet valid".to_owned())
+    );
+    assert_eq!(
+        parse_tunnel_certificate_pem_at(&pem, at("2050-01-01T00:00:00Z"))
+            .expect_err("after notAfter"),
+        ApiError::InvalidRequest("ca_certificate_pem has expired".to_owned())
+    );
+    assert_eq!(
+        parse_tunnel_certificate_pem_at(&pem, at("2049-12-31T23:59:59.000000001Z"))
+            .expect_err("past notAfter"),
+        ApiError::InvalidRequest("ca_certificate_pem has expired".to_owned())
+    );
+}
+
+#[test]
+fn tunnel_certificate_registration_rejects_bad_validity_and_missing_certificate() {
+    let expired =
+        test_certificate_pem_with_validity((0x17, "991231000000Z"), (0x17, "000101000000Z"));
+    assert_eq!(
+        parse_tunnel_certificate_pem(&expired).expect_err("expired certificate"),
+        ApiError::InvalidRequest("ca_certificate_pem has expired".to_owned())
+    );
+    let request: CreateTunnelCertificateRequest =
+        serde_json::from_value(json!({"ca_certificate_pem": expired})).expect("deserialize");
+    assert_eq!(
+        request.validate().expect_err("expired request"),
+        ApiError::InvalidRequest("ca_certificate_pem has expired".to_owned())
+    );
+
+    let future =
+        test_certificate_pem_with_validity((0x18, "99990101000000Z"), (0x18, "99991231235959Z"));
+    assert_eq!(
+        parse_tunnel_certificate_pem(&future).expect_err("not yet valid certificate"),
+        ApiError::InvalidRequest("ca_certificate_pem is not yet valid".to_owned())
+    );
+    let request: CreateTunnelCertificateRequest =
+        serde_json::from_value(json!({"ca_certificate_pem": future})).expect("deserialize");
+    assert_eq!(
+        request.validate().expect_err("not yet valid request"),
+        ApiError::InvalidRequest("ca_certificate_pem is not yet valid".to_owned())
+    );
+
+    let reversed =
+        test_certificate_pem_with_validity((0x17, "491231235959Z"), (0x17, "000101000000Z"));
+    assert_eq!(
+        parse_tunnel_certificate_pem(&reversed).expect_err("reversed validity"),
+        ApiError::InvalidRequest("ca_certificate_pem has an invalid validity period".to_owned())
+    );
+
+    let malformed_time =
+        test_certificate_pem_with_validity((0x17, "001301000000Z"), (0x17, "491231235959Z"));
+    assert_eq!(
+        parse_tunnel_certificate_pem(&malformed_time).expect_err("invalid month"),
+        ApiError::InvalidRequest("ca_certificate_pem has an invalid month".to_owned())
+    );
+
+    assert!(serde_json::from_value::<CreateTunnelCertificateRequest>(json!({})).is_err());
+    assert!(
+        serde_json::from_value::<CreateTunnelCertificateRequest>(json!({
+            "ca_certificate_pem": null
+        }))
+        .is_err()
+    );
 }
 
 #[test]

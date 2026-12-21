@@ -122,20 +122,28 @@ egress enforcement, process-tree cleanup only), and `is_production_ready()` is f
   Remaining limits are shell-level: a same-UID shell can `chmod` read-only mounts, open network
   connections, exceed CPU/memory/disk/process limits beyond the bash timeout and output cap, create
   hard links to readable files, or leave the sandbox process group with `setsid`.
-- `bash`: `/bin/bash -c` with a sanitized environment (`HOME`/`TMPDIR` inside the sandbox, no
-  inherited worker env), cwd at the work root, process-group execution, `timeout_ms` (bounded), and
-  cancellation via a stop watch. The configured default `bash_timeout_ms` is validated to
-  `1..=600000` and clamped in the sandbox before computing deadlines. Timeout/cancel and normal
-  shell exit kill remaining members of the process group; stdout/stderr readers are bounded and
-  covered by the same deadline. Non-zero exit is an error tool result.
+- `bash`: one lazy `/bin/bash --noprofile --norc` persistent shell per sandbox/claim with pipes
+  (no PTY) and a sentinel protocol on fds 30/31 (per-call random nonce, `eval`, `</dev/null`) so
+  cwd, environment, and background jobs persist across calls while each call gets its exact exit
+  code and bounded stdout/stderr (existing tail truncation and `.tmp/bash-output-*` spill apply).
+  The sanitized environment baseline is `PATH`, `HOME`, `PWD`, `TMPDIR`, `TERM=dumb`, `PS1=`,
+  `PS2=`, and `HISTFILE=` with no inherited worker credentials. The shell runs in its own process
+  group with an unreaped group anchor and a watchdog that kills the group when the worker's stdin
+  closes. `timeout_ms` defaults to the validated `bash_timeout_ms` (`1..=600000`); timeout,
+  cancellation, process exit, or transport loss kills the shell/background jobs (including Linux
+  `setsid` descendants) and marks the shell gone, so later calls are refused until `restart: true`
+  (`restart: true` with an empty command returns `bash session restarted`; with a command it starts
+  a fresh shell in the original workdir/environment first). Cleanup kills any live shell and drops
+  the sandbox. Non-zero exit is an error tool result.
 - `read`: UTF-8 text file with optional 1-based inclusive `view_range`; binary, non-regular
   (including FIFOs), oversized, and missing files are error results; reads are bounded (2,000 lines
   / 50 KiB first page, with a truncation notice).
 - File tool execution is raced against the stop watch in the worker so cancellation is responsive
   even while a file tool is pending.
 - `write` / `edit`: confined file writes; `edit` requires a unique match unless `replace_all`.
-- `glob` / `grep`: recursive confined walking, deterministic sorted output, bounded result count;
-  `grep` uses the Rust `regex` crate and skips binary files.
+- `glob` / `grep`: recursive confined walking, bounded result count. `glob` returns matching paths
+  newest-first by file modification time with lexical-path tie-breaking; `grep` returns matches in
+  lexical path order and uses the Rust `regex` crate, skipping binary files.
 
 Tool behavior and limits follow opencode's tool semantics where practical, but the implementation
 is independent Rust; Runtide does not embed the Bun/TypeScript opencode runtime for the reference
@@ -152,13 +160,24 @@ per claimed work item, reused across `bash` tool calls:
   removed and never adopted, and foreign/unmanaged containers are left untouched;
 - the workspace is bind-mounted read-write at `/workspace`; registered read-only roots (read-only
   memory mounts) are copied to a sealed mirror and bind-mounted read-only beneath `/workspace`;
-- networking is disabled (`--network none`), and CPU, memory, PID, and storage-quota limits are
-  passed to the runtime;
+- `none` egress uses `--network none` with no proxy or CA environment; `proxied` egress
+  (ADR 0040/0042/0051) attaches a per-session internal network, pins DNS to `127.0.0.1`, and
+  injects only `HTTPS_PROXY`/`https_proxy` (plus `HTTP_PROXY`/`http_proxy` only when the
+  development-only plaintext opt-in is enabled) and the public CA trust variables
+  `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`,
+  `CURL_CA_BUNDLE`, and `PIP_CERT` pointing at the read-only `/run/runtide/ca.pem`; the container
+  root filesystem stays read-only and the system trust store is not modified;
+- CPU, memory, PID, and storage-quota limits are passed to the runtime;
 - the container runs as the worker UID/GID with all capabilities dropped, `no-new-privileges`, and
   a read-only root filesystem; the runtime inherits only `PATH` and the container receives a fixed
   environment;
-- each bash command runs through an in-container `exec` wrapper that records its process-tree root;
-  timeout or cancellation kills only that process tree and keeps the healthy container;
+- bash uses one long-lived interactive `docker exec -i` (or Docker API exec with
+  `attach_stdin: true`) per claim; the launcher records its pid file and `exec`s
+  `/bin/bash --noprofile --norc`, and cwd/environment/background jobs persist across calls;
+  timeout, cancellation, exit, restart, or cleanup kills the shell process tree and background
+  jobs through the existing pid-file kill exec while keeping the healthy container. A shell that
+  times out, is cancelled, exits, or loses its exec stream is gone and calls are refused until
+  `restart: true`; claim cleanup kills the shell before removing the container;
 - work completion, server stop, lease loss, idle reclamation, the per-worker container cap, and
   worker shutdown force-remove containers within the bounded cleanup timeout; containers left by a
   crashed worker are reconciled by labels before new work is claimed when the same stable worker
@@ -178,8 +197,12 @@ read-only mounts, resource limits, egress control, process-tree cleanup), and
 `KubernetesPodSandbox` keeps the same host-side confined workspace and mount bookkeeping and runs
 `bash` inside one persistent Pod per claimed work item through a pluggable `PodRuntime` seam; the
 real runtime talks to the Kubernetes API over HTTPS with the mounted ServiceAccount token and CA
-bundle, creating/removing a Pod plus a per-Pod deny-all `NetworkPolicy` and executing through the
-`pods/exec` `v4.channel.k8s.io` WebSocket subresource. Pods carry the same ADR 0040 claim labels,
+bundle, creating/removing a Pod plus a per-Pod deny-all `NetworkPolicy` and executing `bash` in
+one long-lived per-claim shell through the `pods/exec` `v4.channel.k8s.io` WebSocket subresource
+(`stdin=true`, channel-0 client frames; the launcher records its pid file for the existing in-Pod
+kill exec). A dropped/closed WebSocket marks the shell gone without silent reconnect; timeout,
+cancellation, exit, or restart kills the shell/background jobs with the healthy Pod kept, and
+claim cleanup kills the shell before removing the Pod. Pods carry the same ADR 0040 claim labels,
 reuse, orphan/idle/quota cleanup, and bounded removal semantics, mount only their own workdir and
 sealed read-only mirrors by `subPath` from a shared PVC or node `hostPath` volume, and run with
 the hardened Pod/container security contexts and fixed environment. The provider supports `none`
@@ -190,20 +213,22 @@ cluster gate is ignored and manual (`docs/adr/0043-kubernetes-pod-sandbox-backen
 
 ## 5. Hydration
 
-Hydration writes through the `Sandbox` trait, so the same flow applies to both providers; in the
-container provider the hydrated host workdir is bind-mounted into each command container. After the
-session is fetched and before tool execution:
+Hydration writes through the `Sandbox` trait, so the same flow applies to all providers; in the container provider the hydrated
+host workdir is bind-mounted into the claim's session container. After the session is fetched and
+before tool execution:
 
 - `file` resources: download `/v1/files/{file_id}/content` and write to the resource `mount_path`
   relative to the sandbox root.
-- custom skills declared in the session agent snapshot: for multiagent coordinator sessions,
-  collect the deduplicated union across `agent.skills` and resolved
+- custom skills declared in the session agent snapshot (custom-only hydration): for multiagent
+  coordinator sessions, collect the deduplicated union across `agent.skills` and resolved
   `agent.multiagent.agents[].skills`; a `skill_id` mapped to conflicting versions, or two skills
   resolving to the same target directory, fails hydration closed. Fetch version metadata and zip
   content, validate the zip, strip the archive's raw top-level directory (matching metadata
   `directory`), sanitize the final directory name, and extract under
-  `<root>/skills/<sanitized-directory>/`. Built-in/non-custom skill entries are skipped. Unmodified
-  official SDK/CLI workers hydrate only top-level `session.agent.skills`.
+  `<root>/skills/<sanitized-directory>/`. Built-in `type: anthropic` entries are skipped without
+  fetching a version or content and emit a debug log containing only the `skill_id`; malformed
+  entries without a `skill_id` are also skipped. Unmodified official SDK/CLI workers hydrate only
+  top-level `session.agent.skills`.
 - attached memory stores: list memories through the session token, convert each relative memory
   `path` to a file under the resource `mount_path` directory, and write its content. `read_write`
   mounts write sandbox changes back after each completed tool call and on clean session end or
@@ -222,16 +247,17 @@ against a partially hydrated workspace silently.
 ## 6. Tests
 
 - `ma-worker` unit tests: local sandbox tools, path/symlink confinement, per-claim root ownership
-  and cleanup, FIFO/oversized-file rejection, `edit` uniqueness, glob/grep behavior, bash
+  and cleanup, FIFO/oversized-file rejection, `edit` uniqueness, glob/grep behavior, persistent
+  bash cwd/env/background-job reuse, `restart`, Gone-until-restart, fake-sentinel rejection,
   environment sanitization, timeout/process-group kill, cancellation, and tool-cancellation
   responsiveness; skill zip extraction strips the raw top-level directory; CLI key-file validation;
   ack worker-id fence header; and provider config Debug redaction.
 - `ma-worker` container sandbox tests: image/runtime/limit validation, runtime argument generation
   with limits and read-only mounts, bind-mount path validation, fake-runtime execution and file
-  tools on the host workdir, timeout/cancel container removal, API config mapping to the CLI
-  contract, API client probe selection/caching, capability reporting, and an ignored end-to-end
-  Docker API test (`docker_api_backend_runs_bash_end_to_end`) that runs against a live Docker
-  daemon in CI.
+  tools on the host workdir, persistent shell state/restart/Gone and timeout/cancel process-tree
+  cleanup, API config mapping to the CLI contract (including interactive stdin), API client probe
+  selection/caching, capability reporting, and an ignored end-to-end Docker API test
+  (`docker_api_backend_runs_bash_end_to_end`) that runs against a live Docker daemon in CI.
 - `ma-server` worker integration test with a real socket server, mock provider harness, and
   `ma-worker`: session → work claim/ack/heartbeat → streamed `agent.tool_use` bash → worker executes
   → `user.tool_result` → canonical `agent.tool_result` → final model step → idle; plus file, custom

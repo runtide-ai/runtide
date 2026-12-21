@@ -7,11 +7,15 @@ mod history;
 mod host;
 mod interrupt_hub;
 mod mcp;
+pub mod mcp_cache;
+mod mcp_exposure;
 pub mod mcp_runtime;
 mod model;
+mod outcome;
 mod process;
 mod recovery;
 pub mod registry_loader;
+mod resources;
 mod subagent;
 mod support;
 mod web;
@@ -28,6 +32,7 @@ use ma_harness::registry::HarnessRegistry;
 use ma_store::SessionEventNotice;
 use ma_store::Store;
 use ma_store::StoreError;
+use ma_store::blob::BlobStore;
 use ma_store::harness::{HarnessCommit, HarnessLease, MultiagentQuota};
 use ma_store::sessions::SessionEventRow;
 use serde_json::Value;
@@ -96,6 +101,7 @@ pub(super) struct ConfirmedWebCall {
 pub struct HarnessRuntime {
     store: Store,
     preview_store: Option<Store>,
+    blob: Option<Arc<dyn BlobStore>>,
     resolver: Arc<dyn ModelRouteResolver>,
     registry: Arc<HarnessRegistry>,
     mcp: Option<Arc<McpRuntime>>,
@@ -135,6 +141,7 @@ impl HarnessRuntime {
         Self {
             store,
             preview_store: None,
+            blob: None,
             resolver,
             registry: Arc::new(HarnessRegistry::new()),
             mcp: None,
@@ -184,6 +191,13 @@ impl HarnessRuntime {
     #[must_use]
     pub fn with_mcp(mut self, mcp: Arc<McpRuntime>) -> Self {
         self.mcp = Some(mcp);
+        self
+    }
+
+    /// Configures blob storage used to resolve workspace file media references.
+    #[must_use]
+    pub fn with_blob(mut self, blob: Arc<dyn BlobStore>) -> Self {
+        self.blob = Some(blob);
         self
     }
 

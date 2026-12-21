@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
+use ma_domain::outcome::{is_outcome_feedback_message, outcome_feedback_text};
+
 use crate::Store;
+use crate::sessions::outcome::{advance_active_outcome, apply_projection};
 use crate::sessions::projection::{
     is_primary_visible, needs_primary_projection, project_event_payload,
 };
@@ -183,4 +186,153 @@ fn read_time_projection_sets_session_thread_id_only_for_primary_tool_views() {
         project_event_payload(&settle, false, Some("sthr_primary"))["session_thread_id"],
         "sthr_child"
     );
+}
+
+fn outcome_row() -> Value {
+    json!({
+        "type": "outcome_evaluation",
+        "outcome_id": "outc_1",
+        "description": "ship it",
+        "result": "pending",
+        "iteration": 0,
+        "completed_at": null,
+        "explanation": null,
+    })
+}
+
+#[test]
+fn outcome_aggregate_projects_running_evaluating_and_revision_states() {
+    let outcome_id = "outc_1";
+    let mut outcomes = vec![outcome_row()];
+    let mut active = None;
+
+    let define = new_event(
+        "sevt_define",
+        "user.define_outcome",
+        json!({"type": "user.define_outcome", "outcome_id": outcome_id}),
+    );
+    advance_active_outcome(&mut active, &define);
+    apply_projection(&mut outcomes, &define, active.as_deref());
+    assert_eq!(active.as_deref(), Some(outcome_id));
+    assert_eq!(outcomes[0]["result"], "pending");
+
+    let model_start = new_event(
+        "sevt_model_0",
+        "span.model_request_start",
+        json!({"type": "span.model_request_start"}),
+    );
+    advance_active_outcome(&mut active, &model_start);
+    apply_projection(&mut outcomes, &model_start, active.as_deref());
+    assert_eq!(outcomes[0]["result"], "running");
+    assert!(outcomes[0]["completed_at"].is_null());
+
+    let start = new_event(
+        "sevt_eval_0",
+        "span.outcome_evaluation_start",
+        json!({"type": "span.outcome_evaluation_start", "outcome_id": outcome_id, "iteration": 0}),
+    );
+    advance_active_outcome(&mut active, &start);
+    apply_projection(&mut outcomes, &start, active.as_deref());
+    assert_eq!(outcomes[0]["result"], "evaluating");
+    assert!(outcomes[0]["explanation"].is_null());
+    assert!(outcomes[0]["completed_at"].is_null());
+
+    let end = new_event(
+        "sevt_end_0",
+        "span.outcome_evaluation_end",
+        json!({
+            "type": "span.outcome_evaluation_end",
+            "outcome_id": outcome_id,
+            "iteration": 0,
+            "result": "needs_revision",
+            "explanation": "missing tests",
+            "processed_at": "2026-01-01T00:00:01.000Z",
+        }),
+    );
+    advance_active_outcome(&mut active, &end);
+    apply_projection(&mut outcomes, &end, active.as_deref());
+    assert_eq!(outcomes[0]["result"], "needs_revision");
+    assert_eq!(outcomes[0]["explanation"], "missing tests");
+    assert!(outcomes[0]["completed_at"].is_null());
+    assert_eq!(active.as_deref(), Some(outcome_id));
+
+    let feedback_payload = json!({
+        "type": "user.message",
+        "content": [{"type": "text", "text": outcome_feedback_text(0, "missing tests")}],
+    });
+    assert!(is_outcome_feedback_message(&feedback_payload));
+    let feedback = new_event("sevt_feedback", "user.message", feedback_payload);
+    advance_active_outcome(&mut active, &feedback);
+    assert_eq!(active.as_deref(), Some(outcome_id));
+
+    let revision_start = new_event(
+        "sevt_model_1",
+        "span.model_request_start",
+        json!({"type": "span.model_request_start"}),
+    );
+    advance_active_outcome(&mut active, &revision_start);
+    apply_projection(&mut outcomes, &revision_start, active.as_deref());
+    assert_eq!(outcomes[0]["result"], "running");
+    assert_eq!(outcomes[0]["explanation"], "missing tests");
+    assert!(outcomes[0]["completed_at"].is_null());
+
+    let start_1 = new_event(
+        "sevt_eval_1",
+        "span.outcome_evaluation_start",
+        json!({"type": "span.outcome_evaluation_start", "outcome_id": outcome_id, "iteration": 1}),
+    );
+    apply_projection(&mut outcomes, &start_1, active.as_deref());
+    assert_eq!(outcomes[0]["result"], "evaluating");
+    assert_eq!(outcomes[0]["iteration"], 1);
+
+    let satisfied = new_event(
+        "sevt_end_1",
+        "span.outcome_evaluation_end",
+        json!({
+            "type": "span.outcome_evaluation_end",
+            "outcome_id": outcome_id,
+            "iteration": 1,
+            "result": "satisfied",
+            "explanation": "all good",
+            "processed_at": "2026-01-01T00:00:02.000Z",
+        }),
+    );
+    advance_active_outcome(&mut active, &satisfied);
+    apply_projection(&mut outcomes, &satisfied, active.as_deref());
+    assert_eq!(outcomes[0]["result"], "satisfied");
+    assert_eq!(outcomes[0]["completed_at"], "2026-01-01T00:00:02.000Z");
+    assert!(active.is_none());
+
+    let later_start = new_event(
+        "sevt_model_2",
+        "span.model_request_start",
+        json!({"type": "span.model_request_start"}),
+    );
+    advance_active_outcome(&mut active, &later_start);
+    apply_projection(&mut outcomes, &later_start, active.as_deref());
+    assert_eq!(outcomes[0]["result"], "satisfied");
+}
+
+#[test]
+fn superseding_user_message_keeps_aggregate_unchanged_on_model_start() {
+    let mut outcomes = vec![outcome_row()];
+    let mut active = Some("outc_1".to_owned());
+    let message = new_event(
+        "sevt_msg",
+        "user.message",
+        json!({"type": "user.message", "content": [{"type": "text", "text": "new task"}]}),
+    );
+    advance_active_outcome(&mut active, &message);
+    apply_projection(&mut outcomes, &message, active.as_deref());
+    assert!(active.is_none());
+    assert_eq!(outcomes[0]["result"], "pending");
+
+    let model_start = new_event(
+        "sevt_model",
+        "span.model_request_start",
+        json!({"type": "span.model_request_start"}),
+    );
+    advance_active_outcome(&mut active, &model_start);
+    apply_projection(&mut outcomes, &model_start, active.as_deref());
+    assert_eq!(outcomes[0]["result"], "pending");
 }

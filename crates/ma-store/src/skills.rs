@@ -2,10 +2,58 @@
 
 //! Skills and immutable skill versions.
 
-use sqlx::FromRow;
+use sqlx::{FromRow, PgConnection};
 use time::OffsetDateTime;
 
 use crate::{Store, StoreError};
+
+async fn fetch_skill_version(
+    conn: &mut PgConnection,
+    workspace_id: &str,
+    skill_id: &str,
+    version: &str,
+) -> Result<Option<SkillVersionRow>, StoreError> {
+    let resolved = if version == "latest" {
+        let latest: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT latest_version FROM skills WHERE workspace_id = $1 AND id = $2",
+        )
+        .bind(workspace_id)
+        .bind(skill_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        match latest {
+            None => return Ok(None),
+            Some(Some(latest)) => latest,
+            Some(None) => match sqlx::query_scalar(
+                "SELECT version FROM skill_versions \
+                 WHERE workspace_id = $1 AND skill_id = $2 \
+                 ORDER BY version::integer DESC LIMIT 1",
+            )
+            .bind(workspace_id)
+            .bind(skill_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            {
+                Some(version) => version,
+                None => return Ok(None),
+            },
+        }
+    } else {
+        version.to_owned()
+    };
+    sqlx::query_as::<_, SkillVersionRow>(
+        "SELECT id, workspace_id, skill_id, version, name, description, directory, \
+                bundle_key, size_bytes, content_sha256, created_at \
+         FROM skill_versions \
+         WHERE workspace_id = $1 AND skill_id = $2 AND (version = $3 OR id = $3)",
+    )
+    .bind(workspace_id)
+    .bind(skill_id)
+    .bind(&resolved)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(Into::into)
+}
 
 /// Stored skill.
 #[derive(Debug, Clone, FromRow)]
@@ -304,43 +352,33 @@ impl Store {
         version: &str,
     ) -> Result<SkillVersionRow, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        let resolved = if version == "latest" {
-            let latest: Option<Option<String>> = sqlx::query_scalar(
-                "SELECT latest_version FROM skills WHERE workspace_id = $1 AND id = $2",
-            )
-            .bind(workspace_id)
-            .bind(skill_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-            match latest {
-                None => return Err(StoreError::NotFound),
-                Some(Some(latest)) => latest,
-                Some(None) => sqlx::query_scalar(
-                    "SELECT version FROM skill_versions \
-                     WHERE workspace_id = $1 AND skill_id = $2 \
-                     ORDER BY version::integer DESC LIMIT 1",
-                )
-                .bind(workspace_id)
-                .bind(skill_id)
-                .fetch_optional(&mut *conn)
-                .await?
-                .ok_or(StoreError::NotFound)?,
+        fetch_skill_version(&mut conn, workspace_id, skill_id, version)
+            .await?
+            .ok_or(StoreError::NotFound)
+    }
+
+    /// Resolves declared `(skill_id, version)` references in request order.
+    ///
+    /// `version` accepts a version label, a skill version record id, or `"latest"`.
+    /// References that do not resolve in the workspace are omitted.
+    pub async fn resolve_skill_versions(
+        &self,
+        workspace_id: &str,
+        requested: &[(String, String)],
+    ) -> Result<Vec<SkillVersionRow>, StoreError> {
+        if requested.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.scoped_conn(workspace_id).await?;
+        let mut resolved = Vec::with_capacity(requested.len());
+        for (skill_id, version) in requested {
+            if let Some(row) =
+                fetch_skill_version(&mut conn, workspace_id, skill_id, version).await?
+            {
+                resolved.push(row);
             }
-        } else {
-            version.to_owned()
-        };
-        sqlx::query_as::<_, SkillVersionRow>(
-            "SELECT id, workspace_id, skill_id, version, name, description, directory, \
-                    bundle_key, size_bytes, content_sha256, created_at \
-             FROM skill_versions \
-             WHERE workspace_id = $1 AND skill_id = $2 AND (version = $3 OR id = $3)",
-        )
-        .bind(workspace_id)
-        .bind(skill_id)
-        .bind(&resolved)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or(StoreError::NotFound)
+        }
+        Ok(resolved)
     }
 
     /// Deletes a skill version and returns its version id and bundle blob key.

@@ -774,5 +774,6 @@ mod check;
 mod doctor;
 mod file;
 mod load;
+mod mcp;
 mod multiagent;
 mod web;

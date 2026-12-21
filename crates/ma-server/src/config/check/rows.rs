@@ -255,6 +255,8 @@ fn push_provider_rows(rows: &mut Vec<SettingRow>, config: &Config, loaded: &Load
         config.mcp_allowed_hosts.join(",")
     };
     push_plain(rows, loaded, "mcp_allowed_hosts", hosts);
+    push_mcp_discovery_rows(rows, config, loaded);
+    push_mcp_exposure_rows(rows, config, loaded);
     let oidc = config.oidc.as_ref();
     push_optional(
         rows,
@@ -341,6 +343,83 @@ fn push_provider_rows(rows: &mut Vec<SettingRow>, config: &Config, loaded: &Load
         optional_secret(&config.web.search_api_key),
     );
     push_multiagent_rows(rows, config, loaded);
+}
+
+fn push_mcp_discovery_rows(rows: &mut Vec<SettingRow>, config: &Config, loaded: &LoadedConfig) {
+    let mcp = &config.mcp_discovery;
+    push_plain(
+        rows,
+        loaded,
+        "mcp_discovery_timeout_seconds",
+        mcp.timeout_seconds.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "mcp_max_list_pages",
+        mcp.max_list_pages.to_string(),
+    );
+    push_plain(rows, loaded, "mcp_max_tools", mcp.max_tools.to_string());
+    push_plain(
+        rows,
+        loaded,
+        "mcp_max_cursor_bytes",
+        mcp.max_cursor_bytes.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "mcp_max_tool_name_bytes",
+        mcp.max_tool_name_bytes.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "mcp_max_tool_schema_bytes",
+        mcp.max_tool_schema_bytes.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "mcp_max_catalog_bytes",
+        mcp.max_catalog_bytes.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "mcp_max_page_response_bytes",
+        mcp.max_page_response_bytes.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "mcp_max_description_chars",
+        mcp.max_description_chars.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "mcp_list_cache_ttl_seconds",
+        mcp.list_cache_ttl_seconds.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "mcp_list_cache_max_bytes",
+        mcp.list_cache_max_bytes.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "mcp_list_cache_max_entries",
+        mcp.list_cache_max_entries.to_string(),
+    );
+}
+
+fn push_mcp_exposure_rows(rows: &mut Vec<SettingRow>, config: &Config, loaded: &LoadedConfig) {
+    for (key, value) in super::super::mcp::exposure_row_values(&config.mcp_exposure) {
+        push_plain(rows, loaded, key, value);
+    }
 }
 
 fn push_multiagent_rows(rows: &mut Vec<SettingRow>, config: &Config, loaded: &LoadedConfig) {

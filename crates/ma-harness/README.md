@@ -62,7 +62,7 @@ envelope) and `tokio` (the async runtime the driver contract is built on).
 | `model`                  | always        | Provider-neutral request/message/tool/usage/streaming types — the anti-corruption boundary.         |
 | `provider`               | always        | `ModelProviderRoute` / `ModelRouteResolver` port and stream-to-output extraction.                   |
 | `policy`                 | always        | Tool catalog from the agent snapshot, built-in tool definitions (including `web_fetch`/`web_search`), permission evaluation. |
-| `retry`                  | always        | Provider error classification and bounded retry/backoff policy.                                     |
+| `retry`                  | always        | Provider error classification and bounded retry/backoff policy with additive jitter.                |
 | `budget`                 | always        | Usage-anchored output token budgeting against the model context window.                             |
 | `cache`                  | always        | Deterministic prompt-cache breakpoint placement.                                                    |
 | `truncation`             | always        | Bounded, UTF-8-safe truncation of projected tool results.                                           |
@@ -104,16 +104,21 @@ an append-only checkpoint that projection then honors. The `native@1` driver run
 snapshot's `permission_policy` (`always_allow`, `always_ask`); unknown or disabled tools evaluate to
 `deny`. In the server, `ask` pauses the run and surfaces `requires_action`; embedded callers get the
 same pause through `local_runner::ConfirmationHandler`, which returns
-`ConfirmationDecision::Allow` or `ConfirmationDecision::Deny { message }`. See the
-`hitl_confirmation` example.
+`ConfirmationDecision::Allow` or `ConfirmationDecision::Deny { message }`. On `Allow`, the local
+runner re-derives the authoritative `ToolCatalog` from the snapshot and fails closed with an error
+tool result, without invoking the executor, if the tool is disabled, unknown, or rebound. That
+revalidation is a defensive consistency check: the current runner owns the snapshot for the entire
+`run`/`resume` call, so the snapshot cannot change between planning and confirmation through the
+current API. See the `hitl_confirmation` example.
 
 ### Loop guard
 
-`loop_guard::evaluate` / `evaluate_for_thread` scan committed events for consecutive identical tool
-calls and consecutive all-error rounds against `LoopGuardConfig` (defaults: soft hint at 3 repeats
-/ 5 error rounds, hard stop at 5 / 7). A soft hit appends a corrective hint to the projected context;
-a hard stop ends the step before another model attempt. `native::NativeHarnessDriver::new` takes the
-thresholds; the default constructor uses the defaults above.
+`loop_guard::evaluate` / `evaluate_for_thread` scan the trailing committed model-request rounds,
+bounded by the effective hard thresholds, for consecutive identical tool calls and consecutive
+all-error rounds against `LoopGuardConfig` (defaults: soft hint at 3 repeats / 5 error rounds, hard
+stop at 5 / 7). A soft hit appends a corrective hint to the projected context; a hard stop ends the
+step before another model attempt. `native::NativeHarnessDriver::new` takes the thresholds; the
+default constructor uses the defaults above.
 
 ### Driver and host boundary
 
@@ -139,10 +144,18 @@ Both lanes are exercised by in-crate tests; there is no example binary for them.
 
 `local_runner::AgentRunner` drives the full multi-step loop in-process: `InMemoryHost` records the
 canonical events, the caller implements `ToolExecutor`, optional `ConfirmationHandler` supplies HITL,
-and `run`/`resume` return `RunOutcome::{Completed, Interrupted, Failed, MaxTurnsExceeded}`. Tool
-executors run in your process with your privileges — there is no sandbox here; isolated execution is
-`ma-worker`'s job. Use `with_max_turns`, `with_step_timeout`, and `InMemoryHost::cancel_token` to
-bound a run.
+and `run`/`resume` return `RunOutcome::{Completed, Interrupted, Failed, MaxTurnsExceeded}`.
+Confirmed `always_ask` calls revalidate the tool's permission and binding against the snapshot
+before the executor runs. The snapshot is owned by the driver call and immutable for the whole
+`run`/`resume`, so this re-derivation is defense in depth rather than a live reaction to external
+snapshot updates; if a snapshot ever differs from the planning snapshot, the call fails closed. A
+`Failed` run closes any open attempt with a failed
+`span.model_request_end` and settles idle with
+`stop_reason` `retries_exhausted`, retaining the provider error message on `RunOutcome::Failed`
+without appending `session.error`; `MaxTurnsExceeded` settles idle with `end_turn`. This is embedded
+local-runner behavior only and does not change server harness failure semantics. Tool executors run
+in your process with your privileges — there is no sandbox here; isolated execution is `ma-worker`'s
+job. Use `with_max_turns`, `with_step_timeout`, and `InMemoryHost::cancel_token` to bound a run.
 
 ## Examples
 

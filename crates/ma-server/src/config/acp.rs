@@ -239,6 +239,7 @@ impl RawCapabilities {
             custom_tools: false,
             tool_confirmation: false,
             mcp_tools: false,
+            mcp_tool_exposure: false,
             subagents: false,
             compaction: false,
         })

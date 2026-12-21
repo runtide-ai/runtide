@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::context::derive_model_context_with_resources;
 use crate::driver::DriverStepInput;
-use crate::model::{AssistantContentPart, Message, ToolResultValue, UserContentPart};
+use crate::model::{AssistantContentPart, Message, ToolResultValue};
 
 use super::protocol::{AcpProtocolError, JsonRpcFrame, JsonRpcRequest, RequestId};
 
@@ -187,6 +187,14 @@ pub fn render_acp_prompt(input: &DriverStepInput) -> Result<Vec<ContentBlock>, A
                             text.push_str("[error] ");
                             text.push_str(value);
                         }
+                        ToolResultValue::Content { content } => {
+                            for (index, part) in content.iter().enumerate() {
+                                if index > 0 {
+                                    text.push('\n');
+                                }
+                                text.push_str(&crate::content::render_part_text(part));
+                            }
+                        }
                     }
                     text.push('\n');
                 }
@@ -200,9 +208,7 @@ pub fn render_acp_prompt(input: &DriverStepInput) -> Result<Vec<ContentBlock>, A
 fn user_text(user: &crate::model::UserMessage) -> String {
     let mut text = String::new();
     for part in &user.content {
-        match part {
-            UserContentPart::Text(part) => text.push_str(&part.text),
-        }
+        text.push_str(&crate::content::render_part_text(part));
     }
     text
 }

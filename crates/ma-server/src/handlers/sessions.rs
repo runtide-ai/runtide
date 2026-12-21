@@ -346,9 +346,22 @@ pub(crate) async fn delete(
     Path(session_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     require_write(&context)?;
+    let draft = ma_harness::events::session_deleted(&ma_harness::events::now_timestamp());
+    let event = ma_store::sessions::NewSessionEvent {
+        id: draft.id,
+        event_type: draft.event_type,
+        payload: draft.payload,
+        thread_id: draft.thread_id,
+        outcome: None,
+    };
     let id = state
         .store
-        .delete_session(context.workspace_id.as_str(), &session_id, &actor(&context))
+        .delete_session_with_event(
+            context.workspace_id.as_str(),
+            &session_id,
+            &event,
+            &actor(&context),
+        )
         .await?;
     Ok(Json(serde_json::json!({
         "type": "session_deleted",

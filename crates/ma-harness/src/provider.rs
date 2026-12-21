@@ -16,7 +16,8 @@ use crate::model::{
 
 /// Provider-neutral prompt caching breakpoints for one model request.
 ///
-/// The harness marks at most three breakpoints: the static system block, the last tool
+/// The harness marks at most four breakpoints: the static system block, the last tool of
+/// the stable base segment (when an active deferred MCP segment follows it), the final tool
 /// declaration, and the last stable content block of `messages[message_index]`. Provider
 /// adapters map these hints to their wire cache markers and enforce their own provider limit
 /// (Anthropic allows at most four breakpoints).
@@ -26,6 +27,9 @@ pub struct CacheBreakpoints {
     pub system: bool,
     /// Cache the end of the tool catalog (the last tool definition) when non-empty.
     pub tools: bool,
+    /// 0-based index of the last stable-base tool when an active deferred MCP segment
+    /// follows it and the stable base is non-empty; `None` for a contiguous eager catalog.
+    pub stable_tool_index: Option<usize>,
     /// Index into `messages` whose last stable cacheable content block is marked.
     pub message_index: Option<usize>,
 }

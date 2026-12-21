@@ -524,3 +524,276 @@ async fn every_session_route_reports_missing_ids_as_not_found() {
         "resource not found",
     );
 }
+
+async fn session_updated_events(router: &Router, key: &str, session_id: &str) -> Vec<Value> {
+    let (status, listing) = send(
+        router,
+        "GET",
+        &format!("/v1/sessions/{session_id}/events?types%5B%5D=session.updated&limit=100"),
+        key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listing}");
+    assert!(listing["next_page"].is_null(), "{listing}");
+    listing["data"].as_array().expect("data").clone()
+}
+
+#[tokio::test]
+async fn session_updates_emit_strict_updated_events_and_reject_noops() {
+    let (router, store, workspace, key) = setup().await;
+    let (agent_id, environment_id) = create_agent_and_environment(&router, &key).await;
+    let (status, session) = send(
+        &router,
+        "POST",
+        "/v1/sessions",
+        &key,
+        Some(json!({
+            "agent": agent_id,
+            "environment_id": environment_id,
+            "title": "initial",
+            "metadata": {"keep": "1"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let session_id = session["id"].as_str().expect("session id").to_owned();
+
+    // Unauthorized callers cannot mutate the session or append an event.
+    let unauthorized = raw_send(
+        &router,
+        "POST",
+        &format!("/v1/sessions/{session_id}"),
+        "invalid-key",
+        Some(json!({"title": "hijacked"})),
+        &[],
+    )
+    .await;
+    assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        session_updated_events(&router, &key, &session_id)
+            .await
+            .is_empty()
+    );
+
+    // Omitted fields, identical values, and empty agent patches are no-ops.
+    for body in [
+        json!({}),
+        json!({"title": "initial"}),
+        json!({"metadata": {"keep": "1"}}),
+        json!({"agent": {"tools": []}}),
+    ] {
+        let (status, response) = send(
+            &router,
+            "POST",
+            &format!("/v1/sessions/{session_id}"),
+            &key,
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+    }
+    assert!(
+        session_updated_events(&router, &key, &session_id)
+            .await
+            .is_empty(),
+        "no-op updates must not emit session.updated"
+    );
+
+    let (status, updated) = send(
+        &router,
+        "POST",
+        &format!("/v1/sessions/{session_id}"),
+        &key,
+        Some(json!({
+            "title": "renamed",
+            "metadata": {"keep": "2", "added": "x"},
+            "agent": {"tools": [{"type": "agent_toolset_20260401"}]}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["title"], "renamed");
+    assert_eq!(updated["metadata"], json!({"keep": "2", "added": "x"}));
+    assert_eq!(
+        updated["agent"]["tools"],
+        json!([{"type": "agent_toolset_20260401"}])
+    );
+
+    let events = session_updated_events(&router, &key, &session_id).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    let keys: std::collections::BTreeSet<&str> = event
+        .as_object()
+        .expect("event object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        std::collections::BTreeSet::from([
+            "agent",
+            "id",
+            "metadata",
+            "processed_at",
+            "title",
+            "type"
+        ])
+    );
+    assert_eq!(event["type"], "session.updated");
+    assert!(event["id"].as_str().expect("id").starts_with("sevt_"));
+    assert!(event["processed_at"].as_str().is_some());
+    assert_eq!(event["title"], "renamed");
+    assert_eq!(event["metadata"], json!({"keep": "2", "added": "x"}));
+    assert_eq!(event["agent"], updated["agent"]);
+    assert_eq!(
+        event["agent"]["tools"],
+        json!([{"type": "agent_toolset_20260401"}])
+    );
+    assert_eq!(event["agent"]["id"], agent_id);
+    assert!(event["agent"].get("multiagent").is_some());
+
+    // The primary thread event view carries the same session-level event.
+    let (status, threads) = send(
+        &router,
+        "GET",
+        &format!("/v1/sessions/{session_id}/threads"),
+        &key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{threads}");
+    let primary_thread = threads["data"][0]["id"].as_str().expect("thread id");
+    let (status, thread_events) = send(
+        &router,
+        "GET",
+        &format!("/v1/sessions/{session_id}/threads/{primary_thread}/events"),
+        &key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{thread_events}");
+    assert!(
+        thread_events["data"]
+            .as_array()
+            .expect("thread events")
+            .iter()
+            .any(|listed| listed["id"] == event["id"]),
+        "{thread_events}"
+    );
+
+    // Clearing metadata emits an event without a `metadata` field.
+    let (status, cleared) = send(
+        &router,
+        "POST",
+        &format!("/v1/sessions/{session_id}"),
+        &key,
+        Some(json!({"metadata": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert_eq!(cleared["metadata"], json!({}));
+    let events = session_updated_events(&router, &key, &session_id).await;
+    assert_eq!(events.len(), 2, "{events:?}");
+    let keys: std::collections::BTreeSet<&str> = events[1]
+        .as_object()
+        .expect("event object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        std::collections::BTreeSet::from(["id", "processed_at", "type"])
+    );
+
+    // Clearing the title carries `title: null`.
+    let (status, cleared) = send(
+        &router,
+        "POST",
+        &format!("/v1/sessions/{session_id}"),
+        &key,
+        Some(json!({"title": null})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cleared}");
+    assert!(cleared["title"].is_null());
+    let events = session_updated_events(&router, &key, &session_id).await;
+    assert_eq!(events.len(), 3, "{events:?}");
+    let keys: std::collections::BTreeSet<&str> = events[2]
+        .as_object()
+        .expect("event object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        std::collections::BTreeSet::from(["id", "processed_at", "title", "type"])
+    );
+    assert!(events[2]["title"].is_null());
+
+    // Invalid updates and running-session configuration conflicts emit nothing.
+    let (status, invalid) = send(
+        &router,
+        "POST",
+        &format!("/v1/sessions/{session_id}"),
+        &key,
+        Some(json!({
+            "agent": {"tools": [{"type": "mcp_toolset", "mcp_server_name": "missing"}]}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    assert_eq!(
+        session_updated_events(&router, &key, &session_id)
+            .await
+            .len(),
+        3
+    );
+
+    store
+        .set_session_status(&workspace, &session_id, "running", None, "test")
+        .await
+        .expect("set running");
+    let (status, busy) = send(
+        &router,
+        "POST",
+        &format!("/v1/sessions/{session_id}"),
+        &key,
+        Some(json!({"agent": {"tools": [{"type": "agent_toolset_20260401"}]}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{busy}");
+    assert_eq!(
+        session_updated_events(&router, &key, &session_id)
+            .await
+            .len(),
+        3
+    );
+
+    // Archived sessions reject updates and emit nothing.
+    let (status, archived) = send(
+        &router,
+        "POST",
+        &format!("/v1/sessions/{session_id}/archive"),
+        &key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    let (status, conflict) = send(
+        &router,
+        "POST",
+        &format!("/v1/sessions/{session_id}"),
+        &key,
+        Some(json!({"title": "archived"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    let events = session_updated_events(&router, &key, &session_id).await;
+    assert_eq!(events.len(), 3, "{events:?}");
+    let ids: std::collections::BTreeSet<&str> = events
+        .iter()
+        .map(|event| event["id"].as_str().expect("event id"))
+        .collect();
+    assert_eq!(ids.len(), events.len());
+}

@@ -101,6 +101,27 @@ impl Store {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+            let session_deleted_events_purged = sqlx::query(
+                "WITH expired AS ( \
+                   SELECT session_id, seq FROM session_deleted_events \
+                   WHERE workspace_id = $1 \
+                     AND processed_at < now() - ($2::double precision * interval '1 day') \
+                   ORDER BY processed_at ASC, session_id ASC, seq ASC \
+                   LIMIT $3 \
+                   FOR UPDATE SKIP LOCKED \
+                 ) \
+                 DELETE FROM session_deleted_events AS target \
+                 USING expired \
+                 WHERE target.workspace_id = $1 \
+                   AND target.session_id = expired.session_id \
+                   AND target.seq = expired.seq",
+            )
+            .bind(&workspace_id)
+            .bind(policy.session_events_days)
+            .bind(batch_limit)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
             if audit_rows_deleted > 0 {
                 self.append_audit(
                     &mut tx,
@@ -118,6 +139,7 @@ impl Store {
             totals.event_tombstones += event_tombstones;
             totals.session_tombstones += session_tombstones;
             totals.audit_rows_deleted += audit_rows_deleted;
+            totals.session_deleted_events_purged += session_deleted_events_purged;
         }
         Ok(totals)
     }

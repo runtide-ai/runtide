@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::response::Response;
 use bytes::Bytes;
+use ma_store::sessions::SESSION_DELETED_EVENT_TYPE;
 use ma_store::work::SessionFence;
 use ma_store::{SessionPreview, SessionPreviewFrame, SessionPreviewSubscription};
 use tokio::sync::broadcast::error::TryRecvError;
@@ -262,6 +263,26 @@ async fn next_session_frame(
     }
 }
 
+fn frame_matches_stream(
+    frame: &SessionEventFrame,
+    primary_view: bool,
+    thread_id: Option<&str>,
+) -> bool {
+    frame.event_type == SESSION_DELETED_EVENT_TYPE
+        || if primary_view {
+            frame.primary_visible
+        } else {
+            frame.thread_id.as_deref() == thread_id
+        }
+}
+
+fn frame_is_terminal(frame: &SessionEventFrame, primary_view: bool) -> bool {
+    matches!(
+        frame.event_type.as_str(),
+        "session.status_terminated" | SESSION_DELETED_EVENT_TYPE
+    ) || (!primary_view && frame.event_type == "session.thread_status_terminated")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_frame(
     tx: &EventSender,
@@ -274,11 +295,7 @@ async fn send_frame(
     frame: SessionEventFrame,
     cursor: &mut i64,
 ) -> bool {
-    let matched = if primary_view {
-        frame.primary_visible
-    } else {
-        frame.thread_id.as_deref() == thread_id
-    };
+    let matched = frame_matches_stream(&frame, primary_view, thread_id);
     if !matched {
         return true;
     }
@@ -455,15 +472,9 @@ async fn run_stream(
                             seen_seq = row.seq;
                         }
                         let frame = SessionEventFrame::from_row(&row, primary_thread_id.as_deref());
-                        let matched = if primary_view {
-                            frame.primary_visible
-                        } else {
-                            frame.thread_id.as_deref() == thread_id.as_deref()
-                        };
-                        let terminal = matched
-                            && (frame.event_type == "session.status_terminated"
-                                || (!primary_view
-                                    && frame.event_type == "session.thread_status_terminated"));
+                        let matched =
+                            frame_matches_stream(&frame, primary_view, thread_id.as_deref());
+                        let terminal = matched && frame_is_terminal(&frame, primary_view);
                         if !send_frame(
                             &tx,
                             &mut previews,
@@ -522,17 +533,15 @@ async fn run_stream(
                         if frame.seq > seen_seq {
                             seen_seq = frame.seq;
                         }
-                        let matches_stream = if primary_view {
-                            frame.primary_visible
-                        } else {
-                            frame.thread_id.as_deref() == thread_id.as_deref()
-                        };
+                        let matches_stream = frame_matches_stream(
+                            &frame,
+                            primary_view,
+                            thread_id.as_deref(),
+                        );
                         if gap {
                             catch_up = true;
                         } else if matches_stream && frame.seq > cursor {
-                            let terminal = frame.event_type == "session.status_terminated"
-                                || (!primary_view
-                                    && frame.event_type == "session.thread_status_terminated");
+                            let terminal = frame_is_terminal(&frame, primary_view);
                             if !send_frame(
                                 &tx,
                                 &mut previews,

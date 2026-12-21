@@ -22,6 +22,9 @@ pub(super) fn sandbox_environment(workdir: &str) -> Vec<(String, String)> {
         ("PWD".to_owned(), workdir.to_owned()),
         ("TMPDIR".to_owned(), format!("{workdir}/.tmp")),
         ("TERM".to_owned(), "dumb".to_owned()),
+        ("PS1".to_owned(), String::new()),
+        ("PS2".to_owned(), String::new()),
+        ("HISTFILE".to_owned(), String::new()),
     ]
 }
 

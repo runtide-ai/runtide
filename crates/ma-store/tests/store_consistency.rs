@@ -23,8 +23,22 @@ use tokio::sync::broadcast;
 
 #[path = "store_consistency/multiagent_roster.rs"]
 mod multiagent_roster;
+#[path = "store_consistency/session_active.rs"]
+mod session_active;
 #[path = "store_consistency/session_lifecycle.rs"]
 mod session_lifecycle;
+
+#[path = "store_consistency/session_deleted.rs"]
+mod session_deleted;
+
+#[path = "store_consistency/session_updates.rs"]
+mod session_updates;
+
+#[path = "store_consistency/mcp_tool_state.rs"]
+mod mcp_tool_state;
+
+#[path = "store_consistency/skills.rs"]
+mod skills;
 
 #[path = "store_consistency/memory_concurrency.rs"]
 mod memory_concurrency;

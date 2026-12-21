@@ -4,6 +4,7 @@
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0002](0002-wire-contract-and-conventions.md), [ADR 0007](0007-compatibility-acceptance-and-release.md)
 - **Amends**: [ADR 0002](0002-wire-contract-and-conventions.md) §3 strict beta header validation
+- **Implementation note**: Route-family beta rules have expanded (for example tunnels, dreams, models, and user_profiles); the current behavior is documented in [`docs/compatibility.md`](../compatibility.md).
 
 ## Context
 

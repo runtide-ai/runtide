@@ -211,7 +211,9 @@ fn step_input(snapshot: Value, events: Vec<StoredEvent>) -> DriverStepInput {
         events: Arc::from(events),
         attempts: HashMap::new(),
         discovered_mcp: BTreeMap::new(),
+        mcp_exposure: crate::policy::McpExposurePlan::default(),
         memory_stores: Vec::new(),
+        skills: Vec::new(),
         max_attempts: 1,
         step_timeout: STEP_TIMEOUT,
     }

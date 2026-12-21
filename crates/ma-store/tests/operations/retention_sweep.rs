@@ -229,9 +229,153 @@ async fn retention_sweep_batch_limit_bounds_are_enforced() {
         if !newest_survived {
             return Err("bounded audit deletion must delete the oldest rows first".to_owned());
         }
+
+        // Deleted-session sentinels are purged in bounded batches after the
+        // workspace session_events_days window, oldest first.
+        let mut sentinel_sessions = Vec::new();
+        for age in [60_i64, 50, 40, 1] {
+            let sentinel_session = unique(&format!("sesn_purge_{age}"));
+            sqlx::query(
+                "INSERT INTO session_deleted_events \
+                 (workspace_id, session_id, seq, id, processed_at) \
+                 VALUES ($1, $2, 1, $3, now() - make_interval(days => $4::int))",
+            )
+            .bind(&workspace_id)
+            .bind(&sentinel_session)
+            .bind(unique("sevt_purge"))
+            .bind(i32::try_from(age).map_err(|error| error.to_string())?)
+            .execute(store.pool())
+            .await
+            .map_err(|error| error.to_string())?;
+            sentinel_sessions.push(sentinel_session);
+        }
+        let purge_sweep = store
+            .sweep_retention(2)
+            .await
+            .map_err(|error| error.to_string())?;
+        if purge_sweep.session_deleted_events_purged != 2 {
+            return Err(format!(
+                "sentinel purge must cap at the batch limit: {purge_sweep:?}"
+            ));
+        }
+        let survivors: Vec<String> = sqlx::query_scalar(
+            "SELECT session_id FROM session_deleted_events \
+             WHERE workspace_id = $1 ORDER BY session_id ASC",
+        )
+        .bind(&workspace_id)
+        .fetch_all(store.pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if survivors.len() != 2
+            || !survivors.contains(&sentinel_sessions[2])
+            || !survivors.contains(&sentinel_sessions[3])
+        {
+            return Err(format!(
+                "bounded sentinel purge must remove the oldest two first, got {survivors:?}"
+            ));
+        }
+        let second_purge = store
+            .sweep_retention(100)
+            .await
+            .map_err(|error| error.to_string())?;
+        if second_purge.session_deleted_events_purged != 1 {
+            return Err(format!(
+                "second sentinel purge must remove the remaining expired row: {second_purge:?}"
+            ));
+        }
+        let recent_kept: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM session_deleted_events \
+             WHERE workspace_id = $1 AND session_id = $2",
+        )
+        .bind(&workspace_id)
+        .bind(&sentinel_sessions[3])
+        .fetch_one(store.pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if recent_kept != 1 {
+            return Err("recent deleted-session sentinel was purged".to_owned());
+        }
         Ok(())
     }
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("retention sweep batch limits");
+}
+
+#[tokio::test]
+async fn replay_deletion_tombstones_removes_sentinels_and_resurrected_sessions() {
+    let base_url = database_url();
+    let admin = Store::connect(&base_url).await.expect("admin connect");
+    let (db_name, fresh_url) = create_temp_database(&admin, "runtide_replay_sentinel").await;
+    let outcome: Result<(), String> = async {
+        let store = connect_migrated(&fresh_url).await?;
+        let workspace_id = unique("ws_replay_sentinel");
+        store
+            .bootstrap_workspace(
+                &workspace_id,
+                &unique("key_replay_sentinel"),
+                &workspace_id,
+                true,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let (agent_id, env_id) = seed_agent_and_environment(&store, &workspace_id).await;
+        let session_id = create_session(&store, &workspace_id, &agent_id, &env_id).await;
+        store
+            .delete_session(&workspace_id, &session_id, "test")
+            .await
+            .map_err(|error| error.to_string())?;
+        let before: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM session_deleted_events \
+             WHERE workspace_id = $1 AND session_id = $2",
+        )
+        .bind(&workspace_id)
+        .bind(&session_id)
+        .fetch_one(store.pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if before != 1 {
+            return Err(format!("expected one sentinel before replay, got {before}"));
+        }
+        // Simulate a snapshot restore that resurrects the deleted session row.
+        sqlx::query(
+            "INSERT INTO sessions \
+             (id, workspace_id, environment_id, agent_id, agent_version, agent_snapshot, status) \
+             VALUES ($1, $2, $3, $4, 1, '{}'::jsonb, 'idle')",
+        )
+        .bind(&session_id)
+        .bind(&workspace_id)
+        .bind(&env_id)
+        .bind(&agent_id)
+        .execute(store.pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        let replay = store
+            .replay_deletion_tombstones()
+            .await
+            .map_err(|error| error.to_string())?;
+        if replay.sessions_deleted != 1 {
+            return Err(format!("unexpected replay result: {replay:?}"));
+        }
+        let state: (bool, i64) = sqlx::query_as(
+            "SELECT \
+               EXISTS(SELECT 1 FROM sessions WHERE workspace_id = $1 AND id = $2), \
+               (SELECT count(*) FROM session_deleted_events \
+                WHERE workspace_id = $1 AND session_id = $2)",
+        )
+        .bind(&workspace_id)
+        .bind(&session_id)
+        .fetch_one(store.pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if state != (false, 0) {
+            return Err(format!(
+                "replay must remove resurrected session and sentinel, got {state:?}"
+            ));
+        }
+        Ok(())
+    }
+    .await;
+    drop_temp_database(&admin, &db_name).await;
+    outcome.expect("replay deletion tombstones sentinel cleanup");
 }

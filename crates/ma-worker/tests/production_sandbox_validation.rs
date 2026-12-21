@@ -41,7 +41,7 @@ mod wait;
 #[path = "production_sandbox_validation/session_checks.rs"]
 mod session_checks;
 
-use session_checks::{check_persistent_reuse, check_timeout_cleanup};
+use session_checks::{check_cancellation_cleanup, check_persistent_reuse, check_timeout_cleanup};
 
 const RESULT_PASS: &str = "SANDBOX_VALIDATION_RESULT=PASS";
 const RESULT_FAIL: &str = "SANDBOX_VALIDATION_RESULT=FAIL";
@@ -1205,115 +1205,6 @@ async fn containers_using_workdir(runtime: &str, workdir: &Path) -> Result<Vec<S
         return list_docker_api_containers(&docker, workdir).await;
     }
     list_runtime_cli_containers(runtime, workdir).await
-}
-
-async fn check_cancellation_cleanup(
-    sandbox: Arc<ContainerSandbox>,
-    runtime: &str,
-    workdir: &Path,
-) -> Result<String, String> {
-    let (_stop_tx, mut pre_stop) = watch::channel(true);
-    let pre = sandbox
-        .execute(
-            "bash",
-            &json!({"command": ": > pre-cancel-marker"}),
-            &mut pre_stop,
-        )
-        .await;
-    if !pre.is_error || !pre.content.contains("cancelled") {
-        return Err(format!(
-            "pre-cancelled execution did not fail closed: {}",
-            pre.content
-        ));
-    }
-    if tokio::fs::try_exists(workdir.join("pre-cancel-marker"))
-        .await
-        .unwrap_or(false)
-    {
-        return Err("pre-cancelled command ran inside the container".to_owned());
-    }
-
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-    let command =
-        ": > cancel-started\nsleep 30 &\nprintf '%s\\n' \"$!\" > cancel-child.pid\nsleep 30\n";
-    let task_sandbox = sandbox.clone();
-    let task = tokio::spawn(async move {
-        task_sandbox
-            .execute("bash", &json!({"command": command}), &mut stop_rx)
-            .await
-    });
-    let started = wait::wait_until(Duration::from_secs(30), || async {
-        tokio::fs::try_exists(workdir.join("cancel-started"))
-            .await
-            .unwrap_or(false)
-            && tokio::fs::try_exists(workdir.join("cancel-child.pid"))
-                .await
-                .unwrap_or(false)
-    })
-    .await;
-    if !started {
-        let _ = stop_tx.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(30), task).await;
-        return Err("cancellation probe command did not start within 30s".to_owned());
-    }
-
-    let cancel_started = Instant::now();
-    stop_tx
-        .send(true)
-        .map_err(|_| "failed to signal cancellation to sandbox command".to_owned())?;
-    let outcome = tokio::time::timeout(Duration::from_secs(30), task)
-        .await
-        .map_err(|_| "cancelled sandbox command did not finish within 30s".to_owned())?
-        .map_err(|error| format!("cancelled sandbox task join failed: {error}"))?;
-    let elapsed = cancel_started.elapsed();
-    if !outcome.is_error || !outcome.content.contains("cancelled") {
-        return Err(format!(
-            "cancellation did not return a cancelled error result: {}",
-            outcome.content
-        ));
-    }
-    let pid_text = tokio::fs::read_to_string(workdir.join("cancel-child.pid"))
-        .await
-        .map_err(|error| format!("failed to read cancel child pid marker: {error}"))?;
-    let child_pid: u32 = pid_text
-        .trim()
-        .parse()
-        .map_err(|_| format!("invalid cancel child pid marker: {pid_text:?}"))?;
-    let retained = containers_using_workdir(runtime, workdir).await?;
-    if retained.len() != 1 {
-        return Err(format!(
-            "cancellation must keep exactly one healthy persistent session container, found {retained:?}"
-        ));
-    }
-    let child_check = format!(
-        "i=0; while [ $i -lt 50 ]; do if [ ! -d /proc/{child_pid} ]; then printf 'CHILD=gone\\n'; exit 0; fi; i=$((i+1)); sleep 0.1; done; printf 'CHILD=alive\\n'"
-    );
-    let child = run_bash(sandbox.as_ref(), &child_check, PROCESS_CHECK_TIMEOUT_MS).await;
-    if child.is_error
-        || !child.content.contains("CHILD=gone")
-        || child.content.contains("CHILD=alive")
-    {
-        return Err(format!(
-            "cancelled background child pid {child_pid} survived: {}",
-            child.content
-        ));
-    }
-    let after = run_bash(
-        sandbox.as_ref(),
-        "printf post-cancel-ok",
-        PROCESS_CHECK_TIMEOUT_MS,
-    )
-    .await;
-    if after.is_error || after.content.trim() != "post-cancel-ok" {
-        return Err(format!(
-            "sandbox unusable after cancellation process cleanup: {}",
-            after.content
-        ));
-    }
-    Ok(format!(
-        "pre-cancel rejected; cancelled after {} ms; background child pid {child_pid} terminated; healthy container retained and reused",
-        elapsed.as_millis()
-    ))
 }
 
 async fn check_cleanup(

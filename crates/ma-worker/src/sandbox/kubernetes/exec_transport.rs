@@ -4,6 +4,7 @@
 //! and exit-status mapping.
 
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,15 +12,15 @@ use base64::Engine;
 use futures_util::stream;
 use rustls::pki_types::CertificateDer;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use url::Url;
 
 use super::runtime::{
     PodExecChunk, PodExecProcess, PodExitFuture, PodOutputStream, PodRuntimeError,
 };
-use super::ws::{AsyncIo, WsConn, WsFrame, accept_key, new_client_key};
+use super::ws::{AsyncIo, WsConn, WsFrame, WsReader, WsWriter, accept_key, new_client_key};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -56,7 +57,25 @@ pub(in crate::sandbox) async fn start_exec(
     let conn = upgrade(stream, &url, &endpoint.token, &key).await?;
     let (output_tx, output_rx) = mpsc::channel(OUTPUT_CHANNEL_CAPACITY);
     let (exit_tx, exit_rx) = oneshot::channel();
-    tokio::spawn(exec_reader(conn, output_tx, exit_tx));
+    let (reader, writer) = conn.split();
+    let writer = Arc::new(Mutex::new(writer));
+    let (stdin_writer, mut stdin_reader) = tokio::io::duplex(64 * 1024);
+    let stdin_task_writer = Arc::clone(&writer);
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 8192];
+        loop {
+            match stdin_reader.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(read) => {
+                    let mut guard = stdin_task_writer.lock().await;
+                    if guard.write_channel(0, &buffer[..read]).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    tokio::spawn(exec_reader(reader, writer, output_tx, exit_tx));
     let output: PodOutputStream = Box::pin(stream::unfold(output_rx, |mut receiver| async move {
         receiver.recv().await.map(|item| (item, receiver))
     }));
@@ -67,7 +86,12 @@ pub(in crate::sandbox) async fn start_exec(
             ))
         })
     });
-    Ok(PodExecProcess { output, exit })
+    let stdin: Pin<Box<dyn AsyncWrite + Send>> = Box::pin(stdin_writer);
+    Ok(PodExecProcess {
+        output,
+        exit,
+        stdin: Some(stdin),
+    })
 }
 
 async fn connect_stream(
@@ -279,14 +303,15 @@ enum ChannelPayload {
 }
 
 async fn exec_reader(
-    mut conn: WsConn,
+    mut reader: WsReader,
+    writer: Arc<Mutex<WsWriter>>,
     output: mpsc::Sender<Result<PodExecChunk, PodRuntimeError>>,
     exit: oneshot::Sender<Result<i64, PodRuntimeError>>,
 ) {
     let mut exit = Some(exit);
     let mut resolved = false;
     loop {
-        match conn.read_frame().await {
+        match reader.read_frame().await {
             Ok(WsFrame::Binary(payload)) => match decode_channel_payload(&payload) {
                 Ok(ChannelPayload::Stdout(bytes)) => {
                     if output.send(Ok(PodExecChunk::Stdout(bytes))).await.is_err() {
@@ -304,7 +329,7 @@ async fn exec_reader(
                         let _ = sender.send(Ok(code));
                     }
                     resolved = true;
-                    let _ = conn.close().await;
+                    let _ = writer.lock().await.close().await;
                     break;
                 }
                 Err(error) => {
@@ -317,7 +342,7 @@ async fn exec_reader(
                 }
             },
             Ok(WsFrame::Ping(payload)) => {
-                if conn.pong(&payload).await.is_err() {
+                if writer.lock().await.pong(&payload).await.is_err() {
                     break;
                 }
             }

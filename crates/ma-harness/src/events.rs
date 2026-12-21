@@ -90,6 +90,20 @@ pub fn status_terminated(timestamp: &str) -> EventDraft {
     )
 }
 
+/// Canonical session event type emitted when a session is deleted.
+pub const SESSION_DELETED_EVENT_TYPE: &str = "session.deleted";
+
+/// Builds `session.deleted` with the strict official envelope
+/// (`type`, `id`, `processed_at`; no extra fields).
+#[must_use]
+pub fn session_deleted(timestamp: &str) -> EventDraft {
+    let id = new_id(IdPrefix::Event);
+    draft(
+        SESSION_DELETED_EVENT_TYPE,
+        base_event(SESSION_DELETED_EVENT_TYPE, id, timestamp),
+    )
+}
+
 /// Builds `session.error` for an MCP boundary failure with the server name.
 #[must_use]
 pub fn session_mcp_error(
@@ -326,55 +340,17 @@ pub fn agent_tool_result(
     agent_tool_result_blocks(tool_use_id, &content, is_error, timestamp)
 }
 
-/// Extracts text blocks and search-result text from a canonical content array.
+/// Extracts text blocks, search-result text, and deterministic media placeholders from a
+/// canonical content array.
 #[must_use]
 pub fn content_text(content: Option<&Value>) -> String {
-    let Some(Value::Array(blocks)) = content else {
-        return String::new();
-    };
-    let mut parts = Vec::new();
-    for block in blocks {
-        if let Some(text) = block.get("text").and_then(Value::as_str) {
-            parts.push(text.to_owned());
-            continue;
-        }
-        if block.get("type").and_then(Value::as_str) != Some("search_result") {
-            continue;
-        }
-        let mut sections = Vec::new();
-        for field in ["title", "source"] {
-            if let Some(value) = block.get(field).and_then(Value::as_str)
-                && !value.is_empty()
-            {
-                sections.push(value.to_owned());
-            }
-        }
-        if let Some(Value::Array(inner)) = block.get("content") {
-            for text in inner
-                .iter()
-                .filter_map(|entry| entry.get("text").and_then(Value::as_str))
-                .filter(|text| !text.is_empty())
-            {
-                sections.push(text.to_owned());
-            }
-        }
-        if !sections.is_empty() {
-            parts.push(sections.join("\n"));
-        }
-    }
-    parts.join("\n")
+    crate::content::content_text(content)
 }
 
-/// Extracts text content from a `user.message` event.
+/// Extracts one deterministic text entry per `user.message` content block.
 #[must_use]
 pub fn user_message_texts(data: &Value) -> Vec<String> {
-    let Some(Value::Array(blocks)) = data.get("content") else {
-        return Vec::new();
-    };
-    blocks
-        .iter()
-        .filter_map(|block| block.get("text").and_then(Value::as_str).map(str::to_owned))
-        .collect()
+    crate::content::user_message_texts(data)
 }
 
 /// Returns a field as string if present.

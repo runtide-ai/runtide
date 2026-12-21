@@ -159,3 +159,46 @@ async fn lease_loss_while_streaming_reports_the_stream_stage() {
         "the abandoned attempt is left for the control plane to close"
     );
 }
+
+#[tokio::test]
+async fn retry_delay_beyond_the_step_deadline_is_exhausted_without_waiting() {
+    let route = ScriptedRoute::new(vec![Scripted::Fail(retryable_failure(
+        "upstream unavailable",
+        Duration::from_secs(30),
+    ))]);
+    let host = HookedHost::new(Arc::clone(&route));
+    let input = DriverStepInput {
+        max_attempts: 3,
+        step_timeout: Duration::from_millis(10),
+        ..step_input(vec![user_event(1, "u1", "hello")])
+    };
+
+    let failure = failed(drive(&host, &input).await.expect("step"));
+    assert!(failure.exhausted, "no budget remains for the retry wait");
+    assert!(failure.failure.retryable);
+    assert!(failure.attempt.is_some());
+    assert_eq!(route.calls(), 1, "no second attempt is started");
+    let events = host.events();
+    assert_eq!(
+        types(&events),
+        vec!["session.status_running", "span.model_request_start"],
+        "an exhausted retry wait leaves no rescheduling record"
+    );
+    assert_eq!(count_event(&events, "session.error"), 0);
+    assert_eq!(count_event(&events, "session.status_rescheduled"), 0);
+}
+
+#[tokio::test]
+async fn overflowing_step_budget_falls_back_to_immediate_timeout_without_panicking() {
+    let route = ScriptedRoute::new(vec![Scripted::Hang]);
+    let host = HookedHost::new(Arc::clone(&route));
+    let input = DriverStepInput {
+        max_attempts: 1,
+        step_timeout: Duration::MAX,
+        ..step_input(vec![user_event(1, "u1", "hello")])
+    };
+
+    let failure = failed(drive(&host, &input).await.expect("step"));
+    assert_eq!(failure.failure.message, "model request timed out");
+    assert!(failure.exhausted);
+}

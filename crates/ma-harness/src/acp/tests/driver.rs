@@ -38,7 +38,9 @@ pub(super) fn step_input(events: Vec<StoredEvent>, step_timeout: Duration) -> Dr
         events: Arc::from(events),
         attempts: HashMap::new(),
         discovered_mcp: BTreeMap::new(),
+        mcp_exposure: crate::policy::McpExposurePlan::default(),
         memory_stores: Vec::new(),
+        skills: Vec::new(),
         max_attempts: 1,
         step_timeout,
     }

@@ -2,14 +2,12 @@
 
 //! Turn-scoped interrupt polling for active harness runs.
 
-use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 
 use super::INTERRUPT_PENDING_CONFLICT;
 use crate::{Store, StoreError};
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn check_thread_active_and_interrupt_tx(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: &str,
@@ -17,11 +15,9 @@ pub(crate) async fn check_thread_active_and_interrupt_tx(
     thread_id: &str,
     turn_start_seq: i64,
     starting_running: bool,
-    session_status: &str,
-    session_stop_reason: Option<&Value>,
 ) -> Result<(), StoreError> {
-    let thread_row: Option<(Option<OffsetDateTime>, String, Option<Value>)> = sqlx::query_as(
-        "SELECT archived_at, status, stop_reason FROM session_threads \
+    let thread_row: Option<(Option<OffsetDateTime>,)> = sqlx::query_as(
+        "SELECT archived_at FROM session_threads \
          WHERE workspace_id = $1 AND session_id = $2 AND id = $3",
     )
     .bind(workspace_id)
@@ -29,7 +25,7 @@ pub(crate) async fn check_thread_active_and_interrupt_tx(
     .bind(thread_id)
     .fetch_optional(&mut **tx)
     .await?;
-    let Some((archived_at, thread_status, thread_stop)) = thread_row else {
+    let Some((archived_at,)) = thread_row else {
         return Err(StoreError::HarnessLeaseLost);
     };
     if archived_at.is_some() {
@@ -58,6 +54,10 @@ pub(crate) async fn check_thread_active_and_interrupt_tx(
                          AND pt.parent_thread_id IS NULL \
                    )) \
            ) \
+           AND NOT ( \
+               e.type IN ('session.status_idle', 'session.thread_status_idle') \
+               AND COALESCE(e.data->'stop_reason'->>'type', '') = 'requires_action' \
+           ) \
          ORDER BY e.seq DESC LIMIT 1",
     )
     .bind(workspace_id)
@@ -67,20 +67,7 @@ pub(crate) async fn check_thread_active_and_interrupt_tx(
     .fetch_optional(&mut **tx)
     .await?;
     if last_lifecycle.as_deref() == Some("user.interrupt") {
-        let idle_requires_action = (thread_status == "idle"
-            && thread_stop
-                .as_ref()
-                .and_then(|v| v.get("type"))
-                .and_then(Value::as_str)
-                == Some("requires_action"))
-            || (session_status == "idle"
-                && session_stop_reason
-                    .and_then(|v| v.get("type"))
-                    .and_then(Value::as_str)
-                    == Some("requires_action"));
-        if !idle_requires_action {
-            return Err(StoreError::Conflict(INTERRUPT_PENDING_CONFLICT.to_owned()));
-        }
+        return Err(StoreError::Conflict(INTERRUPT_PENDING_CONFLICT.to_owned()));
     }
     Ok(())
 }
@@ -100,6 +87,8 @@ impl Store {
              WHERE workspace_id = $1 AND session_id = $2 AND seq >= $3 \
                AND type IN ('user.interrupt', 'session.status_running', \
                             'session.status_idle', 'session.status_terminated') \
+               AND NOT (type = 'session.status_idle' \
+                        AND COALESCE(data->'stop_reason'->>'type', '') = 'requires_action') \
              ORDER BY seq DESC LIMIT 1",
         )
         .bind(workspace_id)
@@ -139,6 +128,10 @@ impl Store {
                              AND pt.id = e.thread_id \
                              AND pt.parent_thread_id IS NULL \
                        )) \
+               ) \
+               AND NOT ( \
+                   e.type IN ('session.status_idle', 'session.thread_status_idle') \
+                   AND COALESCE(e.data->'stop_reason'->>'type', '') = 'requires_action' \
                ) \
              ORDER BY e.seq DESC LIMIT 1",
         )

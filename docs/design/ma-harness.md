@@ -1,9 +1,9 @@
 # Design: `ma-harness` — Server-side Agent Harness
 
 - **Status**: Accepted; implemented
-- **Scope**: `ma-harness` core, model-provider boundary, native server harness, durable
-  scheduling/fencing/recovery, model provider adapter (Anthropic Messages first, via
-  `opencode-ai`), server integration and tests.
+- **Scope**: `ma-harness` core, provider-neutral model and provider boundary, native server
+  harness, durable scheduling/fencing/recovery, `ma-provider` adapter (Anthropic Messages first,
+  over `opencode-ai` behind the ADR 0035 anti-corruption layer), server integration and tests.
 - **Related**: [ADR 0001](../adr/0001-official-worker-compatibility.md),
   [ADR 0004](../adr/0004-events-and-state.md),
   [ADR 0006](../adr/0006-deployment-and-sandbox-isolation.md),
@@ -50,7 +50,8 @@ Agent (versioned config snapshot, including harness id/version)
 - Stream live previews without persisting partial text or partial tool input.
 - Dispatch built-in tool calls to official Environment Workers and custom tools to clients.
 - Implement `requires_action`, tool confirmation, custom tool results, interrupt, steering,
-  retries, and an execution outbox with lease fencing.
+  retries, `user.define_outcome` evaluation cycles (ADR 0047), and an execution outbox with lease
+  fencing.
 - Support multiple model APIs in the future without leaking provider types into the core.
 - Support multiple harness implementations in the future without allowing multiple writers or
   divergent event semantics.
@@ -62,8 +63,6 @@ Agent (versioned config snapshot, including harness id/version)
 - MCP tool execution, vault credential injection, and resource mounting (see [ADR 0013](../adr/0013-mcp-and-resource-mounting.md)).
 - OpenAI Agents API compatibility (deferred; requires a separate ADR).
 - A public client-facing `/v1/messages` endpoint.
-- Outcome evaluation (reserved event types; future work). `native@1` context compaction appends
-  `agent.thread_context_compacted` checkpoints (ADR 0039).
 - A public harness-selection field in the official Agent API.
 - Running third-party harnesses in the sandbox as a second execution plane (future ADR; the
   internal driver boundary is designed so this lane can be added without changing session events).
@@ -106,35 +105,37 @@ tool execution.
 
 ### 3.1 Dependency reuse decision
 
-Runtide should not hand-write Anthropic/OpenAI/Gemini HTTP transports or SSE parsers when a
-maintained provider layer already covers them. The selected model-layer dependency is:
+Runtide does not hand-write Anthropic/OpenAI/Gemini HTTP transports or SSE parsers when a
+maintained provider layer already covers them. The selected provider-layer dependency is:
 
 - **`opencode-ai`** (pin an exact version in the workspace; currently `0.1.1`; MIT; MSRV 1.88,
-  compatible with the workspace's Rust 1.100).
-  - Provides schema-first, provider-neutral `Message`/`Request`/`StreamEvent`/`TextResponse`/
-    `FinishDetails`/`Usage`; `AssistantContentPart`/`ToolCallPart`/`ToolResultPart`/`ReasoningPart`
-    with encrypted/native provider metadata; 38 provider features including Anthropic, OpenAI,
-    Google, OpenAI-compatible, Bedrock, and Vertex.
-  - `StreamEvent` covers text/reasoning/tool-input start/delta/end, tool input error, tool call/
-    result, finish, and raw events; `AiError` exposes retryable/retry-after/partial metadata;
-    `partial_json` and `ToolInputError` support malformed/incomplete tool arguments.
-  - Use `Client::stream(Request)` for one model request per harness step. Do **not** use
-    `Client::agent_loop` as the harness loop: in Runtide the worker executes tools and the server
-    state machine owns turn/step/parking/fencing.
-  - `AnthropicCompatible::new(base_url).api_key(key)` (or `Provider::builder`) supports server-side
-    credentials, custom base URL, and headers; the initial provider configuration enables only `rustls-ring` + `anthropic` with
-    `default-features = false`. Future providers are enabled by features or a custom provider.
-  - Pin the exact version and keep a thin `ma-provider` adapter around it so upstream 0.1.x API
-    churn and provider types cannot leak into the harness, store, or public event schema. Run
+  compatible with the workspace's Rust 1.100). It is confined to `ma-provider`; `ma-harness` and
+  `ma-server` depend only on the provider-neutral types in `ma_harness::model` and
+  `ma_harness::provider` (ADR 0035).
+  - Provides schema-first protocol types and a single-request streaming client with 38 provider
+    features including Anthropic, OpenAI, Google, OpenAI-compatible, Bedrock, and Vertex;
+    reasoning/native provider metadata; tool-input error and retryable/retry-after error
+    classification.
+  - `ma-provider` wraps the pinned `opencode-ai` single-request streaming client inside
+    `ModelProviderRoute::stream` and converts its events and errors into `ModelEventStream`,
+    `ModelStreamEvent`, and `ProviderFailure`. It never uses an SDK-side agent loop: in Runtide the
+    worker executes tools and the server state machine owns turn/step/parking/fencing.
+  - `Provider::builder` with `AuthSource::header("x-api-key", ...)` and
+    `opencode_ai::apis::messages()` supports server-side credentials and a custom base URL; the
+    initial provider configuration enables only `rustls-ring` + `anthropic` with
+    `default-features = false`. Future providers are enabled by features or a custom provider
+    definition inside `ma-provider`.
+  - Keep the exact pin and the thin `ma-provider` anti-corruption layer so upstream 0.1.x API churn
+    and provider types cannot leak into `ma-harness`, `ma-store`, `ma-server`, or public events. Run
     `cargo deny` and the license gate before landing. Note the extra `reqwest 0.13`/`rustls-ring`
     dependency surface; do not duplicate provider stacks.
   - OpenCode's Rust AI SDK extraction is marked experimental; `agent-sdk-providers` +
     `agent-sdk-foundation` (`0.18.0`, MIT) remains the evaluated fallback/reference if a required
     protocol feature is missing. Do not link both provider stacks; adapt in `ma-provider` or
     switch dependencies cleanly.
-  - `opencode-ai-replay` is `publish = false` in the monorepo; do not depend on the unpublished
-    crate. Borrow its cassette/replay design (read-only SHA-256 cassettes, matcher, redactor,
-    injectable clock) or use `opencode-ai`'s `testing` feature/custom fixture transport.
+  - `opencode-ai-replay` is unpublished and is not a dependency. Borrow its read-only fixture and
+    redaction design only inside `ma-provider` tests if needed; replay fixtures do not justify
+    exposing `opencode-ai` types outside the `ma-provider` ACL.
   - `packages/cli-rs` is a Rust client/TUI of the TypeScript OpenCode server, not a server
     harness; borrow bounded SSE batching, reconnect/resync, and revisioned change-tracking ideas
     only. Do not reuse its client store as server persistence.
@@ -190,7 +191,6 @@ flowchart LR
     Harness --> HContract[ma-harness contracts]
     Provider[ma-provider] --> HContract
     Provider --> OpenCode[opencode-ai]
-    Harness --> OpenCodeSchema[opencode-ai schema]
     Server --> Provider
     Store --> HContract
     Store --> PG[(Postgres)]
@@ -204,17 +204,20 @@ Dependency rules:
 - `ma-harness`:
   - Canonical public event mapping, `HarnessDriver` contract, deterministic native state machine,
     canonical context derivation, retry policy, tool-call validation and recovery rules.
-  - Uses provider-neutral schema types from `opencode-ai` (`Message`, `Request`, `StreamEvent`)
-    and the provider port exposed by `ma-provider`; does not define a second provider protocol.
+  - Owns the provider-neutral model types (`ma_harness::model`) and provider port
+    (`ma_harness::provider`: `ModelRequest`, `ModelProviderRoute`, `ModelRouteResolver`,
+    `ProviderFailure`); does not depend on `opencode-ai` or define a second provider protocol.
   - Defines storage/commit ports. It does **not** depend on `ma-store`, `ma-server`, axum,
-    Postgres, or provider HTTP crates.
+    Postgres, `opencode-ai`, or provider HTTP crates.
 - `ma-provider`:
-  - Thin adapter over pinned `opencode-ai`: provider registry, prefix routing, server-side
-    credentials/base URL configuration, and mapping between `Request`/`StreamEvent` and Runtide's
-    canonical event inputs and live previews.
-  - Depends on the `ma-harness` contract and `opencode-ai`. By default it enables only `rustls-ring` +
-    `anthropic` with `default-features = false`; future providers are enabled by features or a
-    custom provider definition without changing `ma-harness` or the event schema.
+  - Anti-corruption adapter over pinned `opencode-ai` (ADR 0035): provider registry, prefix
+    routing, server-side credentials/base URL configuration, converting provider-neutral
+    `ModelRequest`/`Message` values to `opencode-ai` requests, and mapping its stream events and
+    errors to `ModelEventStream`/`ModelStreamEvent`/`ProviderFailure`.
+  - Depends on the `ma-harness` contract and `opencode-ai`; it is the only crate that depends on
+    `opencode-ai`. By default it enables only `rustls-ring` + `anthropic` with
+    `default-features = false`; future providers are enabled by features or a custom provider
+    definition without changing `ma-harness` or the event schema.
   - Owns all provider-specific wire types and opaque replay state; none escape into public events.
 - `ma-store`:
   - Implements harness commit/load/lease/tool-call persistence and transactional event append.
@@ -232,36 +235,48 @@ Dependency rules:
 
 ## 5. Multi-provider model contract
 
-The core does not define a second model protocol. It reuses `opencode-ai`'s schema-first model
-layer and single-request streaming client behind the thin `ma-provider` adapter.
+The core owns a provider-neutral model protocol in `ma_harness::model` and the provider port in
+`ma_harness::provider`. `ma-provider` is the only crate that depends on `opencode-ai` and
+implements the anti-corruption boundary defined by ADR 0035: it translates between the provider
+port and the pinned SDK, and no `opencode-ai` type crosses into `ma-harness`, `ma-server`, or
+public events.
 
-### Reused model types and provider port
+### Provider-neutral model types and provider port
 
-- `opencode_ai::schema::request::Request` is plain provider-neutral data (model, system parts,
-  ordered messages, tool entries, cache policy, provider options, HTTP overrides); `Request::messages`
-  builds a request from canonical `Message` values.
-- `opencode_ai::schema::messages` provides `Message`, `UserContentPart`, `AssistantContentPart`,
-  `TextPart`, `ReasoningPart`, `ToolCallPart`, `ToolResultPart`, `SystemPart`, and
-  `CompactionPart`; parts carry encrypted/native provider metadata without making core types
-  provider-specific.
-- `opencode_ai::schema::events::StreamEvent` covers step start, text start/delta/end, reasoning
-  start/delta/end, tool-input start/delta/end, tool-input error, tool call/result, step finish,
-  finish, and raw events. `FinishEvent` carries assembled `AssistantMessage`, `Usage`, and
-  `FinishDetails`; `TextResponse` is the folded single-call result.
-- `opencode_ai::AiError` exposes `is_retryable()`, `retry_after()`, typed `AiErrorReason`, and
-  optional `partial` content; malformed tool input is surfaced as `ToolInputError` rather than
-  silently discarded.
-- `ma-harness` uses one `Client::stream(Request)` call per model step. It does **not** call
-  `Client::agent_loop` because tools execute in workers and the Runtide state machine owns
-  turn/step/parking/fencing.
-- `ma-harness` maps these values to Runtide's public session event schema and turn/step state
-  machine. No `opencode-ai` type is serialized into public session event JSON or `ma-domain`.
+- `ma_harness::provider::ModelRequest` is plain provider-neutral data (system prompt, ordered
+  messages, tool entries, optional output token cap, optional session affinity key, and
+  `CacheBreakpoints`); the harness builds one request per model step from canonical events.
+- `ma_harness::model` provides `Message`, `UserContentPart`, `AssistantContentPart`, `TextPart`,
+  `ReasoningPart`, `ToolCallPart`, `ToolMessage`, `ToolResultPart`, `ToolResultValue`,
+  `ToolDefinition`, `ToolEntry`, `ModelUsage`, `FinishReason`, `FinishDetails`, `ImagePart`,
+  `DocumentPart`, and `MediaSource`; parts carry cache hints and opaque provider-native metadata
+  as JSON without making core types provider-specific.
+- `ma_harness::provider` defines the provider port:
+  `ModelRouteResolver::resolve(&serde_json::Value)` returns
+  `Result<Arc<dyn ModelProviderRoute>, ProviderFailure>`, and `ModelProviderRoute` exposes
+  `provider_id()`, `route()`, `wire_model()`, and
+  `async fn stream(&self, request: Arc<ModelRequest>) -> Result<ModelEventStream, ProviderFailure>`.
+- `ModelEventStream` yields `Result<ModelStreamEvent, ProviderFailure>` items. `ModelStreamEvent`
+  covers text/reasoning start/delta/end, completed tool calls, tool-input errors, step-finish
+  usage, terminal finish, and ignored provider-specific events; `FinishEvent` carries
+  `FinishDetails`, optional `ModelUsage`, optional assembled `AssistantMessage`, and optional
+  native metadata. `ModelEventStream::collect_response` folds the stream into
+  `CollectedModelResponse`.
+- `ProviderFailure` carries a diagnostic `message`, `retryable`, optional `retry_after`, stable
+  `error_type`, and `context_overflow`; malformed tool input is surfaced as
+  `ModelStreamEvent::ToolInputError` with the raw arguments rather than silently discarded.
+- `ma-harness` calls `ModelProviderRoute::stream(Arc<ModelRequest>)` for each model step. It never
+  runs an SDK-side agent loop because tools execute in workers and the Runtide state machine owns
+  turn/step/parking/fencing. No `opencode-ai` type is serialized into public session event JSON or
+  `ma-domain`.
 
 Contract rules:
 
-- A model call is terminal only on `StreamEvent::Finish` or a terminal `AiError`; the adapter never
-  drops a stream without a terminal outcome. On mid-stream error it preserves `AiError::partial`
-  for diagnostics in the attempt row, never as a committed assistant message.
+- A model call is terminal only on `ModelStreamEvent::Finish` or a terminal `ProviderFailure`; the
+  adapter never drops a stream without a terminal outcome. `ModelEventStream::collect_response` and
+  the native driver report a stream that ends without a finish event as a retryable
+  `ProviderFailure` (`model_request_failed_error`). On mid-stream error, the failure is surfaced to
+  the harness for retry/terminal handling and never committed as an assistant message.
 - Provider-specific wire types, response ids, reasoning signatures, encrypted reasoning, and
   native metadata do not appear in public events or `ma-domain`.
 - Provider replay state (reasoning parts with encrypted/native metadata and any adapter-owned
@@ -272,35 +287,55 @@ Contract rules:
   invocation for the lifetime of the run and its resume lineage and must not be reused for changed
   identity/payload. Runtide uses the canonical `sevt_...` event id as that id; adapter raw ids are
   mapped through attempt metadata, so provider id constraints do not leak into the conversation.
-- Provider errors retain the adapter classification plus `AiError::is_retryable()` /
-  `retry_after()`: retryable rate limit/overload/transport, non-retryable request/config error,
-  and context overflow. The harness owns retry decisions and budget.
+- Provider errors retain the adapter classification in `ProviderFailure` (`retryable`,
+  `retry_after`, `error_type`, `context_overflow`): retryable rate limit/overload/transport,
+  non-retryable request/config error, and context overflow. The harness owns retry decisions and
+  budget.
 
 ### Anthropic Messages provider (initial implementation)
 
-- `ma-provider` builds an `AnthropicCompatible`/`Anthropic` provider from `opencode-ai` with
-  server-side API key and optional base URL (`Provider::builder` +
-  `AuthSource::header("x-api-key", ...)` or `AnthropicCompatible::new(base_url).api_key(key)`),
-  using only `rustls-ring` + `anthropic` features (`default-features = false`). No custom
-  Anthropic HTTP or SSE parser is written.
-- Maps canonical event history to `Request::messages` and maps `StreamEvent` to Runtide canonical
-  model output and live preview frames (`TextDelta`/`ReasoningDelta`/`ToolInputDelta`).
+- `ma-provider` builds the Anthropic route with the pinned `opencode-ai` `Provider::builder`
+  (`AuthSource::header("x-api-key", ...)` and `opencode_ai::apis::messages()`) using a server-side
+  API key and optional base URL, with only `rustls-ring` + `anthropic` features
+  (`default-features = false`). No custom Anthropic HTTP or SSE parser is written; all
+  `opencode-ai` usage stays inside `ma-provider`.
+- Converts provider-neutral `ModelRequest`/`Message` values to `opencode-ai` request types and maps
+  `opencode-ai` stream events into `ModelStreamEvent` for the harness's canonical model output and
+  live preview handling.
+- Maps provider-neutral `ImagePart`/`DocumentPart`/`MediaSource` and rich tool results to
+  `opencode-ai` media and tool-result content parts. Document `title`/`context`/`citations` use
+  Anthropic native metadata on user parts; tool-result document titles use the SDK filename while
+  context and citations are emitted as explicit deterministic text annotations. Model modality
+  metadata from the pinned catalog is consulted when present; unsupported media, malformed base64,
+  unsupported URLs, and unresolved files degrade to explicit `[image|document omitted: ...]` text
+  placeholders rather than failing silently. Media cache hints map to Anthropic cache markers on
+  the media block when selected as a cache boundary.
+- Propagates agent snapshot model options on the resolved route. `model.effort` (`low`, `medium`,
+  `high`, `xhigh`, `max`; bare string or `{"type": level}`) lowers inside `ma-provider` through
+  pinned `opencode-ai` 0.1.1 `AnthropicOptions::effort` to Messages `output_config.effort`, and
+  `model.speed` (`standard` or `fast`) lowers to the Messages `speed` field with the SDK's
+  `fast-mode-2026-02-01` `anthropic-beta` header. Absent or null options attach no
+  `provider_options` and leave the request body/headers unchanged; malformed stored values fail
+  route resolution with a non-retryable configuration error instead of being dropped. Both
+  `native@1` steps (including compaction and retries) and the outcome judge use the shared
+  provider resolver, so both inherit the options; ACP Lane A harnesses receive only the model id
+  and do not forward effort/speed.
 - Persists reasoning encrypted/native metadata only in `harness_model_attempts.provider_state`.
 - Emits `agent.thinking` as the official progress event without exposing private reasoning
   content.
-- Uses `AiError::retry_after()` bounded by the harness retry policy; never retries authentication,
-  invalid request, or other non-retryable errors.
+- Maps `opencode-ai` errors into `ProviderFailure` and the harness retry policy bounds
+  `retry_after`; it never retries authentication, invalid request, or other non-retryable errors.
 
 ### Provider routing and future APIs
 
 - Provider routing follows the OpenAI Agents SDK `MultiProvider` prefix convention:
   `provider/model` (for example `anthropic/claude-...`, later `openai/...`). A bare model id uses
-  `MA_MODEL_PROVIDER` (default `anthropic`). The router lives in `ma-provider`, not in the harness
-  state machine.
-- The initial build compiles and registers only the `anthropic` provider. Future APIs are added by enabling the
-  corresponding `opencode-ai` provider feature (OpenAI, Google, OpenAI-compatible, Bedrock,
-  Vertex, etc.) or registering a custom provider definition; no public event-schema or harness
-  state-machine change is required.
+  `MA_MODEL_PROVIDER` (default `anthropic`). `ma-provider`'s `ProviderRouter` implements
+  `ModelRouteResolver`; the router lives in `ma-provider`, not in the harness state machine.
+- The initial build compiles and registers only the `anthropic` provider. Future APIs are added
+  inside `ma-provider` by enabling the corresponding `opencode-ai` provider feature (OpenAI,
+  Google, OpenAI-compatible, Bedrock, Vertex, etc.) or registering a custom provider definition;
+  no public event-schema or harness state-machine change is required.
 - The resolved provider id and wire model are recorded in `harness_model_attempts` for every
   attempt. A missing or invalid provider configuration produces a non-retryable `session.error`
   with `model_request_failed_error` and ends the turn cleanly; secrets are never logged.
@@ -323,32 +358,49 @@ native server harness (`native@1`, extended by ADR 0036/0037).
 ### `HarnessDriver` contract
 
 ```rust
-trait HarnessDriver {
+trait HarnessDriver: Send + Sync {
     fn descriptor(&self) -> HarnessDescriptor;
-    async fn run(&self, ctx: HarnessContext) -> Result<HarnessOutcome, HarnessError>;
+    fn id(&self) -> &str;
+    fn version(&self) -> i32;
+    async fn execute_step(
+        &self,
+        host: &dyn HarnessHost,
+        input: &DriverStepInput,
+    ) -> Result<DriverStepOutcome, DriverError>;
+    async fn shutdown(&self) {}
 }
 ```
 
-`HarnessContext` provides only controlled ports:
+`HarnessHost` provides only controlled ports (drivers never receive direct database handles, KMS
+keys, Vault secrets, or HTTP contexts):
 
-- read canonical events after a cursor and session/agent snapshot;
-- resolve a `ModelProvider` route from the configured model;
-- append canonical events and state transitions through a `HarnessCommitter` bound to the current
-  lease epoch;
-- subscribe to or poll for session control events (interrupt/stop/lease loss);
-- cancellation and time limits.
+- resolve a `ModelProviderRoute` from a configured model and report optional context-window
+  overrides;
+- check for a pending interrupt, renew the current harness run lease, and report the lease-renewal
+  interval;
+- resolve workspace-scoped media files and emit best-effort SSE preview frames;
+- atomically begin model attempts, record retryable attempt failures, and commit compaction
+  checkpoints bound to the current lease epoch.
 
-A driver:
+`DriverStepInput` supplies the read-only step inputs: workspace/session/thread identity, the frozen
+agent snapshot, committed canonical events, prior attempt replay state, discovered MCP tools, the
+frozen MCP exposure plan, attached memory stores and skills, and attempt/timeout limits.
+`DriverStepOutcome` reports a completed step, an interrupt before or after an attempt, or a failed
+step; `DriverError` carries
+`LeaseLost` when the epoch is no longer current or a host error. A driver:
 
 - never gets a database handle, HTTP handler context, or provider wire types;
 - never writes directly to `session_events`, `sessions`, or worker tables;
-- never emits a public `agent.*` event without committing it through the single writer;
-- must return `lease_lost` silently if its epoch is no longer current;
+- never emits a public `agent.*` event outside the control plane's single writer;
+- must return `DriverError::LeaseLost` when its epoch is no longer current;
 - must produce canonical event types, never provider-specific shapes.
 
-`HarnessDescriptor` includes `harness_id`, `harness_version`, implementation capabilities
-(`server_loop`, `worker_tool_dispatch`, `steering`, `interrupt`, `custom_tools`,
-`tool_confirmation`, `subagents`, `compaction`), and supported provider ids.
+`HarnessDescriptor` includes `id`, `version`, `lane` (`HarnessLane::ServerLoop`), `description`, and
+`capabilities` (`HarnessCapabilities`: `server_loop`, `worker_tool_dispatch`, `steering`,
+`interrupt`, `custom_tools`, `tool_confirmation`, `mcp_tools`, `mcp_tool_exposure`, `subagents`,
+`compaction`). Provider
+routing and the `opencode-ai` anti-corruption layer live in `ma-provider`
+([ADR 0035](../adr/0035-provider-acl-and-harness-model-types.md)).
 
 ### Future harness implementations
 
@@ -372,6 +424,15 @@ canonical events in accordance with the official schema:
   `user.custom_tool_result`, `user.define_outcome`, `system.message`.
 - Server lifecycle: `session.status_running`, `session.status_rescheduled`,
   `session.status_idle`, `session.status_terminated`, `session.error`.
+- Deletion: `session.deleted` is emitted by session deletion through the `session_deleted_events`
+  sentinel side table (ADR 0048), not `session_events` or `event_outbox`. Its wire payload is only
+  `type`, `id`, and `processed_at`; it is not client-sendable, is merged into live session/thread
+  stream reads for active subscribers, and terminates those streams after earlier buffered events.
+- Session updates: `session.updated` is appended atomically by `UpdateSession` (in the same
+  transaction as the row update, primary-thread association, outbox mirror, and `LISTEN/NOTIFY`)
+  only when `title`, `metadata`, or agent `tools`/`mcp_servers` actually change; its payload carries
+  only the changed fields (`title` including explicit `null`, non-empty full `metadata`, full
+  materialized `agent` snapshot).
 - Model/tool output: `span.model_request_start`, `span.model_request_end`, `agent.message`,
   `agent.thinking`, `agent.tool_use`, `agent.custom_tool_use`, `agent.tool_result`,
   `agent.mcp_tool_use`, `agent.mcp_tool_result`.
@@ -384,7 +445,13 @@ canonical events in accordance with the official schema:
   output budgeting crosses the trigger or the provider reports context overflow (ADR 0039). The
   stored payload carries internal summary/boundary fields; public list and SSE streams render only
   the official `type`, `id`, and `processed_at` envelope.
-- Reserved for future phases: outcome evaluation spans.
+- Outcome evaluation (ADR 0047): server-written `span.outcome_evaluation_start`,
+  `span.outcome_evaluation_ongoing`, and `span.outcome_evaluation_end` events on the primary thread
+  use the strict pinned envelopes, and non-terminal revision cycles append a server-owned
+  `user.message` feedback event with the exact
+  `<outcome_feedback iteration="N">...</outcome_feedback>` text. `sessions.outcome_evaluations` is
+  projected from these events in the same transaction, and orphan start spans are recovered with
+  deterministic idempotent `interrupted` end events.
 
 Live preview frames are SSE-only and match the official preview schema:
 
@@ -417,6 +484,10 @@ Idle
             -> WaitingForConfirmation / WaitingForCustomToolResult
             -> WaitingForChildThreads
        -> NextStep (steering consumed only here)
+  -> EvaluatingOutcome (active outcome, no open calls, budget/interrupt clear)
+       -> Start + Ongoing spans + judge (session remains running)
+       -> needs_revision: End span + feedback user.message -> NextStep
+       -> terminal: End span -> TurnEnded (session.status_idle)
   -> TurnEnded (session.status_idle or session.status_terminated)
 ```
 
@@ -441,14 +512,124 @@ Rules:
 ### Model context derivation
 
 - `derive_model_context(events, snapshot)` is a pure function over committed canonical events.
+- `render_system` starts with the frozen agent `system` prompt and appends deterministic sections
+  in order: the thread's skill catalog (`# Skills` + `<available_skills>`), then attached memory
+  stores (`# Memory Stores`). Empty sections are omitted and section bytes are stable across turns
+  for the same inputs so prompt caches keep their prefix.
+- `native@1` resolves the executing thread's own declared custom skills per step from the skill
+  store: `latest`/absent versions resolve to the latest version alias, numeric versions match the
+  worker's request formatting, and version labels or version record ids resolve normally. Built-in
+  (`anthropic`) entries, malformed declarations, unresolvable skills, and conflicting duplicate
+  skill ids are skipped; worker hydration is likewise custom-only and skips `type: anthropic`
+  entries with a debug log carrying only the `skill_id`. Each available skill renders its name,
+  XML-escaped single-line description (truncated to 1024 characters, falling back to the name),
+  and the worker-aligned `skills/<sanitized-directory>/SKILL.md` location, sorted by `(name,
+  location, description)`.
+  `SKILL.md` bodies are not inlined. Multiagent coordinator and child threads each expose only the
+  skills declared by their own thread snapshot.
+- ACP prompt rendering uses the base system prompt and memory stores only; it does not receive the
+  Runtide skill catalog and continues to handle skills inside the external agent.
+- Canonical `text`, `image`, and `document` blocks project in original order into provider-neutral
+  `UserContentPart::{Text, Image, Document}` parts with `MediaSource::{Base64, Url, File, Text}`;
+  unknown/malformed stored blocks, redacted markers, and unavailable files become deterministic
+  text placeholders. Media-only user messages and rich tool results receive a deterministic text
+  placeholder (`(see attached image|document|content)`). The server host resolves workspace
+  `file` sources per native driver step via workspace-scoped file metadata and `BlobStore` to
+  inline base64 before model request assembly (no cross-step cache); missing, unreadable,
+  oversized, or cross-workspace files are placeholders. URL sources are validated as HTTP(S) and
+  forwarded to the provider without server-side fetching; upstream acceptance of URL media,
+  especially inside tool results, is provider/API-dependent and surfaces an explicit request error
+  when rejected.
 - Tool results are normalized to the original model tool-call order before building the next
-  provider request, regardless of worker/client completion order.
-- Worker-submitted `user.tool_result` events are inputs; the canonical result for model history is
-  `agent.tool_result`, materialized by the harness once a valid result is accepted.
+  provider request, regardless of worker/client completion order. Text-only results keep the
+  joined-text value shape; results with image/document blocks keep ordered rich parts. Error tool
+  results degrade media to deterministic text placeholders while preserving `is_error`. Projection
+  truncation applies only to text parts (64 KiB); media payloads are never truncated.
+- Worker-submitted `user.tool_result` events are materialized into canonical `agent.tool_result`
+  events for model history once accepted, preserving rich image/document blocks in order. Client
+  `user.custom_tool_result` events remain their own canonical events and are consumed directly by
+  projection in original order.
 - A pending tool call without a canonical result never enters a model request. Recovery either
   materializes the accepted result or closes the call with an explicit error before sampling.
 - Steering `user.message` events accepted during a running turn are included in the next step
   only at the safe boundary after the current tool batch is settled.
+- `user.define_outcome` renders as a user message `<outcome id="...">description\n\nRubric:\n...\n</outcome>`
+  (file rubrics as `[rubric file: <file_id>]`); outcome span events are not projected. Server
+  feedback arrives as a real `user.message` event and is projected like any user message.
+- Budgeting charges fixed estimates for projected media (`1600` tokens per image, `2000` per
+  document), not estimates derived from base64 byte size; compaction transcripts and ACP prompts
+  render deterministic `[image omitted: <media_type>]`/`[document omitted: <media_type>]`
+  placeholders. MCP `ContentBlock::Image` and embedded image resources become canonical image
+  blocks subject to a per-result budget of 100 image blocks and 32 MiB decoded bytes, with
+  over-budget images replaced by `[MCP image omitted: media limit exceeded]`; other MCP blocks
+  become short text placeholders and `structured_content` keeps its empty-content JSON fallback.
+
+### MCP tool discovery and deferred exposure (ADR 0053 Phases 1-3)
+
+- `ma-harness` discovery uses explicit `tools/list` pagination through `rmcp::Peer::list_tools`
+  instead of `list_all_tools()`, with one overall deadline covering connection initialization and
+  every page (default 30s). The discovery transport enforces `max(MA_MCP_MAX_PAGE_RESPONSE_BYTES,
+  2 * MA_MCP_MAX_CATALOG_BYTES)` as its JSON-response and SSE-event size cap before parsing.
+- Every page is checked before its tools are accumulated against deployment limits (defaults: 64
+  pages, 2048 tools, 65536-byte cursor, 256-byte tool name, 65536-byte compact input schema,
+  4194304-byte per-server catalog, 8388608-byte raw page cap, 2048 description characters).
+  Catalog bytes are the compact serialized bytes of tool name, sanitized/truncated description,
+  and input schema.
+- Descriptions remove the Unicode tag block `U+E0000`–`U+E007F` and other invisible control and
+  format characters, collapse whitespace, and truncate by Unicode scalar value without splitting
+  UTF-8. Tool names are never truncated or renamed; an overlong name fails discovery.
+- Any violation fails closed with no partial catalog, keeps the official
+  `mcp_connection_failed_error` mapping, and reports the server name, limit name, and observed
+  value or cap. Discovery runs from the harness step path on cache misses; exposure is eager or
+  deferred according to the frozen per-thread baseline.
+- `ma-server` caches successful sanitized discovery results per workspace, canonical server URL,
+  credential binding (`vault_id`/`credential_id`), and SHA-256 token fingerprint; servers without
+  a credential use an explicit anonymous identity. Cache hits skip `tools/list`; failed discovery
+  is never cached. Entries expire after `MA_MCP_LIST_CACHE_TTL_SECONDS` (default 60; `0` disables
+  caching) and are invalidated on authentication failure and credential refresh/rotation.
+- The cache is globally bounded by `MA_MCP_LIST_CACHE_MAX_BYTES` (default 64 MiB) and
+  `MA_MCP_LIST_CACHE_MAX_ENTRIES` (default 256) with LRU eviction. Entry weight is catalog bytes
+  (compact `name`, `description`, `input_schema`) plus fixed per-entry and per-tool structural
+  overhead; an entry larger than the byte cap is not cached. Eviction only causes rediscovery.
+  The cache does not subscribe to `tools/list_changed`.
+- For each thread, `harness_mcp_tool_state` freezes the exposure baseline (`mode`, per-server
+  classification, bounded deferred-server summary, ordered `active_tools`, baseline fingerprint,
+  revision). `session.updated` changes to agent `tools`/`mcp_servers` reset the session's rows in
+  the same transaction, and a fingerprint mismatch recomputes the baseline with an empty active
+  set. `agent.thread_context_compacted` clears `active_tools` for the thread in the same commit
+  while keeping the frozen mode, classification, and summary.
+- Effective server modes are `essential` (all enabled tools eager), `discoverable` (all enabled
+  tools deferred), or `auto` (default: the aggregate of auto servers is eager only when both
+  `MA_MCP_MAX_EAGER_TOOLS` and `MA_MCP_MAX_EAGER_CATALOG_BYTES` are met, otherwise every auto
+  server is deferred). Per-server overrides keyed by canonical server URL are deployment-only
+  configuration via `MA_MCP_SERVER_POLICIES_JSON`; no MCP fields are added to public API shapes.
+- When at least one server is deferred, the model request includes the stable internal meta-tools
+  `search_mcp_tools` and `select_mcp_tools` in addition to stable base tools; active deferred MCP
+  tools follow in persisted activation order. `search_mcp_tools` searches the enabled in-memory
+  catalog and returns bounded JSON (<= 32768 bytes) without changing state. `select_mcp_tools`
+  supports `append` (1-32 names) and `replace` (0-32 names; empty releases all), preserves order,
+  treats already-active names idempotently, caps active deferred tools at 32, and fails without
+  changing state on invalid or over-cap requests. Successful selections persist `active_tools`
+  in `harness_mcp_tool_state` in the same `HarnessCommit` transaction as the canonical
+  `agent.tool_use`/`agent.tool_result` pair (`evaluated_permission: "allow"`) and a completed
+  `harness_tool_calls` row with family `builtin`. Meta-tool calls are server-local and
+  synchronous: no worker dispatch and no confirmation park. The names are reserved by API/harness
+  collision validation and no new session event types are introduced. A reserved meta-tool call
+  on a thread without a deferred exposure plan is recorded with `evaluated_permission: "deny"`
+  and returns a fail-closed error result.
+- Active and eager MCP tools keep the normal `agent.mcp_tool_use`/`agent.mcp_tool_result`,
+  permission, confirmation, and execution behavior. A model call to a deferred MCP tool that is
+  not active fails closed with `agent.mcp_tool_use` (`evaluated_permission: "deny"`) and an error
+  `agent.mcp_tool_result` instructing the model to call `select_mcp_tools` first; no execution is
+  dispatched. Invalid input for an inactive deferred tool follows the same fail-closed path.
+- The deferred-server summary is appended to the system prompt only in deferred mode. Tool cache
+  breakpoints remain at most four (system prompt, last stable-base tool, final active deferred
+  tool, newest message boundary); `ma-provider` maps both tool breakpoints or degrades to the
+  single final tool breakpoint.
+- `native@1` advertises the `mcp_tool_exposure` capability and serves deferred exposure. Drivers
+  without it (ACP and the embedded `local-runner`) stay eager-only and never receive internal
+  meta-tools; exposure mode is deployment policy rather than snapshot data, so admission does not
+  reject snapshots solely because the driver lacks the capability.
 
 ## 8. Command semantics
 
@@ -483,14 +664,29 @@ Rules:
   config (`always_allow` or `always_ask`).
 - `always_ask` emits the tool-use event with the official `evaluated_permission` value and parks
   the call in `WaitingForConfirmation`.
-- `user.tool_confirmation` `allow` releases the call to the worker (or custom continuation), or
-  revalidates and executes a server-side web tool under the harness lease fence (ADR 0044).
+- `user.tool_confirmation` `allow` revalidates the call against the current agent snapshot before
+  executing: worker-dispatched builtin calls verify the snapshot digest bound when confirmation was
+  requested, the canonical tool-use event binding, family, and current permission, and fail closed
+  with an error `agent.tool_result` without creating or dispatching work; legacy pending builtin
+  confirmations without a bound snapshot digest also fail closed and must be re-requested. MCP calls
+  verify the snapshot digest, server/tool binding, enabled state, and permission; web calls verify
+  the tool name and current permission before executing under the harness lease fence (ADR 0044).
   `deny` settles the call with an `agent.tool_result` error (`is_error: true`, using
   `deny_message` or the official default deny message) and returns it to the model.
+- In the embedded local runner, `AgentRunner::run`/`resume` own the snapshot for the whole driver
+  call, so it cannot change between planning and confirmation through the current API. The
+  post-`allow` catalog re-derivation is therefore a defensive consistency check rather than a live
+  reaction to external snapshot updates; if the snapshot does differ, the confirmed call fails
+  closed with an error tool result and never reaches the executor.
 - Custom tools emit `agent.custom_tool_use` and wait for `user.custom_tool_result`; the harness
   materializes the canonical `agent.tool_result` event.
 - Built-in `web_fetch` and `web_search` calls use family `web` in `harness_tool_calls`, are
   executed by the server harness with typed error results, and are never dispatched to workers.
+- The `agent_toolset_20260401` built-in tool definitions exposed to the model describe `bash` as
+  a persistent shell with optional `restart: boolean` (and `command` required only for a normal
+  non-restart call), matching the pinned SDK/OpenAPI input shape (ADR 0050). The server passes
+  canonical `agent.tool_use` input through unchanged to the worker; shell state, Gone handling,
+  and `restart` belong to the worker sandbox/claim.
 
 ### Multiagent coordinator threads (ADR 0045)
 
@@ -501,8 +697,13 @@ Rules:
 - Only a multiagent coordinator's primary thread receives the reserved server-internal
   `delegate_to_agent` tool (permission always allow, no confirmation); child snapshots cannot spawn
   and the store also rejects non-primary spawns. Input schema is `{agent_id, message}`; the catalog
-  description lists roster names/descriptions. The tool is not part of builtin/custom/MCP catalogs,
-  and snapshots/config updates declaring a reserved custom or MCP collision fail closed.
+  description lists roster names/descriptions. The tool is not part of builtin/custom/MCP catalogs.
+  `ToolCatalog::validate_snapshot_tools` gates catalog construction and capability admission,
+  rejecting duplicate toolsets, duplicate custom or config names, custom names colliding with
+  built-in or delegation names, invalid custom names, and MCP configs whose predicted
+  `{server}_{tool}` flattening equals `delegate_to_agent`; discovered MCP flatten collisions remain
+  fail-closed at registration, and legacy snapshots declaring reserved names fail closed at session
+  admission and update.
 - A mixed-call model output commits atomically: model events, every `agent.tool_use` event,
   `harness_tool_calls` rows (family `subagent` for delegation), child `session_threads` and queued
   `harness_runs` rows, and official thread events (`session.thread_created` on primary,
@@ -528,7 +729,8 @@ Rules:
   harness commits for primary and child threads; usage snapshots completed model attempts on
   idle/transition (null before first idle; stats null before first transition), primary
   `startup_seconds` records time from thread creation to the first `running` transition (children
-  record `0`), and session usage aggregates all attempts. Session archive/termination terminates
+  record `0`), and session usage aggregates all model attempts (outcome judge usage is reported on
+  end spans and in `usage_ledger` instead, ADR 0047). Session archive/termination terminates
   every non-terminated child thread, including idle and `requires_action` children, emitting one
   `session.thread_status_terminated` per child. Budget exhaustion terminates active child threads
   (no non-schema thread idle stop reason) and settles the parent call with a budget error.
@@ -542,6 +744,52 @@ Rules:
   `user.tool_result`, and hydrates the union of coordinator and roster custom skills (failing on
   version/directory conflicts). Unmodified official workers hydrate only top-level
   `session.agent.skills`.
+
+### Outcome evaluation (ADR 0047)
+
+- `user.define_outcome` is an actionable primary-thread event that wakes the harness run and
+  records a `pending` aggregate row. Active outcome and next 0-indexed iteration are derived from
+  canonical events (`user.define_outcome`, `user.message`, `user.interrupt`, span events); server
+  feedback messages with the exact `<outcome_feedback iteration="N">...</outcome_feedback>`
+  envelope do not supersede. A new client `user.message` or primary/broadcast `user.interrupt`
+  before a start span supersedes the active outcome without spans and leaves the existing row
+  unchanged.
+- Evaluation runs at the primary thread's end-of-turn inside the same claimed run: the end-of-turn
+  model output plus `span.outcome_evaluation_start` and one immediate
+  `span.outcome_evaluation_ongoing` commit atomically, then the judge runs, then
+  `span.outcome_evaluation_end` links `outcome_evaluation_start_id` with `result`, `explanation`,
+  and mandatory aggregate `usage` (cumulative across judge retries, four counters, zeros when
+  absent). The session stays `running`; terminal verdicts settle idle `end_turn`.
+- `sessions.outcome_evaluations` rows start `pending`, become `running` when a primary model
+  request starts while the active outcome is `pending`/`needs_revision` (agent producing or
+  revising; child model requests are ignored and superseded rows stay unchanged), become
+  `evaluating` on evaluation start/ongoing spans, and project the end result with `completed_at`
+  only for terminal verdicts. Interrupt or budget stops before a start span leave the last
+  non-terminal state (`pending`, `running`, or `needs_revision`).
+- `max_iterations` defaults to 3 and clamps to 20. A `needs_revision` on the last allowed cycle
+  becomes terminal `max_iterations_reached`; the turn settles idle directly (no final
+  acknowledgment turn, recorded as a compatibility deviation). `needs_revision` otherwise commits
+  its end span plus a server-written feedback `user.message` atomically and the next loop step is
+  the revision model turn.
+- The judge uses the primary thread's agent snapshot model through the existing resolver, a
+  claims-are-not-proof/untrusted-tool-data prompt, strict `satisfied`/`needs_revision` JSON
+  validation, up to three retries with merged usage, and failure mapping: exhausted retries →
+  `needs_revision`; construction/route failure → `failed`; interrupt → `interrupted`.
+- Evidence is built from the primary-visible canonical projection (including cross-posted child
+  tool/thread events with thread ids) without using truncated model-context text: event whitelist,
+  recursive secret redaction (secret/token/password/authorization/authentication/credential/cookie/
+  api-key keys, auth segments, and bearer/key-prefixed strings; unrelated names such as `author`
+  or bare `key` fields stay visible), 50,000-character budget, and incomplete/failed flags that
+  forbid `satisfied` (historical failures remain sticky across the session trajectory). Judge
+  explanations are trimmed and capped at 4,096 characters on end spans, aggregates, and feedback.
+  Rubrics are inline text or lazily resolved workspace-scoped files from `BlobStore` each iteration
+  (1 MiB/262,144-character bounds, sanitized failure reasons).
+- Judge usage is recorded in `usage_ledger` with deterministic synthetic
+  `matt_outcome_<start id suffix>` attempt ids, appears on the end span, and counts toward
+  workspace budgets/cost; `sessions.usage` and thread usage remain harness-model-attempt sums.
+  Budget checks include pending model and judge usage and stop evaluation/revision with idle
+  `budget_reached`. Evaluation is skipped while any session tool call is open (including parked
+  children) and resumes after the settling event.
 
 ### Worker tool execution and fencing
 
@@ -571,9 +819,18 @@ Rules:
   `interrupted: the execution was lost before this tool finished; it was not re-run automatically`),
   and emits `session.status_idle` with `stop_reason = {"type": "end_turn"}`. Completed results are
   preserved.
-- The official idle `requires_action` interrupt behavior is preserved: an interrupt against an
-  idle `requires_action` session is accepted as a no-op and does not resolve pending event IDs.
+- An interrupt against an idle `requires_action` session or thread wakes the parked run and
+  settles it: canonical results already present are preserved, every unresolved open call is
+  closed with the standard interrupted error result, dispatched work is stopped, and the session
+  transitions to idle `end_turn` (a targeted child thread terminates) with a terminal cancelled
+  run. A re-emitted `requires_action` status does not clear a pending interrupt, and a
+  `session.status_running`/`session.thread_status_running` commit with a pending interrupt is
+  rejected until cancellation settles the turn.
 - An interrupt against an already normal-idle session is a no-op.
+- During outcome evaluation, a primary interrupt observed while the judge stream or retry wait is
+  active ends the cycle with `interrupted` and idle `end_turn`/cancelled run; an interrupt observed
+  before the start span emits no outcome span. Budget exhaustion takes precedence over a
+  `needs_revision` revision turn.
 - On multiagent sessions, a targeted `user.interrupt` applies only to the named thread and a
   broadcast interrupt (no `session_thread_id`) is stored once on the primary thread and observed by
   every active non-archived thread run. Cancelling a parent turn terminates only active child runs
@@ -584,8 +841,11 @@ Rules:
 
 - Provider errors are classified by the adapter into retryable and terminal categories. The
   native harness retries retryable failures at the same step with bounded exponential backoff and
-  jitter, honoring `Retry-After` up to the policy cap. Default maximum model attempts per step is
-  `3` (`MA_HARNESS_MAX_MODEL_ATTEMPTS`).
+  additive jitter of at most 25% of the base delay, honoring `Retry-After` up to the policy cap
+  (the complete delay never exceeds that cap). Retry sleeps are clamped to the remaining step
+  budget and an insufficient remaining budget ends the step as `exhausted` without sleeping; a
+  context-overflow recovery retry consumes one model attempt toward the per-step budget. Default
+  maximum model attempts per step is `3` (`MA_HARNESS_MAX_MODEL_ATTEMPTS`).
 - Retryable failure emits `session.error` with the error type and `retry_status: retrying`, plus
   `session.status_rescheduled` while the retry is scheduled. The attempt row and span end event
   record the failed attempt; completed earlier steps remain durable.
@@ -593,6 +853,9 @@ Rules:
   `session.status_idle` with `stop_reason = {"type": "retries_exhausted"}`.
 - Terminal provider/configuration failure emits `session.error` with `retry_status: terminal` and
   transitions the session to `session.status_terminated`.
+- The outer driver-step watchdog timeout closes any started model attempt as `aborted` with an
+  error `span.model_request_end` before emitting the terminal `session.error` and settling the
+  session as terminated (or a child thread as idle `retries_exhausted`).
 - Retry attempts never duplicate already-committed canonical assistant/tool events. An unfinished
   attempt has no canonical `agent.message`/`agent.tool_use` events.
 
@@ -673,29 +936,35 @@ On acquiring a harness run lease, before any new model request:
 1. **Stale model attempt**: any `harness_model_attempts` row in `started` without a committed
    terminal span end is marked `aborted`. No partial assistant output is synthesized. If the step
    has retry budget, it is retried; otherwise the normal retry-exhausted transition is emitted.
-2. **Accepted worker/client result not materialized**: if an open tool call has a matching
+2. **Orphan outcome span**: any primary-thread `span.outcome_evaluation_start` without a matching
+   `span.outcome_evaluation_end` (`outcome_evaluation_start_id`) is closed with a deterministic
+   `interrupted` end event (id derived from `outcome-evaluation-interrupted:<start id>`, zero usage,
+   fixed execution-loss explanation); the commit also settles the primary thread idle `end_turn`
+   and completes the run under the lease fence so recovery does not start a new model turn.
+3. **Accepted worker/client result not materialized**: if an open tool call has a matching
    `user.tool_result` / `user.custom_tool_result` and no canonical `agent.tool_result`, materialize
    one canonical result in a fenced transaction.
-3. **Open built-in tool call**: if the associated environment work claim is still live, remain in
+4. **Open built-in tool call**: if the associated environment work claim is still live, remain in
    `waiting_worker`; if the work item is stopped/stopping or the claim was lost, close the call
    with an `agent.tool_result` error:
    `Tool outcome unknown: operation may have committed; another attempt requires explicit authorization.`
    A server-executed `web` call left `dispatched` without a worker work id is closed the same way;
    never auto-rerun an uncertain tool call.
-4. **Pending client action**: custom tool calls and confirmations remain parked in
+5. **Pending client action**: custom tool calls and confirmations remain parked in
    `requires_action` with the remaining event IDs.
-5. **Open subagent delegation**: for a `waiting_thread` call, resolve durable child state:
+6. **Open subagent delegation**: for a `waiting_thread` call, resolve durable child state:
    child idle `end_turn` completes with the child result; child still queued/running/rescheduling or
    idle `requires_action` keeps the parent parked and ensures the child run is runnable; child
    terminated/archived/missing or idle `retries_exhausted` completes with an error. After any
    settlement, re-derive remaining open calls under the wait-state priority.
-6. **Interrupt/stop request**: if a running turn was marked interrupted and the old owner lost
+7. **Interrupt/stop request**: if a running turn was marked interrupted and the old owner lost
    its lease, the new owner finalizes the cancellation using the interrupt rules above.
-7. **Orphaned running status**: if the session is marked running with no unresolved tool calls,
+8. **Orphaned running status**: if the session is marked running with no unresolved tool calls,
    no pending model attempt, and no accepted input to process, emit `session.status_idle` with
    `end_turn` so a crash cannot strand a session.
 
-All recovery transitions are fenced by the acquired lease epoch and are idempotent.
+All recovery transitions are fenced by the acquired lease epoch and are idempotent; deterministic
+outcome end event ids plus canonical event dedupe make replayed outcome recovery a safe no-op.
 
 ## 10. Server integration, SSE, and configuration
 
@@ -713,7 +982,10 @@ All recovery transitions are fenced by the acquired lease epoch and are idempote
   - live `event_start` / `event_delta` preview frames while a model response streams (not stored;
     local to the publishing server replica and lossy under lag);
   - canonical committed events in sequence order through a shared per-session fan-out pump with
-    authoritative `session_events` replay on reconnect, lag, or sequence gaps.
+    authoritative `session_events` replay on reconnect, lag, or sequence gaps;
+  - on session deletion, one canonical `session.deleted` frame (merged from
+    `session_deleted_events`, visible on both session and thread views) after any earlier buffered
+    events, then stream EOF; reconnect after deletion still returns `404`.
 - Worker tool-result submissions use the existing session event endpoint with session-token auth.
   The harness strengthens validation to require an open matching tool call and current claim generation;
   existing worker claim fencing behavior is preserved.
@@ -736,31 +1008,33 @@ All recovery transitions are fenced by the acquired lease epoch and are idempote
 
 ### Server-side harness (this design)
 
-1. Add `ma-harness` contracts, event mapping over `opencode-ai` plain-data schema types, native
-   state machine, retry classification, context derivation, and pure unit tests with in-memory
-   provider/store doubles.
+1. Add `ma-harness` contracts, provider-neutral `ma_harness::model` types and provider port, event
+   mapping, native state machine, retry classification, context derivation, and pure unit tests
+   with in-memory provider/store doubles.
 2. Add migration for `harness_runs`, `harness_model_attempts`, `harness_tool_calls`, and internal
    harness id/version columns with `native`/`1` defaults.
 3. Implement `ma-store` harness ports with fenced commits, lease scheduler queries, worker-result
    validation, and recovery queries.
-4. Add `ma-provider` wrapping pinned `opencode-ai` (`rustls-ring` + `anthropic`), mapping
-   `Request`/`StreamEvent`/`AiError` to Runtide events and testing against a local mock SSE
-   server.
+4. Add `ma-provider` wrapping pinned `opencode-ai` (`rustls-ring` + `anthropic`) behind the
+   ADR 0035 anti-corruption layer, mapping between `ma_harness::provider::ModelRequest`,
+   `ma_harness::model::ModelStreamEvent`, and `ProviderFailure` on one side and `opencode-ai`
+   requests/events/errors on the other, and testing against a local mock SSE server.
 5. Wire the scheduler, provider configuration, SSE previews, and harness registry into
    `ma-server`.
 6. Add integration tests for the end-to-end harness acceptance flow with a mock provider and simulated official
    worker event submissions; verify restart/reclaim recovery and fencing.
-7. Add deterministic replay fixtures (Chidori + `opencode-ai-replay` model): recorded provider
-   streams/cassettes (using `opencode-ai`'s `testing` feature or our own read-only fixture
-   transport) plus canonical event/tool-result fixtures; replay with no network or live provider
-   calls and fail loudly on schema-version, request-manifest, or replay-divergence mismatch.
+7. Add deterministic replay fixtures and local-runner durable replay tests: persisted event-log
+   resume, canonical event/tool-result fixtures, and in-memory provider/tool doubles, with no
+   network or live provider calls.
 
 ### Reference worker (implemented; see [`ma-worker.md`](ma-worker.md))
 
 `ma-worker` implements the official Environment Worker protocol and the `Sandbox` trait
-(development `local` and production `container` providers): claim work, hydrate files/skills/memory
-stores/GitHub repositories, stream events, execute tools, renew leases, stop cleanly. It uses the
-same event/worker contracts defined here.
+(development `local` and production `container`/Kubernetes Pod providers): claim work, hydrate
+files/skills/memory stores/GitHub repositories, stream events, execute tools, renew leases, stop
+cleanly. Bash runs in a persistent per-claim shell with cwd/env/background-job reuse, optional
+`restart`, and Gone-until-restart semantics (ADR 0050). It uses the same event/worker contracts
+defined here.
 
 ## 12. Acceptance criteria
 
@@ -769,14 +1043,22 @@ same event/worker contracts defined here.
   worker-submitted `user.tool_result` -> canonical `agent.tool_result` -> next model step ->
   `session.status_idle` (`end_turn`).
 - Interrupting a running turn aborts the active model stream/tool wait, closes unresolved tool
-  calls with canonical error results, and ends in idle `end_turn`. Idle `requires_action`
-  interrupt is a no-op.
+  calls with canonical error results, and ends in idle `end_turn`. Interrupting idle
+  `requires_action` closes unresolved open calls and settles idle `end_turn`; normal-idle
+  interrupts are no-ops.
 - A custom tool and an `always_ask` tool produce idle `requires_action` with the correct event
   IDs; partial resolution re-emits the remaining IDs; full resolution resumes running.
 - Mid-run `user.message` is consumed only at the next safe boundary; tool result order is
   deterministic in the next model request.
 - Retryable provider errors emit `retrying` then either recover or emit `exhausted` with idle
   `retries_exhausted`; terminal errors emit `terminal` and terminate.
+- A `user.define_outcome` session runs the evaluation loop in the same turn: start → immediate
+  ongoing → end spans with strict fields, transactional `outcome_evaluations` projection, default
+  and clamped `max_iterations`, `needs_revision` feedback/revision cycles, terminal
+  `satisfied`/`max_iterations_reached`/`failed`/`interrupted`, judge retry exhaustion and
+  incomplete-evidence non-satisfaction, workspace-scoped file rubrics, synthetic ledger usage and
+  budget precedence, interrupt before/after start behavior, multiagent primary-visible evidence,
+  SSE/list/replay fidelity, and deterministic idempotent orphan-span recovery.
 - Two concurrent harness owners cannot both write for one session: lease epoch fencing rejects
   the stale owner and no stale event is appended. Stale worker claim results return `412` and do
   not alter the session.

@@ -16,6 +16,10 @@ use serde_json::{Value, json};
 
 use crate::provider::ProviderFailure;
 
+#[path = "model_media.rs"]
+mod media;
+pub use self::media::{DocumentPart, ImagePart, MediaSource, ToolResultValue};
+
 /// Plain text content part.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextPart {
@@ -121,6 +125,10 @@ impl ToolCallPart {
 pub enum UserContentPart {
     /// Plain text block.
     Text(TextPart),
+    /// Image block.
+    Image(ImagePart),
+    /// Document block.
+    Document(DocumentPart),
 }
 
 /// Content part of an assistant message.
@@ -190,38 +198,8 @@ impl AssistantMessage {
     }
 }
 
-/// Value carried by a tool result sent back to the model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ToolResultValue {
-    /// Successful text tool output.
-    Text {
-        /// Output text.
-        text: String,
-    },
-    /// Error text tool output.
-    Error {
-        /// Error message text.
-        text: String,
-    },
-}
-
-impl ToolResultValue {
-    /// Creates a successful text tool result value.
-    #[must_use]
-    pub fn text(text: impl Into<String>) -> Self {
-        Self::Text { text: text.into() }
-    }
-
-    /// Creates an error tool result value.
-    #[must_use]
-    pub fn error(text: impl Into<String>) -> Self {
-        Self::Error { text: text.into() }
-    }
-}
-
 /// Single tool result paired with an earlier [`ToolCallPart`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolResultPart {
     /// Matching tool call identifier.
     pub id: String,
@@ -244,7 +222,7 @@ impl ToolResultPart {
 }
 
 /// Message carrying one or more tool results.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolMessage {
     /// Tool results corresponding to the preceding assistant tool calls.
     #[serde(default)]

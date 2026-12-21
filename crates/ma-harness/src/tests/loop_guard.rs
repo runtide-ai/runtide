@@ -469,7 +469,9 @@ fn step_input(events: Vec<StoredEvent>) -> DriverStepInput {
         events: Arc::from(events.into_boxed_slice()),
         attempts: HashMap::new(),
         discovered_mcp: BTreeMap::new(),
+        mcp_exposure: crate::policy::McpExposurePlan::default(),
         memory_stores: Vec::new(),
+        skills: Vec::new(),
         max_attempts: 1,
         step_timeout: Duration::from_secs(5),
     }
@@ -578,4 +580,58 @@ async fn context_overflow_fails_before_begin_attempt() {
         other => panic!("expected failed outcome, got {other:?}"),
     }
     assert_eq!(host.begin_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn long_history_decisions_only_depend_on_trailing_rounds() {
+    let config = LoopGuardConfig::default();
+    let same = || bash_repeat(json!({"command": "cargo test"}));
+    let history: Vec<Vec<Call>> = (0..1_500)
+        .map(|n| bash_repeat(json!({"command": format!("step-{n}")})))
+        .collect();
+    assert_eq!(
+        evaluate(&rounds(&history), &config),
+        LoopGuardDecision::Allow
+    );
+
+    let mut soft = history.clone();
+    soft.extend([same(), same(), same()]);
+    assert!(matches!(
+        evaluate(&rounds(&soft), &config),
+        LoopGuardDecision::Soft { .. }
+    ));
+
+    let mut hard = history;
+    hard.extend([same(), same(), same(), same(), same()]);
+    assert!(matches!(
+        evaluate(&rounds(&hard), &config),
+        LoopGuardDecision::Stop { .. }
+    ));
+
+    let mut stale_streak: Vec<Vec<Call>> = (0..1_500).map(|_| same()).collect();
+    stale_streak.push(bash_repeat(json!({"command": "fresh"})));
+    assert_eq!(
+        evaluate(&rounds(&stale_streak), &config),
+        LoopGuardDecision::Allow,
+        "a long expired streak outside the trailing window cannot trigger"
+    );
+
+    let mut seq = 1i64;
+    let mut scoped = Vec::new();
+    for n in 0..500 {
+        let calls = bash_repeat(json!({"command": format!("a-{n}")}));
+        scoped.extend(tagged_round(&mut seq, "thread-a", &calls));
+    }
+    let repeated_call = || Call::bash(json!({"command": "cargo test"}));
+    for _ in 0..3 {
+        scoped.extend(tagged_round(&mut seq, "thread-b", &[repeated_call()]));
+    }
+    assert_eq!(
+        evaluate_for_thread(&scoped, "thread-a", &config),
+        LoopGuardDecision::Allow
+    );
+    assert!(matches!(
+        evaluate_for_thread(&scoped, "thread-b", &config),
+        LoopGuardDecision::Soft { .. }
+    ));
 }

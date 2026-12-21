@@ -8,9 +8,9 @@ use ma_harness::model::{
     ModelEventStream, ModelStreamEvent, ModelUsage, ReasoningDeltaEvent, ReasoningEndEvent,
     ReasoningPart, ReasoningStartEvent, StepFinishEvent, TextDeltaEvent, TextEndEvent, TextPart,
     TextStartEvent, ToolCallEvent, ToolCallPart, ToolDefinition, ToolEntry, ToolInputErrorEvent,
-    ToolMessage, ToolResultPart, ToolResultValue, UserContentPart,
+    ToolMessage, ToolResultPart, UserContentPart,
 };
-use ma_harness::provider::ProviderFailure;
+use ma_harness::provider::{CacheBreakpoints, ProviderFailure};
 use ma_harness::retry::{ProviderErrorKind, official_error_type};
 use opencode_ai::error::{AiError, AiErrorReason};
 use opencode_ai::schema::events::StreamEvent;
@@ -21,18 +21,33 @@ use opencode_ai::{
     FinishReason as OcFinishReason, Usage as OcUsage,
 };
 
+mod media;
+
 #[cfg(test)]
 mod tests;
 
-pub(crate) fn to_oc_messages_with_cache(
+pub(crate) fn to_oc_messages_for_model(
     messages: Vec<Message>,
     breakpoint: Option<usize>,
+    model: &opencode_ai::Model,
+) -> Vec<oc_msg::Message> {
+    to_oc_messages_with_capabilities(
+        messages,
+        breakpoint,
+        media::MediaCapabilities::from_model(model),
+    )
+}
+
+fn to_oc_messages_with_capabilities(
+    messages: Vec<Message>,
+    breakpoint: Option<usize>,
+    capabilities: media::MediaCapabilities,
 ) -> Vec<oc_msg::Message> {
     messages
         .into_iter()
         .enumerate()
         .map(|(index, message)| {
-            let mut converted = to_oc_message(message);
+            let mut converted = to_oc_message(message, capabilities);
             if Some(index) == breakpoint {
                 mark_message_cache(&mut converted);
             }
@@ -44,8 +59,16 @@ pub(crate) fn to_oc_messages_with_cache(
 fn mark_message_cache(message: &mut oc_msg::Message) {
     match message {
         oc_msg::Message::User(user) => {
-            if let Some(oc_msg::UserContentPart::Text(part)) = user.content.last_mut() {
-                part.cache = Some(CacheHint::ephemeral());
+            if let Some(part) = user.content.last_mut() {
+                match part {
+                    oc_msg::UserContentPart::Text(part) => {
+                        part.cache = Some(CacheHint::ephemeral());
+                    }
+                    oc_msg::UserContentPart::Media(part) => {
+                        part.cache = Some(CacheHint::ephemeral());
+                    }
+                    _ => {}
+                }
             }
         }
         oc_msg::Message::Tool(tool) => {
@@ -82,11 +105,25 @@ fn mark_message_cache(message: &mut oc_msg::Message) {
 
 pub(crate) fn to_oc_tools_with_cache(
     tools: Vec<ToolEntry>,
-    cache_last: bool,
+    breakpoints: CacheBreakpoints,
 ) -> Vec<oc_tools::ToolEntry> {
     let mut mapped: Vec<oc_tools::ToolEntry> = tools.into_iter().map(to_oc_tool_entry).collect();
-    if cache_last && let Some(oc_tools::ToolEntry::Tool(definition)) = mapped.last_mut() {
-        definition.cache = Some(CacheHint::ephemeral());
+    let mut marked = Vec::with_capacity(2);
+    if let Some(index) = breakpoints.stable_tool_index
+        && index < mapped.len()
+    {
+        marked.push(index);
+    }
+    if breakpoints.tools
+        && let Some(index) = mapped.len().checked_sub(1)
+        && !marked.contains(&index)
+    {
+        marked.push(index);
+    }
+    for index in marked {
+        if let Some(oc_tools::ToolEntry::Tool(definition)) = mapped.get_mut(index) {
+            definition.cache = Some(CacheHint::ephemeral());
+        }
     }
     mapped
 }
@@ -121,7 +158,7 @@ pub(crate) fn map_ai_error(error: AiError) -> ProviderFailure {
     }
 }
 
-fn to_oc_message(message: Message) -> oc_msg::Message {
+fn to_oc_message(message: Message, capabilities: media::MediaCapabilities) -> oc_msg::Message {
     match message {
         Message::System(system) => oc_msg::Message::system(system.content),
         Message::User(user) => {
@@ -132,6 +169,10 @@ fn to_oc_message(message: Message) -> oc_msg::Message {
                     UserContentPart::Text(text) => {
                         oc_msg::UserContentPart::Text(to_oc_text_part(text))
                     }
+                    UserContentPart::Image(image) => media::to_oc_user_image(image, capabilities),
+                    UserContentPart::Document(document) => {
+                        media::to_oc_user_document(document, capabilities)
+                    }
                 })
                 .collect();
             oc_msg::Message::user_parts(parts)
@@ -139,7 +180,7 @@ fn to_oc_message(message: Message) -> oc_msg::Message {
         Message::Assistant(assistant) => {
             oc_msg::Message::Assistant(to_oc_assistant_message(assistant))
         }
-        Message::Tool(tool) => oc_msg::Message::Tool(to_oc_tool_message(tool)),
+        Message::Tool(tool) => oc_msg::Message::Tool(to_oc_tool_message(tool, capabilities)),
     }
 }
 
@@ -258,15 +299,15 @@ fn from_oc_assistant_message(assistant: oc_msg::AssistantMessage) -> AssistantMe
     }
 }
 
-fn to_oc_tool_message(tool: ToolMessage) -> oc_msg::ToolMessage {
+fn to_oc_tool_message(
+    tool: ToolMessage,
+    capabilities: media::MediaCapabilities,
+) -> oc_msg::ToolMessage {
     let parts = tool
         .content
         .into_iter()
         .map(|ToolResultPart { id, name, value }| {
-            let value = match value {
-                ToolResultValue::Text { text } => oc_tools::ToolResultValue::text(text),
-                ToolResultValue::Error { text } => oc_tools::ToolResultValue::error(text),
-            };
+            let value = media::to_oc_tool_result_value(value, capabilities);
             oc_msg::ToolResultPart::new(id, name, value)
         })
         .collect();

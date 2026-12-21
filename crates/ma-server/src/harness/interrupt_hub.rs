@@ -14,8 +14,12 @@ use tokio::sync::{broadcast, watch};
 pub(super) const FALLBACK_DB_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Tracks active session subscriptions and notification-driven dirty flags.
+///
+/// One session can be claimed by concurrent runs (for example the primary
+/// thread and a child thread), so each session keeps one dirty flag per live
+/// subscription and notifications fan out to all of them.
 pub(super) struct InterruptHub {
-    pub(super) active: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub(super) active: Mutex<HashMap<String, Vec<Arc<AtomicBool>>>>,
     listener_ready: AtomicBool,
 }
 
@@ -27,11 +31,14 @@ impl InterruptHub {
         }
     }
 
-    /// Registers an active session. The returned guard unregisters on drop.
+    /// Registers an active session subscription. The returned guard unregisters
+    /// only its own entry on drop.
     pub(super) fn subscribe(self: &Arc<Self>, session_id: &str) -> InterruptSubscription {
         let dirty = Arc::new(AtomicBool::new(false));
         self.lock_active()
-            .insert(session_id.to_owned(), Arc::clone(&dirty));
+            .entry(session_id.to_owned())
+            .or_default()
+            .push(Arc::clone(&dirty));
         InterruptSubscription {
             hub: Arc::clone(self),
             session_id: session_id.to_owned(),
@@ -40,17 +47,22 @@ impl InterruptHub {
         }
     }
 
-    /// Marks one active session dirty after a notification.
+    /// Marks every subscription for an active session dirty after a notification.
     pub(super) fn mark_dirty(&self, session_id: &str) {
-        if let Some(dirty) = self.lock_active().get(session_id) {
-            dirty.store(true, Ordering::Release);
+        let active = self.lock_active();
+        if let Some(subscribers) = active.get(session_id) {
+            for dirty in subscribers {
+                dirty.store(true, Ordering::Release);
+            }
         }
     }
 
-    /// Marks every active session dirty (used on broadcast lag or reconnect).
+    /// Marks every active session subscription dirty (used on broadcast lag or reconnect).
     pub(super) fn mark_all_dirty(&self) {
-        for dirty in self.lock_active().values() {
-            dirty.store(true, Ordering::Release);
+        for subscribers in self.lock_active().values() {
+            for dirty in subscribers {
+                dirty.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -66,7 +78,7 @@ impl InterruptHub {
         self.listener_ready.load(Ordering::Acquire)
     }
 
-    fn lock_active(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<AtomicBool>>> {
+    fn lock_active(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<Arc<AtomicBool>>>> {
         match self.active.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -118,10 +130,14 @@ impl InterruptSubscription {
 impl Drop for InterruptSubscription {
     fn drop(&mut self) {
         let mut active = self.hub.lock_active();
-        if active
-            .get(&self.session_id)
-            .is_some_and(|dirty| Arc::ptr_eq(dirty, &self.dirty))
-        {
+        let session_removed = match active.get_mut(&self.session_id) {
+            Some(subscribers) => {
+                subscribers.retain(|dirty| !Arc::ptr_eq(dirty, &self.dirty));
+                subscribers.is_empty()
+            }
+            None => false,
+        };
+        if session_removed {
             active.remove(&self.session_id);
         }
     }

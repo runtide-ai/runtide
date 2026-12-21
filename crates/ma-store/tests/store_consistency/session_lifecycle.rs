@@ -25,7 +25,7 @@ use super::unique;
 
 /// Creates a session whose initial user message queues a harness run and a
 /// session work item, and returns `(workspace_id, session_id, env_id)`.
-async fn claimable_session(store: &Store) -> (String, String, String) {
+pub(super) async fn claimable_session(store: &Store) -> (String, String, String) {
     let workspace_id = unique("ws_lifecycle");
     let agent_id = unique("agt_lifecycle");
     let env_id = unique("env_lifecycle");

@@ -13,14 +13,14 @@ use ma_store::harness::{
 };
 use ma_store::sessions::SessionRow;
 
-use super::history::stored_event;
+use super::history::{HarnessHistory, stored_event};
 use super::subagent::ThreadContext;
 use serde_json::{Value, json};
 
 use super::mcp_runtime::McpRuntimeFailure;
 use super::support::{
     completed_call, find_canonical_result, find_user_result, is_open_call, mcp_text_content,
-    new_event, snapshot_sha256, tool_result_event,
+    new_event, snapshot_sha256, tool_result_event, tool_result_event_from_content,
 };
 use super::{
     ConfirmedMcpCall, FencedOutcome, HarnessError, HarnessRuntime, INTERRUPTED_RESULT,
@@ -185,6 +185,24 @@ impl HarnessRuntime {
             .await
     }
 
+    pub(super) async fn cancel_after_interrupt_from_history(
+        &self,
+        lease: &HarnessLease,
+        ctx: &ThreadContext,
+        history: &mut HarnessHistory,
+    ) -> Result<(), HarnessError> {
+        history.refresh_events(&self.store, lease).await?;
+        let open_calls: Vec<HarnessToolCallRow> = self
+            .store
+            .list_session_tool_calls(&lease.workspace_id, &lease.session_id)
+            .await?
+            .into_iter()
+            .filter(|call| call.thread_id == lease.thread_id && is_open_call(&call.state))
+            .collect();
+        self.cancel_for_interrupt(lease, ctx, &open_calls, history.events())
+            .await
+    }
+
     pub(super) fn revalidate_confirmed_mcp(
         &self,
         session: &SessionRow,
@@ -317,13 +335,13 @@ impl HarnessRuntime {
                 && call.family != "subagent"
                 && let Some(result) = find_user_result(event_rows, call)
             {
-                let text = events::content_text(result.data.get("content"));
                 let is_error = result
                     .data
                     .get("is_error")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let draft = tool_result_event(call, &text, is_error, &ts);
+                let draft =
+                    tool_result_event_from_content(call, result.data.get("content"), is_error, &ts);
                 let id = draft.id.clone();
                 evs.push(new_event(draft));
                 call_writes.push(completed_call(

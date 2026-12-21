@@ -84,13 +84,18 @@ pub struct RetentionSweepResult {
     pub session_tombstones: u64,
     /// Expired audit rows deleted.
     pub audit_rows_deleted: u64,
+    /// Expired `session.deleted` sentinel rows purged.
+    pub session_deleted_events_purged: u64,
 }
 
 impl RetentionSweepResult {
     /// Returns `true` when the sweep changed nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.event_tombstones == 0 && self.session_tombstones == 0 && self.audit_rows_deleted == 0
+        self.event_tombstones == 0
+            && self.session_tombstones == 0
+            && self.audit_rows_deleted == 0
+            && self.session_deleted_events_purged == 0
     }
 }
 
@@ -356,6 +361,16 @@ impl Store {
                  WHERE t.workspace_id = $1 \
                    AND t.resource_type IN ('session', 'session_events') \
                    AND t.workspace_id = o.workspace_id AND t.resource_id = o.session_id",
+            )
+            .bind(&workspace_id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "DELETE FROM session_deleted_events AS d \
+                 USING deletion_tombstones AS t \
+                 WHERE t.workspace_id = $1 \
+                   AND t.resource_type IN ('session', 'session_events') \
+                   AND t.workspace_id = d.workspace_id AND t.resource_id = d.session_id",
             )
             .bind(&workspace_id)
             .execute(&mut *tx)

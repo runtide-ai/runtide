@@ -17,10 +17,18 @@ mod common;
 mod compaction_commit;
 #[path = "harness_incremental/idle_interrupt.rs"]
 mod idle_interrupt;
+#[path = "harness_incremental/idle_requires_action_broadcast.rs"]
+mod idle_requires_action_broadcast;
+#[path = "harness_incremental/idle_requires_action_interrupt.rs"]
+mod idle_requires_action_interrupt;
 #[path = "harness_incremental/interrupt_next_turn.rs"]
 mod interrupt_next_turn;
 #[path = "harness_incremental/interrupt_stream.rs"]
 mod interrupt_stream;
+#[path = "harness_incremental/media.rs"]
+mod media;
+#[path = "harness_incremental/model_options.rs"]
+mod model_options;
 #[path = "harness_incremental/multiagent.rs"]
 mod multiagent;
 #[path = "harness_incremental/multiagent_events.rs"]
@@ -29,8 +37,24 @@ mod multiagent_events;
 mod multiagent_interrupts;
 #[path = "harness_incremental/multiagent_lifecycle.rs"]
 mod multiagent_lifecycle;
+#[path = "harness_incremental/outcomes.rs"]
+mod outcomes;
+#[path = "harness_incremental/outcomes_multiagent.rs"]
+mod outcomes_multiagent;
+#[path = "harness_incremental/outcomes_recovery.rs"]
+mod outcomes_recovery;
+#[path = "harness_incremental/outcomes_states.rs"]
+mod outcomes_states;
+#[path = "harness_incremental/outcomes_stream.rs"]
+mod outcomes_stream;
 #[path = "harness_incremental/pluggable_harness.rs"]
 mod pluggable_harness;
+#[path = "harness_incremental/session_active.rs"]
+mod session_active;
+#[path = "harness_incremental/skills.rs"]
+mod skills;
+#[path = "harness_incremental/timeout_attempt_closure.rs"]
+mod timeout_attempt_closure;
 #[path = "harness_incremental/web_tools.rs"]
 mod web_tools;
 #[path = "harness_incremental/worker_result_fencing.rs"]

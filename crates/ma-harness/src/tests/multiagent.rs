@@ -14,7 +14,10 @@ use crate::events::{
 };
 use crate::mcp_types::McpDiscoveredTool;
 use crate::model::{Message, UserContentPart};
-use crate::policy::{DELEGATE_TO_AGENT_TOOL, EvaluatedPermission, ToolCatalog};
+use crate::policy::{
+    DELEGATE_TO_AGENT_TOOL, EvaluatedPermission, ToolCatalog, is_coordinator_snapshot,
+    resolved_roster_members,
+};
 
 fn coordinator_snapshot() -> Value {
     json!({
@@ -165,6 +168,50 @@ fn delegation_tool_catalog_exposes_only_for_resolved_coordinators_and_rejects_co
 }
 
 #[test]
+fn roster_resolution_and_session_validation_share_member_shape_rules() {
+    let caps = HarnessCapabilities::native_v1();
+    let valid = coordinator_snapshot();
+    assert_eq!(resolved_roster_members(&valid).len(), 1);
+    assert!(is_coordinator_snapshot(&valid));
+    assert!(caps.validate_session_execution(&valid).is_ok());
+
+    let mut bad_type = valid.clone();
+    bad_type["multiagent"]["agents"][0]["type"] = json!("self");
+    let mut bad_version = valid.clone();
+    bad_version["multiagent"]["agents"][0]["version"] = json!(0);
+    let mut missing_version = valid.clone();
+    missing_version["multiagent"]["agents"][0]
+        .as_object_mut()
+        .expect("member object")
+        .remove("version");
+    let mut nested_roster = valid.clone();
+    nested_roster["multiagent"]["agents"][0]["multiagent"] = json!({
+        "type": "coordinator",
+        "agents": [{"type": "self"}]
+    });
+
+    for (name, snapshot) in [
+        ("type", bad_type),
+        ("version", bad_version),
+        ("missing_version", missing_version),
+        ("nested_roster", nested_roster),
+    ] {
+        assert!(
+            resolved_roster_members(&snapshot).is_empty(),
+            "{name}: invalid rosters must not resolve delegation members"
+        );
+        assert!(
+            !is_coordinator_snapshot(&snapshot),
+            "{name}: invalid rosters must not expose coordinator mode"
+        );
+        assert!(
+            caps.validate_session_execution(&snapshot).is_err(),
+            "{name}: invalid rosters must fail closed at session admission"
+        );
+    }
+}
+
+#[test]
 fn context_projection_maps_child_received_message_and_excludes_primary_received_message() {
     let child_snapshot = coordinator_snapshot()["multiagent"]["agents"][0].clone();
     let events = vec![
@@ -220,6 +267,7 @@ fn context_projection_maps_child_received_message_and_excludes_primary_received_
     match &child_ctx.messages[0] {
         Message::User(user) => match &user.content[0] {
             UserContentPart::Text(part) => assert_eq!(part.text, "find the answer"),
+            other => panic!("expected text content, got {other:?}"),
         },
         other => panic!("expected user message, got {other:?}"),
     }

@@ -10,16 +10,22 @@ use time::OffsetDateTime;
 
 use crate::StoreError;
 
+mod deleted;
 mod events;
 mod lifecycle;
+mod outcome;
 pub mod projection;
 mod resources;
 pub(crate) mod routing;
 mod snapshot;
+mod status;
 mod threads;
+mod update;
 mod util;
 
+pub use deleted::SESSION_DELETED_EVENT_TYPE;
 use snapshot::resolve_session_agent;
+pub(crate) use status::{SessionStatusWrite, archive_session_row_tx, transition_session_status_tx};
 pub use threads::thread_cursor_key;
 use util::{
     mount_paths_overlap, normalize_mount_path, repo_name, resource_id_for, slugify,
@@ -32,7 +38,7 @@ mod tests;
 pub(crate) const SESSION_COLUMNS: &str = "id, workspace_id, environment_id, deployment_id, agent_id, \
     agent_version, agent_snapshot, title, metadata, status, stop_reason, vault_ids, \
     outcome_evaluations, usage, revision, archived_at, created_at, updated_at, harness_id, \
-    harness_version";
+    harness_version, active_since, active_seconds";
 pub(crate) const THREAD_COLUMNS: &str = "id, workspace_id, session_id, parent_thread_id, status, \
     agent_snapshot, usage, stats, archived_at, created_at, updated_at, harness_id, \
     harness_version, spawn_tool_use_id, spawn_seq, stop_reason, active_since, active_seconds";
@@ -85,6 +91,10 @@ pub struct SessionRow {
     pub harness_id: String,
     /// Harness protocol version pinned at creation.
     pub harness_version: i32,
+    /// Start of the current running interval, if the session is running.
+    pub active_since: Option<OffsetDateTime>,
+    /// Cumulative active seconds recorded before the current running interval.
+    pub active_seconds: f64,
 }
 
 /// Stored session thread.
@@ -324,8 +334,11 @@ pub(super) fn parse_domain_status(value: &str) -> Result<ma_domain::SessionStatu
 }
 
 pub(super) fn now_rfc3339() -> String {
-    OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
+    format_rfc3339(OffsetDateTime::now_utc())
+}
+
+pub(crate) fn format_rfc3339(at: OffsetDateTime) -> String {
+    at.format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
 

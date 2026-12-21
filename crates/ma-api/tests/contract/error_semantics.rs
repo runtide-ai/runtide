@@ -78,6 +78,13 @@ fn rejections() -> Vec<(&'static str, ApiError)> {
         ),
         (
             "POST /agents",
+            validate_tools(&[
+                json!({"type": "custom", "name": "bash", "description": "x", "input_schema": {"type": "object"}}),
+            ])
+            .expect_err("reserved tool collision"),
+        ),
+        (
+            "POST /agents",
             validate_skills(&[json!({"type": "custom"})]).expect_err("skill id"),
         ),
         (

@@ -334,3 +334,283 @@ async fn multiagent_roster_resolves_pins_and_fails_closed() {
     assert_eq!(roster[1]["version"], rer_resolved["version"]);
     assert!(roster[1].get("multiagent").is_none());
 }
+
+fn custom_tool(name: &str) -> Value {
+    json!({
+        "type": "custom",
+        "name": name,
+        "description": "custom tool",
+        "input_schema": {"type": "object"}
+    })
+}
+
+fn collision_cases() -> Vec<(Value, Value, Vec<&'static str>)> {
+    vec![
+        (
+            json!([
+                {"type": "agent_toolset_20260401"},
+                {"type": "agent_toolset_20260401"}
+            ]),
+            json!([]),
+            vec!["tools[1]", "tools[0]", "agent_toolset_20260401"],
+        ),
+        (
+            json!([
+                {"type": "mcp_toolset", "mcp_server_name": "docs"},
+                {"type": "mcp_toolset", "mcp_server_name": "docs"}
+            ]),
+            json!([{"type": "url", "name": "docs", "url": "https://example.com"}]),
+            vec!["tools[1]", "tools[0]", "docs"],
+        ),
+        (
+            json!([custom_tool("lookup"), custom_tool("lookup")]),
+            json!([]),
+            vec!["tools[1].name \"lookup\"", "tools[0].name \"lookup\""],
+        ),
+        (
+            json!([custom_tool("bash")]),
+            json!([]),
+            vec!["tools[0].name \"bash\"", "built-in tool"],
+        ),
+        (
+            json!([custom_tool("delegate_to_agent")]),
+            json!([]),
+            vec!["delegate_to_agent", "reserved coordinator tool"],
+        ),
+        (
+            json!([{
+                "type": "agent_toolset_20260401",
+                "configs": [{"name": "bash"}, {"name": "bash"}]
+            }]),
+            json!([]),
+            vec![
+                "tools[0].configs[1].name \"bash\"",
+                "tools[0].configs[0].name \"bash\"",
+            ],
+        ),
+        (
+            json!([{
+                "type": "mcp_toolset",
+                "mcp_server_name": "delegate",
+                "configs": [{"name": "to_agent"}]
+            }]),
+            json!([{"type": "url", "name": "delegate", "url": "https://example.com"}]),
+            vec!["tools[0].configs[0].name \"to_agent\"", "delegate_to_agent"],
+        ),
+        (
+            json!([custom_tool("bad name")]),
+            json!([]),
+            vec!["tools[0].name", "[A-Za-z0-9_-]{1,128}"],
+        ),
+    ]
+}
+
+fn valid_agent_tools() -> (Value, Value) {
+    (
+        json!([
+            {
+                "type": "agent_toolset_20260401",
+                "configs": [
+                    {"name": "bash", "permission_policy": {"type": "always_ask"}},
+                    {"name": "read"}
+                ]
+            },
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": "docs",
+                "configs": [{"name": "search"}]
+            },
+            custom_tool("lookup")
+        ]),
+        json!([{"type": "url", "name": "docs", "url": "https://example.com"}]),
+    )
+}
+
+#[tokio::test]
+async fn tool_collisions_reject_agent_create_and_update() {
+    let (router, _workspace, key) = setup().await;
+    for (tools, servers, expected) in collision_cases() {
+        let (status, rejected) = send(
+            &router,
+            "POST",
+            "/v1/agents",
+            &key,
+            Some(json!({
+                "name": "collision-agent",
+                "model": "claude-sonnet-4-6",
+                "tools": tools,
+                "mcp_servers": servers,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+        assert_eq!(
+            rejected["error"]["type"], "invalid_request_error",
+            "{rejected}"
+        );
+        let message = rejected["error"]["message"].as_str().unwrap_or_default();
+        for needle in expected {
+            assert!(
+                message.contains(needle),
+                "message {message:?} must contain {needle:?}"
+            );
+        }
+    }
+
+    let (tools, servers) = valid_agent_tools();
+    let (status, created) = send(
+        &router,
+        "POST",
+        "/v1/agents",
+        &key,
+        Some(json!({
+            "name": "valid-agent",
+            "model": "claude-sonnet-4-6",
+            "tools": tools,
+            "mcp_servers": servers,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["version"], 1);
+    let agent_id = created["id"].as_str().expect("agent id").to_owned();
+
+    for (tools, servers, expected) in collision_cases() {
+        let (status, rejected) = send(
+            &router,
+            "POST",
+            &format!("/v1/agents/{agent_id}"),
+            &key,
+            Some(json!({"tools": tools, "mcp_servers": servers})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+        assert_eq!(
+            rejected["error"]["type"], "invalid_request_error",
+            "{rejected}"
+        );
+        let message = rejected["error"]["message"].as_str().unwrap_or_default();
+        for needle in expected {
+            assert!(
+                message.contains(needle),
+                "message {message:?} must contain {needle:?}"
+            );
+        }
+    }
+    let (status, unchanged) = send(
+        &router,
+        "GET",
+        &format!("/v1/agents/{agent_id}"),
+        &key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unchanged}");
+    assert_eq!(unchanged["version"], 1);
+
+    let (status, updated) = send(
+        &router,
+        "POST",
+        &format!("/v1/agents/{agent_id}"),
+        &key,
+        Some(json!({
+            "version": 1,
+            "tools": [custom_tool("lookup_updated")],
+            "mcp_servers": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["version"], 2);
+}
+
+#[tokio::test]
+async fn tool_collisions_reject_session_overrides_and_updates() {
+    let (router, _workspace, key) = setup().await;
+    let (status, env) = send(
+        &router,
+        "POST",
+        "/v1/environments",
+        &key,
+        Some(json!({"name": "collision-env"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{env}");
+    let env_id = env["id"].as_str().expect("env id").to_owned();
+
+    let (status, agent) = send(
+        &router,
+        "POST",
+        "/v1/agents",
+        &key,
+        Some(json!({
+            "name": "session-collision-agent",
+            "model": "claude-sonnet-4-6",
+            "tools": [custom_tool("lookup")]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{agent}");
+    let agent_id = agent["id"].as_str().expect("agent id").to_owned();
+
+    for (tools, servers, expected) in collision_cases() {
+        let (status, rejected) = send(
+            &router,
+            "POST",
+            "/v1/sessions",
+            &key,
+            Some(json!({
+                "agent": {
+                    "type": "agent_with_overrides",
+                    "id": agent_id,
+                    "tools": tools,
+                    "mcp_servers": servers,
+                },
+                "environment_id": env_id,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+        assert_eq!(
+            rejected["error"]["type"], "invalid_request_error",
+            "{rejected}"
+        );
+        let message = rejected["error"]["message"].as_str().unwrap_or_default();
+        for needle in expected {
+            assert!(
+                message.contains(needle),
+                "message {message:?} must contain {needle:?}"
+            );
+        }
+    }
+
+    let (status, session) = send(
+        &router,
+        "POST",
+        "/v1/sessions",
+        &key,
+        Some(json!({"agent": agent_id, "environment_id": env_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let session_id = session["id"].as_str().expect("session id").to_owned();
+
+    for (tools, servers, expected) in collision_cases() {
+        let (status, rejected) = send(
+            &router,
+            "POST",
+            &format!("/v1/sessions/{session_id}"),
+            &key,
+            Some(json!({"agent": {"tools": tools, "mcp_servers": servers}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+        let message = rejected["error"]["message"].as_str().unwrap_or_default();
+        for needle in expected {
+            assert!(
+                message.contains(needle),
+                "message {message:?} must contain {needle:?}"
+            );
+        }
+    }
+}

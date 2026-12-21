@@ -13,15 +13,19 @@ mod aggregate;
 mod claims;
 mod context;
 mod interrupt;
+mod mcp_state;
 mod multiagent;
 mod multiagent_queries;
+mod outcome;
 
 pub(crate) use self::aggregate::recompute_session_aggregate_tx;
 pub use self::claims::CLAIM_BATCH_MAX;
+pub use self::mcp_state::{HarnessMcpToolStateRow, HarnessMcpToolStateWrite};
 pub use self::multiagent::{
     CancelChildrenMode, ChildThreadSpawn, HarnessThreadUpdate, MultiagentQuota,
 };
 pub use self::multiagent_queries::ChildDelegationState;
+pub use self::outcome::HarnessUsageWrite;
 
 const RUN_COLUMNS: &str = "id, workspace_id, session_id, thread_id, turn_start_seq, state, \
     runnable, wake_reason, cursor_seq, lease_owner, lease_epoch, lease_expires_at, \
@@ -143,7 +147,7 @@ pub struct HarnessToolCallRow {
     pub claim_generation: Option<i64>,
     /// Canonical result event id.
     pub result_event_id: Option<String>,
-    /// Digest of the agent snapshot when an MCP confirmation was requested.
+    /// Digest of the agent snapshot when a confirmation was requested.
     pub mcp_snapshot_sha256: Option<String>,
     /// Spawned child thread id for `subagent` delegation tool calls.
     pub child_thread_id: Option<String>,
@@ -238,7 +242,7 @@ pub struct HarnessToolCallWrite {
     pub claim_generation: Option<i64>,
     /// Canonical result event id.
     pub result_event_id: Option<String>,
-    /// Digest of the agent snapshot when an MCP confirmation was requested.
+    /// Digest of the agent snapshot when a confirmation was requested.
     pub mcp_snapshot_sha256: Option<String>,
     /// Spawned child thread id for `subagent` delegation tool calls.
     pub child_thread_id: Option<String>,
@@ -255,6 +259,8 @@ pub struct HarnessCommit {
     pub thread: Option<HarnessThreadUpdate>,
     /// Atomic usage delta to add to `sessions.usage` under the session lock.
     pub usage_delta: Option<Value>,
+    /// Auxiliary usage-ledger entries recorded atomically with this commit (outcome judge calls).
+    pub usage_ledger: Vec<HarnessUsageWrite>,
     /// Child threads and runs to spawn atomically with this commit.
     pub spawns: Vec<ChildThreadSpawn>,
     /// Quota enforced when spawning child threads.
@@ -273,6 +279,10 @@ pub struct HarnessCommit {
     pub attempts: Vec<HarnessAttemptWrite>,
     /// Tool calls to upsert.
     pub tool_calls: Vec<HarnessToolCallWrite>,
+    /// Clear active deferred MCP tools for the committing thread (compaction).
+    pub clear_mcp_active_tools: bool,
+    /// Upsert deferred MCP exposure state for the committing thread.
+    pub mcp_tool_state: Option<HarnessMcpToolStateWrite>,
 }
 
 /// Result of claiming a run.
@@ -287,8 +297,19 @@ pub struct ClaimedRun {
 fn is_user_follow_up_event(event_type: &str) -> bool {
     matches!(
         event_type,
-        "user.message" | "user.tool_result" | "user.custom_tool_result" | "user.tool_confirmation"
+        "user.message"
+            | "user.define_outcome"
+            | "user.tool_result"
+            | "user.custom_tool_result"
+            | "user.tool_confirmation"
     )
+}
+
+fn is_requires_action_stop(stop_reason: Option<&Value>) -> bool {
+    stop_reason
+        .and_then(|value| value.get("type"))
+        .and_then(Value::as_str)
+        == Some("requires_action")
 }
 
 fn run_id() -> String {
@@ -306,14 +327,15 @@ impl Store {
         session_status: &str,
         stop_reason: Option<&Value>,
     ) -> Result<(), StoreError> {
+        let idle_requires_action = session_status == "idle" && is_requires_action_stop(stop_reason);
+        let interrupt_wakes =
+            matches!(session_status, "running" | "rescheduling") || idle_requires_action;
         let relevant = rows
             .iter()
             .find(|row| is_user_follow_up_event(&row.event_type))
             .or_else(|| {
-                rows.iter().find(|row| {
-                    row.event_type == "user.interrupt"
-                        && matches!(session_status, "running" | "rescheduling")
-                })
+                rows.iter()
+                    .find(|row| row.event_type == "user.interrupt" && interrupt_wakes)
             });
         let Some(relevant) = relevant else {
             return Ok(());
@@ -342,11 +364,7 @@ impl Store {
         if session_status == "terminated" {
             return Ok(());
         }
-        if session_status == "idle"
-            && stop_reason
-                .and_then(|value| value.get("type"))
-                .and_then(Value::as_str)
-                == Some("requires_action")
+        if idle_requires_action
             && !matches!(
                 relevant.event_type.as_str(),
                 "user.tool_result"
@@ -643,8 +661,6 @@ impl Store {
             &lease.thread_id,
             run.turn_start_seq,
             starting_running,
-            &session.status,
-            session.stop_reason.as_ref(),
         )
         .await?;
         let primary_thread = Self::primary_thread_id(&mut tx, &lease.session_id).await?;
@@ -742,6 +758,7 @@ impl Store {
                 .await?;
             }
         }
+        outcome::record_usage_ledger_tx(&mut tx, lease, &commit.usage_ledger).await?;
         for call in &commit.tool_calls {
             sqlx::query(
                 "INSERT INTO harness_tool_calls \
@@ -772,6 +789,15 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
+        mcp_state::apply_commit_tx(
+            &mut tx,
+            &lease.workspace_id,
+            &lease.session_id,
+            &lease.thread_id,
+            commit.clear_mcp_active_tools,
+            commit.mcp_tool_state.as_ref(),
+        )
+        .await?;
         let (status_owned, extra_events) = aggregate::finalize_commit_session_tx(
             &mut tx,
             lease,

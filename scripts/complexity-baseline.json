@@ -17,7 +17,6 @@
     "crates/ma-worker/src/resources/memory.rs": 2,
     "crates/ma-worker/src/sandbox/container/api.rs": 1,
     "crates/ma-worker/src/sandbox/container/cli.rs": 1,
-    "crates/ma-worker/src/sandbox/tools.rs": 2,
     "crates/ma-worker/src/worker/lifecycle.rs": 2,
     "crates/ma-worker/src/worker/sse.rs": 1
   },
@@ -37,7 +36,6 @@
     "crates/ma-server/src/serve.rs": 619,
     "crates/ma-server/tests/api_resources.rs": 2384,
     "crates/ma-server/tests/deployments.rs": 1605,
-    "crates/ma-server/tests/extended_resources.rs": 1279,
     "crates/ma-server/tests/harness_recovery_faults.rs": 1856,
     "crates/ma-server/tests/harness_turns.rs": 2472,
     "crates/ma-server/tests/identity_rbac.rs": 1949,
@@ -78,7 +76,6 @@
     "crates/ma-worker/src/sandbox/fd.rs": 695,
     "crates/ma-worker/src/sandbox/local.rs": 1138,
     "crates/ma-worker/src/sandbox/tests.rs": 1092,
-    "crates/ma-worker/src/sandbox/tools.rs": 716,
     "crates/ma-worker/src/worker/lifecycle.rs": 576,
     "crates/ma-worker/tests/production_sandbox_validation.rs": 1474
   },

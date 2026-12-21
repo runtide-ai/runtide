@@ -72,6 +72,28 @@ async fn send_canonical_aborts_when_fence_revokes_during_backpressure() {
 }
 
 #[test]
+fn session_deleted_matches_session_and_thread_views_as_terminal() {
+    let mut frame = SessionEventFrame {
+        seq: 7,
+        thread_id: None,
+        primary_visible: true,
+        event_type: SESSION_DELETED_EVENT_TYPE.to_owned(),
+        event_id: Some("sevt_delete".to_owned()),
+        frame: Bytes::from_static(b"event: session.deleted\nid: 7\ndata: {}\n\n"),
+        primary_frame: None,
+    };
+    assert!(frame_matches_stream(&frame, true, None));
+    assert!(frame_matches_stream(&frame, false, Some("thrd_child")));
+    assert!(frame_is_terminal(&frame, true));
+    assert!(frame_is_terminal(&frame, false));
+    frame.event_type = "agent.message".to_owned();
+    frame.thread_id = Some("thrd_child".to_owned());
+    assert!(frame_matches_stream(&frame, false, Some("thrd_child")));
+    assert!(!frame_matches_stream(&frame, false, Some("thrd_other")));
+    assert!(!frame_is_terminal(&frame, false));
+}
+
+#[test]
 fn fallback_polling_only_runs_without_notifications() {
     assert_eq!(fallback_poll_interval(true), None);
     assert_eq!(fallback_poll_interval(false), Some(FALLBACK_POLL_INTERVAL));

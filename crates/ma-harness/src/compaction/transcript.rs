@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 
 use crate::StoredEvent;
-use crate::events::{content_text, data_str, user_message_texts};
+use crate::events::{content_text, data_str};
 use crate::truncation::truncate_middle;
 
 use super::COMPACTED_TOOL_RESULT_MAX_BYTES;
@@ -158,7 +158,7 @@ pub fn escape_boundary_tags(text: &str) -> String {
 fn serialize_event(event: &StoredEvent, parts: &mut Vec<String>) {
     match event.event_type.as_str() {
         "user.message" => {
-            let text = user_message_texts(&event.data).join("\n");
+            let text = content_text(event.data.get("content"));
             push_part(parts, "User", &text);
         }
         "system.message" => {

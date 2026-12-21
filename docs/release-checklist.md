@@ -102,8 +102,10 @@ automation:
   (Python/TypeScript/Go `EnvironmentWorker` and `ant` CLI), the real MinIO/S3 integration test, the
   container sandbox Docker API validation harness (ADR 0032), and `docker-build` (Dockerfile build,
   runtime git version check, and Trivy HIGH/CRITICAL scan). The scheduled upstream drift workflow
-  runs separately on its weekly schedule and manual dispatch, reporting SDK/OpenAPI drift and
-  failing on missing/unreachable upstream sources.
+  runs separately on its weekly schedule and manual dispatch, reporting SDK/CLI drift and
+  configured OpenAPI digest drift; it records the OpenAPI check as skipped when
+  `RUNTIDE_UPSTREAM_OPENAPI_URL` is unconfigured and fails on configured unreachable sources or
+  reported drift.
 - `release-binaries` (`.github/workflows/release-binaries.yml`) runs after `release-gate` on a `v*`
   tag (and supports manual `workflow_dispatch` for an existing release tag) to compile stripped
   `ma-server` and `ma-worker` release archives for `linux-x86_64`, `linux-aarch64`, `darwin-arm64`,
@@ -198,10 +200,12 @@ GitHub release upload once `release-gate` passes. The release operator still mus
    before publishing.
 2. Create and verify the signed source tag `v<version>` at the green commit on the default branch.
    Watch the `v*` pipeline through `release-gate` and `release-publish`. Review the latest
-   `upstream-drift` workflow report; the job is expected to exit non-zero while any Tier 1 or
-   Tier 2 SDK drift, pinned OpenAPI digest drift, or an unconfigured/unreachable upstream source is
-   present. Do not describe pins as current when drift is reported; triage the report and update
-   pins with `spec/pins.md`/compat manifests in a separate PR rather than silently ignoring drift.
+   `upstream-drift` workflow report; the job exits non-zero while any Tier 1 or Tier 2 SDK drift,
+   `ant` CLI drift, configured OpenAPI digest drift, or configured-but-unreachable upstream source
+   is present, and records the OpenAPI check as skipped when `RUNTIDE_UPSTREAM_OPENAPI_URL` is
+   unconfigured. Do not describe pins as current when drift is reported; triage the report and
+   update pins with `spec/pins.md`/compat manifests in a separate PR rather than silently ignoring
+   drift.
 3. Verify the published image digest (`image-digest.txt`) and image signature when `COSIGN_*` is
    configured (`cosign verify --certificate-identity ...` for keyless or
    `cosign verify --key ...`); confirm the digest matches the release notes.

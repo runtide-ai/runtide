@@ -39,6 +39,23 @@ pub(crate) struct SkillListParams {
     _beta: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkillSource {
+    Custom,
+    Anthropic,
+}
+
+fn parse_skill_source(source: Option<&str>) -> Result<Option<SkillSource>, ApiFailure> {
+    match source {
+        None => Ok(None),
+        Some("custom") => Ok(Some(SkillSource::Custom)),
+        Some("anthropic") => Ok(Some(SkillSource::Anthropic)),
+        Some(_) => Err(ApiFailure(ApiError::InvalidRequest(
+            "source filter must be `custom` or `anthropic`".to_owned(),
+        ))),
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SkillVersionListParams {
@@ -257,21 +274,21 @@ pub(crate) async fn create(
 }
 
 /// `GET /v1/skills`
+///
+/// Runtide stores only custom skills, so the pinned `anthropic` source filter is accepted but
+/// always returns an empty collection without querying storage.
 pub(crate) async fn list(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
     ApiQuery(params): ApiQuery<SkillListParams>,
 ) -> ApiResult<Json<Value>> {
     require_read(&context)?;
-    if let Some(source) = &params.source
-        && source != "custom"
-    {
-        return Err(ApiFailure(ApiError::InvalidRequest(
-            "source filter is only supported for `custom`".to_owned(),
-        )));
-    }
+    let source = parse_skill_source(params.source.as_deref())?;
     let after = decode_cursor(params.page.as_deref())?;
     let limit = page_limit(params.limit);
+    if source == Some(SkillSource::Anthropic) {
+        return Ok(Json(list_body_with_more(Vec::new(), None)));
+    }
     let rows = state
         .store
         .list_skills(context.workspace_id.as_str(), after.as_deref(), limit + 1)

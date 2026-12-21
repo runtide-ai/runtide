@@ -19,6 +19,8 @@ mod cross_workspace_writes;
 mod idempotency_contracts;
 #[path = "api_resources/mcp_reference_validation.rs"]
 mod mcp_reference_validation;
+#[path = "api_resources/skills_source_contracts.rs"]
+mod skills_source_contracts;
 #[path = "api_resources/upload_rejection_contracts.rs"]
 mod upload_rejection_contracts;
 
@@ -1580,15 +1582,13 @@ async fn skills_list_and_fetch_metadata() {
         .expect("body");
     let skill: Value = serde_json::from_slice(&bytes).expect("json");
     let skill_id = skill["id"].as_str().expect("id").to_owned();
-
     let (status, listed) = send(&router, "GET", "/v1/skills?source=custom", &key, None).await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(listed["has_more"], false);
     assert_eq!(listed["data"].as_array().expect("data").len(), 1);
-
-    let (status, unsupported) =
-        send(&router, "GET", "/v1/skills?source=anthropic", &key, None).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{unsupported}");
+    let (status, anthropic) = send(&router, "GET", "/v1/skills?source=anthropic", &key, None).await;
+    assert_eq!(status, StatusCode::OK, "{anthropic}");
+    assert_eq!(anthropic["data"], json!([]), "{anthropic}");
 
     let (status, fetched) = send(
         &router,

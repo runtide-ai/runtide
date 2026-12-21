@@ -83,6 +83,7 @@ impl AcpBridgeConfig {
             custom_tools: false,
             tool_confirmation: false,
             mcp_tools: false,
+            mcp_tool_exposure: false,
             subagents: false,
             compaction: false,
         }
@@ -144,17 +145,18 @@ impl AcpBridgeDriver {
         step_timeout: Duration,
         request: AcpOpenRequest,
     ) -> Result<AttemptOutcome, DriverError> {
-        match self.open_stream(host, step_timeout, request).await? {
+        let deadline = tokio::time::Instant::now() + step_timeout;
+        match self.open_stream(host, deadline, request).await? {
             OpenOutcome::Interrupted => Ok(AttemptOutcome::Interrupted),
             OpenOutcome::Failed(failure) => Ok(AttemptOutcome::Failed(failure)),
-            OpenOutcome::Opened(stream) => self.consume_stream(host, step_timeout, stream).await,
+            OpenOutcome::Opened(stream) => self.consume_stream(host, deadline, stream).await,
         }
     }
 
     async fn open_stream(
         &self,
         host: &dyn HarnessHost,
-        step_timeout: Duration,
+        deadline_at: tokio::time::Instant,
         request: AcpOpenRequest,
     ) -> Result<OpenOutcome, DriverError> {
         let mut lease_renew = tokio::time::interval(host.lease_renew_interval());
@@ -163,9 +165,10 @@ impl AcpBridgeDriver {
         let mut interrupt_check = tokio::time::interval(INTERRUPT_POLL_INTERVAL);
         interrupt_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interrupt_check.tick().await;
-        let deadline = tokio::time::sleep(step_timeout);
+        let deadline = tokio::time::sleep_until(deadline_at);
         tokio::pin!(deadline);
-        let open = self.transport.open(request, step_timeout);
+        let timeout = deadline_at.saturating_duration_since(tokio::time::Instant::now());
+        let open = self.transport.open(request, timeout);
         tokio::pin!(open);
         loop {
             let signal = tokio::select! {
@@ -203,7 +206,7 @@ impl AcpBridgeDriver {
     async fn consume_stream(
         &self,
         host: &dyn HarnessHost,
-        step_timeout: Duration,
+        deadline_at: tokio::time::Instant,
         mut stream: Box<dyn AcpStepStream>,
     ) -> Result<AttemptOutcome, DriverError> {
         let mut lease_renew = tokio::time::interval(host.lease_renew_interval());
@@ -212,7 +215,7 @@ impl AcpBridgeDriver {
         let mut interrupt_check = tokio::time::interval(INTERRUPT_POLL_INTERVAL);
         interrupt_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interrupt_check.tick().await;
-        let deadline = tokio::time::sleep(step_timeout);
+        let deadline = tokio::time::sleep_until(deadline_at);
         tokio::pin!(deadline);
         let mut mapper = AcpStreamMapper::new();
         let result = loop {

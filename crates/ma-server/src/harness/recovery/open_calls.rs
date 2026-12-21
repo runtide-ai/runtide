@@ -17,7 +17,8 @@ use serde_json::Value;
 use super::super::subagent::{ThreadContext, settle_subagent_open_call};
 use super::super::support::{
     completed_call, find_canonical_result, find_user_result, new_event, park_state,
-    requires_action_reason, tool_result_event, work_generation_matches,
+    requires_action_reason, tool_result_event, tool_result_event_from_content,
+    work_generation_matches,
 };
 use super::super::{
     ConfirmedMcpCall, ConfirmedWebCall, HarnessError, HarnessRuntime, UNKNOWN_TOOL_RESULT,
@@ -119,13 +120,21 @@ impl HarnessRuntime {
             && call.family != "subagent"
             && let Some(result) = find_user_result(event_rows, call)
         {
-            let text = events::content_text(result.data.get("content"));
             let is_error = result
                 .data
                 .get("is_error")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            record_completed_result(call, &text, is_error, ts, settlement);
+            let draft =
+                tool_result_event_from_content(call, result.data.get("content"), is_error, ts);
+            let id = draft.id.clone();
+            settlement.evs.push(new_event(draft));
+            settlement.call_writes.push(completed_call(
+                &call.tool_use_id,
+                &call.family,
+                &call.name,
+                id,
+            ));
             return Ok(());
         }
         match call.state.as_str() {

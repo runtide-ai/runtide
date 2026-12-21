@@ -4,6 +4,7 @@
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0001](0001-official-worker-compatibility.md), [ADR 0004](0004-events-and-state.md), [ADR 0011](0011-session-version-and-event-extensions.md), [ADR 0019](0019-event-log-outbox-and-cursor.md), [ADR 0036](0036-pluggable-harness-driver-and-acp-lane-a.md), [ADR 0037](0037-standard-zed-acp-v1-driver.md), [ADR 0039](0039-native-compaction-checkpoints-and-local-runner.md), [ADR 0040](0040-session-containers-and-egress-proxy.md), [ADR 0041](0041-partition-session-events-and-usage-ledger.md), [ADR 0044](0044-server-side-web-tools.md), [`docs/compatibility.md`](../compatibility.md), [`docs/architecture.md`](../architecture.md)
 - **Amends**: [ADR 0011](0011-session-version-and-event-extensions.md) (session thread listing order for a coordinator session becomes primary first, then children in spawn order; event streams gain the official primary/cross-posted projection)
+- **Implementation note**: The "Current Runtide state" section in Context records the pre-decision baseline. Implementation phases 1–4 have since landed (`subagents: true`, thread lifecycle/message events, `delegate_to_agent`, and per-session thread quotas); current behavior is documented in [`docs/compatibility.md`](../compatibility.md) and [`docs/design/ma-harness.md`](../design/ma-harness.md).
 
 ## Context
 

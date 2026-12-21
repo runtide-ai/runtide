@@ -12,21 +12,17 @@ use ma_harness::model::ModelEventStream;
 use ma_harness::provider::{ModelProviderRoute, ModelRequest, ModelRouteResolver, ProviderFailure};
 use opencode_ai::{AuthSource, Client, Model, Provider};
 use secrecy::{ExposeSecret, SecretString};
-
 mod convert;
 pub mod models;
 mod request;
 mod transport;
-
 use self::convert::{map_ai_error, wrap_event_stream};
 use self::request::{build_provider_request, has_cache_breakpoints, is_cache_control_rejection};
 use self::transport::build_provider_client;
 pub(crate) use self::transport::{messages_base_url, validate_anthropic_base_url};
-
 pub use models::{
     DEFAULT_MODEL_LIST_LIMIT, MAX_MODEL_LIST_LIMIT, ModelListQuery, ModelsClient, ModelsError,
 };
-
 /// Connect timeout for outbound provider HTTP clients.
 pub(crate) const PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Total request timeout for outbound provider HTTP clients.
@@ -108,6 +104,7 @@ pub struct ResolvedRoute {
     model: Model,
     client: Client,
     prompt_cache: bool,
+    options: request::ModelOptions,
 }
 
 impl std::fmt::Debug for ResolvedRoute {
@@ -138,7 +135,8 @@ impl ModelProviderRoute for ResolvedRoute {
         &self,
         request: Arc<ModelRequest>,
     ) -> Result<ModelEventStream, ProviderFailure> {
-        let provider_request = build_provider_request(&self.model, &request, self.prompt_cache);
+        let provider_request =
+            build_provider_request(&self.model, &request, self.prompt_cache, &self.options);
         let stream = match self.client.stream(provider_request).await {
             Ok(stream) => stream,
             Err(error)
@@ -146,7 +144,7 @@ impl ModelProviderRoute for ResolvedRoute {
                     && has_cache_breakpoints(&request.cache)
                     && is_cache_control_rejection(&error) =>
             {
-                let fallback = build_provider_request(&self.model, &request, false);
+                let fallback = build_provider_request(&self.model, &request, false, &self.options);
                 self.client.stream(fallback).await.map_err(map_ai_error)?
             }
             Err(error) => return Err(map_ai_error(error)),
@@ -202,6 +200,7 @@ impl ProviderRouter {
         if raw_model.trim().is_empty() {
             return Err(config_failure("agent model is not configured"));
         }
+        let options = request::parse_model_options(model_value).map_err(config_failure)?;
         let (provider, wire_model) = split_model(raw_model, &self.config.default_provider);
         if provider != DEFAULT_PROVIDER {
             return Err(config_failure(format!(
@@ -242,6 +241,7 @@ impl ProviderRouter {
             model,
             client,
             prompt_cache: self.config.prompt_cache,
+            options,
         }))
     }
 }

@@ -82,7 +82,10 @@ runtime access and path visibility) at the release commit.
   `MA_SANDBOX_CONTAINER_EGRESS_PROXY_PORT`, default `3128`), and set
   `MA_SANDBOX_CONTAINER_EGRESS_HOST_GATEWAY_FIREWALL_ACKNOWLEDGED=true` for the worker. The gate
   also probes a non-proxy host gateway port and a non-allowlisted host and fails if either is
-  reachable. The runtime must enforce CPU, memory, and PID limits and expose the
+  reachable, and verifies that `HTTPS_PROXY` plus the standard CA trust variables
+  (`SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`,
+  `CURL_CA_BUNDLE`, `PIP_CERT`) point at the readable read-only `/run/runtide/ca.pem` without
+  private key material. The runtime must enforce CPU, memory, and PID limits and expose the
   corresponding container cgroup files; a runtime that hides these files fails validation instead
   of skipping.
 - **Workdir visibility**: the sandbox workdir is a host path bind-mounted into each command

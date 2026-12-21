@@ -43,6 +43,10 @@ pub fn default_models_client() -> std::sync::Arc<ma_provider::ModelsClient> {
 }
 
 #[cfg(test)]
+#[path = "render/tests.rs"]
+mod render_tests;
+
+#[cfg(test)]
 pub(crate) fn test_state(store: ma_store::Store) -> AppState {
     AppState::for_tests(store)
 }

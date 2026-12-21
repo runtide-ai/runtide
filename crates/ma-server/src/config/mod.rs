@@ -57,6 +57,25 @@ const ENV_HARNESS_MAX_MODEL_ATTEMPTS: &str = "MA_HARNESS_MAX_MODEL_ATTEMPTS";
 const ENV_HARNESS_MODEL_TIMEOUT_SECONDS: &str = "MA_HARNESS_MODEL_TIMEOUT_SECONDS";
 const ENV_HARNESS_CONCURRENCY: &str = "MA_HARNESS_CONCURRENCY";
 const ENV_MCP_ALLOWED_HOSTS: &str = "MA_MCP_ALLOWED_HOSTS";
+const ENV_MCP_DISCOVERY_TIMEOUT_SECONDS: &str = "MA_MCP_DISCOVERY_TIMEOUT_SECONDS";
+const ENV_MCP_MAX_LIST_PAGES: &str = "MA_MCP_MAX_LIST_PAGES";
+const ENV_MCP_MAX_TOOLS: &str = "MA_MCP_MAX_TOOLS";
+const ENV_MCP_MAX_CURSOR_BYTES: &str = "MA_MCP_MAX_CURSOR_BYTES";
+const ENV_MCP_MAX_TOOL_NAME_BYTES: &str = "MA_MCP_MAX_TOOL_NAME_BYTES";
+const ENV_MCP_MAX_TOOL_SCHEMA_BYTES: &str = "MA_MCP_MAX_TOOL_SCHEMA_BYTES";
+const ENV_MCP_MAX_CATALOG_BYTES: &str = "MA_MCP_MAX_CATALOG_BYTES";
+const ENV_MCP_MAX_PAGE_RESPONSE_BYTES: &str = "MA_MCP_MAX_PAGE_RESPONSE_BYTES";
+const ENV_MCP_MAX_DESCRIPTION_CHARS: &str = "MA_MCP_MAX_DESCRIPTION_CHARS";
+const ENV_MCP_LIST_CACHE_TTL_SECONDS: &str = "MA_MCP_LIST_CACHE_TTL_SECONDS";
+const ENV_MCP_LIST_CACHE_MAX_BYTES: &str = "MA_MCP_LIST_CACHE_MAX_BYTES";
+const ENV_MCP_LIST_CACHE_MAX_ENTRIES: &str = "MA_MCP_LIST_CACHE_MAX_ENTRIES";
+const DEFAULT_MCP_LOAD_MODE: &str = "auto";
+const DEFAULT_MCP_MAX_EAGER_TOOLS: usize = 24;
+const DEFAULT_MCP_MAX_EAGER_CATALOG_BYTES: usize = 32_768;
+const ENV_MCP_LOAD_MODE: &str = "MA_MCP_LOAD_MODE";
+const ENV_MCP_MAX_EAGER_TOOLS: &str = "MA_MCP_MAX_EAGER_TOOLS";
+const ENV_MCP_MAX_EAGER_CATALOG_BYTES: &str = "MA_MCP_MAX_EAGER_CATALOG_BYTES";
+const ENV_MCP_SERVER_POLICIES_JSON: &str = "MA_MCP_SERVER_POLICIES_JSON";
 const ENV_OIDC_ISSUER: &str = "MA_OIDC_ISSUER";
 const ENV_OIDC_AUDIENCE: &str = "MA_OIDC_AUDIENCE";
 const ENV_OIDC_JWKS_URI: &str = "MA_OIDC_JWKS_URI";
@@ -105,6 +124,23 @@ const DEFAULT_MULTIAGENT_MAX_CONCURRENT_THREADS: u32 = 8;
 const MAX_MULTIAGENT_MAX_CONCURRENT_THREADS: u32 = 25;
 const DEFAULT_MULTIAGENT_MAX_THREADS_PER_SESSION: u32 = 64;
 const MAX_MULTIAGENT_MAX_THREADS_PER_SESSION: u32 = 1000;
+const DEFAULT_MCP_DISCOVERY_TIMEOUT_SECONDS: u64 =
+    ma_harness::mcp::DEFAULT_MCP_DISCOVERY_TIMEOUT_SECONDS;
+const DEFAULT_MCP_MAX_LIST_PAGES: usize = ma_harness::mcp::DEFAULT_MCP_MAX_LIST_PAGES;
+const DEFAULT_MCP_MAX_TOOLS: usize = ma_harness::mcp::DEFAULT_MCP_MAX_TOOLS;
+const DEFAULT_MCP_MAX_CURSOR_BYTES: usize = ma_harness::mcp::DEFAULT_MCP_MAX_CURSOR_BYTES;
+const DEFAULT_MCP_MAX_TOOL_NAME_BYTES: usize = ma_harness::mcp::DEFAULT_MCP_MAX_TOOL_NAME_BYTES;
+const DEFAULT_MCP_MAX_TOOL_SCHEMA_BYTES: usize = ma_harness::mcp::DEFAULT_MCP_MAX_TOOL_SCHEMA_BYTES;
+const DEFAULT_MCP_MAX_CATALOG_BYTES: usize = ma_harness::mcp::DEFAULT_MCP_MAX_CATALOG_BYTES;
+const DEFAULT_MCP_MAX_PAGE_RESPONSE_BYTES: usize =
+    ma_harness::mcp::DEFAULT_MCP_MAX_PAGE_RESPONSE_BYTES;
+const DEFAULT_MCP_MAX_DESCRIPTION_CHARS: usize = ma_harness::mcp::DEFAULT_MCP_MAX_DESCRIPTION_CHARS;
+const DEFAULT_MCP_LIST_CACHE_TTL_SECONDS: u64 =
+    crate::harness::mcp_cache::DEFAULT_DISCOVERY_CACHE_TTL_SECONDS;
+const DEFAULT_MCP_LIST_CACHE_MAX_BYTES: usize =
+    crate::harness::mcp_cache::DEFAULT_DISCOVERY_CACHE_MAX_BYTES;
+const DEFAULT_MCP_LIST_CACHE_MAX_ENTRIES: usize =
+    crate::harness::mcp_cache::DEFAULT_DISCOVERY_CACHE_MAX_ENTRIES;
 
 /// Log output format selected by `MA_LOG_FORMAT`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -263,6 +299,10 @@ pub struct Config {
     pub harness_concurrency: u32,
     /// Explicitly allowlisted MCP hostnames in production.
     pub mcp_allowed_hosts: Vec<String>,
+    /// Bounded MCP discovery limits (ADR 0053 Phase 1).
+    pub mcp_discovery: McpDiscoveryConfig,
+    /// Deferred MCP exposure mode and per-server overrides (ADR 0053 Phase 3).
+    pub mcp_exposure: McpExposureConfig,
     /// Generic OIDC bearer authentication settings; `None` disables OIDC.
     pub oidc: Option<OidcConfig>,
     /// Log output format (`MA_LOG_FORMAT`).
@@ -354,6 +394,8 @@ impl fmt::Debug for Config {
             )
             .field("harness_concurrency", &self.harness_concurrency)
             .field("mcp_allowed_hosts", &self.mcp_allowed_hosts)
+            .field("mcp_discovery", &self.mcp_discovery)
+            .field("mcp_exposure", &self.mcp_exposure)
             .field("oidc", &self.oidc)
             .field("log_format", &self.log_format)
             .field("metrics_token", &redacted(&self.metrics_token))
@@ -404,6 +446,7 @@ mod check;
 mod env;
 mod file;
 mod load;
+mod mcp;
 mod multiagent;
 mod schema;
 #[cfg(test)]
@@ -413,7 +456,9 @@ mod web;
 
 pub use acp::{AcpHarnessConfig, AcpHarnessTransportConfig};
 pub use check::{config_error_remediation, render_config_error, render_config_report};
+pub(crate) use env::validate_public_url;
 pub use env::{admin_cli_defaults, log_format_from_env};
 pub use load::{LoadedConfig, ValueSource, log_format_from_env_and_file};
+pub use mcp::{McpDiscoveryConfig, McpExposureConfig, McpLoadMode, McpServerPolicy};
 pub use multiagent::MultiagentConfig;
 pub use web::WebConfig;

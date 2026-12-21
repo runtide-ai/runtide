@@ -24,12 +24,25 @@ use time::OffsetDateTime;
 /// commit) update the cached row directly.
 pub(super) struct HarnessHistory {
     stored_events: Vec<StoredEvent>,
-    thread_events_cache: Option<(String, Arc<[StoredEvent]>)>,
+    thread_events_cache: Option<ThreadEventsCache>,
     event_watermark: i64,
     events_loaded: bool,
     attempt_rows: Vec<HarnessModelAttemptRow>,
     attempt_watermark: OffsetDateTime,
     attempts_loaded: bool,
+}
+
+/// Incrementally tracked filtered view for one thread.
+///
+/// `indices` are positions in `HarnessHistory::stored_events` for events that
+/// belong to this thread (matching `thread_id` or `None`). Appending an event
+/// for another thread leaves both the index list and the shared snapshot
+/// untouched; appending a matching event extends the index list and drops the
+/// snapshot so the next request rebuilds it in sequence order.
+struct ThreadEventsCache {
+    thread_id: String,
+    indices: Vec<usize>,
+    snapshot: Option<Arc<[StoredEvent]>>,
 }
 
 impl HarnessHistory {
@@ -80,16 +93,29 @@ impl HarnessHistory {
         Ok(())
     }
 
-    fn apply_event_rows(&mut self, fetched: Vec<SessionEventRow>) {
+    pub(super) fn apply_event_rows(&mut self, fetched: Vec<SessionEventRow>) {
         if fetched.is_empty() {
             return;
         }
         if let Some(last) = fetched.last() {
             self.event_watermark = last.seq;
         }
+        let base = self.stored_events.len();
+        if let Some(cache) = self.thread_events_cache.as_mut() {
+            let cached_thread = cache.thread_id.as_str();
+            let mut changed = false;
+            for (offset, row) in fetched.iter().enumerate() {
+                if row.thread_id.as_deref().is_none_or(|t| t == cached_thread) {
+                    cache.indices.push(base + offset);
+                    changed = true;
+                }
+            }
+            if changed {
+                cache.snapshot = None;
+            }
+        }
         self.stored_events
             .extend(fetched.into_iter().map(stored_event));
-        self.thread_events_cache = None;
     }
 
     /// Refreshes model attempts, loading all attempts once and then fetching
@@ -136,19 +162,29 @@ impl HarnessHistory {
     }
 
     pub(super) fn thread_events_arc(&mut self, thread_id: &str) -> Arc<[StoredEvent]> {
-        if let Some((cached_tid, snapshot)) = &self.thread_events_cache
-            && cached_tid == thread_id
+        if let Some(cache) = self.thread_events_cache.as_mut()
+            && cache.thread_id == thread_id
         {
-            return Arc::clone(snapshot);
+            if let Some(snapshot) = &cache.snapshot {
+                return Arc::clone(snapshot);
+            }
+            let snapshot = snapshot_for_indices(&self.stored_events, &cache.indices);
+            cache.snapshot = Some(Arc::clone(&snapshot));
+            return snapshot;
         }
-        let filtered: Vec<StoredEvent> = self
+        let indices: Vec<usize> = self
             .stored_events
             .iter()
-            .filter(|event| event.thread_id.as_deref().is_none_or(|t| t == thread_id))
-            .cloned()
+            .enumerate()
+            .filter(|(_, event)| event.thread_id.as_deref().is_none_or(|t| t == thread_id))
+            .map(|(index, _)| index)
             .collect();
-        let snapshot: Arc<[StoredEvent]> = Arc::from(filtered);
-        self.thread_events_cache = Some((thread_id.to_owned(), Arc::clone(&snapshot)));
+        let snapshot = snapshot_for_indices(&self.stored_events, &indices);
+        self.thread_events_cache = Some(ThreadEventsCache {
+            thread_id: thread_id.to_owned(),
+            indices,
+            snapshot: Some(Arc::clone(&snapshot)),
+        });
         snapshot
     }
 
@@ -185,6 +221,14 @@ impl HarnessHistory {
             }
         }
     }
+}
+
+fn snapshot_for_indices(stored_events: &[StoredEvent], indices: &[usize]) -> Arc<[StoredEvent]> {
+    indices
+        .iter()
+        .map(|&index| stored_events[index].clone())
+        .collect::<Vec<_>>()
+        .into()
 }
 
 pub(super) fn stored_event(row: SessionEventRow) -> StoredEvent {

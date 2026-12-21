@@ -9,14 +9,23 @@ pub(super) fn builtin_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::new(
             "bash",
-            "Run a bash command in the workspace.",
+            "Run a bash command in a persistent shell. State (cwd, env vars) persists across calls.",
             json!({
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string"},
-                    "timeout_ms": {"type": "integer"}
-                },
-                "required": ["command"]
+                    "command": {
+                        "type": "string",
+                        "description": "The command to run"
+                    },
+                    "restart": {
+                        "type": "boolean",
+                        "description": "Restart the persistent shell before running"
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Per-call timeout in milliseconds"
+                    }
+                }
             }),
         ),
         ToolDefinition::new(

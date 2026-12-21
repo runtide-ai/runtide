@@ -16,6 +16,8 @@ An ADR records a decision that others will build on. Write one before implementi
   an accepted ADR is listed in that ADR's `Amended by` metadata line without rewriting its body.
 - Status values: `Proposed`, `Accepted`, `Rejected`, `Superseded by ADR NNNN`. Accepted ADRs may
   carry `Amended by: [ADR NNNN](NNNN-title.md) (summary)`.
+- Accepted ADRs may carry an optional `Implementation note` metadata line recording the current
+  implementation state of the accepted body without rewriting the decision or context.
 - Every PR that changes one of the areas above links its ADR in the PR template.
 
 ## Template
@@ -27,6 +29,7 @@ An ADR records a decision that others will build on. Write one before implementi
 - **Deciders**: Runtide maintainers
 - **Related**: ...
 - **Amended by**: ... (optional; added when a later ADR clarifies or partially supersedes this one)
+- **Implementation note**: ... (optional; records current implementation state without rewriting the accepted body)
 
 ## Context
 

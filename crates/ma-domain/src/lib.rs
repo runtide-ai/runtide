@@ -10,6 +10,7 @@
 
 pub mod identity;
 pub mod net;
+pub mod outcome;
 pub mod session;
 pub mod work;
 

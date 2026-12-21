@@ -8,11 +8,14 @@ use ma_store::harness::{
 };
 use serde_json::{Value, json};
 
+use super::history::HarnessHistory;
 use super::subagent::ThreadContext;
-use super::support::{completed_call, model_usage, new_event, tool_result_event};
+use super::support::{
+    completed_call, has_unhandled_interrupt_for_thread, model_usage, new_event, tool_result_event,
+};
 use super::{HarnessError, HarnessRuntime, INTERRUPTED_RESULT};
 
-mod confirmations;
+pub(super) mod confirmations;
 pub(super) mod open_calls;
 
 pub(super) enum RecoveryAction {
@@ -22,6 +25,40 @@ pub(super) enum RecoveryAction {
 }
 
 impl HarnessRuntime {
+    pub(super) async fn step_recovery(
+        &self,
+        lease: &HarnessLease,
+        ctx: &ThreadContext,
+        open_calls: &[HarnessToolCallRow],
+        history: &mut HarnessHistory,
+    ) -> Result<RecoveryAction, HarnessError> {
+        if self.close_stale_attempts(lease, history).await? {
+            return Ok(RecoveryAction::Continue);
+        }
+        if !ctx.is_child
+            && self
+                .recover_orphan_outcome_span(lease, ctx, history.events())
+                .await?
+        {
+            return Ok(RecoveryAction::Done);
+        }
+        let idle_requires_action = ctx.idle_requires_action();
+        let interrupt_applies =
+            matches!(ctx.effective_status(), "running" | "rescheduling") || idle_requires_action;
+        if has_unhandled_interrupt_for_thread(
+            history.events(),
+            &lease.thread_id,
+            &ctx.primary_thread_id,
+            lease.turn_start_seq,
+        ) && interrupt_applies
+        {
+            self.cancel_for_interrupt(lease, ctx, open_calls, history.events())
+                .await?;
+            return Ok(RecoveryAction::Done);
+        }
+        Ok(RecoveryAction::NoChanges)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn abort_interrupted_stream(
         &self,

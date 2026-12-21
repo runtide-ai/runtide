@@ -185,7 +185,101 @@ fn accepted_key(key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(digest.as_ref())
 }
 
-async fn handle_websocket(mut stream: TcpStream, key: &str, mode: ExecMode) -> std::io::Result<()> {
+async fn read_exact_or_eof(stream: &mut TcpStream, buf: &mut [u8]) -> std::io::Result<bool> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let read = stream.read(&mut buf[filled..]).await?;
+        if read == 0 {
+            return Ok(false);
+        }
+        filled += read;
+    }
+    Ok(true)
+}
+
+async fn read_client_frame(stream: &mut TcpStream) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    let mut head = [0u8; 2];
+    if !read_exact_or_eof(stream, &mut head).await? {
+        return Ok(None);
+    }
+    let opcode = head[0] & 0x0f;
+    let masked = head[1] & 0x80 != 0;
+    let mut length = u64::from(head[1] & 0x7f);
+    if length == 126 {
+        let mut ext = [0u8; 2];
+        if !read_exact_or_eof(stream, &mut ext).await? {
+            return Ok(None);
+        }
+        length = u64::from(u16::from_be_bytes(ext));
+    } else if length == 127 {
+        let mut ext = [0u8; 8];
+        if !read_exact_or_eof(stream, &mut ext).await? {
+            return Ok(None);
+        }
+        length = u64::from_be_bytes(ext);
+    }
+    let mut mask = [0u8; 4];
+    if masked && !read_exact_or_eof(stream, &mut mask).await? {
+        return Ok(None);
+    }
+    let mut payload = vec![0u8; length as usize];
+    if !payload.is_empty() && !read_exact_or_eof(stream, &mut payload).await? {
+        return Ok(None);
+    }
+    if masked {
+        for (index, byte) in payload.iter_mut().enumerate() {
+            *byte ^= mask[index % 4];
+        }
+    }
+    Ok(Some((opcode, payload)))
+}
+
+fn extract_sentinel_nonce(bytes: &[u8]) -> Option<String> {
+    let prefix = b"__ANT_CM ";
+    let start = bytes
+        .windows(prefix.len())
+        .position(|window| window == prefix)?;
+    let rest = &bytes[start + prefix.len()..];
+    let end = rest.iter().position(|byte| byte.is_ascii_whitespace())?;
+    let suffix = std::str::from_utf8(&rest[..end]).ok()?;
+    if !suffix.starts_with("D_") || !suffix.ends_with("_DONE__") {
+        return None;
+    }
+    Some(format!("__ANT_CM{suffix}"))
+}
+
+fn channel_frame(channel: u8, payload: &[u8]) -> Vec<u8> {
+    let mut body = vec![channel];
+    body.extend_from_slice(payload);
+    websocket_frame(0x2, &body)
+}
+
+fn success_status_frame() -> Vec<u8> {
+    let mut payload = vec![3u8];
+    payload.extend_from_slice(json!({ "status": "Success" }).to_string().as_bytes());
+    websocket_frame(0x2, &payload)
+}
+
+fn failure_status_frame(code: &str) -> Vec<u8> {
+    let mut payload = vec![3u8];
+    payload.extend_from_slice(
+        json!({
+            "status": "Failure",
+            "reason": "NonZeroExitCode",
+            "details": { "causes": [{ "reason": "ExitCode", "message": code }] }
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    websocket_frame(0x2, &payload)
+}
+
+async fn handle_websocket(
+    mut stream: TcpStream,
+    key: &str,
+    mode: ExecMode,
+    interactive: bool,
+) -> std::io::Result<()> {
     let accept = if mode == ExecMode::BadAccept {
         "invalid-accept-key".to_owned()
     } else {
@@ -199,33 +293,70 @@ async fn handle_websocket(mut stream: TcpStream, key: &str, mode: ExecMode) -> s
         stream.flush().await?;
         return Ok(());
     }
-    let mut stdout = vec![1u8];
-    stdout.extend_from_slice(b"hello\n");
-    let mut stderr = vec![2u8];
-    stderr.extend_from_slice(b"err\n");
-    let status = if mode == ExecMode::Exit7 {
-        json!({
-            "status": "Failure",
-            "reason": "NonZeroExitCode",
-            "details": { "causes": [{ "reason": "ExitCode", "message": "7" }] }
-        })
-    } else {
-        json!({ "status": "Success" })
-    };
-    let mut status_payload = vec![3u8];
-    status_payload.extend_from_slice(status.to_string().as_bytes());
-    for frame in [
-        websocket_frame(0x2, &stdout),
-        websocket_frame(0x2, &stderr),
-        websocket_frame(0x2, &status_payload),
-    ] {
-        stream.write_all(&frame).await?;
+    if !interactive {
+        stream.write_all(&success_status_frame()).await?;
+        stream.flush().await?;
+        return Ok(());
     }
-    stream.flush().await?;
-    let _ = stream.shutdown().await;
-    let mut drain = [0u8; 64];
-    let _ = stream.read(&mut drain).await;
-    Ok(())
+    let mut stdin = Vec::new();
+    let mut setup_acked = false;
+    let mut handled: Vec<String> = Vec::new();
+    loop {
+        let Some((opcode, payload)) = read_client_frame(&mut stream).await? else {
+            return Ok(());
+        };
+        match opcode {
+            0x8 => return Ok(()),
+            0x9 => {
+                let pong = websocket_frame(0xa, &payload);
+                stream.write_all(&pong).await?;
+                stream.flush().await?;
+                continue;
+            }
+            0x2 => {
+                if payload.first() == Some(&0) {
+                    stdin.extend_from_slice(&payload[1..]);
+                }
+            }
+            _ => continue,
+        }
+        if !setup_acked
+            && stdin
+                .windows(b"exec 10>&-".len())
+                .any(|w| w == b"exec 10>&-")
+        {
+            setup_acked = true;
+            stream.write_all(&channel_frame(2, b"\0")).await?;
+            stream.flush().await?;
+        }
+        if !setup_acked {
+            continue;
+        }
+        let Some(nonce) = extract_sentinel_nonce(&stdin) else {
+            continue;
+        };
+        if handled.iter().any(|value| value == &nonce) {
+            continue;
+        }
+        handled.push(nonce.clone());
+        if mode == ExecMode::Exit7 {
+            stream.write_all(&channel_frame(1, b"hello\n")).await?;
+            stream.write_all(&failure_status_frame("7")).await?;
+            stream.flush().await?;
+            let _ = stream.shutdown().await;
+            return Ok(());
+        }
+        stream.write_all(&channel_frame(1, b"hello\n")).await?;
+        stream.write_all(&channel_frame(2, b"err\n")).await?;
+        let report = format!("\n{nonce}0\n");
+        stream
+            .write_all(&channel_frame(1, report.as_bytes()))
+            .await?;
+        stream
+            .write_all(&channel_frame(2, report.as_bytes()))
+            .await?;
+        stream.flush().await?;
+    }
 }
 
 async fn handle_connection(
@@ -252,7 +383,8 @@ async fn handle_connection(
             .get("sec-websocket-key")
             .cloned()
             .unwrap_or_default();
-        return handle_websocket(stream, &key, mode).await;
+        let interactive = target.contains("stdin=true");
+        return handle_websocket(stream, &key, mode, interactive).await;
     }
     let (status, response) = match (method.as_str(), path.as_str()) {
         ("POST", POLICY_PATH) => (201, "{}".to_owned()),
@@ -474,7 +606,7 @@ async fn kubernetes_api_runtime_creates_hardened_resources_and_execs_offline() {
         "container=sandbox",
         "stdout=true",
         "stderr=true",
-        "stdin=false",
+        "stdin=true",
         "tty=false",
         "command=%2Fbin%2Fbash",
     ] {

@@ -3,12 +3,13 @@
 //! Container plan/config rendering: the Docker API create body and CLI `create` arguments must
 //! describe the same persistent container hardening contract.
 
-use super::super::backend::ExecSpec;
 use super::super::spec::{
     EgressContainerBinding, MAX_CONTAINER_MEMORY_MB, build_container_create_args,
-    build_session_spec_with_egress, combine_stream_text, container_memory_bytes,
-    container_nano_cpus, format_cpus, render_create_config, split_image_reference,
+    build_session_spec_with_egress, container_memory_bytes, container_nano_cpus, format_cpus,
+    render_create_config, split_image_reference,
 };
+use super::combine_stream_text;
+use super::tool_exec_spec;
 use super::{labels, options};
 use crate::sandbox::SandboxEgressMode;
 use std::path::{Path, PathBuf};
@@ -62,6 +63,9 @@ fn maps_api_config_and_cli_args_to_the_same_hardening_contract() {
         "PWD=/workspace",
         "TMPDIR=/workspace/.tmp",
         "TERM=dumb",
+        "PS1=",
+        "PS2=",
+        "HISTFILE=",
     ]
     .map(String::from);
     assert_eq!(config.env.as_deref(), Some(&expected_env[..]));
@@ -233,7 +237,7 @@ fn formats_limits_and_image_references() {
 
 #[test]
 fn builds_exec_arguments_and_combines_streams() {
-    let spec = ExecSpec::tool(
+    let spec = tool_exec_spec(
         "ma-worker-test",
         "1000:1000",
         "/workspace",
@@ -265,6 +269,10 @@ fn proxied_egress_spec_pins_dns_and_renders_proxy_trust_mounts() {
             "HTTP_PROXY=http://127.0.0.1:3128".to_owned(),
             "SSL_CERT_FILE=/run/runtide/ca.pem".to_owned(),
             "GIT_SSL_CAINFO=/run/runtide/ca.pem".to_owned(),
+            "NODE_EXTRA_CA_CERTS=/run/runtide/ca.pem".to_owned(),
+            "REQUESTS_CA_BUNDLE=/run/runtide/ca.pem".to_owned(),
+            "CURL_CA_BUNDLE=/run/runtide/ca.pem".to_owned(),
+            "PIP_CERT=/run/runtide/ca.pem".to_owned(),
         ],
         ca_host_dir: PathBuf::from("/var/lib/worker/ca-test"),
     };
@@ -296,6 +304,17 @@ fn proxied_egress_spec_pins_dns_and_renders_proxy_trust_mounts() {
         env.iter()
             .any(|entry| entry == "GIT_SSL_CAINFO=/run/runtide/ca.pem")
     );
+    for expected in [
+        "NODE_EXTRA_CA_CERTS=/run/runtide/ca.pem",
+        "REQUESTS_CA_BUNDLE=/run/runtide/ca.pem",
+        "CURL_CA_BUNDLE=/run/runtide/ca.pem",
+        "PIP_CERT=/run/runtide/ca.pem",
+    ] {
+        assert!(
+            env.iter().any(|entry| entry == expected),
+            "missing {expected} in {env:?}"
+        );
+    }
     assert!(env.iter().all(|entry| !entry.contains("PRIVATE KEY")));
     let args = build_container_create_args(&spec).join(" ");
     assert!(args.contains("--network ma-worker-net-test"), "{args}");

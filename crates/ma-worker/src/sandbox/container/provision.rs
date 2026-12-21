@@ -345,14 +345,32 @@ impl ContainerProvisioner for ContainerSandbox {
     }
 }
 
-fn egress_container_env(addr: SocketAddr, config: &EgressConfig) -> Vec<String> {
+/// Standard client CA trust environment variables pointing at the read-only public CA file.
+///
+/// Covers OpenSSL/Python `ssl` (`SSL_CERT_FILE`), Git (`GIT_SSL_CAINFO`), Node/npm
+/// (`NODE_EXTRA_CA_CERTS`), Python requests/pip (`REQUESTS_CA_BUNDLE`), curl/libcurl
+/// (`CURL_CA_BUNDLE`), and pip (`PIP_CERT`). These are injected only into proxied-egress
+/// containers; the system trust store is never modified.
+const EGRESS_CA_TRUST_ENV_VARS: [&str; 6] = [
+    "SSL_CERT_FILE",
+    "GIT_SSL_CAINFO",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "PIP_CERT",
+];
+
+pub(super) fn egress_container_env(addr: SocketAddr, config: &EgressConfig) -> Vec<String> {
     let proxy_url = format!("http://{addr}");
     let mut env = vec![
         format!("HTTPS_PROXY={proxy_url}"),
         format!("https_proxy={proxy_url}"),
-        format!("SSL_CERT_FILE={CONTAINER_EGRESS_CA_FILE}"),
-        format!("GIT_SSL_CAINFO={CONTAINER_EGRESS_CA_FILE}"),
     ];
+    env.extend(
+        EGRESS_CA_TRUST_ENV_VARS
+            .iter()
+            .map(|name| format!("{name}={CONTAINER_EGRESS_CA_FILE}")),
+    );
     if config.allow_plaintext_http {
         env.push(format!("HTTP_PROXY={proxy_url}"));
         env.push(format!("http_proxy={proxy_url}"));

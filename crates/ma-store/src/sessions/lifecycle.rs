@@ -8,14 +8,13 @@ use serde_json::{Map, Value, json};
 use sqlx::{Postgres, QueryBuilder, Transaction};
 use time::OffsetDateTime;
 
-use super::snapshot::reject_reserved_tool_names;
 use super::{
-    NewSession, SESSION_COLUMNS, SessionFilters, SessionRow, SessionThreadRow, SessionUpdate,
-    StoreError, THREAD_COLUMNS, ensure_session_work_idle, now_rfc3339, parse_domain_status,
-    resolve_session_agent, resource_id_for, validate_agent_mcp_references,
+    NewSession, NewSessionEvent, SESSION_COLUMNS, SessionFilters, SessionRow, SessionStatusWrite,
+    SessionThreadRow, StoreError, THREAD_COLUMNS, archive_session_row_tx, format_rfc3339,
+    parse_domain_status, resolve_session_agent, resource_id_for, transition_session_status_tx,
 };
 use crate::kms::Kms;
-use crate::{Store, map_session_write_error, merge_metadata};
+use crate::{Store, map_session_write_error};
 
 impl Store {
     pub(crate) async fn primary_thread_id(
@@ -375,115 +374,11 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// Updates a session's title, metadata patch, or agent tool configuration.
-    pub async fn update_session(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-        update: &SessionUpdate,
-        actor: &str,
-    ) -> Result<SessionRow, StoreError> {
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        let current = sqlx::query_as::<_, SessionRow>(&format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions \
-             WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
-        ))
-        .bind(workspace_id)
-        .bind(session_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(StoreError::NotFound)?;
-        if current.archived_at.is_some() {
-            return Err(StoreError::Conflict("session is archived".to_owned()));
-        }
-        let title = match &update.title {
-            Some(value) => value.clone(),
-            None => current.title.clone(),
-        };
-        let metadata = match &update.metadata {
-            Some(None) => json!({}),
-            Some(Some(patch)) => {
-                let merged = merge_metadata(&current.metadata, patch);
-                if merged.as_object().is_some_and(|object| object.len() > 16) {
-                    return Err(StoreError::Invalid(
-                        "metadata must contain at most 16 pairs".to_owned(),
-                    ));
-                }
-                merged
-            }
-            None => current.metadata.clone(),
-        };
-        let mut agent_snapshot = current.agent_snapshot.clone();
-        if update.tools.is_some() || update.mcp_servers.is_some() {
-            ensure_session_work_idle(
-                &mut tx,
-                workspace_id,
-                session_id,
-                &current.status,
-                "session agent configuration cannot change while running",
-            )
-            .await?;
-            if let Some(object) = agent_snapshot.as_object_mut() {
-                if let Some(tools) = &update.tools {
-                    object.insert("tools".to_owned(), Value::Array(tools.clone()));
-                }
-                if let Some(servers) = &update.mcp_servers {
-                    object.insert("mcp_servers".to_owned(), Value::Array(servers.clone()));
-                }
-            }
-            let tools = agent_snapshot
-                .get("tools")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let servers = agent_snapshot
-                .get("mcp_servers")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            validate_agent_mcp_references(tools, servers).map_err(StoreError::Invalid)?;
-            reject_reserved_tool_names(&agent_snapshot, "session agent snapshot")?;
-            sqlx::query(
-                "UPDATE session_threads SET agent_snapshot = $3, updated_at = now() \
-                 WHERE workspace_id = $1 AND session_id = $2 AND parent_thread_id IS NULL",
-            )
-            .bind(workspace_id)
-            .bind(session_id)
-            .bind(&agent_snapshot)
-            .execute(&mut *tx)
-            .await?;
-        }
-        let row = sqlx::query_as::<_, SessionRow>(&format!(
-            "UPDATE sessions SET title = $3, metadata = $4, agent_snapshot = $5, \
-             revision = revision + 1, updated_at = now() \
-             WHERE workspace_id = $1 AND id = $2 RETURNING {SESSION_COLUMNS}"
-        ))
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(&title)
-        .bind(&metadata)
-        .bind(&agent_snapshot)
-        .fetch_one(&mut *tx)
-        .await?;
-        self.append_audit(
-            &mut tx,
-            workspace_id,
-            actor,
-            "session.update",
-            Some("session"),
-            Some(session_id),
-            "success",
-            None,
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(row)
-    }
-
     pub(crate) async fn stop_session_work_and_revoke_tokens(
         tx: &mut Transaction<'_, Postgres>,
         workspace_id: &str,
         session_id: &str,
+        now: OffsetDateTime,
     ) -> Result<(), StoreError> {
         sqlx::query(
             "UPDATE environment_work \
@@ -518,7 +413,7 @@ impl Store {
         .execute(&mut **tx)
         .await?;
         let terminated_children =
-            super::threads::terminate_child_threads_tx(tx, workspace_id, session_id).await?;
+            super::threads::terminate_child_threads_tx(tx, workspace_id, session_id, now).await?;
         if terminated_children > 0 {
             Self::notify_session(tx, workspace_id, session_id).await?;
         }
@@ -533,17 +428,11 @@ impl Store {
         actor: &str,
     ) -> Result<SessionRow, StoreError> {
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        let row = sqlx::query_as::<_, SessionRow>(&format!(
-            "UPDATE sessions SET archived_at = COALESCE(archived_at, now()), \
-             revision = revision + 1, updated_at = now() \
-             WHERE workspace_id = $1 AND id = $2 RETURNING {SESSION_COLUMNS}"
-        ))
-        .bind(workspace_id)
-        .bind(session_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(StoreError::NotFound)?;
-        Self::stop_session_work_and_revoke_tokens(&mut tx, workspace_id, session_id).await?;
+        let now = OffsetDateTime::now_utc();
+        let row = archive_session_row_tx(&mut tx, workspace_id, session_id, now)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        Self::stop_session_work_and_revoke_tokens(&mut tx, workspace_id, session_id, now).await?;
         self.append_audit(
             &mut tx,
             workspace_id,
@@ -559,22 +448,76 @@ impl Store {
         Ok(row)
     }
 
-    /// Permanently deletes a session and its children.
+    /// Permanently deletes a session and its children while recording one
+    /// canonical `session.deleted` sentinel for live event streams.
     pub async fn delete_session(
         &self,
         workspace_id: &str,
         session_id: &str,
         actor: &str,
     ) -> Result<String, StoreError> {
+        let event = super::deleted::deleted_event(
+            format!("sevt_{}", uuid::Uuid::now_v7().simple()),
+            super::deleted::format_event_timestamp(OffsetDateTime::now_utc())?,
+        );
+        self.delete_session_with_event(workspace_id, session_id, &event, actor)
+            .await
+    }
+
+    /// Permanently deletes a session using the supplied canonical
+    /// `session.deleted` event envelope.
+    ///
+    /// The session row lock serializes deletion against event appends and
+    /// status transitions; the sentinel side table survives the session
+    /// cascade so live session and thread streams emit `session.deleted` and
+    /// close. Soft-deleted or restored sessions keep the existing 404 contract.
+    pub async fn delete_session_with_event(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+        event: &NewSessionEvent,
+        actor: &str,
+    ) -> Result<String, StoreError> {
+        let processed_at = super::deleted::validate_deleted_event(event)?;
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        let deleted: Option<String> = sqlx::query_scalar(
-            "DELETE FROM sessions WHERE workspace_id = $1 AND id = $2 RETURNING id",
+        let id: String = sqlx::query_scalar(
+            "SELECT id FROM sessions WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
         )
         .bind(workspace_id)
         .bind(session_id)
         .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        let next_seq: i64 = sqlx::query_scalar(
+            "SELECT GREATEST( \
+               COALESCE((SELECT MAX(seq) FROM session_events \
+                         WHERE workspace_id = $1 AND session_id = $2), 0), \
+               COALESCE((SELECT MAX(seq) FROM session_deleted_events \
+                         WHERE workspace_id = $1 AND session_id = $2), 0) \
+             ) + 1",
+        )
+        .bind(workspace_id)
+        .bind(session_id)
+        .fetch_one(&mut *tx)
         .await?;
-        let id = deleted.ok_or(StoreError::NotFound)?;
+        sqlx::query(
+            "INSERT INTO session_deleted_events \
+             (workspace_id, session_id, seq, id, processed_at) \
+             VALUES ($1, $2, $3, $4, $5)",
+        )
+        .bind(workspace_id)
+        .bind(session_id)
+        .bind(next_seq)
+        .bind(&event.id)
+        .bind(processed_at)
+        .execute(&mut *tx)
+        .await?;
+        Self::notify_session(&mut tx, workspace_id, session_id).await?;
+        sqlx::query("DELETE FROM sessions WHERE workspace_id = $1 AND id = $2")
+            .bind(workspace_id)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM event_outbox WHERE workspace_id = $1 AND session_id = $2")
             .bind(workspace_id)
             .bind(session_id)
@@ -644,19 +587,24 @@ impl Store {
         } else {
             None
         };
-        let row = sqlx::query_as::<_, SessionRow>(&format!(
-            "UPDATE sessions SET status = $3, stop_reason = $4, \
-             revision = revision + 1, updated_at = now() \
-             WHERE workspace_id = $1 AND id = $2 RETURNING {SESSION_COLUMNS}"
-        ))
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(status)
-        .bind(&stop)
-        .fetch_one(&mut *tx)
-        .await?;
+        let now = OffsetDateTime::now_utc();
+        let row = transition_session_status_tx(
+            &mut tx,
+            workspace_id,
+            session_id,
+            &SessionStatusWrite {
+                status,
+                stop_reason: stop.as_ref(),
+                usage: None,
+                outcome_evaluations: None,
+                at: now,
+            },
+        )
+        .await?
+        .ok_or(StoreError::NotFound)?;
         if next_status == ma_domain::SessionStatus::Terminated {
-            Self::stop_session_work_and_revoke_tokens(&mut tx, workspace_id, session_id).await?;
+            Self::stop_session_work_and_revoke_tokens(&mut tx, workspace_id, session_id, now)
+                .await?;
         }
         let primary = Self::primary_thread_id(&mut tx, session_id).await?;
         let next_seq: i64 = sqlx::query_scalar(
@@ -675,7 +623,10 @@ impl Store {
         let mut payload = Map::new();
         payload.insert("type".to_owned(), Value::String(event_type.to_owned()));
         payload.insert("id".to_owned(), Value::String(event_id.clone()));
-        payload.insert("processed_at".to_owned(), Value::String(now_rfc3339()));
+        payload.insert(
+            "processed_at".to_owned(),
+            Value::String(format_rfc3339(now)),
+        );
         if next_status == ma_domain::SessionStatus::Idle {
             payload.insert(
                 "stop_reason".to_owned(),

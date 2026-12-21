@@ -204,3 +204,68 @@ async fn only_issuance_routes_reject_the_idempotency_key() {
         "reads must not record an idempotency key"
     );
 }
+
+#[tokio::test]
+async fn enrollment_url_rejects_missing_or_invalid_base_url_without_persisting() {
+    let context = TestContext::connect(SetupOptions::new(true, 1024 * 1024)).await;
+    let router = ma_server::build_router(context.state());
+    let (status, created) = common::send(
+        &router,
+        "POST",
+        "/v1/user_profiles?beta=true",
+        Auth::ApiKey(&context.admin_key),
+        Some(json!({})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let profile_id = created["id"].as_str().expect("profile id").to_owned();
+
+    for base_url in [
+        "",
+        "   ",
+        "not a url",
+        "ftp://api.example.test",
+        "https://user:secret@api.example.test",
+        "https://api.example.test?x=1",
+        "https://api.example.test#fragment",
+    ] {
+        let mut state = context.state();
+        state.server_base_url = base_url.to_owned();
+        let router = ma_server::build_router(state);
+        let (status, body) = common::send(
+            &router,
+            "POST",
+            &format!("/v1/user_profiles/{profile_id}/enrollment_url?beta=true"),
+            Auth::ApiKey(&context.admin_key),
+            None,
+            &[],
+        )
+        .await;
+        common::assert_error(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &body,
+            "api_error",
+            "server base URL is not configured or invalid",
+        );
+        let enrollment_count: i64 = context
+            .store
+            .with_workspace_context(context.workspace_id.as_str(), async {
+                sqlx::query_scalar(
+                    "SELECT count(*)::bigint FROM user_profile_enrollment_urls \
+                     WHERE workspace_id = $1 AND user_profile_id = $2",
+                )
+                .bind(&context.workspace_id)
+                .bind(&profile_id)
+                .fetch_one(context.store.pool())
+                .await
+            })
+            .await
+            .expect("enrollment count");
+        assert_eq!(
+            enrollment_count, 0,
+            "base URL {base_url:?} must not persist an enrollment row"
+        );
+    }
+}

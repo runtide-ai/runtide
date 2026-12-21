@@ -4,6 +4,7 @@
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0007](0007-compatibility-acceptance-and-release.md), [ADR 0009](0009-provisioning-and-clarifications.md), [ADR 0014](0014-pre-1.0-release-policy.md), [ADR 0029](0029-deployments-and-models-api.md), [ADR 0031](0031-security-hardening-for-1.0.md)
 - **Supersedes**: [ADR 0014](0014-pre-1.0-release-policy.md) clauses 2 and 3 and their deferral consequences (Tier 2 SDK smokes and scheduled upstream drift)
+- **Amended by**: [ADR 0052](0052-upstream-drift-fallback-and-release-automation.md) (scheduled workflow uses `--skip-openapi` when `RUNTIDE_UPSTREAM_OPENAPI_URL` is unset; live drift status is reported by the workflow run)
 
 ## Context
 

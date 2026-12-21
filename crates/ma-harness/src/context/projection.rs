@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 
-use crate::events::{content_text, data_str, user_message_texts};
+use crate::content::project_tool_result;
+use crate::events::{data_str, user_message_texts};
+use crate::media::ResolvedMediaFile;
 use crate::model::{
     AssistantContentPart, AssistantMessage, Message, ReasoningPart, TextPart, ToolCallPart,
     ToolMessage, ToolResultPart, ToolResultValue, UserContentPart,
@@ -14,10 +16,30 @@ use serde_json::Value;
 
 use super::AttemptState;
 
+fn truncate_tool_value(value: ToolResultValue) -> ToolResultValue {
+    match value {
+        ToolResultValue::Text { text } => ToolResultValue::Text {
+            text: crate::truncation::truncate_tool_result(&text),
+        },
+        ToolResultValue::Error { text } => ToolResultValue::Error {
+            text: crate::truncation::truncate_tool_result(&text),
+        },
+        ToolResultValue::Content { mut content } => {
+            for part in &mut content {
+                if let UserContentPart::Text(text) = part {
+                    text.text = crate::truncation::truncate_tool_result(&text.text);
+                }
+            }
+            ToolResultValue::Content { content }
+        }
+    }
+}
+
 pub(super) fn tool_results(
     events: &[StoredEvent],
     thread_id: &str,
-) -> HashMap<String, (bool, String)> {
+    resolved_files: &HashMap<String, ResolvedMediaFile>,
+) -> HashMap<String, ToolResultValue> {
     let mut results = HashMap::new();
     for event in events {
         if let Some(thread) = &event.thread_id
@@ -39,18 +61,17 @@ pub(super) fn tool_results(
             .get("is_error")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let text = content_text(event.data.get("content"));
-        let text = crate::truncation::truncate_tool_result(&text);
-        results.insert(id.to_owned(), (is_error, text));
+        let value = project_tool_result(is_error, event.data.get("content"), resolved_files);
+        results.insert(id.to_owned(), truncate_tool_value(value));
     }
     results
 }
 
-pub(super) fn user_content(texts: &[String]) -> Vec<UserContentPart> {
-    texts
-        .iter()
-        .map(|text| UserContentPart::Text(TextPart::new(text.clone())))
-        .collect()
+pub(super) fn user_content(
+    content: Option<&Value>,
+    resolved_files: &HashMap<String, ResolvedMediaFile>,
+) -> Vec<UserContentPart> {
+    crate::content::project_user_content(content, resolved_files)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -62,7 +83,7 @@ pub(super) fn project_span(
     attempts: &HashMap<String, AttemptState>,
     route_provider: &str,
     route_model: &str,
-    results: &HashMap<String, (bool, String)>,
+    results: &HashMap<String, ToolResultValue>,
 ) -> Result<(Vec<Message>, usize, bool), HarnessError> {
     let mut end_index = index + 1;
     while end_index < events.len() {
@@ -156,15 +177,10 @@ pub(super) fn project_span(
     if !calls.is_empty() {
         let mut tool_parts = Vec::with_capacity(calls.len());
         for (call_id, name) in calls {
-            let Some((is_error, text)) = results.get(&call_id) else {
+            let Some(value) = results.get(&call_id) else {
                 return Err(HarnessError::MissingToolResult(call_id));
             };
-            let value = if *is_error {
-                ToolResultValue::error(text.clone())
-            } else {
-                ToolResultValue::text(text.clone())
-            };
-            tool_parts.push(ToolResultPart::new(call_id, name, value));
+            tool_parts.push(ToolResultPart::new(call_id, name, value.clone()));
         }
         messages.push(Message::Tool(ToolMessage {
             content: tool_parts,

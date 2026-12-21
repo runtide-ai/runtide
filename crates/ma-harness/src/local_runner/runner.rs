@@ -11,18 +11,18 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::driver::{
-    DriverError, DriverStepInput, DriverStepOutcome, DriverStepOutput, HarnessCapabilities,
-    HarnessDriver,
+    DriverError, DriverStepFailure, DriverStepInput, DriverStepOutcome, DriverStepOutput,
+    HarnessCapabilities, HarnessDriver,
 };
 use crate::events;
 use crate::mcp_types::McpDiscoveredTool;
-use crate::model::ModelUsage;
 use crate::native::NativeHarnessDriver;
 use crate::policy::{EvaluatedPermission, ToolCatalog};
 use crate::provider::ToolCallOutput;
 use crate::{EventDraft, HarnessError};
 
-use super::host::InMemoryHost;
+use super::confirmation::{ToolFamily, revalidate_confirmed_tool, tool_family};
+use super::host::{InMemoryHost, model_usage_json};
 
 /// Result returned by a local [`ToolExecutor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,14 +231,19 @@ impl AgentRunner {
                 events: Arc::from(events.into_boxed_slice()),
                 attempts: self.host.attempts(),
                 discovered_mcp: self.discovered_mcp.clone(),
+                mcp_exposure: crate::policy::McpExposurePlan::default(),
                 memory_stores: Vec::new(),
+                skills: Vec::new(),
                 max_attempts: self.max_attempts,
                 step_timeout: self.step_timeout,
             };
             let outcome = self.driver.execute_step(self.host.as_ref(), &input).await?;
             match outcome {
                 DriverStepOutcome::Completed(step) => {
-                    if let Some(outcome) = self.handle_completed(*step, &catalog).await {
+                    if let Some(outcome) = self
+                        .handle_completed(*step, &catalog, &agent_snapshot)
+                        .await
+                    {
                         return Ok(outcome);
                     }
                 }
@@ -255,19 +260,39 @@ impl AgentRunner {
                     return Ok(RunOutcome::Interrupted);
                 }
                 DriverStepOutcome::Failed(failed) => {
+                    self.close_failed_run(&failed);
                     return Ok(RunOutcome::Failed {
                         message: failed.failure.message,
                     });
                 }
             }
         }
+        self.close_max_turns();
         Ok(RunOutcome::MaxTurnsExceeded)
+    }
+
+    fn close_failed_run(&self, failed: &DriverStepFailure) {
+        let ts = events::now_timestamp();
+        if let Some(attempt) = &failed.attempt {
+            let end =
+                events::model_request_end(&attempt.start_id, true, &model_usage_json(None), &ts);
+            self.host.append_draft(end);
+        }
+        let idle = events::status_idle(events::stop_reason("retries_exhausted"), &ts);
+        self.host.append_draft(idle);
+    }
+
+    fn close_max_turns(&self) {
+        let ts = events::now_timestamp();
+        let idle = events::status_idle(events::stop_reason("end_turn"), &ts);
+        self.host.append_draft(idle);
     }
 
     async fn handle_completed(
         &self,
         step: DriverStepOutput,
         catalog: &ToolCatalog,
+        agent_snapshot: &Value,
     ) -> Option<RunOutcome> {
         self.host.complete_attempt(&step.attempt, &step.output);
         let ts = events::now_timestamp();
@@ -303,7 +328,7 @@ impl AgentRunner {
         let end = events::model_request_end(&step.attempt.start_id, false, &usage, &ts);
         self.host.append_draft(end);
         for call in planned {
-            self.settle_call(call).await;
+            self.settle_call(call, agent_snapshot).await;
         }
         if has_calls {
             return None;
@@ -313,18 +338,22 @@ impl AgentRunner {
         Some(RunOutcome::Completed { final_message })
     }
 
-    async fn settle_call(&self, call: PlannedCall) {
+    async fn settle_call(&self, call: PlannedCall, agent_snapshot: &Value) {
         let result = match &call.action {
             CallAction::Deny { message } => ToolExecutionResult::error(message.clone()),
             CallAction::Allow => self.executor.execute(&call.call).await,
-            CallAction::Ask => self.confirm_and_execute(&call).await,
+            CallAction::Ask => self.confirm_and_execute(&call, agent_snapshot).await,
         };
         let ts = events::now_timestamp();
         let draft = result_draft(&call.family, &call.tool_use_id, &result, &ts);
         self.host.append_draft(draft);
     }
 
-    async fn confirm_and_execute(&self, call: &PlannedCall) -> ToolExecutionResult {
+    async fn confirm_and_execute(
+        &self,
+        call: &PlannedCall,
+        agent_snapshot: &Value,
+    ) -> ToolExecutionResult {
         let Some(handler) = &self.confirmation else {
             return ToolExecutionResult::error("Tool use was denied by the user.");
         };
@@ -334,7 +363,17 @@ impl AgentRunner {
             input: call.call.input.clone(),
         };
         match handler.confirm(&request).await {
-            ConfirmationDecision::Allow => self.executor.execute(&call.call).await,
+            ConfirmationDecision::Allow => {
+                match revalidate_confirmed_tool(
+                    agent_snapshot,
+                    &self.discovered_mcp,
+                    &call.family,
+                    &call.call,
+                ) {
+                    Ok(()) => self.executor.execute(&call.call).await,
+                    Err(reason) => ToolExecutionResult::error(reason),
+                }
+            }
             ConfirmationDecision::Deny { message } => ToolExecutionResult::error(
                 message.unwrap_or_else(|| "Tool use was denied by the user.".to_owned()),
             ),
@@ -346,15 +385,6 @@ enum CallAction {
     Allow,
     Ask,
     Deny { message: String },
-}
-
-enum ToolFamily {
-    Builtin,
-    Custom,
-    Mcp {
-        server_name: String,
-        tool_name: String,
-    },
 }
 
 struct PlannedCall {
@@ -371,19 +401,6 @@ fn plan_tool_calls(step: &DriverStepOutput, catalog: &ToolCatalog, ts: &str) -> 
         .iter()
         .map(|call| plan_tool_call(step, catalog, call, ts))
         .collect()
-}
-
-fn tool_family(catalog: &ToolCatalog, name: &str) -> ToolFamily {
-    if let Some(binding) = catalog.mcp_binding(name) {
-        return ToolFamily::Mcp {
-            server_name: binding.server_name.clone(),
-            tool_name: binding.tool_name.clone(),
-        };
-    }
-    if catalog.is_custom(name) {
-        return ToolFamily::Custom;
-    }
-    ToolFamily::Builtin
 }
 
 fn tool_use_draft(
@@ -475,17 +492,4 @@ fn apply_event_id(draft: &mut EventDraft, id: &str) {
     if let Some(payload) = draft.payload.as_object_mut() {
         payload.insert("id".to_owned(), Value::String(id.to_owned()));
     }
-}
-
-fn model_usage_json(usage: Option<&ModelUsage>) -> Value {
-    json!({
-        "input_tokens": usage.and_then(|usage| usage.input_tokens).unwrap_or(0) as i64,
-        "output_tokens": usage.and_then(|usage| usage.output_tokens).unwrap_or(0) as i64,
-        "cache_creation_input_tokens": usage
-            .and_then(|usage| usage.cache_write_input_tokens)
-            .unwrap_or(0) as i64,
-        "cache_read_input_tokens": usage
-            .and_then(|usage| usage.cache_read_input_tokens)
-            .unwrap_or(0) as i64,
-    })
 }

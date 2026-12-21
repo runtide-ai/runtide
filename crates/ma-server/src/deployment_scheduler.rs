@@ -19,6 +19,12 @@ pub const STALE_DEPLOYMENT_RUN_SECONDS: i64 = 300;
 /// Maximum active scheduled deployments processed per workspace per tick.
 pub const SCHEDULER_DEPLOYMENT_BATCH: i64 = 1000;
 /// Maximum occurrences considered per deployment per tick.
+///
+/// Recovery after downtime is bounded catch-up: occurrences in `(reference, now]` are considered
+/// oldest-first, and at most this many due occurrences fire per deployment per tick. Each claim
+/// advances `schedule_last_run_at` to the tick time, so when more than this many occurrences are
+/// pending, only the oldest 20 fire in that tick; the remaining pending occurrences from that
+/// backlog are skipped rather than retried on later ticks.
 const MAX_OCCURRENCES_PER_TICK: usize = 20;
 
 /// Summary of one scheduler tick, used by tests and logs.
@@ -76,6 +82,10 @@ pub async fn run_deployment_scheduler_tick(
 }
 
 /// Runs one deterministic scheduler tick at `now` for a single workspace.
+///
+/// Each active scheduled deployment fires at most `MAX_OCCURRENCES_PER_TICK` due occurrences per
+/// tick, oldest-first. A batch with an occurrence whose deterministic jittered fire time is still
+/// in the future is deferred to a later tick instead of advancing the schedule cursor past it.
 pub async fn run_deployment_scheduler_tick_for_workspace(
     store: &ma_store::Store,
     kms: &dyn Kms,
@@ -117,10 +127,17 @@ pub async fn run_deployment_scheduler_tick_for_workspace(
                 }
                 let occurrences =
                     schedule.occurrences_between(reference, now, MAX_OCCURRENCES_PER_TICK);
+                // Claims advance `schedule_last_run_at` to `now`, so claiming an earlier
+                // occurrence in a batch whose last occurrence is still inside its jitter window
+                // would skip that pending occurrence permanently. Defer the whole batch until
+                // every selected occurrence is due.
+                if occurrences
+                    .iter()
+                    .any(|scheduled_at| scheduled_fire_time(&deployment.id, *scheduled_at) > now)
+                {
+                    continue;
+                }
                 for scheduled_at in occurrences {
-                    if scheduled_fire_time(&deployment.id, scheduled_at) > now {
-                        continue;
-                    }
                     let run_id = new_id(IdPrefix::DeploymentRun);
                     let Some(run) = store
                         .claim_scheduled_deployment_run(

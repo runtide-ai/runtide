@@ -62,7 +62,8 @@ that full RTO evidence also covers blob restore, KMS recovery, and service valid
   versioning or keep an independent blob backup copy so blob recovery can be paired with a chosen
   database recovery point.
 - **Deletion tombstones**: `deletion_tombstones` rows present in a dump are replayed by the restore
-  script. A dump taken before a later deletion does not contain that deletion's tombstone, so
+  script and `ma-server replay-tombstones` (including deleting matching `session_deleted_events`
+  sentinels). A dump taken before a later deletion does not contain that deletion's tombstone, so
   restoring it can resurrect rows deleted after the snapshot. To cover post-snapshot deletions,
   restore to a point after the deletion (PITR) or reconcile against an operator-held tombstone
   export; keep tombstones current before relying on a logical snapshot for deletion guarantees.
@@ -307,11 +308,16 @@ policy (defaults: 30 days session events, 90 days session metadata, 180 days aud
 expired audit rows in bounded batches during the sweep with an audit record, and processes
 tombstones asynchronously with attempts, retries, failure records, and audit entries. Background
 workers connect with `MA_DATABASE_BACKGROUND_URL` (falling back to `MA_DATABASE_URL`) and the
-retention sweep interval is configured by `MA_RETENTION_INTERVAL_SECONDS` (default 300).
+retention sweep interval is configured by `MA_RETENTION_INTERVAL_SECONDS` (default 300). Explicit
+session deletion also records a strict `session.deleted` sentinel in `session_deleted_events` for
+active SSE streams (ADR 0048); `sweep_retention` purges sentinel rows older than the workspace
+`session_events_days` window in bounded batches, and tombstone replay deletes them with
+`session`/`session_events` tombstones.
 
 Restoring a snapshot can reintroduce rows that were deleted after the snapshot was taken. Both
 `scripts/restore-postgres.sh` and `ma-server replay-tombstones` reapply `deletion_tombstones` from
-the restored database: they delete matching `sessions`, `session_events`, and `event_outbox` rows
+the restored database: they delete matching `sessions`, `session_events`, `event_outbox`, and
+`session_deleted_events` rows
 per workspace under the correct RLS workspace context, and mark pending tombstones completed. The
 restore drill fails if any completed session, session-event, or outbox row remains matched by a
 completed tombstone.
@@ -361,7 +367,7 @@ The report (`format: "runtide.restore-drill.v1"`) records:
 - `schema`: successful `_sqlx_migrations` count and latest version;
 - `core_tables`: expected/found counts and missing names;
 - `tombstones`: completed session/session-event tombstone counts and leftover session,
-  session-event, and outbox row counts after replay;
+  session-event, outbox, and `session_deleted_events` row counts after replay;
 - `recovery_targets`: configured target minutes, measured database restore/elapsed seconds,
   `within_rto_target` (database drill elapsed time against the RTO target), and explicit
   `rpo_notes`/`rto_notes` stating the scope limits;

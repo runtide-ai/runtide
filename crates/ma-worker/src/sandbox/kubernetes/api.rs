@@ -345,7 +345,7 @@ impl PodRuntime for KubernetesApiRuntime {
                 .append_pair("container", "sandbox")
                 .append_pair("stdout", "true")
                 .append_pair("stderr", "true")
-                .append_pair("stdin", "false")
+                .append_pair("stdin", if spec.stdin { "true" } else { "false" })
                 .append_pair("tty", "false");
             for argument in &spec.command {
                 query.append_pair("command", argument);

@@ -27,7 +27,6 @@
 
 mod api;
 mod backend;
-mod bash;
 mod cli;
 mod factory;
 mod guard;
@@ -36,6 +35,7 @@ mod options;
 mod provision;
 mod runtime;
 mod session;
+mod shell;
 mod spec;
 #[cfg(test)]
 mod tests;
@@ -56,9 +56,6 @@ use super::egress::{CredentialBinding, EgressCredentialStore, EgressProxyIdentit
 use super::local::LocalSandbox;
 use super::proxy_process::SessionProxyHandle;
 use super::session::{SessionContainerLabels, SessionLifecyclePolicy};
-use backend::ExecSpec;
-use bash::{bash_result, bash_timeout_ms};
-use guard::{CancelOnDrop, ExecActivityGuard};
 use session::SessionContainerManager;
 
 pub(crate) use spec::{
@@ -134,6 +131,7 @@ impl FromStr for SandboxEgressMode {
 pub struct ContainerSandbox {
     local: LocalSandbox,
     options: ContainerSandboxOptions,
+    shell: super::shell::PersistentShell,
     runtime_user: String,
     labels: SessionContainerLabels,
     manager: Arc<SessionContainerManager>,
@@ -188,6 +186,10 @@ impl ContainerSandbox {
         let egress_identity = claim_egress.as_ref().map(|claim| claim.identity.clone());
         let egress_credentials = claim_egress.map(|claim| claim.credentials);
         Ok(Self {
+            shell: super::shell::PersistentShell::new(
+                local.workdir().to_path_buf(),
+                options.local.max_output_bytes,
+            ),
             local,
             options,
             runtime_user,
@@ -249,6 +251,7 @@ impl ContainerSandbox {
     }
 
     async fn release_container(&self) -> Result<(), SandboxError> {
+        self.shell.close().await;
         let _lifecycle = self.lifecycle_lock.lock().await;
         let name = self.container_name();
         let result = self
@@ -288,77 +291,6 @@ impl ContainerSandbox {
         };
         self.set_container_name(Some(name.clone()));
         Ok(name)
-    }
-
-    async fn bash_tool(&self, input: &Value, stop: &mut watch::Receiver<bool>) -> ToolExecution {
-        let Some(command) = input.get("command").and_then(Value::as_str) else {
-            return ToolExecution::error("bash requires a string command");
-        };
-        if command.trim().is_empty() {
-            return ToolExecution::error("bash command must not be empty");
-        }
-        let timeout_ms = match bash_timeout_ms(&self.options, input) {
-            Ok(timeout_ms) => timeout_ms,
-            Err(message) => return ToolExecution::error(message),
-        };
-        if *stop.borrow() {
-            return ToolExecution::error("command cancelled");
-        }
-        if let Err(error) = tokio::fs::create_dir_all(self.local.workdir().join(".tmp")).await {
-            return ToolExecution::error(format!("failed to prepare sandbox tmp: {error}"));
-        }
-        let name = match self.ensure_session_container().await {
-            Ok(name) => name,
-            Err(error) => return ToolExecution::error(format!("container setup failed: {error}")),
-        };
-        let _activity = ExecActivityGuard::new(Arc::clone(&self.manager), name.clone());
-        let exec_spec = ExecSpec::tool(
-            name.clone(),
-            self.runtime_user.clone(),
-            spec::CONTAINER_WORKDIR,
-            spec::container_environment(),
-            command,
-        );
-        let pid_file = exec_spec.pid_file.clone();
-        let runtime_arc = self.manager.runtime_arc();
-        let cleanup_timeout = self.manager.cleanup_timeout();
-        let mut cancel_guard = CancelOnDrop {
-            runtime: Arc::clone(&runtime_arc),
-            container: name.clone(),
-            pid_file,
-            cleanup_timeout,
-            armed: true,
-        };
-        let capture_limit =
-            super::truncate::bash_capture_limit(self.options.local.max_output_bytes);
-        let outcome = backend::run_exec(
-            self.manager.runtime(),
-            exec_spec,
-            timeout_ms,
-            stop,
-            capture_limit,
-            cleanup_timeout,
-        )
-        .await;
-        cancel_guard.armed = false;
-        let captured = match outcome {
-            Ok(captured) => captured,
-            Err(error) => {
-                self.manager.mark_broken(&name).await;
-                self.clear_container_if(&name);
-                return ToolExecution::error(format!("container exec failed: {error}"));
-            }
-        };
-        let capture_truncated = captured.capture_truncated(capture_limit);
-        let text = self
-            .local
-            .truncate_bash_output(
-                spec::combine_stream_text(&captured.stdout, &captured.stderr),
-                captured.stdout_total + captured.stderr_total,
-                capture_truncated,
-            )
-            .await;
-        bash_result(captured.completion, text, timeout_ms)
     }
 }
 
@@ -434,19 +366,22 @@ impl Sandbox for ContainerSandbox {
             self.rollback_read_only_root(raw, &mirror).await;
             return Err(error);
         }
-        let _lifecycle = self.lifecycle_lock.lock().await;
-        let existing = self.container_name();
-        if let Some(name) = existing.as_deref() {
-            if let Err(error) = self
-                .manager
-                .remove_for_sandbox(&self.labels, Some(name))
-                .await
-            {
-                self.rollback_read_only_root(raw, &mirror).await;
-                return Err(error);
+        {
+            let _lifecycle = self.lifecycle_lock.lock().await;
+            let existing = self.container_name();
+            if let Some(name) = existing.as_deref() {
+                if let Err(error) = self
+                    .manager
+                    .remove_for_sandbox(&self.labels, Some(name))
+                    .await
+                {
+                    self.rollback_read_only_root(raw, &mirror).await;
+                    return Err(error);
+                }
+                self.set_container_name(None);
             }
-            self.set_container_name(None);
         }
+        self.shell.reset().await;
         if let Ok(mut mounts) = self.read_only_mounts.lock() {
             mounts.push((mirror, display));
             return Ok(());

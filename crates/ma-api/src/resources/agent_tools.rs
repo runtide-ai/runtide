@@ -2,6 +2,8 @@
 
 //! Validation helpers for agent toolset configuration objects.
 
+use std::collections::HashMap;
+
 use serde_json::{Map, Value};
 
 use super::common::{
@@ -9,7 +11,8 @@ use super::common::{
 };
 use crate::error::ApiError;
 
-const BUILTIN_TOOL_NAMES: [&str; 8] = [
+/// Model-facing built-in tool names granted by `agent_toolset_20260401`.
+pub const BUILTIN_TOOL_NAMES: [&str; 8] = [
     "bash",
     "edit",
     "read",
@@ -19,6 +22,171 @@ const BUILTIN_TOOL_NAMES: [&str; 8] = [
     "web_fetch",
     "web_search",
 ];
+
+/// Reserved coordinator delegation tool name.
+pub const RESERVED_DELEGATE_TOOL_NAME: &str = "delegate_to_agent";
+
+/// Reserved internal MCP discovery meta-tool names (ADR 0053 Phase 3).
+pub const MCP_META_TOOL_NAMES: [&str; 2] = ["search_mcp_tools", "select_mcp_tools"];
+const CUSTOM_TOOL_NAME_MAX_CHARS: usize = 128;
+/// Custom tool name grammar accepted by validation.
+pub const CUSTOM_TOOL_NAME_PATTERN: &str = "[A-Za-z0-9_-]{1,128}";
+
+/// Returns whether `name` is reserved for an internal MCP meta-tool.
+#[must_use]
+pub fn is_mcp_meta_tool_name(name: &str) -> bool {
+    MCP_META_TOOL_NAMES.contains(&name)
+}
+
+/// Returns whether `name` matches the custom tool name grammar.
+pub fn is_valid_custom_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= CUSTOM_TOOL_NAME_MAX_CHARS
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+/// Rejects duplicate toolsets, duplicate tool names, and names reserved for
+/// built-in tools or the coordinator delegation tool.
+pub(super) fn validate_tool_collisions(tools: &[Value]) -> Result<(), ApiError> {
+    let mut builtin_toolset_index: Option<usize> = None;
+    let mut mcp_toolset_indices: HashMap<&str, usize> = HashMap::new();
+    let mut custom_tool_indices: HashMap<&str, usize> = HashMap::new();
+    for (index, tool) in tools.iter().enumerate() {
+        let Some(object) = tool.as_object() else {
+            continue;
+        };
+        match object.get("type").and_then(Value::as_str) {
+            Some("agent_toolset_20260401") => {
+                if let Some(first) = builtin_toolset_index {
+                    return Err(invalid(format!(
+                        "tools[{index}] (type \"agent_toolset_20260401\") duplicates \
+                         tools[{first}] (type \"agent_toolset_20260401\")"
+                    )));
+                }
+                builtin_toolset_index = Some(index);
+                validate_config_name_collisions(object, index)?;
+            }
+            Some("mcp_toolset") => {
+                let server = object
+                    .get("mcp_server_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Some(first) = mcp_toolset_indices.get(server) {
+                    return Err(invalid(format!(
+                        "tools[{index}] (mcp_toolset mcp_server_name {server:?}) duplicates \
+                         tools[{first}] (mcp_toolset mcp_server_name {server:?})"
+                    )));
+                }
+                mcp_toolset_indices.insert(server, index);
+                validate_config_name_collisions(object, index)?;
+                validate_mcp_reserved_config_names(object, index, server)?;
+            }
+            Some("custom") => {
+                let Some(name) = object.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !is_valid_custom_tool_name(name) {
+                    return Err(invalid(format!(
+                        "tools[{index}].name {name:?} must match {CUSTOM_TOOL_NAME_PATTERN}"
+                    )));
+                }
+                if BUILTIN_TOOL_NAMES.contains(&name) {
+                    return Err(invalid(format!(
+                        "tools[{index}].name {name:?} conflicts with built-in tool {name:?}"
+                    )));
+                }
+                if name == RESERVED_DELEGATE_TOOL_NAME {
+                    return Err(invalid(format!(
+                        "tools[{index}].name {name:?} conflicts with reserved coordinator tool \
+                         {RESERVED_DELEGATE_TOOL_NAME:?}"
+                    )));
+                }
+                if is_mcp_meta_tool_name(name) {
+                    return Err(invalid(format!(
+                        "tools[{index}].name {name:?} conflicts with reserved MCP meta tool \
+                         {name:?}"
+                    )));
+                }
+                if let Some(first) = custom_tool_indices.get(name) {
+                    return Err(invalid(format!(
+                        "tools[{index}].name {name:?} duplicates tools[{first}].name {name:?}"
+                    )));
+                }
+                custom_tool_indices.insert(name, index);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn validate_config_name_collisions(
+    toolset: &Map<String, Value>,
+    tool_index: usize,
+) -> Result<(), ApiError> {
+    let Some(configs) = toolset.get("configs").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for (config_index, config) in configs.iter().enumerate() {
+        let Some(name) = config.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(first) = seen.get(name) {
+            return Err(invalid(format!(
+                "tools[{tool_index}].configs[{config_index}].name {name:?} duplicates \
+                 tools[{tool_index}].configs[{first}].name {name:?}"
+            )));
+        }
+        seen.insert(name, config_index);
+    }
+    Ok(())
+}
+
+fn validate_mcp_reserved_config_names(
+    toolset: &Map<String, Value>,
+    tool_index: usize,
+    server: &str,
+) -> Result<(), ApiError> {
+    let Some(configs) = toolset.get("configs").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for (config_index, config) in configs.iter().enumerate() {
+        let Some(name) = config.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if name == RESERVED_DELEGATE_TOOL_NAME {
+            return Err(invalid(format!(
+                "tools[{tool_index}].configs[{config_index}].name {name:?} for mcp_server_name \
+                 {server:?} conflicts with reserved coordinator tool {RESERVED_DELEGATE_TOOL_NAME:?}"
+            )));
+        }
+        if format!("{server}_{name}") == RESERVED_DELEGATE_TOOL_NAME {
+            return Err(invalid(format!(
+                "tools[{tool_index}].configs[{config_index}].name {name:?} for mcp_server_name \
+                 {server:?} flattens to {RESERVED_DELEGATE_TOOL_NAME:?}, which conflicts with the \
+                 reserved coordinator tool"
+            )));
+        }
+        if is_mcp_meta_tool_name(name) {
+            return Err(invalid(format!(
+                "tools[{tool_index}].configs[{config_index}].name {name:?} for mcp_server_name \
+                 {server:?} conflicts with reserved MCP meta tool {name:?}"
+            )));
+        }
+        let flattened = format!("{server}_{name}");
+        if is_mcp_meta_tool_name(&flattened) {
+            return Err(invalid(format!(
+                "tools[{tool_index}].configs[{config_index}].name {name:?} for mcp_server_name \
+                 {server:?} flattens to {flattened:?}, which conflicts with the reserved MCP meta \
+                 tool"
+            )));
+        }
+    }
+    Ok(())
+}
 
 fn validate_permission_policy(value: &Value, path: &str) -> Result<(), ApiError> {
     if value.is_null() {

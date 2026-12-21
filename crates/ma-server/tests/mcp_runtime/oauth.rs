@@ -456,5 +456,131 @@ async fn mcp_oauth_reactive_refresh_retries_initialize_once() {
     server.stop().await;
 }
 
+#[tokio::test]
+async fn discovery_cache_reuses_catalog_across_turns_for_same_credential() {
+    let (mcp_addr, mcp_state, mcp_task) = MockMcp::start(Some("cache-token"), false).await;
+    let server = setup().await;
+    let mcp_url = format!("http://{mcp_addr}/mcp");
+    let agent_id = create_agent(
+        &server,
+        "p5-cache-hit",
+        &mcp_url,
+        auto_ask_toolset("always_allow"),
+    )
+    .await;
+    let env_id = create_environment(&server).await;
+    let vault_id =
+        create_vault_with_credential(&server, "cache-vault", "cache-token", &mcp_url).await;
+    let session_id = create_session(&server, &agent_id, &env_id, vec![vault_id]).await;
+    let route = MockRoute::new(vec![
+        MockReply::Text("first turn".to_owned()),
+        MockReply::Text("second turn".to_owned()),
+    ]);
+    let runtime = make_runtime(&server.store, &route, "p5-cache-hit", 30);
+    assert!(
+        runtime
+            .run_once(Some(&server.workspace_id))
+            .await
+            .expect("run")
+    );
+    assert_eq!(mcp_state.list_calls.load(Ordering::SeqCst), 1);
+
+    send_event(
+        &server,
+        &session_id,
+        json!({"type": "user.message", "content": [{"type": "text", "text": "again"}]}),
+    )
+    .await;
+    assert!(
+        runtime
+            .run_once(Some(&server.workspace_id))
+            .await
+            .expect("second run")
+    );
+    let listing = events(&server, &session_id).await;
+    assert!(
+        listing.iter().any(|event| event["type"] == "agent.message"
+            && event["content"][0]["text"] == "second turn"),
+        "{listing:?}"
+    );
+    assert_eq!(
+        mcp_state.list_calls.load(Ordering::SeqCst),
+        1,
+        "second turn with the same credential must reuse the discovery cache"
+    );
+    mcp_task.abort();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn discovery_cache_invalidates_after_authentication_failure() {
+    let (mcp_addr, mcp_state, mcp_task) =
+        MockMcp::start_with_call_status(Some("cache-token"), 401).await;
+    let server = setup().await;
+    let mcp_url = format!("http://{mcp_addr}/mcp");
+    let agent_id = create_agent(
+        &server,
+        "p5-cache-auth-invalidate",
+        &mcp_url,
+        auto_ask_toolset("always_allow"),
+    )
+    .await;
+    let env_id = create_environment(&server).await;
+    let vault_id =
+        create_vault_with_credential(&server, "cache-auth-vault", "cache-token", &mcp_url).await;
+    let session_id = create_session(&server, &agent_id, &env_id, vec![vault_id]).await;
+    let route = MockRoute::new(vec![
+        MockReply::Tool {
+            name: "docs_echo".to_owned(),
+            input: json!({"text": "unauthorized"}),
+        },
+        MockReply::Text("first turn handled".to_owned()),
+        MockReply::Text("second turn handled".to_owned()),
+    ]);
+    let runtime = make_runtime(&server.store, &route, "p5-cache-auth-invalidate", 30);
+    assert!(
+        runtime
+            .run_once(Some(&server.workspace_id))
+            .await
+            .expect("run")
+    );
+    assert_eq!(mcp_state.list_calls.load(Ordering::SeqCst), 1);
+    let first_listing = events(&server, &session_id).await;
+    assert!(
+        first_listing
+            .iter()
+            .any(|event| event["type"] == "agent.mcp_tool_result" && event["is_error"] == true),
+        "{first_listing:?}"
+    );
+
+    send_event(
+        &server,
+        &session_id,
+        json!({"type": "user.message", "content": [{"type": "text", "text": "again"}]}),
+    )
+    .await;
+    assert!(
+        runtime
+            .run_once(Some(&server.workspace_id))
+            .await
+            .expect("second run")
+    );
+    let second_listing = events(&server, &session_id).await;
+    assert!(
+        second_listing
+            .iter()
+            .any(|event| event["type"] == "agent.message"
+                && event["content"][0]["text"] == "second turn handled"),
+        "{second_listing:?}"
+    );
+    assert_eq!(
+        mcp_state.list_calls.load(Ordering::SeqCst),
+        2,
+        "authentication failure must invalidate the cached discovery result"
+    );
+    mcp_task.abort();
+    server.stop().await;
+}
+
 #[path = "oauth_rotation.rs"]
 mod rotation;

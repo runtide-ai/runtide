@@ -45,11 +45,12 @@ impl HarnessRegistry {
         Self { drivers }
     }
 
-    /// Validates and registers or replaces an executable driver.
+    /// Validates and registers a new executable driver.
     ///
     /// Rejects drivers whose [`HarnessDriver::descriptor`] disagrees with [`HarnessDriver::id`]
     /// or [`HarnessDriver::version`], whose identifier/version are malformed, or whose lane /
-    /// capabilities do not satisfy the Lane A `server_loop` execution contract.
+    /// capabilities do not satisfy the Lane A `server_loop` execution contract. Also rejects a
+    /// `(id, version)` pair that is already registered, including the built-in `native@1`.
     pub fn register(&mut self, driver: Arc<dyn HarnessDriver>) -> Result<(), HarnessError> {
         let id = driver.id();
         let trimmed = id.trim();
@@ -77,7 +78,13 @@ impl HarnessRegistry {
                 "harness {id}@{version} must declare lane=server_loop and capabilities.server_loop=true"
             )));
         }
-        self.drivers.insert((id.to_owned(), version), driver);
+        let key = (id.to_owned(), version);
+        if self.drivers.contains_key(&key) {
+            return Err(HarnessError::InvalidData(format!(
+                "harness {id}@{version} is already registered"
+            )));
+        }
+        self.drivers.insert(key, driver);
         Ok(())
     }
 

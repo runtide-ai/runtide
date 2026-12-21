@@ -7,6 +7,74 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Bounded MCP tool discovery (ADR 0053 Phase 1): `ma-harness` discovery now uses explicit
+  `tools/list` pagination under one overall deadline with deployment-configurable fail-closed
+  limits (`MA_MCP_DISCOVERY_TIMEOUT_SECONDS`, `MA_MCP_MAX_LIST_PAGES`, `MA_MCP_MAX_TOOLS`,
+  `MA_MCP_MAX_CURSOR_BYTES`, `MA_MCP_MAX_TOOL_NAME_BYTES`, `MA_MCP_MAX_TOOL_SCHEMA_BYTES`,
+  `MA_MCP_MAX_CATALOG_BYTES`, `MA_MCP_MAX_PAGE_RESPONSE_BYTES`, `MA_MCP_MAX_DESCRIPTION_CHARS`).
+  Discovery enforces the raw JSON/SSE page cap before parsing, sanitizes descriptions (Unicode tag
+  and invisible control characters, normalized whitespace, character-count truncation), rejects
+  overlong tool names without renaming, and fails with operator-safe
+  `mcp_connection_failed_error` messages including the server name, limit, and observed value.
+- Safe MCP discovery cache (ADR 0053 Phase 2): `ma-server` caches successful sanitized discovery
+  per workspace, canonical server URL, credential binding, and SHA-256 token fingerprint (anonymous
+  servers use an explicit anonymous identity) with `MA_MCP_LIST_CACHE_TTL_SECONDS` (default 60,
+  `0` disables), global LRU caps `MA_MCP_LIST_CACHE_MAX_BYTES` (default 64 MiB) and
+  `MA_MCP_LIST_CACHE_MAX_ENTRIES` (default 256), catalog-plus-structural-overhead weights, and
+  invalidation on expiry, authentication failure, and credential refresh/rotation. Failed
+  discovery is not cached; eviction only causes rediscovery. Discovery caching does not subscribe
+  to `tools/list_changed`; deferred exposure is implemented in Phase 3 below.
+- Deferred MCP tool exposure (ADR 0053 Phase 3): per-thread exposure baseline and ordered active
+  tool state persisted in `harness_mcp_tool_state` (migration `0051_harness_mcp_tool_state.sql`,
+  workspace RLS and cascade), frozen modes (`MA_MCP_LOAD_MODE` default `auto`,
+  `MA_MCP_MAX_EAGER_TOOLS` default 24, `MA_MCP_MAX_EAGER_CATALOG_BYTES` default 32768, per-server
+  overrides via `MA_MCP_SERVER_POLICIES_JSON`) and a bounded deferred-server system-prompt
+  summary. `session.updated` tool/MCP snapshot changes reset state, fingerprint mismatches
+  recompute with an empty active set, and compaction clears active deferred tools in the same
+  commit. Deferred threads receive internal `search_mcp_tools` (bounded 32 KiB JSON search) and
+  `select_mcp_tools` (`append` 1-32 / `replace` 0-32, idempotent, 32-tool active cap) meta-tools
+  executed synchronously by the server harness with canonical `agent.tool_use`/`agent.tool_result`
+  events (`allow` when executed; `deny` with a fail-closed error for reserved names on threads
+  without a deferred exposure plan) and completed `builtin` tool-call rows; successful selections
+  persist `active_tools` atomically in the same `HarnessCommit`. Inactive deferred MCP calls fail
+  closed with a select-first error, while active/eager MCP tools keep existing behavior. Tool layout uses
+  a stable base plus active deferred segment with cache breakpoints unchanged at most four; the
+  `mcp_tool_exposure` capability gates deferred exposure to `native@1` (ACP and embedded local
+  runner remain eager-only). Meta-tool names are reserved and no new session event types or public
+  wire fields are added.
+- `session.deleted` lifecycle event for session deletion (ADR 0048): the hard-delete transaction
+  records a strict `session.deleted` sentinel in `session_deleted_events`, notifies active streams,
+  and keeps post-delete event/stream reconnects at `404 not_found_error`; live session and thread
+  SSE streams deliver buffered events, then the canonical three-field deletion frame, and close.
+  Sentinels are bounded-purged by retention sweeps and removed by tombstone replay/restore cleanup.
+- Session `stats.active_seconds` now reports cumulative `running` time (ADR 0049): status
+  transitions settle intervals atomically, multiagent sessions count the session-running union
+  rather than summing threads, archive closes the interval without changing status, and historical
+  sessions default to `0.0` with no backfill.
+
+### Fixed
+
+- Agent and session tool configurations now strictly reject duplicate toolsets, duplicate custom or
+  toolset config names, custom names colliding with built-in tools or `delegate_to_agent`, MCP
+  configs whose `{server}_{tool}` flattening equals `delegate_to_agent`, and custom names outside
+  `[A-Za-z0-9_-]{1,128}` with `400 invalid_request_error` on create/update and session overrides;
+  harness snapshot admission fails closed for the same collisions while discovered MCP flatten
+  collisions remain fail-closed at registration.
+- Builtin and local-runner tool confirmations now revalidate the current snapshot, permission, and
+  final tool binding before execution; pending builtin confirmations whose snapshot changed or that
+  lack a bound snapshot digest fail closed instead of dispatching.
+- Tunnel CA certificate registration now rejects expired, not-yet-valid, and reversed-validity
+  X.509 certificates with `400 invalid_request_error`, comparing `notBefore`/`notAfter` as inclusive
+  UTC instants.
+- Deployment scheduler catch-up no longer skips a pending occurrence when its 0-29 second jitter
+  has not elapsed while an earlier occurrence in the same batch is claimed. Catch-up remains
+  bounded oldest-first at 20 occurrences per deployment per tick, and occurrences beyond that cap
+  are intentionally skipped rather than caught up later.
+- `GET /v1/skills?source=anthropic` now returns an empty collection instead of `400`, and the
+  reference worker logs skipped `type: anthropic` hydration entries at debug level.
+
 ## [0.1.0]
 
 Initial public pre-1.0 preview of Runtide: a self-hosted Rust implementation of the Claude Managed

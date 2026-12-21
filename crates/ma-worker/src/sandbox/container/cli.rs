@@ -6,6 +6,7 @@ mod network;
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -203,12 +204,19 @@ impl CliBackend {
     async fn start_exec(&self, spec: &ExecSpec) -> Result<ExecProcess, RuntimeError> {
         let args = build_exec_args(spec);
         let mut command = self.command(&args);
+        if spec.attach_stdin {
+            command.stdin(Stdio::piped());
+        }
         // The exec client must stay attached until the in-container process tree is killed;
         // dropping the future alone must not orphan the in-container wrapper.
         command.kill_on_drop(false);
         let mut child = spawn_with_busy_retry(&mut command).await.map_err(|error| {
             RuntimeError::Message(format!("container exec failed to start: {error}"))
         })?;
+        let stdin = child
+            .stdin
+            .take()
+            .map(|stdin| Box::pin(stdin) as Pin<Box<dyn tokio::io::AsyncWrite + Send>>);
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let output = stream::unfold((stdout, stderr), |(stdout, stderr)| async move {
@@ -264,7 +272,11 @@ impl CliBackend {
             })?;
             Ok(status.code().map(i64::from).unwrap_or(-1))
         });
-        Ok(ExecProcess { output, exit })
+        Ok(ExecProcess {
+            output,
+            exit,
+            stdin,
+        })
     }
 
     async fn remove_force(&self, name: &str) -> Result<(), RuntimeError> {

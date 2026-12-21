@@ -378,7 +378,9 @@ pub(super) fn step_input(events: Vec<StoredEvent>) -> DriverStepInput {
         events: Arc::from(events.into_boxed_slice()),
         attempts: HashMap::new(),
         discovered_mcp: BTreeMap::new(),
+        mcp_exposure: crate::policy::McpExposurePlan::default(),
         memory_stores: Vec::new(),
+        skills: Vec::new(),
         max_attempts: 1,
         step_timeout: Duration::from_secs(5),
     }
@@ -674,7 +676,7 @@ async fn context_overflow_retry_records_a_retrying_session_error() {
 }
 
 #[tokio::test]
-async fn pending_interrupt_does_not_abort_an_attempt_while_resuming_from_requires_action() {
+async fn pending_interrupt_aborts_an_attempt_while_resuming_from_requires_action() {
     let route = ScriptedRoute::new(vec![Scripted::Text("answer to the pending action")]);
     let host = HookedHost::new(Arc::clone(&route));
     host.cancel_token().cancel();
@@ -684,11 +686,14 @@ async fn pending_interrupt_does_not_abort_an_attempt_while_resuming_from_require
         ..step_input(vec![user_event(1, "u1", "confirm the tool")])
     };
 
-    let step = completed(drive(&host, &input).await.expect("step"));
-    assert_eq!(
-        step.output.texts,
-        vec!["answer to the pending action".to_owned()]
-    );
+    let outcome = drive(&host, &input).await.expect("step");
+    let start = only(&host.events(), "span.model_request_start").id.clone();
+    match outcome {
+        DriverStepOutcome::InterruptedAttempt(attempt) => {
+            assert_eq!(attempt.start_id, start);
+        }
+        other => panic!("expected interrupted-attempt outcome, got {other:?}"),
+    }
     assert_eq!(route.calls(), 1);
     assert_eq!(host.attempts().len(), 1, "the resuming attempt was started");
 }
@@ -716,5 +721,49 @@ async fn pending_interrupt_aborts_the_attempt_when_not_resuming_from_requires_ac
         types(&host.events()),
         vec!["session.status_running", "span.model_request_start"],
         "the aborted attempt is closed by the control plane, not by the driver"
+    );
+}
+
+#[tokio::test]
+async fn overflow_recovery_consumes_an_attempt_and_exhausts_retries() {
+    let route = ScriptedRoute::new(vec![
+        Scripted::Fail(overflow_failure()),
+        Scripted::Text("## Goal\nkeep going"),
+        Scripted::Fail(retryable_failure("upstream unavailable", IMMEDIATE_RETRY)),
+        Scripted::Fail(retryable_failure("upstream unavailable", IMMEDIATE_RETRY)),
+        Scripted::Text("should not run"),
+    ]);
+    let host = HookedHost::new(Arc::clone(&route));
+    let mut events = turn_at(0, "a", "first question", "noted");
+    events.push(user_event(5, "u2", "second question"));
+    let input = DriverStepInput {
+        max_attempts: 3,
+        ..step_input(events)
+    };
+
+    let failure = failed(drive(&host, &input).await.expect("step"));
+    assert!(failure.exhausted);
+    assert!(failure.failure.retryable);
+    assert_eq!(failure.failure.message, "upstream unavailable");
+    assert_eq!(
+        route.calls(),
+        4,
+        "overflow attempt, summarizer, and two retry attempts within max_attempts=3"
+    );
+    let events = host.events();
+    assert_eq!(
+        count_event(&events, "span.model_request_start"),
+        3,
+        "the overflow attempt consumes one of the three model attempts"
+    );
+    assert_eq!(count_event(&events, "session.status_rescheduled"), 2);
+    assert_eq!(count_event(&events, "session.error"), 2);
+    assert_eq!(
+        only(&events, "agent.thread_context_compacted").data["trigger"],
+        "context_overflow"
+    );
+    assert!(
+        !types(&events).contains(&"agent.message"),
+        "the post-budget scripted answer must never be requested"
     );
 }
