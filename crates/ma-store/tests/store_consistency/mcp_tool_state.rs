@@ -13,7 +13,7 @@ use super::setup;
 
 fn state_write(fingerprint: &str, active_tools: Value) -> HarnessMcpToolStateWrite {
     HarnessMcpToolStateWrite {
-        mode: "auto".to_owned(),
+        mode: "deferred".to_owned(),
         server_modes: json!({"docs": "deferred"}),
         deferred_summary: "Deferred MCP servers:\n- docs (2 tools)".to_owned(),
         active_tools,
@@ -50,7 +50,7 @@ async fn mcp_tool_state_upsert_clear_reset_and_cascade() {
         .await
         .expect("insert state");
     assert_eq!(first.revision, 1);
-    assert_eq!(first.mode, "auto");
+    assert_eq!(first.mode, "deferred");
     assert_eq!(first.server_modes, json!({"docs": "deferred"}));
     assert_eq!(first.active_tools, json!(["docs_search"]));
     assert_eq!(first.baseline_fingerprint, "fp-1");
