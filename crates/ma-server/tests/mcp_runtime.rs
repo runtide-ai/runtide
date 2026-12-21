@@ -338,15 +338,17 @@ fn make_runtime_with_mcp_timeout(
         3,
         20,
     )
-    .with_mcp(Arc::new(McpRuntime::new(
-        store.clone(),
-        Arc::new(LocalKms::new(KMS_KEY)),
-        false,
-        Vec::new(),
-        mcp_timeout,
-    )))
+    .with_mcp(Arc::new(
+        McpRuntime::new(
+            store.clone(),
+            Arc::new(LocalKms::new(KMS_KEY)),
+            false,
+            Vec::new(),
+            mcp_timeout,
+        )
+        .with_discovery_timeout(mcp_timeout),
+    ))
 }
-
 #[derive(Debug)]
 struct MockMcp {
     required_bearer: Option<String>,
@@ -431,7 +433,6 @@ impl MockMcp {
         let _ = release.wait_for(|released| *released).await;
     }
 }
-
 async fn handle_mcp_connection(mut stream: TcpStream, state: Arc<MockMcp>) {
     let mut buffer = Vec::new();
     let mut header_end = None;
@@ -566,7 +567,6 @@ async fn handle_mcp_connection(mut stream: TcpStream, state: Arc<MockMcp>) {
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.shutdown().await;
 }
-
 async fn wait_for_call_calls(state: &MockMcp, expected: usize) {
     let observed = support::wait::wait_until(Duration::from_secs(8), || async {
         state.call_calls.load(Ordering::SeqCst) >= expected

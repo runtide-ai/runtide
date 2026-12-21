@@ -3,7 +3,7 @@
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0002](0002-wire-contract-and-conventions.md), [ADR 0004](0004-events-and-state.md), [ADR 0005](0005-storage-secrets-and-migrations.md), [ADR 0017](0017-data-lifecycle-retention-and-backup.md)
-- **Amended by**: [ADR 0020](0020-performance-fanout-notifications-and-previews.md) (shared per-session SSE fan-out and preview delivery policy)
+- **Amended by**: [ADR 0020](0020-performance-fanout-notifications-and-previews.md) (shared per-session SSE fan-out and preview delivery policy), [ADR 0048](0048-session-deleted-event-and-stream-termination.md) (`session.deleted` sentinel stored beside `session_events` and excluded from the outbox)
 
 ## Context
 

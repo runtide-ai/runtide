@@ -4,6 +4,7 @@
 
 use super::*;
 
+use futures_util::StreamExt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -615,26 +616,25 @@ async fn docker_api_exec_streams_output_and_exit_code() {
     })
     .await;
     let runtime = api_runtime(&server);
-    let spec = ExecSpec::tool(
+    let spec = tool_exec_spec(
         "ma-worker-exec",
         "1000:1000",
         "/workspace",
         vec![],
         "exit 7",
     );
-    let result = backend::run_exec(
-        runtime.as_ref(),
-        spec,
-        5000,
-        &mut watch::channel(false).1,
-        64 * 1024,
-        Duration::from_secs(10),
-    )
-    .await
-    .expect("exec");
-    assert_eq!(result.completion, backend::ExecCompletion::Exited(7));
-    assert_eq!(result.stdout, b"api-out\n");
-    assert_eq!(result.stderr, b"api-err\n");
+    let mut process = runtime.start_exec(&spec).await.expect("exec");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    while let Some(item) = process.output.next().await {
+        match item.expect("chunk") {
+            backend::ExecChunk::Stdout(bytes) => stdout.extend_from_slice(&bytes),
+            backend::ExecChunk::Stderr(bytes) => stderr.extend_from_slice(&bytes),
+        }
+    }
+    assert_eq!(process.exit.await.expect("exit"), 7);
+    assert_eq!(stdout, b"api-out\n");
+    assert_eq!(stderr, b"api-err\n");
     let calls = server.state.calls();
     assert!(calls.iter().any(|call| call.contains("/exec")), "{calls:?}");
     assert!(
@@ -649,96 +649,64 @@ async fn docker_api_exec_streams_output_and_exit_code() {
 }
 
 #[tokio::test]
-async fn docker_api_timeout_kills_exec_tree_and_keeps_container() {
-    let server = start_mock_docker(MockDockerConfig {
-        exec_hang_first: true,
-        ..MockDockerConfig::default()
-    })
-    .await;
+async fn docker_api_kill_exec_starts_tree_kill_and_keeps_container() {
+    let server = start_mock_docker(MockDockerConfig::default()).await;
     let runtime = api_runtime(&server);
-    let spec = ExecSpec::tool(
-        "ma-worker-timeout",
-        "1000:1000",
-        "/workspace",
-        vec![],
-        "sleep 30",
-    );
-    let result = backend::run_exec(
-        runtime.as_ref(),
-        spec,
-        50,
-        &mut watch::channel(false).1,
-        64 * 1024,
-        Duration::from_secs(10),
-    )
-    .await
-    .expect("exec");
-    assert_eq!(result.completion, backend::ExecCompletion::TimedOut);
+    runtime
+        .kill_exec(
+            "ma-worker-timeout",
+            "/tmp/.runtide-exec-test.pid",
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("kill exec");
     let calls = server.state.calls();
     let exec_starts = calls
         .iter()
         .filter(|call| call.contains("/exec/") && call.ends_with("/start"))
         .count();
+    assert!(exec_starts >= 1, "kill exec must start an exec: {calls:?}");
+    let bodies = server.state.bodies();
     assert!(
-        exec_starts >= 2,
-        "timeout must start a kill exec: {calls:?}"
+        bodies.iter().any(|(_, body)| body.contains("runtide-kill")),
+        "kill exec must run the process-tree kill script: {bodies:?}"
     );
     assert!(
         !calls.iter().any(|call| call.starts_with("DELETE")),
-        "timeout must not remove the healthy container: {calls:?}"
+        "kill exec must not remove the healthy container: {calls:?}"
     );
     server.stop();
 }
 
 #[tokio::test]
-async fn docker_api_cancel_kills_exec_tree_and_keeps_container() {
-    let server = start_mock_docker(MockDockerConfig {
-        exec_hang_first: true,
-        ..MockDockerConfig::default()
-    })
-    .await;
+async fn docker_api_shell_exec_attaches_stdin_and_returns_input_stream() {
+    let server = start_mock_docker(MockDockerConfig::default()).await;
     let runtime = api_runtime(&server);
-    let spec = ExecSpec::tool(
-        "ma-worker-cancel",
+    let spec = ExecSpec::shell(
+        "ma-worker-shell",
         "1000:1000",
         "/workspace",
-        vec![],
-        "sleep 30",
+        vec!["PS1=".to_owned()],
+        "/tmp/.runtide-shell-test.pid",
     );
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-    let task = tokio::spawn(async move {
-        backend::run_exec(
-            runtime.as_ref(),
-            spec,
-            10_000,
-            &mut stop_rx,
-            64 * 1024,
-            Duration::from_secs(10),
-        )
-        .await
-    });
-    let started = crate::sandbox::tests::wait::wait_until(Duration::from_secs(5), || async {
-        server
-            .state
-            .calls()
-            .iter()
-            .any(|call| call.contains("/exec/") && call.ends_with("/start"))
-    })
-    .await;
-    assert!(started, "exec did not start");
-    stop_tx.send(true).expect("stop");
-    let result = tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .expect("cancel timeout")
-        .expect("join")
-        .expect("exec");
-    assert_eq!(result.completion, backend::ExecCompletion::Cancelled);
-    let calls = server.state.calls();
-    let exec_starts = calls.iter().filter(|call| call.ends_with("/start")).count();
-    assert!(exec_starts >= 2, "cancel must start a kill exec: {calls:?}");
+    let process = runtime.start_exec(&spec).await.expect("shell exec");
     assert!(
-        !calls.iter().any(|call| call.starts_with("DELETE")),
-        "{calls:?}"
+        process.stdin.is_some(),
+        "interactive shell exec must expose its stdin stream"
+    );
+    let bodies = server.state.bodies();
+    let create = bodies
+        .iter()
+        .find(|(path, _)| path.contains("/exec"))
+        .map(|(_, body)| body.clone())
+        .expect("exec create body");
+    assert!(
+        create.contains("\"AttachStdin\":true"),
+        "shell exec must request an attached stdin: {create}"
+    );
+    assert!(
+        create.contains("runtide-shell"),
+        "shell exec must record its pid file before execing bash: {create}"
     );
     server.stop();
 }

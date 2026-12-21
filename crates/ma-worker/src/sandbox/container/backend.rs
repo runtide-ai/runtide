@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Container runtime backend abstraction plus shared exec timeout/cancel orchestration.
+//! Container runtime backend abstraction: Docker API and CLI fallback exec transports.
 //!
-//! Both the Docker API backend and the runtime CLI fallback implement [`ContainerRuntime`].
-//! A tool command runs through a wrapper that records its process-tree root pid in a
-//! container-local pid file. Timeout and cancellation run a separate kill exec that walks the
-//! process table and terminates only that tree; the persistent container itself stays healthy.
+//! Both backends implement [`ContainerRuntime`] and run commands through a pid-file launcher so
+//! timeout, cancellation, shell restart, and cleanup can kill exactly that process tree while the
+//! persistent session container stays healthy.
 
 use std::collections::BTreeMap;
 use std::fmt::Debug;
@@ -16,15 +15,14 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::{Stream, StreamExt};
 use thiserror::Error;
-use tokio::sync::watch;
+use tokio::io::AsyncWrite;
 
 use crate::sandbox::runtime::ContainerRuntimeAvailability;
 use crate::sandbox::session::{ObservedContainer, ObservedNetwork};
-use crate::sandbox::tools::wait_for_stop;
 
-/// Wrapper that records the exec root pid, runs the user command, and removes the pid file.
-const EXEC_WRAPPER: &str =
-    r#"printf '%s\n' "$$" > "$1"; /bin/bash -lc "$2"; status=$?; rm -f "$1"; exit "$status""#;
+/// Launcher that records the persistent shell pid and execs `/bin/bash --noprofile --norc`.
+pub(super) const SHELL_LAUNCHER: &str =
+    r#"printf '%s\n' "$$" > "$1"; shift; exec /bin/bash --noprofile --norc"#;
 
 /// Kills the process tree rooted at the pid recorded in `$1` (TERM then KILL).
 ///
@@ -130,34 +128,32 @@ pub(super) struct ExecSpec {
     pub working_dir: Option<String>,
     /// Optional explicit exec environment; `None` inherits the container environment.
     pub env: Option<Vec<String>>,
-    /// Container-local pid file for the command process tree.
-    pub pid_file: String,
+    /// Whether the exec keeps its stdin stream attached for interactive input.
+    pub attach_stdin: bool,
 }
 
 impl ExecSpec {
-    /// Tool execution spec running `command` through the process-tree wrapper.
-    pub(super) fn tool(
+    /// Persistent shell spec running an interactive `/bin/bash` via the pid-file launcher.
+    pub(super) fn shell(
         container: impl Into<String>,
         user: impl Into<String>,
         working_dir: impl Into<String>,
         env: Vec<String>,
-        command: &str,
+        pid_file: &str,
     ) -> Self {
-        let pid_file = format!("/tmp/.runtide-exec-{}.pid", uuid::Uuid::now_v7().simple());
         Self {
             container: container.into(),
             command: vec![
                 "/bin/bash".to_owned(),
-                "-lc".to_owned(),
-                EXEC_WRAPPER.to_owned(),
-                "runtide-exec".to_owned(),
-                pid_file.clone(),
-                command.to_owned(),
+                "-c".to_owned(),
+                SHELL_LAUNCHER.to_owned(),
+                "runtide-shell".to_owned(),
+                pid_file.to_owned(),
             ],
             user: Some(user.into()),
             working_dir: Some(working_dir.into()),
             env: Some(env),
-            pid_file,
+            attach_stdin: true,
         }
     }
 
@@ -175,7 +171,7 @@ impl ExecSpec {
             user: None,
             working_dir: None,
             env: None,
-            pid_file: pid_file.to_owned(),
+            attach_stdin: false,
         }
     }
 }
@@ -200,6 +196,8 @@ pub(super) struct ExecProcess {
     pub output: OutputStream,
     /// Future resolving to the process exit code.
     pub exit: ExitFuture,
+    /// Writable stdin stream when the exec requested `attach_stdin`.
+    pub stdin: Option<Pin<Box<dyn AsyncWrite + Send>>>,
 }
 
 /// Container metadata observed by inspect.
@@ -250,7 +248,11 @@ pub(super) trait ContainerRuntime: Send + Sync + Debug {
         let spec = ExecSpec::kill(container, pid_file);
         let process = self.start_exec(&spec).await?;
         let drained = async {
-            let ExecProcess { mut output, exit } = process;
+            let ExecProcess {
+                mut output,
+                exit,
+                stdin: _,
+            } = process;
             let drain = async { while output.next().await.is_some() {} };
             let ((), status) = tokio::join!(drain, exit);
             status.map(|_| ())
@@ -262,154 +264,4 @@ pub(super) trait ContainerRuntime: Send + Sync + Debug {
             )),
         }
     }
-}
-
-/// Result of one tool exec after timeout/cancel handling.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ExecCompletion {
-    /// Command exited with the given code.
-    Exited(i32),
-    /// Command exceeded its timeout; its process tree was killed.
-    TimedOut,
-    /// Execution was cancelled; its process tree was killed.
-    Cancelled,
-    /// The runtime failed while the command was running.
-    Failed(String),
-}
-
-/// Bounded captured output plus completion outcome.
-#[derive(Debug)]
-pub(super) struct CapturedExec {
-    /// Captured stdout prefix.
-    pub stdout: Vec<u8>,
-    /// Captured stderr prefix.
-    pub stderr: Vec<u8>,
-    /// Total stdout bytes produced.
-    pub stdout_total: u64,
-    /// Total stderr bytes produced.
-    pub stderr_total: u64,
-    /// Exit/timeout/cancel/failure outcome.
-    pub completion: ExecCompletion,
-}
-
-impl CapturedExec {
-    /// Whether either stream exceeded the capture limit.
-    pub(super) fn capture_truncated(&self, limit: usize) -> bool {
-        self.stdout_total > limit as u64 || self.stderr_total > limit as u64
-    }
-}
-
-#[derive(Default)]
-struct Capture {
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    stdout_total: u64,
-    stderr_total: u64,
-}
-
-impl Capture {
-    fn push(&mut self, chunk: ExecChunk, limit: usize) {
-        match chunk {
-            ExecChunk::Stdout(bytes) => {
-                self.stdout_total = self.stdout_total.saturating_add(bytes.len() as u64);
-                append_bounded(&mut self.stdout, &bytes, limit);
-            }
-            ExecChunk::Stderr(bytes) => {
-                self.stderr_total = self.stderr_total.saturating_add(bytes.len() as u64);
-                append_bounded(&mut self.stderr, &bytes, limit);
-            }
-        }
-    }
-}
-
-fn append_bounded(buffer: &mut Vec<u8>, chunk: &[u8], limit: usize) {
-    if buffer.len() >= limit {
-        return;
-    }
-    let remaining = limit - buffer.len();
-    buffer.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-}
-
-/// Runs one tool exec, killing only the in-container process tree on timeout/cancel.
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_exec(
-    runtime: &dyn ContainerRuntime,
-    spec: ExecSpec,
-    timeout_ms: u64,
-    stop: &mut watch::Receiver<bool>,
-    capture_limit: usize,
-    cleanup_timeout: Duration,
-) -> Result<CapturedExec, RuntimeError> {
-    if *stop.borrow() {
-        return Ok(CapturedExec {
-            stdout: Vec::new(),
-            stderr: Vec::new(),
-            stdout_total: 0,
-            stderr_total: 0,
-            completion: ExecCompletion::Cancelled,
-        });
-    }
-    let ExecProcess {
-        mut output,
-        mut exit,
-    } = runtime.start_exec(&spec).await?;
-    let deadline_at = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-    let deadline = tokio::time::sleep_until(deadline_at);
-    tokio::pin!(deadline);
-    let mut stop_wait = stop.clone();
-    let mut capture = Capture::default();
-    let mut output_open = true;
-    let mut exit_code: Option<Result<i64, RuntimeError>> = None;
-    let mut outcome: Option<ExecCompletion> = None;
-    loop {
-        if exit_code.is_some() && !output_open {
-            break;
-        }
-        tokio::select! {
-            biased;
-            chunk = output.next(), if output_open => {
-                match chunk {
-                    Some(Ok(chunk)) => capture.push(chunk, capture_limit),
-                    Some(Err(error)) => {
-                        outcome = Some(ExecCompletion::Failed(error.to_string()));
-                        break;
-                    }
-                    None => output_open = false,
-                }
-            }
-            result = exit.as_mut(), if exit_code.is_none() => {
-                exit_code = Some(result);
-            }
-            () = &mut deadline => {
-                outcome = Some(ExecCompletion::TimedOut);
-                break;
-            }
-            () = wait_for_stop(&mut stop_wait) => {
-                outcome = Some(ExecCompletion::Cancelled);
-                break;
-            }
-        }
-    }
-    if outcome.is_none() {
-        outcome = Some(match exit_code {
-            Some(Ok(code)) => ExecCompletion::Exited(i32::try_from(code).unwrap_or(-1)),
-            Some(Err(error)) => ExecCompletion::Failed(error.to_string()),
-            None => ExecCompletion::Failed("exec ended without an exit status".to_owned()),
-        });
-    }
-    let completion = outcome.unwrap_or(ExecCompletion::Failed("exec status missing".to_owned()));
-    if matches!(
-        completion,
-        ExecCompletion::TimedOut | ExecCompletion::Cancelled
-    ) {
-        let kill = runtime.kill_exec(&spec.container, &spec.pid_file, cleanup_timeout);
-        let _ = tokio::time::timeout(cleanup_timeout, kill).await;
-    }
-    Ok(CapturedExec {
-        stdout: capture.stdout,
-        stderr: capture.stderr,
-        stdout_total: capture.stdout_total,
-        stderr_total: capture.stderr_total,
-        completion,
-    })
 }

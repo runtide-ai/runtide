@@ -252,7 +252,11 @@ impl PodRuntime for FakePodRuntime {
         command
             .args(&spec.command[1..])
             .current_dir(cwd)
-            .stdin(Stdio::null())
+            .stdin(if spec.stdin {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(env) = &env {
@@ -266,6 +270,13 @@ impl PodRuntime for FakePodRuntime {
         let mut child = command.spawn().map_err(|error| {
             PodRuntimeError::Message(format!("mock exec spawn failed: {error}"))
         })?;
+        let stdin = if spec.stdin {
+            child.stdin.take().map(|stdin| {
+                Box::pin(stdin) as std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>>
+            })
+        } else {
+            None
+        };
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let (sender, receiver) = mpsc::channel(32);
@@ -292,7 +303,11 @@ impl PodRuntime for FakePodRuntime {
                 ))
             })
         });
-        Ok(PodExecProcess { output, exit })
+        Ok(PodExecProcess {
+            output,
+            exit,
+            stdin,
+        })
     }
 
     async fn remove_force(&self, name: &str) -> Result<(), PodRuntimeError> {

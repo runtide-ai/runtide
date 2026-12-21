@@ -125,18 +125,20 @@ Tests assert observable behavior and durable contracts rather than implementatio
   `python3 scripts/check-upstream-drift.py`, comparing every pinned official SDK against live npm,
   PyPI, Go proxy, Maven, NuGet, RubyGems, and Packagist metadata, comparing the pinned
   `anthropic-cli` (`ant`) against the latest `anthropics/anthropic-cli` GitHub release (URL
-  overridable via `RUNTIDE_UPSTREAM_ANTHROPIC_CLI_URL`), and comparing the pinned OpenAPI SHA-256
-  against the URL configured in `RUNTIDE_UPSTREAM_OPENAPI_URL` (optional bearer token
-  `RUNTIDE_UPSTREAM_OPENAPI_TOKEN`). Missing or unreachable upstream sources fail the run, and
-  reported drift also exits non-zero; the report is published to the job summary either way. The
-  live report currently shows upstream Tier 1 version drift (TypeScript, Python, Java) and the
-  pinned `ant` CLI release behind the latest GitHub release, so pinned versions must not be
-  described as current. The job is expected to exit non-zero while any Tier 1 or Tier 2 SDK drift,
-  `ant` CLI drift, pinned OpenAPI digest drift, or an unconfigured/unreachable upstream source is
-  present; triage means reviewing the report and updating pins in `spec/pins.md`/compat manifests
-  separately, not ignoring the failure.
-- `python3 scripts/check-upstream-drift.py --skip-openapi` is for local SDK-only runs and is never
-  used in CI.
+  overridable via `RUNTIDE_UPSTREAM_ANTHROPIC_CLI_URL`), and—when `RUNTIDE_UPSTREAM_OPENAPI_URL`
+  is configured (optional bearer token `RUNTIDE_UPSTREAM_OPENAPI_TOKEN`)—comparing the pinned
+  OpenAPI SHA-256 against that URL. When `RUNTIDE_UPSTREAM_OPENAPI_URL` is unset, the workflow runs
+  the script with `--skip-openapi`, so SDK/CLI drift is still checked and the OpenAPI check is
+  recorded as skipped instead of failing. A configured but unreachable OpenAPI URL, an unreachable
+  SDK/CLI source, missing pins, or reported drift exits non-zero; the report is published to the
+  job summary either way. Running the script directly without `--skip-openapi` and without
+  `RUNTIDE_UPSTREAM_OPENAPI_URL` remains fail-closed and reports the OpenAPI check as failed. Check
+  the latest `upstream-drift` workflow run/job summary and `spec/pins.md` for current drift status;
+  do not describe pinned versions as current without that check. Triage means reviewing the report
+  and updating pins in `spec/pins.md`/compat manifests separately, not ignoring failures.
+- `python3 scripts/check-upstream-drift.py --skip-openapi` is also available for local SDK-only
+  runs; the scheduled/manual workflow uses it automatically when `RUNTIDE_UPSTREAM_OPENAPI_URL` is
+  unset.
 
 ## Release checks
 

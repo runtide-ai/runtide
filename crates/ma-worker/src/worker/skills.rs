@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+use tracing::debug;
 
 use crate::client::WorkerError;
 use crate::sandbox::Sandbox;
@@ -35,6 +35,14 @@ pub(super) fn collect_session_skills(
     for skills in sources {
         for skill in skills {
             if skill.get("type").and_then(Value::as_str) == Some("anthropic") {
+                let skill_id = skill
+                    .get("skill_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<missing>");
+                debug!(
+                    skill_id,
+                    "skipping anthropic-managed skill; hydration loads custom skills only"
+                );
                 continue;
             }
             let Some(skill_id) = skill.get("skill_id").and_then(Value::as_str) else {
@@ -75,28 +83,6 @@ pub(super) fn reserve_skill_directory(
         )));
     }
     Ok(())
-}
-
-pub(super) fn sanitize_safe_segment(segment: &str) -> String {
-    let mut result = String::new();
-    for character in segment.chars() {
-        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
-            result.push(character);
-        } else {
-            result.push('_');
-        }
-    }
-    if result.is_empty() || result == "." || result == ".." {
-        return "skill".to_owned();
-    }
-    if result != segment {
-        let mut hasher = Sha256::new();
-        hasher.update(segment.as_bytes());
-        let digest = hex::encode(hasher.finalize());
-        result.push('-');
-        result.push_str(&digest[..8]);
-    }
-    result
 }
 
 pub(super) async fn extract_skill_zip(

@@ -2,29 +2,29 @@
 
 //! Control-plane harness turn loop: recovery, admission, budget, and driver dispatch.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
-use ma_harness::context::MemoryStoreResource;
 use ma_harness::driver::{DriverStepInput, DriverStepOutcome};
 use ma_harness::events;
 use ma_harness::policy::ToolCatalog;
 use ma_harness::retry::MAX_RETRY_AFTER_DELAY;
+use ma_store::StoreError;
 use ma_store::harness::{
     CancelChildrenMode, ClaimedRun, HarnessAttemptWrite, HarnessCommit, HarnessLease,
     HarnessRunUpdate, HarnessSessionUpdate, HarnessThreadUpdate, HarnessToolCallRow,
+    INTERRUPT_PENDING_CONFLICT,
 };
 use serde_json::{Value, json};
 
 use super::history::HarnessHistory;
 use super::host::ServerHarnessHost;
+use super::mcp_exposure::{McpThreadExposure, PreparedStepTools};
 use super::recovery::RecoveryAction;
 use super::subagent::ThreadContext;
 use super::support::{
-    attempt_map, has_unhandled_interrupt_for_thread, is_open_call, model_usage, new_event,
-    park_state, route_result_parts,
+    attempt_map, is_open_call, model_usage, new_event, park_state, route_result_parts,
 };
-use super::{HarnessError, HarnessRuntime, McpDiscoveryOutcome};
+use super::{HarnessError, HarnessRuntime};
 
 impl HarnessRuntime {
     /// Claims up to `limit` runnable harness runs in one store transaction.
@@ -32,7 +32,7 @@ impl HarnessRuntime {
         &self,
         workspace_id: Option<&str>,
         limit: i64,
-    ) -> Result<Vec<ClaimedRun>, ma_store::StoreError> {
+    ) -> Result<Vec<ClaimedRun>, StoreError> {
         self.store
             .claim_harness_runs_batch(workspace_id, &self.owner_id, self.lease_ttl_seconds, limit)
             .await
@@ -96,37 +96,36 @@ impl HarnessRuntime {
                 .filter(|call| call.thread_id == lease.thread_id && is_open_call(&call.state))
                 .collect();
 
-            if self.close_stale_attempts(&lease, &mut history).await? {
-                continue;
-            }
-
-            let idle_requires_action = ctx.idle_requires_action();
-            let interrupt_applies = matches!(ctx.effective_status(), "running" | "rescheduling");
-            if has_unhandled_interrupt_for_thread(
-                history.events(),
-                &lease.thread_id,
-                &ctx.primary_thread_id,
-                lease.turn_start_seq,
-            ) && interrupt_applies
-                && !idle_requires_action
+            match self
+                .step_recovery(&lease, &ctx, &open_calls, &mut history)
+                .await?
             {
-                self.cancel_for_interrupt(&lease, &ctx, &open_calls, history.events())
-                    .await?;
-                return Ok(());
+                RecoveryAction::Continue => continue,
+                RecoveryAction::Done => return Ok(()),
+                RecoveryAction::NoChanges => {}
             }
+            let idle_requires_action = ctx.idle_requires_action();
 
-            match Box::pin(self.settle_open_calls(
+            let settle_result = Box::pin(self.settle_open_calls(
                 &lease,
                 &ctx,
                 &open_calls,
                 history.events(),
                 idle_requires_action,
             ))
-            .await?
-            {
-                RecoveryAction::Continue => continue,
-                RecoveryAction::Done => return Ok(()),
-                RecoveryAction::NoChanges => {}
+            .await;
+            match settle_result {
+                Ok(RecoveryAction::Continue) => continue,
+                Ok(RecoveryAction::Done) => return Ok(()),
+                Ok(RecoveryAction::NoChanges) => {}
+                Err(HarnessError::Store(StoreError::Conflict(message)))
+                    if message == INTERRUPT_PENDING_CONFLICT =>
+                {
+                    self.cancel_after_interrupt_from_history(&lease, &ctx, &mut history)
+                        .await?;
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
             }
 
             if !open_calls.is_empty() {
@@ -139,34 +138,23 @@ impl HarnessRuntime {
             }
 
             let capabilities = driver.descriptor().capabilities;
-            let effective_session = ctx.effective_session_for_thread();
-            let discovered_mcp = if capabilities.mcp_tools {
-                match Box::pin(self.discover_mcp_tools(&lease, &effective_session)).await? {
-                    McpDiscoveryOutcome::Ready(tools) => tools,
-                    McpDiscoveryOutcome::Interrupted => {
-                        self.cancel_after_interrupt(&lease, &ctx).await?;
-                        return Ok(());
-                    }
-                    McpDiscoveryOutcome::Failed(failure) => {
-                        self.fail_mcp_terminal(&lease, &ctx, &failure).await?;
-                        return Ok(());
-                    }
-                }
-            } else {
-                BTreeMap::new()
+            let Some(prepared) = self.prepare_step_tools(&lease, &ctx, &capabilities).await? else {
+                return Ok(());
             };
-            let tools = match capabilities
-                .authoritative_tool_catalog(&ctx.thread.agent_snapshot, &discovered_mcp)
-            {
-                Ok(tools) => tools,
-                Err(error) => {
-                    self.terminate_harness_error(&lease, &ctx, &error.to_string())
-                        .await?;
-                    return Ok(());
-                }
-            };
+            let PreparedStepTools {
+                mut tools,
+                discovered_mcp,
+                mut mcp_exposure,
+            } = prepared;
 
-            let memory_stores = self.load_memory_store_resources(&lease).await?;
+            let memory_stores =
+                super::resources::load_memory_store_resources(&self.store, &lease).await?;
+            let skills = super::resources::load_skill_resources(
+                &self.store,
+                &lease.workspace_id,
+                &ctx.thread.agent_snapshot,
+            )
+            .await?;
             let thread_attempts = history.attempts_for_thread(&lease.thread_id);
             let input = DriverStepInput {
                 workspace_id: lease.workspace_id.clone(),
@@ -178,7 +166,12 @@ impl HarnessRuntime {
                 events: history.thread_events_arc(&lease.thread_id),
                 attempts: attempt_map(&thread_attempts),
                 discovered_mcp,
+                mcp_exposure: mcp_exposure
+                    .as_ref()
+                    .map(|exposure| exposure.plan.clone())
+                    .unwrap_or_default(),
                 memory_stores,
+                skills,
                 max_attempts: self.max_model_attempts,
                 step_timeout: self.model_timeout,
             };
@@ -192,18 +185,28 @@ impl HarnessRuntime {
             {
                 Ok(result) => result?,
                 Err(_) => {
+                    history.refresh_attempts(&self.store, &lease).await?;
+                    self.close_stale_attempts(&lease, &mut history).await?;
                     self.terminate_harness_error(&lease, &ctx, "harness driver step timed out")
                         .await?;
                     return Ok(());
                 }
             };
-            ctx.session.usage = host.current_usage();
+            let mcp_compacted = host.mcp_compacted();
+            let current_usage = host.current_usage();
+            ctx.session.usage = current_usage;
+            if mcp_compacted && let Some(exposure) = mcp_exposure.as_mut() {
+                exposure.plan.active_tools.clear();
+                exposure.state.active_tools = Value::Array(Vec::new());
+                tools.apply_mcp_exposure(&exposure.plan);
+            }
             if Box::pin(self.apply_driver_outcome(
                 &lease,
                 &ctx,
                 &tools,
                 &open_calls,
                 &mut history,
+                mcp_exposure.as_ref(),
                 outcome,
             ))
             .await?
@@ -269,7 +272,7 @@ impl HarnessRuntime {
         Ok(Some(driver))
     }
 
-    async fn terminate_harness_error(
+    pub(super) async fn terminate_harness_error(
         &self,
         lease: &HarnessLease,
         ctx: &ThreadContext,
@@ -313,7 +316,7 @@ impl HarnessRuntime {
         Ok(())
     }
 
-    async fn close_stale_attempts(
+    pub(super) async fn close_stale_attempts(
         &self,
         lease: &HarnessLease,
         history: &mut HarnessHistory,
@@ -414,30 +417,7 @@ impl HarnessRuntime {
         Ok(true)
     }
 
-    async fn load_memory_store_resources(
-        &self,
-        lease: &HarnessLease,
-    ) -> Result<Vec<MemoryStoreResource>, HarnessError> {
-        let resources = self
-            .store
-            .list_all_session_resources(&lease.workspace_id, &lease.session_id)
-            .await?;
-        Ok(resources
-            .into_iter()
-            .filter(|resource| resource.kind == "memory_store")
-            .map(|resource| MemoryStoreResource {
-                name: resource
-                    .name
-                    .or(resource.memory_store_id)
-                    .unwrap_or_else(|| "memory".to_owned()),
-                description: resource.description,
-                mount_path: resource.mount_path,
-                access: resource.access.unwrap_or_else(|| "read_write".to_owned()),
-                instructions: resource.instructions,
-            })
-            .collect())
-    }
-
+    #[allow(clippy::too_many_arguments)]
     async fn apply_driver_outcome(
         &self,
         lease: &HarnessLease,
@@ -445,6 +425,7 @@ impl HarnessRuntime {
         tools: &ToolCatalog,
         open_calls: &[HarnessToolCallRow],
         history: &mut HarnessHistory,
+        mcp_exposure: Option<&McpThreadExposure>,
         outcome: DriverStepOutcome,
     ) -> Result<bool, HarnessError> {
         match outcome {
@@ -461,6 +442,7 @@ impl HarnessRuntime {
                     step.thinking_event_id,
                     step.message_event_id,
                     &step.invalid_tool_inputs,
+                    mcp_exposure,
                 ))
                 .await
             }

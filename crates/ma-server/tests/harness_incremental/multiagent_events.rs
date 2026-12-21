@@ -29,7 +29,7 @@ async fn create_session(router: &axum::Router, key: &str, body: Value) -> (Statu
 }
 
 #[tokio::test]
-async fn session_snapshot_admission_rejects_reserved_legacy_and_conflicting_roster() {
+async fn agent_api_rejects_reserved_tools_and_session_admission_rejects_conflicting_roster() {
     let (router, store, workspace_id, admin_key) = setup().await;
     let member = create_named_agent(
         &router,
@@ -116,28 +116,28 @@ async fn session_snapshot_admission_rejects_reserved_legacy_and_conflicting_rost
         assert_eq!(rejected["error"]["type"], "invalid_request_error");
     }
 
-    // Reserved custom and MCP tools are rejected fail-closed at session creation.
-    let custom_coordinator = create_named_agent(
+    // Reserved custom and MCP tools are rejected fail-closed at agent create/update.
+    let (status, rejected) = send(
         &router,
-        &admin_key,
-        "ReservedCustom",
-        "SYS_RESERVED",
-        json!([{
-            "type": "custom",
-            "name": "delegate_to_agent",
-            "description": "collides with orchestration",
-            "input_schema": {"type": "object"}
-        }]),
-        Some(json!({"type": "coordinator", "agents": [member]})),
-    )
-    .await;
-    let (status, rejected) = create_session(
-        &router,
-        &admin_key,
-        json!({"agent": custom_coordinator, "environment_id": env_id}),
+        "POST",
+        "/v1/agents",
+        Auth::ApiKey(&admin_key),
+        Some(json!({
+            "name": "ReservedCustom",
+            "model": "claude-sonnet-4-6",
+            "tools": [{
+                "type": "custom",
+                "name": "delegate_to_agent",
+                "description": "collides with orchestration",
+                "input_schema": {"type": "object"}
+            }],
+            "multiagent": {"type": "coordinator", "agents": [member]}
+        })),
+        &[],
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    assert_eq!(rejected["error"]["type"], "invalid_request_error");
     assert!(
         rejected["error"]["message"]
             .as_str()
@@ -145,7 +145,7 @@ async fn session_snapshot_admission_rejects_reserved_legacy_and_conflicting_rost
         "{rejected}"
     );
 
-    let (status, mcp_agent) = send(
+    let (status, rejected) = send(
         &router,
         "POST",
         "/v1/agents",
@@ -164,14 +164,8 @@ async fn session_snapshot_admission_rejects_reserved_legacy_and_conflicting_rost
         &[],
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{mcp_agent}");
-    let (status, rejected) = create_session(
-        &router,
-        &admin_key,
-        json!({"agent": mcp_agent["id"], "environment_id": env_id}),
-    )
-    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    assert_eq!(rejected["error"]["type"], "invalid_request_error");
     assert!(
         rejected["error"]["message"]
             .as_str()

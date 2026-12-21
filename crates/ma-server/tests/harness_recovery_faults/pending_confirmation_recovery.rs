@@ -236,6 +236,155 @@ async fn confirmed_call_is_dispatched_once_and_survives_a_duplicate_confirmation
     .await;
 }
 
+async fn update_session_tools(env: &Env, session_id: &str, tools: Vec<Value>) -> TestResult {
+    let mut snapshot = env
+        .store
+        .get_session(&env.workspace_id, session_id)
+        .await?
+        .agent_snapshot;
+    let object = snapshot
+        .as_object_mut()
+        .ok_or("the session snapshot must be a JSON object")?;
+    object.insert("tools".to_owned(), Value::Array(tools));
+    sqlx::query("UPDATE sessions SET agent_snapshot = $3 WHERE workspace_id = $1 AND id = $2")
+        .bind(&env.workspace_id)
+        .bind(session_id)
+        .bind(&snapshot)
+        .execute(env.store.pool())
+        .await?;
+    sqlx::query(
+        "UPDATE session_threads SET agent_snapshot = $3 \
+         WHERE workspace_id = $1 AND session_id = $2 AND parent_thread_id IS NULL",
+    )
+    .bind(&env.workspace_id)
+    .bind(session_id)
+    .bind(&snapshot)
+    .execute(env.store.pool())
+    .await?;
+    Ok(())
+}
+
+async fn assert_confirmed_builtin_refused(
+    env: &Env,
+    session_id: &str,
+    tool_use_id: &str,
+    expected_reason: &str,
+) -> TestResult {
+    let harness = runtime(
+        &env.store,
+        &MockRoute::new(vec![MockReply::Text("refusal handled".to_owned())]),
+        "revalidate-owner",
+    );
+    ensure!(
+        harness.run_once(Some(&env.workspace_id)).await?,
+        "the confirmation must wake the parked run"
+    );
+    let rows = event_rows(&env.store, &env.workspace_id, session_id).await?;
+    let results = data_of(&rows, "agent.tool_result");
+    ensure!(
+        results.len() == 1,
+        "a refused confirmed call must settle once: {rows:?}"
+    );
+    ensure!(
+        results[0]["is_error"].as_bool() == Some(true),
+        "a refused confirmation is an error result: {}",
+        results[0]
+    );
+    let refusal = text_at(results[0]);
+    ensure!(
+        refusal.contains("Builtin tool call refused") && refusal.contains(expected_reason),
+        "the refusal must explain {expected_reason:?}: {refusal}"
+    );
+    call_was_never_dispatched(env, tool_use_id, session_id).await?;
+    let (state, result_event_id) = call_state(&env.store, tool_use_id).await?;
+    ensure!(
+        state == "completed" && result_event_id.is_some(),
+        "the refused call must be closed: {state} {result_event_id:?}"
+    );
+    Ok(())
+}
+
+/// A snapshot change while a builtin confirmation is pending must refuse the
+/// old approval even when the change also disables the tool.
+///
+/// The digest check runs before the current catalog is inspected, so the
+/// disabled/unknown/rebound/permission branches are exercised directly by the
+/// unit tests on the revalidation helpers; this test pins the recovery path.
+#[tokio::test]
+async fn confirmed_builtin_fails_closed_when_snapshot_changes_while_awaiting_confirmation() {
+    with_env("runtide_hrf_confirm_snapshot", |env| async move {
+        let agent_id = create_agent(&env.router, &env.admin_key, confirmation_toolset()).await?;
+        let env_id = create_environment(&env.router, &env.admin_key).await?;
+        let (session_id, tool_use_id) = pending_ask(&env, &agent_id, &env_id, "ask-owner").await?;
+
+        update_session_tools(
+            &env,
+            &session_id,
+            vec![json!({
+                "type": "agent_toolset_20260401",
+                "configs": [{"name": "bash", "enabled": false}]
+            })],
+        )
+        .await?;
+        post_session_events(
+            &env.router,
+            Auth::ApiKey(&env.admin_key),
+            &session_id,
+            json!([confirmation(&tool_use_id, "allow", None)]),
+        )
+        .await?;
+
+        assert_confirmed_builtin_refused(
+            &env,
+            &session_id,
+            &tool_use_id,
+            "agent snapshot changed while awaiting confirmation",
+        )
+        .await?;
+        env.cleanup_dir();
+        Ok(())
+    })
+    .await;
+}
+
+/// A pending builtin call persisted before snapshot digests were recorded must
+/// fail closed instead of dispatching on an old approval after an upgrade.
+#[tokio::test]
+async fn confirmed_builtin_fails_closed_when_pending_row_lacks_snapshot_digest() {
+    with_env("runtide_hrf_confirm_legacy", |env| async move {
+        let agent_id = create_agent(&env.router, &env.admin_key, confirmation_toolset()).await?;
+        let env_id = create_environment(&env.router, &env.admin_key).await?;
+        let (session_id, tool_use_id) = pending_ask(&env, &agent_id, &env_id, "ask-owner").await?;
+
+        sqlx::query(
+            "UPDATE harness_tool_calls SET mcp_snapshot_sha256 = NULL \
+             WHERE workspace_id = $1 AND tool_use_id = $2",
+        )
+        .bind(&env.workspace_id)
+        .bind(&tool_use_id)
+        .execute(env.store.pool())
+        .await?;
+        post_session_events(
+            &env.router,
+            Auth::ApiKey(&env.admin_key),
+            &session_id,
+            json!([confirmation(&tool_use_id, "allow", None)]),
+        )
+        .await?;
+
+        assert_confirmed_builtin_refused(
+            &env,
+            &session_id,
+            &tool_use_id,
+            "tool snapshot metadata is missing",
+        )
+        .await?;
+        env.cleanup_dir();
+        Ok(())
+    })
+    .await;
+}
+
 /// A denial settles the call once with the caller's own message, and a later
 /// duplicate denial may not settle it again.
 #[tokio::test]

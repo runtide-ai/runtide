@@ -742,3 +742,41 @@ async fn child_mcp_ask_routes_from_primary_stream_without_session_thread_id() {
     mcp_task.abort();
     server.stop().await;
 }
+
+#[tokio::test]
+async fn discovery_limit_failure_terminates_session_with_server_limit_and_actual() {
+    let tools = Value::Array((0..=2048).map(|index| tool(&format!("t{index}"))).collect());
+    let (addr, state, mcp_task) = ScriptedMcp::start(
+        "docs",
+        tools,
+        CallBehavior::Result(json!({"content": [], "isError": false})),
+    )
+    .await;
+    let server = setup().await;
+    let agent_id =
+        create_single_server_agent(&server, "p5-discovery-limit", &format!("http://{addr}/mcp"))
+            .await;
+    let session_id = run_mcp_turn(&server, &agent_id, vec![], "p5-discovery-limit").await;
+    let listing = events(&server, &session_id).await;
+    let error = listing
+        .iter()
+        .find(|event| event["type"] == "session.error")
+        .expect("discovery limit session error");
+    assert_eq!(error["error"]["type"], "mcp_connection_failed_error");
+    assert_eq!(error["error"]["mcp_server_name"], "docs");
+    assert_eq!(
+        error["error"]["message"],
+        "mcp server \"docs\" exceeded MA_MCP_MAX_TOOLS (2048): returned 2049 tools"
+    );
+    assert_eq!(error["error"]["retry_status"]["type"], "terminal");
+    assert!(
+        listing
+            .iter()
+            .any(|event| event["type"] == "session.status_terminated"),
+        "{listing:?}"
+    );
+    assert_eq!(state.list_count(), 1);
+    assert_eq!(state.call_count(), 0);
+    mcp_task.abort();
+    server.stop().await;
+}

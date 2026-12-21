@@ -19,15 +19,17 @@ use super::seed_agent_and_environment;
 use super::support::db::{create_temp_database, database_url, drop_temp_database, unique};
 use super::support::rls;
 
-const CORE_TABLES: [&str; 13] = [
+const CORE_TABLES: [&str; 15] = [
     "sessions",
     "session_events",
+    "session_deleted_events",
     "api_keys",
     "files",
     "credentials",
     "memories",
     "harness_runs",
     "harness_tool_calls",
+    "harness_mcp_tool_state",
     "environment_work",
     "session_tokens",
     "event_outbox",
@@ -65,6 +67,16 @@ async fn seed_workspace_core_rows(
 ) -> Result<Seeded, String> {
     let (agent_id, env_id) = seed_agent_and_environment(admin, workspace_id).await;
     let session_id = create_session(admin, workspace_id, &agent_id, &env_id).await;
+    sqlx::query(
+        "INSERT INTO session_deleted_events (workspace_id, session_id, seq, id, processed_at) \
+         VALUES ($1, $2, 1, $3, now())",
+    )
+    .bind(workspace_id)
+    .bind(&session_id)
+    .bind(unique(&format!("sevt_core_del_{label}")))
+    .execute(admin.pool())
+    .await
+    .map_err(|error| format!("seed session deleted event: {error}"))?;
     admin
         .create_file(
             &unique(&format!("file_{label}")),
@@ -193,6 +205,21 @@ async fn seed_workspace_core_rows(
     .execute(admin.pool())
     .await
     .map_err(|error| format!("seed tool call: {error}"))?;
+    sqlx::query(
+        "INSERT INTO harness_mcp_tool_state \
+         (workspace_id, session_id, thread_id, mode, server_modes, deferred_summary, \
+          active_tools, baseline_fingerprint) \
+         VALUES ($1, $2, $3, 'auto', '{\"docs\":\"deferred\"}'::jsonb, $4, \
+                 '[\"docs_search\"]'::jsonb, $5)",
+    )
+    .bind(workspace_id)
+    .bind(&session_id)
+    .bind(&thread_id)
+    .bind(format!("deferred summary {label}"))
+    .bind(format!("core-fingerprint-{label}"))
+    .execute(admin.pool())
+    .await
+    .map_err(|error| format!("seed mcp tool state: {error}"))?;
     Ok(Seeded {
         session_id,
         env_id,
@@ -269,6 +296,13 @@ async fn core_tables_enforce_workspace_rls_under_application_role() {
                     .fetch_one(app_store.pool())
                     .await
                     .map_err(|error| error.to_string())?;
+                    let foreign_deleted_events: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM session_deleted_events WHERE session_id = $1",
+                    )
+                    .bind(&foreign.session_id)
+                    .fetch_one(app_store.pool())
+                    .await
+                    .map_err(|error| error.to_string())?;
                     let foreign_work: i64 = sqlx::query_scalar(
                         "SELECT count(*) FROM environment_work WHERE id = $1",
                     )
@@ -283,9 +317,23 @@ async fn core_tables_enforce_workspace_rls_under_application_role() {
                     .fetch_one(app_store.pool())
                     .await
                     .map_err(|error| error.to_string())?;
+                    let foreign_mcp_state: i64 = sqlx::query_scalar(
+                        "SELECT count(*) FROM harness_mcp_tool_state WHERE session_id = $1",
+                    )
+                    .bind(&foreign.session_id)
+                    .fetch_one(app_store.pool())
+                    .await
+                    .map_err(|error| error.to_string())?;
                     Ok::<_, String>((
                         visible,
-                        vec![foreign_sessions, foreign_events, foreign_work, foreign_run],
+                        vec![
+                            foreign_sessions,
+                            foreign_events,
+                            foreign_deleted_events,
+                            foreign_work,
+                            foreign_run,
+                            foreign_mcp_state,
+                        ],
                     ))
                 })
                 .await
@@ -356,6 +404,16 @@ async fn core_tables_enforce_workspace_rls_under_application_role() {
             .bind(unique("sevt_core_cross"))
         );
         expect_rejected!(
+            "session_deleted_events",
+            sqlx::query(
+                "INSERT INTO session_deleted_events (workspace_id, session_id, seq, id, processed_at) \
+                 VALUES ($1, $2, 7, $3, now())"
+            )
+            .bind(&ws_a)
+            .bind(&seeded_a.session_id)
+            .bind(unique("sevt_core_del_cross"))
+        );
+        expect_rejected!(
             "harness_runs",
             sqlx::query(
                 "INSERT INTO harness_runs \
@@ -380,6 +438,17 @@ async fn core_tables_enforce_workspace_rls_under_application_role() {
             .bind(&seeded_a.session_id)
             .bind(&seeded_a.thread_id)
             .bind(&seeded_a.run_id)
+        );
+        expect_rejected!(
+            "harness_mcp_tool_state",
+            sqlx::query(
+                "INSERT INTO harness_mcp_tool_state \
+                 (workspace_id, session_id, thread_id, mode, baseline_fingerprint) \
+                 VALUES ($1, $2, $3, 'auto', 'cross')"
+            )
+            .bind(&ws_a)
+            .bind(&seeded_a.session_id)
+            .bind(&seeded_a.thread_id)
         );
         expect_rejected!(
             "environment_work",
@@ -440,8 +509,8 @@ async fn core_tables_enforce_workspace_rls_under_application_role() {
             .bind(&ws_a)
             .bind("e".repeat(64))
         );
-        if rejected != 10 {
-            return Err(format!("expected 10 rejected cross-workspace inserts, got {rejected}"));
+        if rejected != 11 {
+            return Err(format!("expected 11 rejected cross-workspace inserts, got {rejected}"));
         }
 
         // Cross-workspace updates match zero rows instead of failing loudly.

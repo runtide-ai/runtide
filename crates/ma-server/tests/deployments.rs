@@ -12,17 +12,17 @@
 mod common;
 #[path = "deployments/equal_created_at_cursor.rs"]
 mod equal_created_at_cursor;
+#[path = "deployments/scheduler_catchup.rs"]
+mod scheduler_catchup;
 use axum::http::StatusCode;
 use common::{Auth, KMS_KEY, SetupOptions, TestServer};
 use ma_api::format_timestamp;
 use ma_server::deployment_scheduler::{
     run_deployment_scheduler_tick_for_workspace, scheduled_fire_time,
 };
-use ma_store::kms::LocalKms;
-use ma_store::usage::WorkspaceLimitsUpdate;
+use ma_store::{kms::LocalKms, usage::WorkspaceLimitsUpdate};
 use serde_json::{Value, json};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 async fn setup() -> TestServer {
     TestServer::connect(SetupOptions::new(true, 1024 * 1024)).await

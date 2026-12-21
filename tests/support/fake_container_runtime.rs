@@ -102,9 +102,21 @@ impl FakeContainerRuntime {
         std::fs::write(self.state.join(format!("{name}.labels")), content).expect("seed labels");
     }
 
-    /// Marks a container as not running.
+    /// Marks a container as not running and terminates its attached exec processes.
     pub fn mark_stopped(&self, name: &str) {
         let _ = std::fs::remove_file(self.state.join(format!("{name}.state")));
+        if let Ok(contents) = std::fs::read_to_string(self.state.join(format!("{name}.exec"))) {
+            for pid in contents
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+            {
+                let _ = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(format!("kill -KILL {pid} 2>/dev/null || true"))
+                    .status();
+            }
+        }
     }
 
     /// Creates a one-shot failure flag consumed by the fake runtime.
@@ -428,6 +440,7 @@ case "$cmd" in
     while [ $# -gt 0 ]; do
       case "$1" in
         -u|-w|-e) shift 2 ;;
+        -i) shift ;;
         *) break ;;
       esac
     done

@@ -511,7 +511,7 @@ fn event_helpers_cover_optional_permission_and_content_shapes() {
     assert_eq!(crate::events::content_text(None), "");
     assert_eq!(
         crate::events::content_text(Some(&json!([{"text": "a"}, {"other": 1}, {"text": "b"}]))),
-        "a\nb"
+        "a\n[unsupported content block]\nb"
     );
     assert!(crate::events::user_message_texts(&json!({})).is_empty());
     let action = crate::events::requires_action(&["evt_1".to_owned()]);

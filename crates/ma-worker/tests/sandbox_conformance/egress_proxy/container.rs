@@ -106,6 +106,10 @@ async fn proxied_container_uses_internal_network_proxy_env_and_cleans_up_everyth
         "https_proxy=http://127.0.0.1:",
         "SSL_CERT_FILE=/run/runtide/ca.pem",
         "GIT_SSL_CAINFO=/run/runtide/ca.pem",
+        "NODE_EXTRA_CA_CERTS=/run/runtide/ca.pem",
+        "REQUESTS_CA_BUNDLE=/run/runtide/ca.pem",
+        "CURL_CA_BUNDLE=/run/runtide/ca.pem",
+        "PIP_CERT=/run/runtide/ca.pem",
         ":/run/runtide:ro",
     ] {
         assert!(
@@ -278,7 +282,11 @@ async fn proxied_container_rebuilds_proxy_network_and_ca_after_idle_reclamation(
     );
 
     let second = sandbox
-        .execute("bash", &json!({"command": "printf second"}), &mut stop)
+        .execute(
+            "bash",
+            &json!({"command": "printf second", "restart": true}),
+            &mut stop,
+        )
         .await;
     assert!(!second.is_error, "{}", second.content);
     assert_eq!(second.content, "second");
@@ -329,7 +337,11 @@ async fn proxied_container_rebuilds_after_missing_container_and_read_only_mount_
     // container, internal network, proxy process, and public CA trust file.
     runtime.mark_stopped(&first_name);
     let second = sandbox
-        .execute("bash", &json!({"command": "printf two"}), &mut stop)
+        .execute(
+            "bash",
+            &json!({"command": "printf two", "restart": true}),
+            &mut stop,
+        )
         .await;
     assert!(!second.is_error, "{}", second.content);
     assert_eq!(second.content, "two");
@@ -411,7 +423,7 @@ async fn real_docker_proxied_egress_manual_gate() {
     let env_check = sandbox
         .execute(
             "bash",
-            &json!({"command": "printf '%s\n' \"$HTTPS_PROXY\" \"$SSL_CERT_FILE\" \"$GIT_SSL_CAINFO\"; test -r \"$SSL_CERT_FILE\" && ! grep -q 'PRIVATE KEY' \"$SSL_CERT_FILE\"; test -z \"$ALL_PROXY$all_proxy\"; grep -Eq '^nameserver[[:space:]]+127\\.0\\.0\\.1$' /etc/resolv.conf"}),
+            &json!({"command": "printf '%s\n' \"$HTTPS_PROXY\" \"$SSL_CERT_FILE\" \"$GIT_SSL_CAINFO\" \"$NODE_EXTRA_CA_CERTS\" \"$REQUESTS_CA_BUNDLE\" \"$CURL_CA_BUNDLE\" \"$PIP_CERT\"; for f in \"$SSL_CERT_FILE\" \"$GIT_SSL_CAINFO\" \"$NODE_EXTRA_CA_CERTS\" \"$REQUESTS_CA_BUNDLE\" \"$CURL_CA_BUNDLE\" \"$PIP_CERT\"; do test \"$f\" = /run/runtide/ca.pem && test -r \"$f\" && ! grep -q 'PRIVATE KEY' \"$f\" || exit 1; done; test -z \"$ALL_PROXY$all_proxy\"; grep -Eq '^nameserver[[:space:]]+127\\.0\\.0\\.1$' /etc/resolv.conf"}),
             &mut stop,
         )
         .await;

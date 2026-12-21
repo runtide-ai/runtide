@@ -59,29 +59,30 @@ async fn ws_conn_reads_all_frame_types_lengths_and_rejects_protocol_errors() {
     wire.extend_from_slice(&ws_server_frame(true, 0x8, false, b""));
     server_io.write_all(&wire).await.expect("write");
 
-    let mut conn = WsConn::new(Box::new(client_io), leftover);
+    let conn = WsConn::new(Box::new(client_io), leftover);
     assert!(format!("{conn:?}").contains("WsConn"));
-    assert!(matches!(conn.read_frame().await.expect("f1"), WsFrame::Binary(b) if b == b"hi"));
-    assert!(matches!(conn.read_frame().await.expect("f2"), WsFrame::Binary(b) if b.len() == 200));
-    assert!(matches!(conn.read_frame().await.expect("f3"), WsFrame::Binary(b) if b == b"64bt"));
-    assert!(matches!(conn.read_frame().await.expect("f4"), WsFrame::Ping(b) if b == b"ping"));
+    let (mut reader, mut writer) = conn.split();
+    assert!(matches!(reader.read_frame().await.expect("f1"), WsFrame::Binary(b) if b == b"hi"));
+    assert!(matches!(reader.read_frame().await.expect("f2"), WsFrame::Binary(b) if b.len() == 200));
+    assert!(matches!(reader.read_frame().await.expect("f3"), WsFrame::Binary(b) if b == b"64bt"));
+    assert!(matches!(reader.read_frame().await.expect("f4"), WsFrame::Ping(b) if b == b"ping"));
     assert!(matches!(
-        conn.read_frame().await.expect("f5"),
+        reader.read_frame().await.expect("f5"),
         WsFrame::Pong
     ));
     assert!(matches!(
-        conn.read_frame().await.expect("f6"),
+        reader.read_frame().await.expect("f6"),
         WsFrame::Other
     ));
     assert!(matches!(
-        conn.read_frame().await.expect("f7"),
+        reader.read_frame().await.expect("f7"),
         WsFrame::Close
     ));
 
     // Write masked pong (short + 126-byte extended) and close.
-    conn.pong(b"ok").await.expect("short pong");
-    conn.pong(&[b'p'; 130]).await.expect("extended pong");
-    conn.close().await.expect("close");
+    writer.pong(b"ok").await.expect("short pong");
+    writer.pong(&[b'p'; 130]).await.expect("extended pong");
+    writer.close().await.expect("close");
     let mut client_written = vec![0u8; 256];
     let n = server_io.read(&mut client_written).await.expect("read");
     assert!(n > 130);
@@ -90,29 +91,32 @@ async fn ws_conn_reads_all_frame_types_lengths_and_rejects_protocol_errors() {
     let (c, _s) = tokio::io::duplex(64);
     let mut huge = vec![0x82, 127];
     huge.extend_from_slice(&(20 * 1024 * 1024_u64).to_be_bytes());
-    let mut conn = WsConn::new(Box::new(c), huge);
-    assert!(conn.read_frame().await.is_err());
+    let (mut reader, _writer) = WsConn::new(Box::new(c), huge).split();
+    assert!(reader.read_frame().await.is_err());
 
     // 3. Reject masked server frame.
     let (c, _s) = tokio::io::duplex(64);
-    let mut conn = WsConn::new(Box::new(c), ws_server_frame(true, 0x2, true, b"a"));
-    assert!(conn.read_frame().await.is_err());
+    let (mut reader, _writer) =
+        WsConn::new(Box::new(c), ws_server_frame(true, 0x2, true, b"a")).split();
+    assert!(reader.read_frame().await.is_err());
 
     // 4. Reject fragmented data frame.
     let (c, _s) = tokio::io::duplex(64);
-    let mut conn = WsConn::new(Box::new(c), ws_server_frame(false, 0x2, false, b"a"));
-    assert!(conn.read_frame().await.is_err());
+    let (mut reader, _writer) =
+        WsConn::new(Box::new(c), ws_server_frame(false, 0x2, false, b"a")).split();
+    assert!(reader.read_frame().await.is_err());
 
     // 5. Reject unsupported opcode (0x3).
     let (c, _s) = tokio::io::duplex(64);
-    let mut conn = WsConn::new(Box::new(c), ws_server_frame(true, 0x3, false, b""));
-    assert!(conn.read_frame().await.is_err());
+    let (mut reader, _writer) =
+        WsConn::new(Box::new(c), ws_server_frame(true, 0x3, false, b"")).split();
+    assert!(reader.read_frame().await.is_err());
 
     // 6. Unexpected EOF returns error.
     let (c, s) = tokio::io::duplex(64);
     drop(s);
-    let mut conn = WsConn::new(Box::new(c), vec![0x82]);
-    assert!(conn.read_frame().await.is_err());
+    let (mut reader, _writer) = WsConn::new(Box::new(c), vec![0x82]).split();
+    assert!(reader.read_frame().await.is_err());
 
     let key = new_client_key().expect("key");
     assert!(!accept_key(&key).is_empty());

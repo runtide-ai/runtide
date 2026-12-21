@@ -15,7 +15,7 @@ fn parse_log_format_value(value: Option<String>) -> Result<LogFormat, ConfigErro
     }
 }
 
-pub(super) fn validate_public_url(
+pub(crate) fn validate_public_url(
     name: &'static str,
     value: &str,
 ) -> Result<url::Url, ConfigError> {
@@ -286,6 +286,8 @@ impl Config {
                 Some(value) => parse_bool(ENV_ACP_ALLOW_STDIO_IN_PRODUCTION, &value)?,
             };
         let web = web::parse(&lookup)?;
+        let mcp_discovery = mcp::parse(&lookup)?;
+        let mcp_exposure = mcp::parse_exposure(&lookup)?;
         let multiagent = multiagent::parse(&lookup)?;
         let (anthropic_base_url, anthropic_base_url_env) =
             match optional(&lookup, ENV_MA_ANTHROPIC_BASE_URL) {
@@ -376,6 +378,8 @@ impl Config {
                         .collect()
                 })
                 .unwrap_or_default(),
+            mcp_discovery,
+            mcp_exposure,
             oidc,
             log_format,
             metrics_token,
@@ -444,6 +448,27 @@ where
                 reason: error.to_string(),
             }),
         },
+    }
+}
+
+pub(super) fn parse_non_negative<T>(
+    name: &'static str,
+    value: Option<String>,
+    default: T,
+) -> Result<T, ConfigError>
+where
+    T: FromStr,
+    T::Err: fmt::Display,
+{
+    match value {
+        None => Ok(default),
+        Some(value) => value
+            .trim()
+            .parse::<T>()
+            .map_err(|error| ConfigError::Invalid {
+                name,
+                reason: error.to_string(),
+            }),
     }
 }
 

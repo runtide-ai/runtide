@@ -158,6 +158,9 @@ pub(super) fn container_environment() -> Vec<String> {
         format!("PWD={CONTAINER_WORKDIR}"),
         format!("TMPDIR={CONTAINER_WORKDIR}/.tmp"),
         "TERM=dumb".to_owned(),
+        "PS1=".to_owned(),
+        "PS2=".to_owned(),
+        "HISTFILE=".to_owned(),
     ]
 }
 
@@ -241,21 +244,6 @@ pub(crate) fn split_image_reference(image: &str) -> (&str, Option<&str>) {
         }
         _ => (image, Some("latest")),
     }
-}
-
-/// Joins captured stdout and stderr into the single text body the CLI path produces.
-pub(super) fn combine_stream_text(stdout: &[u8], stderr: &[u8]) -> String {
-    let mut text = String::new();
-    if !stdout.is_empty() {
-        text.push_str(&String::from_utf8_lossy(stdout));
-    }
-    if !stderr.is_empty() {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&String::from_utf8_lossy(stderr));
-    }
-    text
 }
 
 /// Builds the persistent session container specification.
@@ -439,6 +427,9 @@ pub(super) fn render_create_config(spec: &ContainerSpec) -> ContainerCreateBody 
 /// Builds the CLI `exec` arguments used by the runtime CLI fallback.
 pub(super) fn build_exec_args(spec: &super::backend::ExecSpec) -> Vec<String> {
     let mut args = vec!["exec".to_owned()];
+    if spec.attach_stdin {
+        args.push("-i".to_owned());
+    }
     if let Some(user) = spec.user.as_deref() {
         args.push("-u".to_owned());
         args.push(user.to_owned());

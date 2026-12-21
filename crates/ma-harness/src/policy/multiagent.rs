@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::model::ToolDefinition;
 
 /// Reserved server-internal tool name exposed only on multiagent coordinator primary threads.
-pub const DELEGATE_TO_AGENT_TOOL: &str = "delegate_to_agent";
+pub const DELEGATE_TO_AGENT_TOOL: &str = ma_api::resources::RESERVED_DELEGATE_TOOL_NAME;
 
 /// Returns whether `name` is the reserved coordinator delegation tool name.
 #[must_use]
@@ -34,10 +34,39 @@ pub fn is_coordinator_snapshot(snapshot: &Value) -> bool {
     !resolved_roster_members(snapshot).is_empty()
 }
 
+/// Validates one resolved roster member and returns its `(id, name)` when it matches the
+/// executable `SessionThreadAgent` snapshot shape shared by admission validation and delegation.
+pub(crate) fn resolved_member_shape(entry: &Value) -> Option<(&str, &str)> {
+    let object = entry.as_object()?;
+    if object.get("type").and_then(Value::as_str) != Some("agent") {
+        return None;
+    }
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())?;
+    if !object
+        .get("version")
+        .and_then(Value::as_i64)
+        .is_some_and(|version| version >= 1)
+    {
+        return None;
+    }
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())?;
+    if !object.contains_key("model") || !object.get("multiagent").is_none_or(Value::is_null) {
+        return None;
+    }
+    Some((id, name))
+}
+
 /// Extracts resolved `SessionThreadAgent` entries from a session coordinator snapshot.
 ///
-/// Unresolved reference entries (`{type: "agent", id, version}` without `name`/`model`)
-/// are ignored so the delegation tool is never exposed for unresolved agent snapshots.
+/// Entries that do not match the shared resolved member shape (including unresolved references
+/// without `name`/`model` and malformed nested rosters) are ignored so the delegation tool is
+/// never exposed for unresolved agent snapshots.
 #[must_use]
 pub fn resolved_roster_members(snapshot: &Value) -> Vec<RosterMember> {
     let Some(multiagent) = snapshot.get("multiagent").and_then(Value::as_object) else {
@@ -51,27 +80,10 @@ pub fn resolved_roster_members(snapshot: &Value) -> Vec<RosterMember> {
     };
     let mut members = Vec::with_capacity(agents.len());
     for entry in agents {
-        let Some(obj) = entry.as_object() else {
+        let Some((id, name)) = resolved_member_shape(entry) else {
             continue;
         };
-        let Some(id) = obj
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        else {
-            continue;
-        };
-        let Some(name) = obj
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|name| !name.is_empty())
-        else {
-            continue;
-        };
-        if !obj.contains_key("model") {
-            continue;
-        }
-        let description = obj
+        let description = entry
             .get("description")
             .and_then(Value::as_str)
             .filter(|desc| !desc.is_empty())
@@ -134,18 +146,4 @@ pub fn delegation_tool_definition(snapshot: &Value) -> Option<ToolDefinition> {
         description,
         input_schema,
     ))
-}
-
-/// Returns whether a snapshot declares a custom tool colliding with [`DELEGATE_TO_AGENT_TOOL`].
-#[must_use]
-pub fn has_reserved_custom_tool_conflict(snapshot: &Value) -> bool {
-    snapshot
-        .get("tools")
-        .and_then(Value::as_array)
-        .is_some_and(|entries| {
-            entries.iter().any(|entry| {
-                entry.get("type").and_then(Value::as_str) == Some("custom")
-                    && entry.get("name").and_then(Value::as_str) == Some(DELEGATE_TO_AGENT_TOOL)
-            })
-        })
 }

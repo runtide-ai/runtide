@@ -47,7 +47,7 @@ async fn driver_fails_closed_when_overflow_follows_failed_threshold_compaction()
     let host = MockHost::new(Arc::clone(&route), Some(WINDOW));
     // The trigger fires while the uncompacted prompt still fits the window, so the step
     // reaches the provider and the provider answers with a context overflow.
-    let mut events = turn_at(0, "a", &filler(11_000), "noted");
+    let mut events = turn_at(0, "a", &filler(10_800), "noted");
     events.push(user_event(5, "u2", "what changed?"));
 
     let failure = failed(drive_step(&host, events).await);

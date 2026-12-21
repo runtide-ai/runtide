@@ -270,3 +270,144 @@ async fn resume_continues_the_sequence_watermark() {
     );
     assert_eq!(appended[0].event_type, "user.message");
 }
+
+struct OutOfOrderRoute {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl OutOfOrderRoute {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl ModelProviderRoute for OutOfOrderRoute {
+    fn provider_id(&self) -> &str {
+        "mock"
+    }
+
+    fn route(&self) -> &str {
+        "mock://out-of-order"
+    }
+
+    fn wire_model(&self) -> &str {
+        "mock-model"
+    }
+
+    async fn stream(
+        &self,
+        _request: Arc<crate::provider::ModelRequest>,
+    ) -> Result<crate::model::ModelEventStream, crate::provider::ProviderFailure> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        use crate::model::{
+            FinishDetails, FinishEvent, FinishReason, ModelStreamEvent, ReasoningDeltaEvent,
+            ReasoningEndEvent, ReasoningStartEvent, TextDeltaEvent, TextEndEvent, TextStartEvent,
+        };
+        let events = vec![
+            ModelStreamEvent::TextDelta(TextDeltaEvent {
+                id: "b0".to_owned(),
+                text: "answer first".to_owned(),
+                native: None,
+            }),
+            ModelStreamEvent::TextStart(TextStartEvent {
+                id: "b0".to_owned(),
+                native: None,
+            }),
+            ModelStreamEvent::TextEnd(TextEndEvent {
+                id: "b0".to_owned(),
+                text: None,
+                native: None,
+            }),
+            ModelStreamEvent::ReasoningDelta(ReasoningDeltaEvent {
+                id: "r0".to_owned(),
+                text: "thought first".to_owned(),
+                native: None,
+            }),
+            ModelStreamEvent::ReasoningStart(ReasoningStartEvent {
+                id: "r0".to_owned(),
+                native: Some(json!({"signature": "sig-late"})),
+            }),
+            ModelStreamEvent::ReasoningEnd(ReasoningEndEvent {
+                id: "r0".to_owned(),
+                text: None,
+                native: None,
+            }),
+            ModelStreamEvent::Finish(FinishEvent {
+                finish: FinishDetails::new(FinishReason::Stop),
+                usage: None,
+                message: None,
+                native: None,
+            }),
+        ];
+        Ok(crate::model::ModelEventStream::new(
+            futures_util::stream::iter(events.into_iter().map(Ok)),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn out_of_order_start_events_do_not_duplicate_or_override_delta_parts() {
+    use crate::model::AssistantContentPart;
+    let route = OutOfOrderRoute::new();
+    let host = Arc::new(InMemoryHost::new(
+        Arc::clone(&route) as Arc<dyn ModelProviderRoute>
+    ));
+    let mut previews = host.subscribe_previews();
+
+    let outcome = runner(Arc::clone(&host))
+        .run(snapshot(), THREAD, "stream out of order")
+        .await
+        .expect("run");
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            final_message: Some("answer first".to_owned()),
+        }
+    );
+    assert_eq!(route.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let frames = frames(&mut previews);
+    let message_id = preview_id_of(&frames, "agent.message");
+    let thinking_starts = frames
+        .iter()
+        .filter(|(event, data)| event == "event_start" && data["event"]["type"] == "agent.thinking")
+        .count();
+    assert_eq!(thinking_starts, 1);
+    let deltas: Vec<&Value> = frames
+        .iter()
+        .filter(|(event, data)| event == "event_delta" && data["event_id"] == message_id)
+        .map(|(_, data)| data)
+        .collect();
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0]["delta"]["index"], 0);
+    assert_eq!(deltas[0]["delta"]["content"]["text"], "answer first");
+
+    let events = host.events();
+    let message = only(&events, "agent.message");
+    assert_eq!(message.id, message_id);
+    assert_eq!(
+        message.data["content"],
+        json!([{"type": "text", "text": "answer first"}]),
+        "the late TextStart must not append an empty part"
+    );
+    let start = only(&events, "span.model_request_start");
+    let attempt = host.attempts();
+    let provider = attempt[&start.id]
+        .message
+        .as_ref()
+        .expect("replayable provider message");
+    assert_eq!(provider.content.len(), 2, "{:?}", provider.content);
+    assert!(matches!(
+        &provider.content[0],
+        AssistantContentPart::Text(text) if text.text == "answer first"
+    ));
+    assert!(matches!(
+        &provider.content[1],
+        AssistantContentPart::Reasoning(reasoning)
+            if reasoning.text == "thought first"
+                && reasoning.native == Some(json!({"signature": "sig-late"}))
+    ));
+}

@@ -3,7 +3,7 @@
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0001](0001-official-worker-compatibility.md), [ADR 0006](0006-deployment-and-sandbox-isolation.md), [ADR 0018](0018-region-deployment-and-sandbox-boundary.md), [ADR 0024](0024-container-sandbox-docker-api-with-bollard.md), [ADR 0031](0031-security-hardening-for-1.0.md), [sandbox and egress threat model](../threat-model-sandbox-egress.md)
-- **Amended by**: [ADR 0042](0042-proxied-egress-host-firewall-prerequisite.md) (host/network firewall prerequisite and fixed proxy port for proxied egress; internal network alone does not isolate the host bridge gateway); [ADR 0043](0043-kubernetes-pod-sandbox-backend.md) (adds the Kubernetes Pod Sandbox provider with the same claim-label/lifecycle contract; container provider unchanged)
+- **Amended by**: [ADR 0042](0042-proxied-egress-host-firewall-prerequisite.md) (host/network firewall prerequisite and fixed proxy port for proxied egress; internal network alone does not isolate the host bridge gateway); [ADR 0043](0043-kubernetes-pod-sandbox-backend.md) (adds the Kubernetes Pod Sandbox provider with the same claim-label/lifecycle contract; container provider unchanged); [ADR 0050](0050-persistent-bash-shell-and-restart.md) (persistent bash shell per claim with `restart`/Gone semantics; timeout/cancel kill the shell and keep the healthy container); [ADR 0051](0051-proxied-egress-ca-trust-env.md) (expands the proxied-egress public CA trust environment to standard Node, Python, curl, and pip variables; system trust store unchanged)
 
 ## Context
 

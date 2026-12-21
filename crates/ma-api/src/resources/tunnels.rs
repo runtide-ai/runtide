@@ -114,7 +114,8 @@ pub struct ParsedTunnelCertificate {
 }
 
 impl CreateTunnelCertificateRequest {
-    /// Validates the request and parses its X.509 certificate.
+    /// Validates the request and parses its X.509 certificate, rejecting
+    /// certificates that are expired or not yet valid at the current UTC instant.
     pub fn validate(&self) -> Result<ParsedTunnelCertificate, ApiError> {
         let parsed = parse_tunnel_certificate_pem(&self.ca_certificate_pem)?;
         Ok(ParsedTunnelCertificate {
@@ -248,7 +249,7 @@ fn parse_x509_time(tag: u8, bytes: &[u8]) -> Result<OffsetDateTime, ApiError> {
     Ok(PrimitiveDateTime::new(date, time).assume_utc())
 }
 
-fn parse_certificate_expiry(der: &[u8]) -> Result<Option<OffsetDateTime>, ApiError> {
+fn parse_certificate_validity(der: &[u8]) -> Result<(OffsetDateTime, OffsetDateTime), ApiError> {
     let mut reader = DerReader::new(der);
     let (tag, certificate) = reader.read_tlv("certificate")?;
     if tag != 0x30 || reader.remaining() != 0 {
@@ -302,8 +303,11 @@ fn parse_certificate_expiry(der: &[u8]) -> Result<Option<OffsetDateTime>, ApiErr
     if validity_reader.remaining() != 0 {
         return Err(invalid_certificate("has trailing validity data"));
     }
-    let _ = parse_x509_time(not_before_tag, not_before)?;
-    let expires_at = parse_x509_time(not_after_tag, not_after)?;
+    let not_before = parse_x509_time(not_before_tag, not_before)?;
+    let not_after = parse_x509_time(not_after_tag, not_after)?;
+    if not_before > not_after {
+        return Err(invalid_certificate("has an invalid validity period"));
+    }
     let (subject_tag, _) = tbs_reader.read_tlv("subject")?;
     if subject_tag != 0x30 {
         return Err(invalid_certificate("has an invalid subject"));
@@ -315,12 +319,25 @@ fn parse_certificate_expiry(der: &[u8]) -> Result<Option<OffsetDateTime>, ApiErr
     while tbs_reader.remaining() > 0 {
         let _ = tbs_reader.read_tlv("tbsCertificate extension")?;
     }
-    Ok(Some(expires_at))
+    Ok((not_before, not_after))
 }
 
-/// Parses a PEM-encoded X.509 certificate, rejecting private keys and multiple
-/// certificates, and returns its DER SHA-256 fingerprint and expiry.
+/// Parses a PEM-encoded X.509 certificate and returns its DER SHA-256 fingerprint
+/// and expiry when it is valid at the current UTC instant.
+///
+/// Rejects private keys, multiple certificates, malformed DER, certificates with
+/// `notBefore` after `notAfter`, and certificates outside the inclusive
+/// `notBefore..=notAfter` validity window.
 pub fn parse_tunnel_certificate_pem(pem: &str) -> Result<ParsedPemCertificate, ApiError> {
+    parse_tunnel_certificate_pem_at(pem, OffsetDateTime::now_utc())
+}
+
+/// Parses a PEM-encoded X.509 certificate and validates its inclusive
+/// `notBefore..=notAfter` window against `now` (compared as UTC instants).
+pub fn parse_tunnel_certificate_pem_at(
+    pem: &str,
+    now: OffsetDateTime,
+) -> Result<ParsedPemCertificate, ApiError> {
     if pem.len() > MAX_TUNNEL_CERTIFICATE_BYTES
         || pem.chars().count() > MAX_TUNNEL_CERTIFICATE_BYTES
     {
@@ -374,11 +391,17 @@ pub fn parse_tunnel_certificate_pem(pem: &str) -> Result<ParsedPemCertificate, A
     if der.is_empty() {
         return Err(invalid("ca_certificate_pem certificate body is empty"));
     }
-    let expires_at = parse_certificate_expiry(&der)?;
+    let (not_before, not_after) = parse_certificate_validity(&der)?;
+    if now < not_before {
+        return Err(invalid_certificate("is not yet valid"));
+    }
+    if now > not_after {
+        return Err(invalid_certificate("has expired"));
+    }
     let fingerprint = hex::encode(Sha256::digest(&der));
     Ok(ParsedPemCertificate {
         fingerprint,
-        expires_at,
+        expires_at: Some(not_after),
     })
 }
 

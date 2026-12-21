@@ -215,6 +215,50 @@ async fn kubernetes_sandbox_bash_uses_pod_hardening_and_read_only_mounts() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn kubernetes_failed_read_only_mount_replacement_preserves_live_shell() {
+    let base = fresh_base("ro-rollback");
+    let runtime = FakePodRuntime::new(base.clone());
+    let root = base.join("root");
+    let sandbox = KubernetesPodSandbox::create(root.clone(), sandbox_options(&base, &runtime))
+        .await
+        .expect("create");
+    sandbox
+        .write_file("mnt/memory/ro/note.txt", b"sealed\n")
+        .await
+        .expect("write");
+    let (_stop_tx, mut stop) = watch::channel(false);
+    let before = sandbox
+        .execute(
+            "bash",
+            &json!({"command": "cd mnt && export KEEP=state && printf '%s' \"$PWD\""}),
+            &mut stop,
+        )
+        .await;
+    assert!(!before.is_error, "{}", before.content);
+    runtime.fail_next_remove();
+    let result = sandbox.register_read_only_root("mnt/memory/ro").await;
+    assert!(
+        result.is_err(),
+        "remove failure must abort mount replacement"
+    );
+    let after = sandbox
+        .execute(
+            "bash",
+            &json!({"command": "printf '%s|%s' \"$KEEP\" \"$PWD\""}),
+            &mut stop,
+        )
+        .await;
+    assert!(!after.is_error, "{}", after.content);
+    assert_eq!(after.content, format!("state|{}", before.content));
+    assert_eq!(runtime.create_count(), 1);
+    assert_eq!(runtime.pod_names().len(), 1);
+    sandbox.cleanup().await.expect("cleanup");
+    assert!(runtime.pod_names().is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn kubernetes_sandbox_timeout_and_cancel_keep_pod_and_stop_processes() {
     let base = fresh_base("cancel");
     let runtime = FakePodRuntime::new(base.clone());
@@ -257,7 +301,7 @@ async fn kubernetes_sandbox_timeout_and_cancel_keep_pod_and_stop_processes() {
             sandbox
                 .execute(
                     "bash",
-                    &json!({"command": "touch cancel-started && sleep 30"}),
+                    &json!({"command": "touch cancel-started && sleep 30", "restart": true}),
                     &mut stop_rx,
                 )
                 .await

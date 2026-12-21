@@ -371,6 +371,7 @@ write_report() {
     DR_TOMB_EVENTS_COMPLETED="$tomb_events_completed" \
     DR_TOMB_LEFTOVER_EVENTS="$leftover_events" \
     DR_TOMB_LEFTOVER_OUTBOX="$leftover_outbox" \
+    DR_TOMB_LEFTOVER_SESSION_DELETED_EVENTS="$leftover_deleted_events" \
     DR_RPO_TARGET_MINUTES="$rpo_target_minutes" \
     DR_RTO_TARGET_MINUTES="$rto_target_minutes" \
     DR_ERROR="$error_message" \
@@ -479,6 +480,9 @@ report = {
         "completed_session_event_tombstones": integer("DR_TOMB_EVENTS_COMPLETED"),
         "leftover_session_event_rows": integer("DR_TOMB_LEFTOVER_EVENTS"),
         "leftover_outbox_rows": integer("DR_TOMB_LEFTOVER_OUTBOX"),
+        "leftover_session_deleted_event_rows": integer(
+            "DR_TOMB_LEFTOVER_SESSION_DELETED_EVENTS"
+        ),
     },
     "recovery_targets": {
         "rpo_target_minutes": integer("DR_RPO_TARGET_MINUTES"),
@@ -543,6 +547,7 @@ leftover_sessions=0
 tomb_events_completed=0
 leftover_events=0
 leftover_outbox=0
+leftover_deleted_events=0
 restore_start_epoch=""
 restore_end_epoch=""
 verify_end_epoch=""
@@ -627,6 +632,7 @@ required_tables=(
   sessions
   session_threads
   session_events
+  session_deleted_events
   session_resources
   event_outbox
   deletion_tombstones
@@ -715,7 +721,8 @@ CREATE TEMP TABLE _drill_tombstone_counts (
     leftover_sessions bigint NOT NULL,
     session_events_completed bigint NOT NULL,
     leftover_session_events bigint NOT NULL,
-    leftover_outbox bigint NOT NULL
+    leftover_outbox bigint NOT NULL,
+    leftover_session_deleted_events bigint NOT NULL
 );
 DO $$
 DECLARE
@@ -726,6 +733,7 @@ DECLARE
     c_events_completed bigint;
     c_leftover_events bigint;
     c_leftover_outbox bigint;
+    c_leftover_deleted_events bigint;
 BEGIN
     FOR workspace IN SELECT id FROM workspaces ORDER BY id LOOP
         ws_id := workspace.id;
@@ -759,13 +767,25 @@ BEGIN
           c_events_completed,
           c_leftover_events,
           c_leftover_outbox;
+        c_leftover_deleted_events := 0;
+        IF to_regclass('session_deleted_events') IS NOT NULL THEN
+            SELECT count(*)
+            INTO c_leftover_deleted_events
+            FROM session_deleted_events AS d
+            JOIN deletion_tombstones AS t
+              ON t.workspace_id = d.workspace_id
+             AND t.resource_type IN ('session', 'session_events')
+             AND t.resource_id = d.session_id
+            WHERE d.workspace_id = ws_id AND t.status = 'completed';
+        END IF;
         INSERT INTO _drill_tombstone_counts
         VALUES (
           c_session_completed,
           c_leftover_sessions,
           c_events_completed,
           c_leftover_events,
-          c_leftover_outbox
+          c_leftover_outbox,
+          c_leftover_deleted_events
         );
     END LOOP;
 END $$;
@@ -774,12 +794,13 @@ SELECT
   COALESCE(sum(leftover_sessions), 0),
   COALESCE(sum(session_events_completed), 0),
   COALESCE(sum(leftover_session_events), 0),
-  COALESCE(sum(leftover_outbox), 0)
+  COALESCE(sum(leftover_outbox), 0),
+  COALESCE(sum(leftover_session_deleted_events), 0)
 FROM _drill_tombstone_counts;
 SQL
 )" || fail "failed to verify tombstone reconciliation on recovered database"
-IFS='|' read -r c1 c2 c3 c4 c5 <<<"$count_row"
-for value in "$c1" "$c2" "$c3" "$c4" "$c5"; do
+IFS='|' read -r c1 c2 c3 c4 c5 c6 <<<"$count_row"
+for value in "$c1" "$c2" "$c3" "$c4" "$c5" "$c6"; do
   if [[ ! "$value" =~ ^[0-9]+$ ]]; then
     fail "PITR restore verification failed; unexpected tombstone count output"
   fi
@@ -789,8 +810,9 @@ leftover_sessions="$c2"
 tomb_events_completed="$c3"
 leftover_events="$c4"
 leftover_outbox="$c5"
-if [ "$leftover_sessions" -gt 0 ] || [ "$leftover_events" -gt 0 ] || [ "$leftover_outbox" -gt 0 ]; then
-  fail "PITR restore verification failed; tombstone replay left deleted rows (sessions=$leftover_sessions session_events=$leftover_events event_outbox=$leftover_outbox)"
+leftover_deleted_events="$c6"
+if [ "$leftover_sessions" -gt 0 ] || [ "$leftover_events" -gt 0 ] || [ "$leftover_outbox" -gt 0 ] || [ "$leftover_deleted_events" -gt 0 ]; then
+  fail "PITR restore verification failed; tombstone replay left deleted rows (sessions=$leftover_sessions session_events=$leftover_events event_outbox=$leftover_outbox session_deleted_events=$leftover_deleted_events)"
 fi
 verify_end_epoch="$(epoch_now)"
 

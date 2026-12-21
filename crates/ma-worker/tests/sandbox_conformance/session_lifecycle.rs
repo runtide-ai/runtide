@@ -75,7 +75,7 @@ async fn claim_container_is_created_once_reused_and_labeled() {
     assert_eq!(second.content, "two");
     assert_eq!(runtime.count("create "), 1);
     assert_eq!(runtime.count("start "), 1);
-    assert_eq!(runtime.count("exec "), 2);
+    assert_eq!(runtime.count("exec "), 1, "long-lived shell exec reused");
     let create_line = runtime
         .invocations("create ")
         .into_iter()
@@ -94,6 +94,24 @@ async fn claim_container_is_created_once_reused_and_labeled() {
         assert!(
             create_line.contains(expected),
             "missing {expected}: {create_line}"
+        );
+    }
+    for forbidden in [
+        "HTTPS_PROXY=",
+        "https_proxy=",
+        "HTTP_PROXY=",
+        "http_proxy=",
+        "SSL_CERT_FILE=",
+        "GIT_SSL_CAINFO=",
+        "NODE_EXTRA_CA_CERTS=",
+        "REQUESTS_CA_BUNDLE=",
+        "CURL_CA_BUNDLE=",
+        "PIP_CERT=",
+        "/run/runtide",
+    ] {
+        assert!(
+            !create_line.contains(forbidden),
+            "none egress container must not receive proxy/CA env {forbidden}: {create_line}"
         );
     }
     sandbox.cleanup().await.expect("cleanup");

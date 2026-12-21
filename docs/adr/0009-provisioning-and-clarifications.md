@@ -4,7 +4,8 @@
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0003](0003-tenancy-and-auth.md), [ADR 0004](0004-events-and-state.md), [ADR 0006](0006-deployment-and-sandbox-isolation.md), [ADR 0007](0007-compatibility-acceptance-and-release.md), [ADR 0008](0008-auth-context-and-workspace-selection.md)
 - **Amends**: [ADR 0006](0006-deployment-and-sandbox-isolation.md) (strict sandbox admission), [ADR 0008](0008-auth-context-and-workspace-selection.md) (provisioning ownership)
-- **Amended by**: [ADR 0010](0010-credential-dispatch-and-idempotency.md) (credential formats, extractor ownership, workspace admin scope, idempotency claim protocol), [ADR 0014](0014-pre-1.0-release-policy.md) (Tier 2 SDK release gate deferred before 1.0)
+- **Amended by**: [ADR 0010](0010-credential-dispatch-and-idempotency.md) (credential formats, extractor ownership, workspace admin scope, idempotency claim protocol), [ADR 0014](0014-pre-1.0-release-policy.md) (Tier 2 SDK release gate deferred before 1.0), [ADR 0032](0032-tier2-compatibility-and-upstream-drift.md) (Tier 2 SDK release gate implemented; scheduled upstream drift implemented as a weekly/manual workflow)
+- **Implementation note**: The historical `RequireWorkspaceApiKey`, `RequireEnvironmentKey`, and `RequireSessionToken` extractor names have evolved into credential-prefix and route-family dispatch in `crates/ma-server/src/middleware/auth.rs`; the decision body is retained as accepted history.
 
 ## Context
 

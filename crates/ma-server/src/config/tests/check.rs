@@ -185,7 +185,7 @@ deployment_profile = "development"
     let loaded =
         build_loaded_config(Some(config_file), ValueSource::File, |_| None).expect("loaded config");
     let report = render_config_report(&loaded, None, false);
-    for spec in schema::SETTINGS {
+    for spec in schema::settings() {
         assert!(
             report.contains(&format!("{} = ", spec.key)),
             "missing setting {} in {report}",

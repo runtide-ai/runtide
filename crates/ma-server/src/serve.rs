@@ -120,6 +120,7 @@ pub(crate) async fn serve(config_path: Option<String>) -> anyhow::Result<()> {
         &registry,
         &store,
         state.kms.clone(),
+        state.blob.clone(),
     )?;
     let maintenance_store = background_store.clone();
     let listener = TcpListener::bind(config.bind_addr)

@@ -7,7 +7,7 @@
 use super::*;
 
 #[tokio::test]
-async fn non_text_structured_and_empty_content_are_persisted_as_text() {
+async fn non_text_structured_and_empty_content_keep_media_and_placeholders() {
     // One server whose three tools cover the three non-plain-text result shapes.
     let (addr, state, mcp_task) = ScriptedMcp::start(
         "docs",
@@ -15,8 +15,15 @@ async fn non_text_structured_and_empty_content_are_persisted_as_text() {
         CallBehavior::ByTool(vec![
             (
                 "picture".to_owned(),
-                json!({"content": [{"type": "image", "data": "AAEC", "mimeType": "image/png"}],
-                       "isError": false}),
+                json!({"content": [
+                        {"type": "image", "data": "AAEC", "mimeType": "image/png"},
+                        {"type": "audio", "data": "YXVk", "mimeType": "audio/wav"},
+                        {"type": "resource_link", "uri": "file:///a.txt", "name": "a.txt"},
+                        {"type": "resource", "resource": {
+                            "uri": "file:///c.png", "mimeType": "image/png", "blob": "Yw=="
+                        }}
+                    ],
+                    "isError": false}),
             ),
             (
                 "structured".to_owned(),
@@ -58,40 +65,51 @@ async fn non_text_structured_and_empty_content_are_persisted_as_text() {
     );
 
     let listing = events(&server, &session_id).await;
-    let texts: Vec<String> = mcp_results(&listing)
-        .iter()
-        .map(|result| {
-            result["content"][0]["text"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned()
-        })
-        .collect();
-    assert_eq!(texts.len(), 3, "{listing:?}");
-    assert!(
-        texts[0].contains("\"type\":\"image\"") && texts[0].contains("AAEC"),
-        "non-text content must be preserved as its serialized block: {}",
-        texts[0]
-    );
-    assert!(
-        texts[1].contains("\"score\":7"),
-        "structuredContent must reach the audit record: {}",
-        texts[1]
+    let results = mcp_results(&listing);
+    assert_eq!(results.len(), 3, "{listing:?}");
+    let picture = &results[0]["content"];
+    assert_eq!(
+        picture[0],
+        json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "AAEC"}
+        }),
+        "{listing:?}"
     );
     assert_eq!(
-        texts[2], "MCP tool returned no content.",
+        picture[1],
+        json!({"type": "text", "text": "[audio audio/wav omitted]"})
+    );
+    assert_eq!(
+        picture[2],
+        json!({"type": "text", "text": "a.txt: file:///a.txt"})
+    );
+    assert_eq!(
+        picture[3],
+        json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "Yw=="}
+        })
+    );
+    assert!(
+        results[1]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("\"score\":7")),
+        "structuredContent must reach the audit record: {}",
+        results[1]
+    );
+    assert_eq!(
+        results[2]["content"][0]["text"], "MCP tool returned no content.",
         "an empty result needs an explicit placeholder"
     );
     assert!(
-        mcp_results(&listing)
+        results
             .iter()
             .all(|result| result["is_error"] == true || result["is_error"] == false),
         "every MCP result must carry an explicit error flag"
     );
     assert!(
-        mcp_results(&listing)
-            .iter()
-            .all(|result| result["is_error"] == false),
+        results.iter().all(|result| result["is_error"] == false),
         "content shape alone is never an error: {listing:?}"
     );
     assert_eq!(state.call_count(), 3);

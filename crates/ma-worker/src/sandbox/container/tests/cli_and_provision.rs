@@ -9,7 +9,7 @@ use secrecy::SecretString;
 
 use super::*;
 use crate::sandbox::container::SandboxEgressMode;
-use crate::sandbox::container::backend::{ContainerRuntime, ExecChunk, ExecSpec};
+use crate::sandbox::container::backend::{ContainerRuntime, ExecChunk};
 use crate::sandbox::container::cli::{CliBackend, bounded_detail};
 use crate::sandbox::runtime::{ContainerRuntimeAvailability, ContainerRuntimeUnavailableReason};
 
@@ -185,7 +185,7 @@ esac
     assert!(backend.remove_force("boom").await.is_err());
 
     // start_exec: captures both stdout & stderr chunks and non-zero exit code.
-    let exec_spec = ExecSpec::tool("ok-name", "1000:1000", "/workspace", vec![], "echo hi");
+    let exec_spec = tool_exec_spec("ok-name", "1000:1000", "/workspace", vec![], "echo hi");
     let mut proc = backend.start_exec(&exec_spec).await.expect("exec");
     let mut saw_out = false;
     let mut saw_err = false;
@@ -211,6 +211,43 @@ esac
     assert!(bad_backend.start_exec(&exec_spec).await.is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn egress_container_env_sets_proxy_and_standard_ca_trust_variables() {
+    let addr: std::net::SocketAddr = "127.0.0.1:3128".parse().expect("socket address");
+    let config = crate::sandbox::egress::EgressConfig::default();
+    let env = provision::egress_container_env(addr, &config);
+    let ca_file = spec::CONTAINER_EGRESS_CA_FILE;
+    let mut expected = vec![
+        "HTTPS_PROXY=http://127.0.0.1:3128".to_owned(),
+        "https_proxy=http://127.0.0.1:3128".to_owned(),
+    ];
+    for name in [
+        "SSL_CERT_FILE",
+        "GIT_SSL_CAINFO",
+        "NODE_EXTRA_CA_CERTS",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "PIP_CERT",
+    ] {
+        expected.push(format!("{name}={ca_file}"));
+    }
+    assert_eq!(env, expected);
+    assert!(env.iter().all(|entry| !entry.contains("PRIVATE KEY")));
+    assert!(env.iter().all(|entry| !entry.contains("TLS_REJECT")));
+
+    let mut plaintext = config;
+    plaintext.allow_plaintext_http = true;
+    let env = provision::egress_container_env(addr, &plaintext);
+    assert_eq!(
+        &env[expected.len()..],
+        [
+            "HTTP_PROXY=http://127.0.0.1:3128",
+            "http_proxy=http://127.0.0.1:3128"
+        ]
+    );
+    assert_eq!(&env[..expected.len()], expected.as_slice());
 }
 
 #[tokio::test]

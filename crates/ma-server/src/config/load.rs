@@ -11,7 +11,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use super::file::ConfigFile;
-use super::schema::{SETTINGS, spec_for_env};
+use super::schema::{settings, spec_for_env};
 use super::{Config, ConfigError, ENV_LOG_FORMAT, LogFormat};
 
 /// Environment variable naming an explicit configuration file.
@@ -163,7 +163,7 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let mut sources = BTreeMap::new();
-    for spec in SETTINGS {
+    for spec in settings() {
         let env_set = env_value(&env_lookup, spec.env).is_some()
             || spec
                 .aliases
@@ -185,7 +185,7 @@ where
     }
     let mut file_values: BTreeMap<&'static str, String> = BTreeMap::new();
     if let Some(file) = &config_file {
-        for spec in SETTINGS {
+        for spec in settings() {
             if sources.get(spec.key) == Some(&ValueSource::Env) {
                 continue;
             }

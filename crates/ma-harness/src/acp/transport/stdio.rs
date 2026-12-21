@@ -109,6 +109,22 @@ async fn spawn_child(config: &StdioAcpConfig) -> Result<SpawnedChild, AcpTranspo
     })
 }
 
+async fn setup_prompt_turn(
+    spawned: &mut SpawnedChild,
+    config: &StdioAcpConfig,
+    request: AcpOpenRequest,
+) -> Result<(SessionId, RequestId), AcpTransportError> {
+    let (session_id, prompt_id) = setup_session(spawned, config, &request).await?;
+    let prompt_frame = build_prompt_request(prompt_id.clone(), &session_id, request.replay_prompt)
+        .map_err(AcpTransportError::from_protocol)?;
+    write_line(&mut spawned.stdin, &prompt_frame).await?;
+    Ok((session_id, prompt_id))
+}
+
+fn open_timeout_error() -> AcpTransportError {
+    AcpTransportError::retryable("ACP stdio transport open timed out")
+}
+
 async fn setup_session(
     spawned: &mut SpawnedChild,
     config: &StdioAcpConfig,
@@ -178,29 +194,29 @@ impl AcpTransport for StdioAcpTransport {
     async fn open(
         &self,
         request: AcpOpenRequest,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> Result<Box<dyn AcpStepStream>, AcpTransportError> {
-        let mut spawned = spawn_child(&self.config).await?;
-        let (session_id, prompt_id) =
-            match setup_session(&mut spawned, &self.config, &request).await {
-                Ok(setup) => setup,
-                Err(error) => {
-                    spawned.shutdown().await;
-                    return Err(error);
-                }
-            };
-        let prompt_frame =
-            match build_prompt_request(prompt_id.clone(), &session_id, request.replay_prompt) {
-                Ok(frame) => frame,
-                Err(error) => {
-                    spawned.shutdown().await;
-                    return Err(AcpTransportError::from_protocol(error));
-                }
-            };
-        if let Err(error) = write_line(&mut spawned.stdin, &prompt_frame).await {
-            spawned.shutdown().await;
-            return Err(error);
-        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut spawned = match tokio::time::timeout_at(deadline, spawn_child(&self.config)).await {
+            Ok(result) => result?,
+            Err(_) => return Err(open_timeout_error()),
+        };
+        let opened = tokio::time::timeout_at(
+            deadline,
+            setup_prompt_turn(&mut spawned, &self.config, request),
+        )
+        .await;
+        let (session_id, prompt_id) = match opened {
+            Ok(Ok(opened)) => opened,
+            Ok(Err(error)) => {
+                spawned.shutdown().await;
+                return Err(error);
+            }
+            Err(_) => {
+                spawned.shutdown().await;
+                return Err(open_timeout_error());
+            }
+        };
         Ok(Box::new(StdioAcpStream {
             child: spawned.child,
             stdin: Some(spawned.stdin),

@@ -8,7 +8,8 @@ use serde_json::json;
 
 use super::event;
 use crate::cache::{
-    MAX_PROMPT_CACHE_BREAKPOINTS, request_cache_breakpoints, stable_message_breakpoint,
+    MAX_PROMPT_CACHE_BREAKPOINTS, request_cache_breakpoints,
+    request_cache_breakpoints_with_stable_base, stable_message_breakpoint,
 };
 use crate::context::{MemoryStoreResource, derive_model_context_with_resources};
 use crate::model::{
@@ -129,6 +130,7 @@ fn breakpoints_skip_empty_sections_and_pick_last_stable_boundary() {
         CacheBreakpoints {
             system: false,
             tools: false,
+            stable_tool_index: None,
             message_index: Some(0),
         }
     );
@@ -142,6 +144,7 @@ fn breakpoints_skip_empty_sections_and_pick_last_stable_boundary() {
         CacheBreakpoints {
             system: true,
             tools: true,
+            stable_tool_index: None,
             message_index: Some(0),
         }
     );
@@ -177,6 +180,61 @@ fn breakpoints_skip_empty_sections_and_pick_last_stable_boundary() {
         + usize::from(points.message_index.is_some());
     assert!(total <= 3);
     assert!(total <= MAX_PROMPT_CACHE_BREAKPOINTS);
+}
+
+#[test]
+fn breakpoints_mark_stable_base_and_final_tool_only_when_deferred_segment_active() {
+    let tools = crate::policy::ToolCatalog::from_snapshot(&json!({
+        "tools": [
+            {"type": "custom", "name": "alpha", "description": "a", "input_schema": {}},
+            {"type": "custom", "name": "beta", "description": "b", "input_schema": {}}
+        ]
+    }));
+    let user = Message::user("hi");
+
+    // Contiguous eager catalog: only the final tool is marked.
+    let contiguous = request_cache_breakpoints_with_stable_base(
+        "sys",
+        &tools.tools,
+        std::slice::from_ref(&user),
+        2,
+    );
+    assert_eq!(
+        contiguous,
+        CacheBreakpoints {
+            system: true,
+            tools: true,
+            stable_tool_index: None,
+            message_index: Some(0),
+        }
+    );
+
+    // Active deferred segment after a non-empty stable base: stable base + final tool.
+    let split = request_cache_breakpoints_with_stable_base(
+        "sys",
+        &tools.tools,
+        std::slice::from_ref(&user),
+        1,
+    );
+    assert_eq!(split.stable_tool_index, Some(0));
+    assert!(split.tools);
+    let total = usize::from(split.system)
+        + usize::from(split.tools)
+        + usize::from(split.stable_tool_index.is_some())
+        + usize::from(split.message_index.is_some());
+    assert_eq!(total, 4);
+    assert!(total <= MAX_PROMPT_CACHE_BREAKPOINTS);
+
+    // Empty stable base and out-of-range counts degrade safely to one tool marker.
+    for count in [0, tools.tools.len() + 5] {
+        let points = request_cache_breakpoints_with_stable_base("", &tools.tools, &[], count);
+        assert_eq!(points.stable_tool_index, None);
+        assert!(points.tools);
+        assert!(!points.system);
+        assert_eq!(points.message_index, None);
+    }
+    let empty_tools = request_cache_breakpoints_with_stable_base("", &[], &[], 0);
+    assert_eq!(empty_tools, CacheBreakpoints::default());
 }
 
 #[test]

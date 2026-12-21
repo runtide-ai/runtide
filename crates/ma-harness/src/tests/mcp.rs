@@ -243,3 +243,127 @@ async fn mcp_client_discovers_and_calls_streamable_http_tools() {
     assert_eq!(result.content[0]["text"], "echo:hi");
     task.abort();
 }
+
+#[test]
+fn mcp_content_blocks_map_images_and_use_short_placeholders() {
+    use rmcp::model::{AudioContent, ContentBlock, ImageContent, Resource, ResourceContents};
+
+    fn canonical_block(block: ContentBlock) -> Value {
+        crate::mcp::content::blocks_to_canonical(vec![block])
+            .into_iter()
+            .next()
+            .expect("one canonical block")
+    }
+
+    let image = canonical_block(ContentBlock::Image(ImageContent::new("AAEC", "image/png")));
+    assert_eq!(
+        image,
+        json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "AAEC"}
+        })
+    );
+    let invalid_image = canonical_block(ContentBlock::Image(ImageContent::new("***", "image/png")));
+    assert_eq!(
+        invalid_image,
+        json!({"type": "text", "text": "[unsupported MCP content: image]"})
+    );
+    let audio = canonical_block(ContentBlock::Audio(AudioContent::new("YXVk", "audio/wav")));
+    assert_eq!(
+        audio,
+        json!({"type": "text", "text": "[audio audio/wav omitted]"})
+    );
+    let text_resource = canonical_block(ContentBlock::resource(
+        ResourceContents::TextResourceContents {
+            uri: "file:///a.txt".to_owned(),
+            mime_type: Some("text/plain".to_owned()),
+            text: "inline".to_owned(),
+            meta: None,
+        },
+    ));
+    assert_eq!(text_resource, json!({"type": "text", "text": "inline"}));
+    let image_resource = canonical_block(ContentBlock::resource(
+        ResourceContents::BlobResourceContents {
+            uri: "file:///c.png".to_owned(),
+            mime_type: Some("image/png".to_owned()),
+            blob: "Yw==".to_owned(),
+            meta: None,
+        },
+    ));
+    assert_eq!(
+        image_resource,
+        json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "Yw=="}
+        })
+    );
+    let binary_resource = canonical_block(ContentBlock::resource(
+        ResourceContents::BlobResourceContents {
+            uri: "file:///d.bin".to_owned(),
+            mime_type: Some("application/pdf".to_owned()),
+            blob: "ZA==".to_owned(),
+            meta: None,
+        },
+    ));
+    assert_eq!(
+        binary_resource,
+        json!({"type": "text", "text": "[binary resource file:///d.bin (application/pdf) omitted]"})
+    );
+    let link = canonical_block(ContentBlock::resource_link(Resource::new(
+        "file:///a.txt",
+        "a.txt",
+    )));
+    assert_eq!(
+        link,
+        json!({"type": "text", "text": "a.txt: file:///a.txt"})
+    );
+}
+
+#[test]
+fn mcp_result_media_limits_degrade_with_deterministic_placeholders() {
+    use rmcp::model::{ContentBlock, ImageContent, ResourceContents};
+
+    let max_blocks = crate::media::MAX_MEDIA_BLOCKS_PER_CONTENT;
+    let images: Vec<ContentBlock> = (0..=max_blocks)
+        .map(|_| ContentBlock::Image(ImageContent::new("AAEC", "image/png")))
+        .collect();
+    let converted = crate::mcp::content::blocks_to_canonical(images);
+    assert_eq!(converted.len(), max_blocks + 1);
+    assert!(
+        converted[..max_blocks]
+            .iter()
+            .all(|block| block["type"] == "image")
+    );
+    assert_eq!(
+        converted[max_blocks],
+        json!({"type": "text", "text": "[MCP image omitted: media limit exceeded]"})
+    );
+
+    let images = vec![
+        ContentBlock::Image(ImageContent::new("AAEC", "image/png")),
+        ContentBlock::Image(ImageContent::new("AAEC", "image/png")),
+    ];
+    let byte_limited = crate::mcp::content::blocks_to_canonical_with_limits(images, 10, 3);
+    assert_eq!(byte_limited[0]["type"], "image");
+    assert_eq!(
+        byte_limited[1],
+        json!({"type": "text", "text": "[MCP image omitted: media limit exceeded]"})
+    );
+
+    let resource = crate::mcp::content::blocks_to_canonical_with_limits(
+        vec![ContentBlock::resource(
+            ResourceContents::BlobResourceContents {
+                uri: "file:///c.png".to_owned(),
+                mime_type: Some("image/png".to_owned()),
+                blob: "Yw==".to_owned(),
+                meta: None,
+            },
+        )],
+        10,
+        0,
+    );
+    assert_eq!(
+        resource,
+        vec![json!({"type": "text", "text": "[MCP image omitted: media limit exceeded]"})]
+    );
+}

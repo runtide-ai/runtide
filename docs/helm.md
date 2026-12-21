@@ -497,9 +497,14 @@ runtimes shell out to that CLI. For the chart to run the container provider:
    per-session internal Docker network (created and removed by the worker) with DNS pinned to
    `127.0.0.1` and a route to the worker-hosted HTTP(S) proxy listener bound on that network's
    gateway address at the fixed `egressProxyPort` (default `3128`). The container receives only
-   `HTTPS_PROXY`, `SSL_CERT_FILE`, and `GIT_SSL_CAINFO` pointing at the read-only public CA trust
-   file; the ephemeral CA private key and any Git credential resolved from the server credential
-   endpoint stay in worker/proxy memory and are dropped when the container, claim, or proxy stops.
+   `HTTPS_PROXY`/`https_proxy` (plus `HTTP_PROXY`/`http_proxy` only when the development-only
+   `egressAllowHttp` opt-in is enabled) and the read-only public CA trust path through
+   `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`,
+   `CURL_CA_BUNDLE`, and `PIP_CERT` pointing at `/run/runtide/ca.pem`; the container root
+   filesystem stays read-only, so the system trust store is not modified and clients that ignore
+   these variables still fail TLS verification against the ephemeral CA (ADR 0051). The ephemeral
+   CA private key and any Git credential resolved from the server credential endpoint stay in
+   worker/proxy memory and are dropped when the container, claim, or proxy stops.
    The proxy runs as a separate worker-managed process with a cleared environment and no
    sandbox filesystem access; container/listener identity comes from the session network binding,
    never client headers. Populate `worker.sandbox.container.egressAllowlist` with exact

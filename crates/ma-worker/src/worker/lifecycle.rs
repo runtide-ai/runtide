@@ -16,9 +16,7 @@ use crate::client::{WorkItem, WorkerClient, WorkerError};
 use crate::resources::{HydratedResources, hydrate_resources};
 use crate::sandbox::{Sandbox, ToolExecution};
 
-use super::skills::{
-    collect_session_skills, extract_skill_zip, reserve_skill_directory, sanitize_safe_segment,
-};
+use super::skills::{collect_session_skills, extract_skill_zip, reserve_skill_directory};
 use super::sse::{SessionEnd, StreamDisposition, ToolDrive};
 use super::tools::{SessionToolState, normalize_tool_output, tool_result_event_id};
 use super::{Worker, await_or_stop, sleep_or_stop, spawn_shutdown_bridge, wait_for_true};
@@ -516,7 +514,7 @@ impl Worker {
                 .filter(|value| !value.is_empty())
                 .unwrap_or("skill")
                 .to_owned();
-            let directory = sanitize_safe_segment(&raw_directory);
+            let directory = ma_api::resources::sanitize_skill_directory(&raw_directory);
             reserve_skill_directory(&mut skill_directories, &directory)?;
             let bytes = match await_or_stop(
                 stop_rx,

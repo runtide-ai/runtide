@@ -2,10 +2,13 @@
 
 //! Control-plane [`HarnessHost`] implementation mediating driver access to store and routes.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use ma_api::ids::{IdPrefix, new_id};
 use ma_harness::driver::{
     AttemptStartOutcome, DriverAttemptRef, DriverAttemptRetry, DriverAttemptStart,
@@ -13,6 +16,8 @@ use ma_harness::driver::{
 };
 use ma_harness::events;
 use ma_harness::provider::{ModelProviderRoute, ProviderFailure};
+use ma_store::blob::BlobStore;
+use ma_store::files::FileRow;
 use ma_store::harness::{
     CancelChildrenMode, HarnessAttemptWrite, HarnessCommit, HarnessLease, HarnessRunUpdate,
     HarnessSessionUpdate, INTERRUPT_PENDING_CONFLICT,
@@ -32,6 +37,39 @@ pub(super) struct ServerHarnessHost<'a> {
     interrupt: &'a InterruptSubscription,
     thread_status: Mutex<String>,
     session_usage: Mutex<Value>,
+    mcp_compacted: AtomicBool,
+}
+
+pub(super) async fn resolve_media_row(
+    blob: &dyn BlobStore,
+    file_id: &str,
+    row: FileRow,
+) -> Option<ma_harness::media::ResolvedMediaFile> {
+    if !row.downloadable {
+        return None;
+    }
+    let expected_size = usize::try_from(row.size_bytes).unwrap_or(usize::MAX);
+    if expected_size > ma_harness::media::MAX_MEDIA_DOCUMENT_BYTES {
+        return None;
+    }
+    let bytes = match blob.get(&row.blob_key).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            tracing::debug!(file_id = %file_id, "media file content unavailable");
+            return None;
+        }
+    };
+    if bytes.len() != expected_size
+        || crate::handlers::verify_blob(&bytes, row.size_bytes, &row.sha256).is_err()
+    {
+        return None;
+    }
+    let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    Some(ma_harness::media::ResolvedMediaFile {
+        media_type: row.mime_type,
+        data: STANDARD.encode(&bytes),
+        size_bytes,
+    })
 }
 
 impl<'a> ServerHarnessHost<'a> {
@@ -48,7 +86,12 @@ impl<'a> ServerHarnessHost<'a> {
             interrupt,
             thread_status: Mutex::new(ctx.effective_status().to_owned()),
             session_usage: Mutex::new(ctx.session.usage.clone()),
+            mcp_compacted: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn mcp_compacted(&self) -> bool {
+        self.mcp_compacted.load(Ordering::Acquire)
     }
 
     pub(super) fn current_usage(&self) -> Value {
@@ -128,6 +171,26 @@ impl HarnessHost for ServerHarnessHost<'_> {
 
     fn lease_renew_interval(&self) -> Duration {
         self.runtime.lease_renew_interval()
+    }
+
+    async fn resolve_media_file(
+        &self,
+        file_id: &str,
+    ) -> Result<Option<ma_harness::media::ResolvedMediaFile>, DriverError> {
+        let Some(blob) = &self.runtime.blob else {
+            return Ok(None);
+        };
+        let row = match self
+            .runtime
+            .store
+            .get_file(&self.lease.workspace_id, file_id)
+            .await
+        {
+            Ok(row) => row,
+            Err(StoreError::NotFound) => return Ok(None),
+            Err(error) => return Err(DriverError::Host(error.to_string())),
+        };
+        Ok(resolve_media_row(blob.as_ref(), file_id, row).await)
     }
 
     async fn emit_preview(&self, event: &str, data: Value) {
@@ -300,11 +363,13 @@ impl HarnessHost for ServerHarnessHost<'_> {
                     events: vec![new_event(draft)],
                     usage_delta: Some(usage_delta),
                     attempts: vec![attempt],
+                    clear_mcp_active_tools: true,
                     ..Default::default()
                 },
             )
             .await
             .map_err(|error| DriverError::Host(error.to_string()))?;
+        self.mcp_compacted.store(true, Ordering::Release);
         self.set_usage(next_session_usage);
         Ok(())
     }

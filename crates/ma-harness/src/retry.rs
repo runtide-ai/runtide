@@ -14,6 +14,8 @@ pub const BASE_RETRY_DELAY: Duration = Duration::from_millis(250);
 pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
 /// Upper bound honored for an explicit server-supplied `Retry-After` delay.
 pub const MAX_RETRY_AFTER_DELAY: Duration = Duration::from_secs(30);
+/// Divisor for the maximum additive retry jitter: one quarter, or 25% of the base delay.
+const RETRY_JITTER_DIVISOR: u32 = 4;
 
 /// Provider-neutral error category mapped by adapter implementations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,9 +85,7 @@ pub const fn classify_failure(failure: &ProviderFailure) -> ErrorClass {
     }
 }
 
-/// Computes a bounded delay for the given retry attempt (`attempt` starts at 1).
-#[must_use]
-pub fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
+fn base_retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
     if let Some(delay) = retry_after {
         return delay.min(MAX_RETRY_AFTER_DELAY);
     }
@@ -94,4 +94,45 @@ pub fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
     BASE_RETRY_DELAY
         .saturating_mul(multiplier)
         .min(MAX_RETRY_DELAY)
+}
+
+fn retry_jitter_entropy() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+    let mut value = nanos ^ u64::from(std::process::id()).wrapping_shl(32);
+    value ^= value >> 33;
+    value = value.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    value ^= value >> 33;
+    value = value.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    value ^ (value >> 33)
+}
+
+pub(crate) fn retry_delay_with_entropy(
+    attempt: u32,
+    retry_after: Option<Duration>,
+    entropy: u64,
+) -> Duration {
+    let base = base_retry_delay(attempt, retry_after);
+    let cap = if retry_after.is_some() {
+        MAX_RETRY_AFTER_DELAY
+    } else {
+        MAX_RETRY_DELAY
+    };
+    let max_extra = cap.saturating_sub(base).min(base / RETRY_JITTER_DIVISOR);
+    let extra = match u64::try_from(max_extra.as_nanos()) {
+        Ok(0) | Err(_) => Duration::ZERO,
+        Ok(bound) => Duration::from_nanos(entropy % bound.saturating_add(1)),
+    };
+    base.saturating_add(extra).min(cap)
+}
+
+/// Computes a bounded delay for the given retry attempt (`attempt` starts at 1).
+///
+/// Adds positive jitter of at most 25% of the base delay while keeping the policy cap:
+/// [`MAX_RETRY_DELAY`] for exponential backoff and [`MAX_RETRY_AFTER_DELAY`] for an explicit
+/// `Retry-After` hint.
+#[must_use]
+pub fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
+    retry_delay_with_entropy(attempt, retry_after, retry_jitter_entropy())
 }

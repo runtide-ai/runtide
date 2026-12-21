@@ -14,6 +14,20 @@ pub(crate) struct SettingSpec {
     pub(crate) description: &'static str,
 }
 
+pub(crate) const fn plain(
+    key: &'static str,
+    env: &'static str,
+    description: &'static str,
+) -> SettingSpec {
+    SettingSpec {
+        key,
+        env,
+        aliases: &[],
+        secret: false,
+        description,
+    }
+}
+
 pub(crate) const SETTINGS: &[SettingSpec] = &[
     SettingSpec {
         key: "database_url",
@@ -43,69 +57,51 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
         secret: true,
         description: "Direct Postgres URL used for LISTEN/NOTIFY; required with transaction_pooler.",
     },
-    SettingSpec {
-        key: "database_pool_mode",
-        env: ENV_DATABASE_POOL_MODE,
-        aliases: &[],
-        secret: false,
-        description: "Postgres pool topology: direct or transaction_pooler.",
-    },
-    SettingSpec {
-        key: "retention_interval_seconds",
-        env: ENV_RETENTION_INTERVAL_SECONDS,
-        aliases: &[],
-        secret: false,
-        description: "Seconds between retention and tombstone sweep runs (must be positive).",
-    },
-    SettingSpec {
-        key: "bind_addr",
-        env: ENV_BIND_ADDR,
-        aliases: &[],
-        secret: false,
-        description: "HTTP listen socket address, for example 0.0.0.0:8080.",
-    },
-    SettingSpec {
-        key: "auto_migrate",
-        env: ENV_AUTO_MIGRATE,
-        aliases: &[],
-        secret: false,
-        description: "Apply pending migrations at startup; must be false in production.",
-    },
-    SettingSpec {
-        key: "lock_connections",
-        env: ENV_LOCK_CONNECTIONS,
-        aliases: &[],
-        secret: false,
-        description: "Size of the separate idempotency advisory-lock pool (must be positive).",
-    },
-    SettingSpec {
-        key: "max_connections",
-        env: ENV_MAX_CONNECTIONS,
-        aliases: &[],
-        secret: false,
-        description: "Maximum handler Postgres pool connections (must be positive).",
-    },
-    SettingSpec {
-        key: "database_acquire_timeout_ms",
-        env: ENV_DATABASE_ACQUIRE_TIMEOUT_MS,
-        aliases: &[],
-        secret: false,
-        description: "Postgres pool acquire timeout in milliseconds (must be positive).",
-    },
-    SettingSpec {
-        key: "max_body_bytes",
-        env: ENV_MAX_BODY_BYTES,
-        aliases: &[],
-        secret: false,
-        description: "Maximum HTTP request body size in bytes (must be positive).",
-    },
-    SettingSpec {
-        key: "kms_provider",
-        env: ENV_KMS_PROVIDER,
-        aliases: &[],
-        secret: false,
-        description: "KMS provider: local or vault; vault is required in production.",
-    },
+    plain(
+        "database_pool_mode",
+        ENV_DATABASE_POOL_MODE,
+        "Postgres pool topology: direct or transaction_pooler.",
+    ),
+    plain(
+        "retention_interval_seconds",
+        ENV_RETENTION_INTERVAL_SECONDS,
+        "Seconds between retention and tombstone sweep runs (must be positive).",
+    ),
+    plain(
+        "bind_addr",
+        ENV_BIND_ADDR,
+        "HTTP listen socket address, for example 0.0.0.0:8080.",
+    ),
+    plain(
+        "auto_migrate",
+        ENV_AUTO_MIGRATE,
+        "Apply pending migrations at startup; must be false in production.",
+    ),
+    plain(
+        "lock_connections",
+        ENV_LOCK_CONNECTIONS,
+        "Size of the separate idempotency advisory-lock pool (must be positive).",
+    ),
+    plain(
+        "max_connections",
+        ENV_MAX_CONNECTIONS,
+        "Maximum handler Postgres pool connections (must be positive).",
+    ),
+    plain(
+        "database_acquire_timeout_ms",
+        ENV_DATABASE_ACQUIRE_TIMEOUT_MS,
+        "Postgres pool acquire timeout in milliseconds (must be positive).",
+    ),
+    plain(
+        "max_body_bytes",
+        ENV_MAX_BODY_BYTES,
+        "Maximum HTTP request body size in bytes (must be positive).",
+    ),
+    plain(
+        "kms_provider",
+        ENV_KMS_PROVIDER,
+        "KMS provider: local or vault; vault is required in production.",
+    ),
     SettingSpec {
         key: "kms_master_key",
         env: ENV_KMS_MASTER_KEY,
@@ -141,13 +137,11 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
         secret: false,
         description: "Optional HashiCorp Vault namespace header.",
     },
-    SettingSpec {
-        key: "dek_cache_ttl_seconds",
-        env: ENV_DEK_CACHE_TTL_SECONDS,
-        aliases: &[],
-        secret: false,
-        description: "TTL in seconds for the in-process DEK cache (0 disables caching).",
-    },
+    plain(
+        "dek_cache_ttl_seconds",
+        ENV_DEK_CACHE_TTL_SECONDS,
+        "TTL in seconds for the in-process DEK cache (0 disables caching).",
+    ),
     SettingSpec {
         key: "deployment_profile",
         env: ENV_DEPLOYMENT_PROFILE,
@@ -267,6 +261,66 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
         secret: false,
         description: "Comma-separated MCP hostnames allowed to resolve privately in production.",
     },
+    plain(
+        "mcp_discovery_timeout_seconds",
+        ENV_MCP_DISCOVERY_TIMEOUT_SECONDS,
+        "Single overall MCP discovery deadline in seconds (positive).",
+    ),
+    plain(
+        "mcp_max_list_pages",
+        ENV_MCP_MAX_LIST_PAGES,
+        "Maximum MCP tools/list pages per server (positive).",
+    ),
+    plain(
+        "mcp_max_tools",
+        ENV_MCP_MAX_TOOLS,
+        "Maximum MCP tools accepted per server (positive).",
+    ),
+    plain(
+        "mcp_max_cursor_bytes",
+        ENV_MCP_MAX_CURSOR_BYTES,
+        "Maximum MCP nextCursor size in UTF-8 bytes (positive).",
+    ),
+    plain(
+        "mcp_max_tool_name_bytes",
+        ENV_MCP_MAX_TOOL_NAME_BYTES,
+        "Maximum MCP tool name size in UTF-8 bytes (positive).",
+    ),
+    plain(
+        "mcp_max_tool_schema_bytes",
+        ENV_MCP_MAX_TOOL_SCHEMA_BYTES,
+        "Maximum compact MCP tool schema size in bytes (positive).",
+    ),
+    plain(
+        "mcp_max_catalog_bytes",
+        ENV_MCP_MAX_CATALOG_BYTES,
+        "Maximum accumulated MCP catalog size per server (positive).",
+    ),
+    plain(
+        "mcp_max_page_response_bytes",
+        ENV_MCP_MAX_PAGE_RESPONSE_BYTES,
+        "Maximum raw MCP page response size in bytes (positive, at least mcp_max_catalog_bytes).",
+    ),
+    plain(
+        "mcp_max_description_chars",
+        ENV_MCP_MAX_DESCRIPTION_CHARS,
+        "Maximum sanitized MCP description length in characters (positive).",
+    ),
+    plain(
+        "mcp_list_cache_ttl_seconds",
+        ENV_MCP_LIST_CACHE_TTL_SECONDS,
+        "Successful MCP discovery cache TTL in seconds (non-negative; 0 disables caching).",
+    ),
+    plain(
+        "mcp_list_cache_max_bytes",
+        ENV_MCP_LIST_CACHE_MAX_BYTES,
+        "Global MCP discovery cache weight cap in bytes with LRU eviction (positive).",
+    ),
+    plain(
+        "mcp_list_cache_max_entries",
+        ENV_MCP_LIST_CACHE_MAX_ENTRIES,
+        "Global MCP discovery cache entry cap with LRU eviction (positive).",
+    ),
     SettingSpec {
         key: "oidc_issuer",
         env: ENV_OIDC_ISSUER,
@@ -430,14 +484,16 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
     },
 ];
 
+pub(crate) fn settings() -> impl Iterator<Item = &'static SettingSpec> {
+    SETTINGS.iter().chain(mcp::EXPOSURE_SETTINGS)
+}
+
 /// Returns the setting specification for a documented configuration-file key.
 pub(crate) fn spec_for_key(key: &str) -> Option<&'static SettingSpec> {
-    SETTINGS.iter().find(|spec| spec.key == key)
+    settings().find(|spec| spec.key == key)
 }
 
 /// Returns the setting specification for a canonical environment variable or alias.
 pub(crate) fn spec_for_env(name: &str) -> Option<&'static SettingSpec> {
-    SETTINGS
-        .iter()
-        .find(|spec| spec.env == name || spec.aliases.contains(&name))
+    settings().find(|spec| spec.env == name || spec.aliases.contains(&name))
 }

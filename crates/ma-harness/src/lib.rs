@@ -13,6 +13,7 @@ pub mod acp;
 pub mod budget;
 pub mod cache;
 pub mod compaction;
+pub mod content;
 pub mod context;
 pub mod driver;
 pub mod events;
@@ -22,8 +23,10 @@ pub mod loop_guard;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod mcp_types;
+pub mod media;
 pub mod model;
 pub mod native;
+pub mod outcome;
 pub mod policy;
 pub mod provider;
 pub mod registry;

@@ -20,6 +20,7 @@ use super::super::interrupt_hub::{FALLBACK_DB_CHECK_INTERVAL, InterruptHub, run_
 /// test-only accessors.
 trait HubProbe {
     fn active_count(&self) -> usize;
+    fn subscription_count(&self, session_id: &str) -> usize;
     fn is_dirty(&self, session_id: &str) -> bool;
 }
 
@@ -28,14 +29,22 @@ impl HubProbe for InterruptHub {
         registry(self).len()
     }
 
-    fn is_dirty(&self, session_id: &str) -> bool {
+    fn subscription_count(&self, session_id: &str) -> usize {
         registry(self)
             .get(session_id)
-            .is_some_and(|dirty| dirty.load(Ordering::Acquire))
+            .map_or(0, |subscribers| subscribers.len())
+    }
+
+    fn is_dirty(&self, session_id: &str) -> bool {
+        registry(self).get(session_id).is_some_and(|subscribers| {
+            subscribers
+                .iter()
+                .any(|dirty| dirty.load(Ordering::Acquire))
+        })
     }
 }
 
-fn registry(hub: &InterruptHub) -> MutexGuard<'_, HashMap<String, Arc<AtomicBool>>> {
+fn registry(hub: &InterruptHub) -> MutexGuard<'_, HashMap<String, Vec<Arc<AtomicBool>>>> {
     hub.active.lock().expect("active registry lock")
 }
 
@@ -212,16 +221,18 @@ fn subscription_guard_unregisters_session_on_drop() {
     );
     assert_eq!(hub.active_count(), 1, "marking must not re-register");
 
-    // A re-subscription replaces the registry entry, so the stale guard's drop
-    // must leave the live registration alone.
+    // Concurrent subscriptions for one session are tracked independently, so a
+    // stale guard's drop must leave the live registration alone.
     let stale = hub.subscribe("ses_c");
     let replacement = hub.subscribe("ses_c");
     assert_eq!(hub.active_count(), 2);
+    assert_eq!(hub.subscription_count("ses_c"), 2);
     drop(stale);
+    assert_eq!(hub.active_count(), 2);
     assert_eq!(
-        hub.active_count(),
-        2,
-        "dropping a replaced guard must not unregister the replacement"
+        hub.subscription_count("ses_c"),
+        1,
+        "dropping one guard must not unregister its sibling subscription"
     );
     hub.mark_dirty("ses_c");
     assert!(
@@ -235,6 +246,46 @@ fn subscription_guard_unregisters_session_on_drop() {
 
     drop(second);
     assert_eq!(hub.active_count(), 0);
+}
+
+#[test]
+fn concurrent_subscriptions_for_one_session_fan_out_notifications() {
+    let hub = Arc::new(InterruptHub::new());
+    let parent = hub.subscribe("ses_shared");
+    let child = hub.subscribe("ses_shared");
+    assert_eq!(hub.active_count(), 1);
+    assert_eq!(hub.subscription_count("ses_shared"), 2);
+
+    // First connect invalidates every subscription for the session.
+    hub.set_listener_ready(true);
+    let base = Instant::now();
+    assert!(parent.needs_db_check_at(base));
+    assert!(!parent.needs_db_check_at(base));
+    assert!(child.needs_db_check_at(base));
+    assert!(!child.needs_db_check_at(base));
+
+    // A notification must wake every subscriber, not only the last one.
+    hub.mark_dirty("ses_shared");
+    assert!(parent.needs_db_check_at(base + Duration::from_secs(1)));
+    assert!(child.needs_db_check_at(base + Duration::from_secs(1)));
+
+    // Reconnect invalidation fans out to every subscriber as well.
+    hub.set_listener_ready(false);
+    hub.set_listener_ready(true);
+    assert!(parent.needs_db_check_at(base + Duration::from_secs(2)));
+    assert!(child.needs_db_check_at(base + Duration::from_secs(2)));
+
+    // Dropping the parent run leaves the child run registered and notified.
+    drop(parent);
+    assert_eq!(hub.active_count(), 1);
+    assert_eq!(hub.subscription_count("ses_shared"), 1);
+    hub.mark_dirty("ses_shared");
+    assert!(hub.is_dirty("ses_shared"));
+    assert!(child.needs_db_check_at(base + Duration::from_secs(3)));
+
+    drop(child);
+    assert_eq!(hub.active_count(), 0);
+    assert!(!hub.is_dirty("ses_shared"));
 }
 
 #[tokio::test]

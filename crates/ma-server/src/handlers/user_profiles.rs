@@ -192,6 +192,16 @@ pub(crate) async fn update(
     Ok(Json(render_user_profile(&row)?))
 }
 
+fn enrollment_base_url(server_base_url: &str) -> ApiResult<&str> {
+    let base = server_base_url.trim().trim_end_matches('/');
+    if base.is_empty() || crate::config::validate_public_url("server_base_url", base).is_err() {
+        return Err(ApiFailure(ApiError::Api(
+            "server base URL is not configured or invalid".to_owned(),
+        )));
+    }
+    Ok(base)
+}
+
 /// `POST /v1/user_profiles/{user_profile_id}/enrollment_url`
 pub(crate) async fn create_enrollment_url(
     State(state): State<AppState>,
@@ -199,6 +209,7 @@ pub(crate) async fn create_enrollment_url(
     Path(user_profile_id): Path<String>,
 ) -> ApiResult<Response> {
     require_write(&context)?;
+    let base = enrollment_base_url(&state.server_base_url)?;
     let token_bytes = ma_store::kms::random_bytes(32).map_err(ma_store::StoreError::from)?;
     let token = URL_SAFE_NO_PAD.encode(token_bytes);
     let token_hash = Sha256::digest(token.as_bytes()).to_vec();
@@ -214,12 +225,6 @@ pub(crate) async fn create_enrollment_url(
             &actor(&context),
         )
         .await?;
-    let base = state.server_base_url.trim_end_matches('/');
-    if base.is_empty() {
-        return Err(ApiFailure(ApiError::Api(
-            "server base URL is not configured".to_owned(),
-        )));
-    }
     let body = EnrollmentUrlResponse {
         url: format!("{base}/user-profiles/enrollment/{token}"),
         expires_at: format_timestamp(expires_at),

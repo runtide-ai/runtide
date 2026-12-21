@@ -9,6 +9,10 @@ use serde_json::json;
 
 use super::{map_ai_error, to_oc_assistant_message};
 
+mod cache_breakpoints;
+mod media;
+mod model_options;
+
 #[test]
 fn persisted_opencode_assistant_message_deserializes_into_harness_model() {
     let mut reasoning_native = opencode_ai::NativeMetadata::new();
@@ -123,7 +127,7 @@ fn converts_all_message_tool_and_usage_shapes() {
     )]);
     let cache = Some(json!({"type": "ephemeral"}));
 
-    let messages = super::to_oc_messages_with_cache(
+    let messages = super::to_oc_messages_with_capabilities(
         vec![
             Message::System(SystemMessage {
                 content: "system".to_owned(),
@@ -181,6 +185,7 @@ fn converts_all_message_tool_and_usage_shapes() {
             }),
         ],
         None,
+        super::media::MediaCapabilities::default(),
     );
     assert_eq!(messages.len(), 4);
     let assistant_json = serde_json::to_value(&messages[2]).expect("assistant json");
@@ -198,7 +203,7 @@ fn converts_all_message_tool_and_usage_shapes() {
                 input_schema: json!({"type": "object"}),
             },
         ))],
-        false,
+        Default::default(),
     );
     assert_eq!(tools.len(), 1);
 
@@ -396,17 +401,24 @@ fn maps_remaining_ai_error_reasons() {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CapturedRequest {
+    headers: axum::http::HeaderMap,
+    body: serde_json::Value,
+}
+
 async fn mock_messages_endpoint(
     sse: String,
 ) -> (
     String,
-    std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    std::sync::Arc<std::sync::Mutex<Vec<CapturedRequest>>>,
 ) {
     use axum::extract::State;
+    use axum::http::HeaderMap;
     use axum::routing::post;
     use std::sync::{Arc, Mutex};
 
-    let captured: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured: Arc<Mutex<Vec<CapturedRequest>>> = Arc::new(Mutex::new(Vec::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -415,11 +427,16 @@ async fn mock_messages_endpoint(
     let app = axum::Router::new().route(
         "/v1/messages",
         post(
-            move |State(store): State<Arc<Mutex<Vec<serde_json::Value>>>>, body: String| {
+            move |State(store): State<Arc<Mutex<Vec<CapturedRequest>>>>,
+                  headers: HeaderMap,
+                  body: String| {
                 let sse = sse.clone();
                 async move {
-                    if let Ok(request) = serde_json::from_str::<serde_json::Value>(&body) {
-                        store.lock().expect("capture").push(request);
+                    if let Ok(body) = serde_json::from_str::<serde_json::Value>(&body) {
+                        store
+                            .lock()
+                            .expect("capture")
+                            .push(CapturedRequest { headers, body });
                     }
                     (
                         [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
@@ -530,6 +547,7 @@ fn cache_request() -> ma_harness::provider::ModelRequest {
         cache: CacheBreakpoints {
             system: true,
             tools: true,
+            stable_tool_index: None,
             message_index: Some(2),
         },
     }
@@ -558,6 +576,14 @@ fn test_model() -> opencode_ai::Model {
         .expect("model")
 }
 
+fn build_request(
+    model: &opencode_ai::Model,
+    request: &ma_harness::provider::ModelRequest,
+    cache: bool,
+) -> opencode_ai::Request {
+    crate::request::build_provider_request(model, request, cache, &Default::default())
+}
+
 #[tokio::test]
 async fn anthropic_wire_marks_three_cache_breakpoints() {
     let (base_url, captured) =
@@ -575,6 +601,7 @@ async fn anthropic_wire_marks_three_cache_breakpoints() {
         .expect("capture")
         .first()
         .expect("body")
+        .body
         .clone();
     assert_eq!(
         count_cache_markers(&body),
@@ -624,6 +651,7 @@ async fn prompt_cache_disabled_strips_all_wire_markers() {
         .expect("capture")
         .first()
         .expect("body")
+        .body
         .clone();
     assert_eq!(
         count_cache_markers(&body),
@@ -637,10 +665,10 @@ fn request_builder_gates_markers_on_prompt_cache_flag() {
     let model = test_model();
     let request = cache_request();
 
-    let enabled = crate::request::build_provider_request(&model, &request, true);
+    let enabled = build_request(&model, &request, true);
     assert_eq!(count_request_cache_hints(&enabled), 3);
 
-    let disabled = crate::request::build_provider_request(&model, &request, false);
+    let disabled = build_request(&model, &request, false);
     assert_eq!(
         count_request_cache_hints(&disabled),
         0,
@@ -655,7 +683,7 @@ fn request_builder_carries_output_cap_and_session_affinity() {
     request.max_tokens = Some(64);
     request.session_id = Some("sess_affinity_key".to_owned());
 
-    let built = crate::request::build_provider_request(&model, &request, true);
+    let built = build_request(&model, &request, true);
     assert_eq!(built.max_tokens, Some(64));
     assert_eq!(built.affinity.as_deref(), Some("sess_affinity_key"));
     assert_eq!(built.system.len(), 1);
@@ -667,7 +695,7 @@ fn request_builder_carries_output_cap_and_session_affinity() {
     request.max_tokens = None;
     request.session_id = None;
     request.system = String::new();
-    let unset = crate::request::build_provider_request(&model, &request, true);
+    let unset = build_request(&model, &request, true);
     assert_eq!(unset.max_tokens, None);
     assert_eq!(unset.affinity, None);
     assert!(
@@ -709,10 +737,11 @@ fn empty_sections_and_out_of_range_index_emit_no_markers() {
         cache: CacheBreakpoints {
             system: true,
             tools: true,
+            stable_tool_index: None,
             message_index: Some(9),
         },
     };
-    let built = crate::request::build_provider_request(&model, &request, true);
+    let built = build_request(&model, &request, true);
     assert_eq!(count_request_cache_hints(&built), 0);
 }
 

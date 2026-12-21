@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0004](0004-events-and-state.md), [ADR 0005](0005-storage-secrets-and-migrations.md), [ADR 0016](0016-tenancy-identity-and-isolation.md), [ADR 0017](0017-data-lifecycle-retention-and-backup.md), [ADR 0034](0034-pgbouncer-transaction-pooling-and-rls.md), [ADR 0038](0038-store-indexes-fk-cleanup-and-read-path-relief.md), [ADR 0039](0039-native-compaction-checkpoints-and-local-runner.md)
+- **Implementation note**: The 46-migration observation in the dry-run evidence is a point-in-time count from that run; the current migration set is determined by `migrations/*.sql`.
 
 ## Context
 

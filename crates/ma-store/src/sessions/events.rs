@@ -103,6 +103,19 @@ impl Store {
             Vec::with_capacity(events.len());
         let mut pending_by_id: HashMap<&str, &NewSessionEvent> =
             HashMap::with_capacity(events.len());
+        let tracks_active_outcome = events.iter().any(|event| {
+            event.event_type == "span.model_request_start"
+                && event.thread_id.as_deref().unwrap_or(default_thread) == primary_thread
+        }) && (super::outcome::has_open_outcome(outcomes)
+            || events
+                .iter()
+                .any(|event| event.event_type == "user.define_outcome"));
+        let mut active_outcome = if tracks_active_outcome {
+            super::outcome::active_outcome_id_tx(tx, workspace_id, session_id, primary_thread)
+                .await?
+        } else {
+            None
+        };
         for event in events {
             if let Some(row) = existing.get(&event.id) {
                 if !Self::same_event_payload(row, event) {
@@ -147,12 +160,23 @@ impl Store {
                     | "user.tool_result"
                     | "user.custom_tool_result"
                     | "user.tool_confirmation"
+                    | "user.define_outcome"
             ) {
                 new_actionable = true;
             }
             if let Some(outcome) = &event.outcome {
                 outcomes.push(outcome.clone());
             }
+            let belongs_to_primary = thread_id == primary_thread;
+            if tracks_active_outcome && belongs_to_primary {
+                super::outcome::advance_active_outcome(&mut active_outcome, event);
+            }
+            let projection_target = if belongs_to_primary {
+                active_outcome.as_deref()
+            } else {
+                None
+            };
+            super::outcome::apply_projection(outcomes, event, projection_target);
         }
         let mut results: Vec<SessionEventRow> = Vec::new();
         if !pending.is_empty() {
@@ -583,55 +607,5 @@ impl Store {
             .await?
         };
         Ok(seq)
-    }
-
-    /// Returns events with `seq > after_seq` in ascending order, projected for the requested stream.
-    pub async fn list_session_events_after(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-        thread_id: Option<&str>,
-        after_seq: i64,
-        limit: i64,
-    ) -> Result<Vec<SessionEventRow>, StoreError> {
-        let mut conn = self.scoped_conn(workspace_id).await?;
-        let primary: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM session_threads \
-             WHERE workspace_id = $1 AND session_id = $2 AND parent_thread_id IS NULL \
-             ORDER BY created_at ASC, id ASC LIMIT 1",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        let primary_view = match (thread_id, primary.as_deref()) {
-            (None, _) => true,
-            (Some(tid), Some(primary_id)) => tid == primary_id,
-            (Some(_), None) => false,
-        };
-        let mut builder = QueryBuilder::<Postgres>::new(format!(
-            "SELECT {EVENT_COLUMNS} FROM session_events WHERE workspace_id = "
-        ));
-        builder.push_bind(workspace_id);
-        builder.push(" AND session_id = ");
-        builder.push_bind(session_id);
-        builder.push(" AND seq > ");
-        builder.push_bind(after_seq);
-        if primary_view {
-            builder.push(" AND primary_visible = true");
-        } else if let Some(tid) = thread_id {
-            builder.push(" AND thread_id = ");
-            builder.push_bind(tid);
-        }
-        builder.push(" ORDER BY seq ASC LIMIT ");
-        builder.push_bind(limit);
-        let mut rows = builder
-            .build_query_as::<SessionEventRow>()
-            .fetch_all(&mut *conn)
-            .await?;
-        for row in &mut rows {
-            row.data = project_event_payload(row, primary_view, primary.as_deref());
-        }
-        Ok(rows)
     }
 }

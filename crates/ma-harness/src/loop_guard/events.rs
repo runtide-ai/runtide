@@ -68,11 +68,38 @@ fn belongs_to_thread(event: &StoredEvent, thread_id: Option<&str>) -> bool {
     }
 }
 
+fn trailing_window_start(
+    events: &[StoredEvent],
+    thread_id: Option<&str>,
+    max_rounds: usize,
+) -> usize {
+    if max_rounds == 0 {
+        return events.len();
+    }
+    let mut seen = 0usize;
+    for (index, event) in events.iter().enumerate().rev() {
+        if event.event_type != "span.model_request_start" || !belongs_to_thread(event, thread_id) {
+            continue;
+        }
+        seen += 1;
+        if seen == max_rounds {
+            return index;
+        }
+    }
+    0
+}
+
 /// Returns tool rounds in event order plus per-call error flags keyed by call id.
+///
+/// Scans only the trailing `max_rounds` model-request rounds; thresholds are decided within that
+/// suffix, so history beyond it cannot change the decision.
 pub(super) fn collect(
     events: &[StoredEvent],
     thread_id: Option<&str>,
+    max_rounds: usize,
 ) -> (Vec<Vec<ToolCall>>, HashMap<String, bool>) {
+    let start = trailing_window_start(events, thread_id, max_rounds);
+    let events = &events[start..];
     let mut results: HashMap<String, bool> = HashMap::new();
     for event in events {
         if !belongs_to_thread(event, thread_id) {

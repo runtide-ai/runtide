@@ -6,18 +6,21 @@ use ma_harness::events;
 use ma_harness::policy::ToolCatalog;
 use ma_harness::provider::ModelOutput;
 use ma_store::harness::{
-    ChildThreadSpawn, HarnessAttemptWrite, HarnessCommit, HarnessLease, HarnessRunUpdate,
+    ChildThreadSpawn, HarnessCommit, HarnessLease, HarnessMcpToolStateWrite, HarnessRunUpdate,
     HarnessToolCallWrite,
 };
 use ma_store::sessions::NewSessionEvent;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use self::tool_calls::{PendingWebCall, ToolCallState, collect_tool_calls};
+use super::mcp_exposure::McpThreadExposure;
 use super::subagent::{ThreadContext, child_completion_events};
-use super::support::{
-    apply_event_id, completed_call, model_usage, new_event, requires_action_reason,
-};
+use super::support::{completed_call, model_usage, new_event, requires_action_reason};
 use super::{ENVIRONMENT_UNAVAILABLE, HarnessError, HarnessRuntime};
+
+mod commit;
+pub(super) use self::commit::ModelOutputCommit;
+use self::commit::{completed_attempt, output_events};
 
 pub(super) mod tool_calls;
 
@@ -36,6 +39,7 @@ impl HarnessRuntime {
         thinking_event_id: Option<String>,
         message_event_id: Option<String>,
         invalid_tool_inputs: &HashMap<String, String>,
+        mcp_exposure: Option<&McpThreadExposure>,
     ) -> Result<bool, HarnessError> {
         let commit = ModelOutputCommit {
             lease,
@@ -50,6 +54,7 @@ impl HarnessRuntime {
             thinking_event_id,
             message_event_id,
             invalid_tool_inputs,
+            mcp_exposure,
         };
         Box::pin(self.commit_output(&commit)).await
     }
@@ -148,6 +153,7 @@ impl HarnessRuntime {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn persist_model_output_commit(
         &self,
         commit: &ModelOutputCommit<'_>,
@@ -155,6 +161,7 @@ impl HarnessRuntime {
         spawn_evs: Vec<NewSessionEvent>,
         spawns: Vec<ChildThreadSpawn>,
         writes: Vec<HarnessToolCallWrite>,
+        mcp_tool_state: Option<HarnessMcpToolStateWrite>,
         ts: &str,
     ) -> Result<(), HarnessError> {
         let usage_value = model_usage(commit.output.usage.as_ref());
@@ -179,6 +186,7 @@ impl HarnessRuntime {
                 },
                 attempts: vec![attempt],
                 tool_calls: writes,
+                mcp_tool_state,
                 ..Default::default()
             },
         )
@@ -279,6 +287,7 @@ impl HarnessRuntime {
     ) -> Result<bool, HarnessError> {
         let ToolCallState {
             writes,
+            mcp_tool_state,
             blocking_ids,
             has_pending_confirmation,
             has_custom,
@@ -286,8 +295,16 @@ impl HarnessRuntime {
             allow_web,
             ..
         } = state;
-        self.persist_model_output_commit(commit, evs, spawn_evs, spawns, writes, ts)
-            .await?;
+        self.persist_model_output_commit(
+            commit,
+            evs,
+            spawn_evs,
+            spawns,
+            writes,
+            mcp_tool_state,
+            ts,
+        )
+        .await?;
         if !self.execute_allowed_web_calls(commit, allow_web).await? {
             return Ok(false);
         }
@@ -338,6 +355,7 @@ impl HarnessRuntime {
     ) -> Result<bool, HarnessError> {
         let ToolCallState {
             writes: call_writes,
+            mcp_tool_state,
             blocking_ids,
             has_pending_confirmation,
             has_custom,
@@ -361,6 +379,7 @@ impl HarnessRuntime {
             recompute_session_aggregate: commit.ctx.is_multiagent && has_spawns,
             attempts: vec![attempt],
             tool_calls: call_writes.clone(),
+            mcp_tool_state,
             ..Default::default()
         };
         let should_continue = if !blocking_ids.is_empty() {
@@ -387,6 +406,15 @@ impl HarnessRuntime {
         } else if !call_writes.is_empty() {
             hcommit.run.state = Some("running".to_owned());
             true
+        } else if !commit.ctx.is_child
+            && self
+                .primary_outcome_pending(commit.lease, commit.ctx)
+                .await?
+        {
+            hcommit.events = evs;
+            return self
+                .drive_primary_outcome_turn(commit.lease, commit.ctx, hcommit, ts)
+                .await;
         } else {
             let reason = events::stop_reason("end_turn");
             if commit.ctx.is_child {
@@ -409,58 +437,6 @@ impl HarnessRuntime {
         hcommit.events = evs;
         self.commit(commit.lease, hcommit).await?;
         Ok(should_continue)
-    }
-}
-
-struct ModelOutputCommit<'a> {
-    lease: &'a HarnessLease,
-    ctx: &'a ThreadContext,
-    tools: &'a ToolCatalog,
-    provider_id: &'a str,
-    wire_model: &'a str,
-    start_id: &'a str,
-    attempt_id: &'a str,
-    manifest: &'a Value,
-    output: ModelOutput,
-    thinking_event_id: Option<String>,
-    message_event_id: Option<String>,
-    invalid_tool_inputs: &'a HashMap<String, String>,
-}
-
-fn output_events(
-    output: &ModelOutput,
-    thinking_event_id: Option<&str>,
-    message_event_id: Option<&str>,
-    ts: &str,
-) -> Vec<NewSessionEvent> {
-    let mut evs = Vec::new();
-    if output.has_reasoning {
-        let mut draft = events::agent_thinking(ts);
-        apply_event_id(&mut draft, thinking_event_id);
-        evs.push(new_event(draft));
-    }
-    if !output.texts.is_empty() {
-        let mut draft = events::agent_message(&output.texts, ts);
-        apply_event_id(&mut draft, message_event_id);
-        evs.push(new_event(draft));
-    }
-    evs
-}
-
-fn completed_attempt(commit: &ModelOutputCommit<'_>, usage_value: Value) -> HarnessAttemptWrite {
-    let provider_state = serde_json::to_value(&commit.output.provider_message)
-        .map(|message| json!({"message": message}))
-        .unwrap_or_else(|_| json!({}));
-    HarnessAttemptWrite {
-        id: commit.attempt_id.to_owned(),
-        start_event_id: commit.start_id.to_owned(),
-        provider_id: commit.provider_id.to_owned(),
-        wire_model: commit.wire_model.to_owned(),
-        request_manifest: commit.manifest.clone(),
-        state: "completed".to_owned(),
-        provider_state,
-        usage: usage_value,
-        error: None,
     }
 }
 

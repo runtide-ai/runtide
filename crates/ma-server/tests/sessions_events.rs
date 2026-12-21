@@ -276,8 +276,9 @@ async fn sessions_crud_threads_and_archive() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{thread_events}");
-    assert_eq!(thread_events["data"].as_array().expect("events").len(), 1);
-    assert_eq!(thread_events["data"][0]["type"], "user.message");
+    assert_eq!(thread_events["data"].as_array().expect("events").len(), 2);
+    assert_eq!(thread_events["data"][0]["type"], "session.updated");
+    assert_eq!(thread_events["data"][1]["type"], "user.message");
 
     let (status, primary_archive_rejected) = send(
         &router,

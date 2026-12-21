@@ -10,6 +10,7 @@
 
 pub mod error;
 pub mod ids;
+pub mod media;
 pub mod pagination;
 pub mod resources;
 pub mod schedule;

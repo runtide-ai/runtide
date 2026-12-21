@@ -2,6 +2,8 @@
 
 //! Helper functions for the ACP bridge driver.
 
+use std::time::Duration;
+
 use crate::acp::driver::AcpBridgeConfig;
 use crate::acp::transport::{
     AcpStepStream, AcpTransportConfig, AcpTransportError, HttpAcpConfig, StdioAcpConfig,
@@ -42,8 +44,18 @@ pub(super) fn validate_config(config: &AcpBridgeConfig) -> Result<(), AcpTranspo
     Ok(())
 }
 
-pub(super) async fn cleanup_stream(stream: &mut dyn AcpStepStream, _reason: &str) {
-    let _ = stream.cancel().await;
+const CLEANUP_CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
+
+pub(super) async fn cleanup_stream(stream: &mut dyn AcpStepStream, reason: &str) {
+    match tokio::time::timeout(CLEANUP_CANCEL_TIMEOUT, stream.cancel()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::debug!(reason, %error, "ACP stream cancel failed; closing stream");
+        }
+        Err(_) => {
+            tracing::debug!(reason, "ACP stream cancel timed out; closing stream");
+        }
+    }
     let _ = stream.close().await;
 }
 

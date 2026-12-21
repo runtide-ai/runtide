@@ -11,18 +11,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::StoredEvent;
-use crate::context::{AttemptState, MemoryStoreResource};
 use crate::mcp_types::McpDiscoveredTool;
 use crate::model::ModelUsage;
 use crate::policy::{
     EvaluatedPermission, PermissionPolicy, ToolCatalog, active_mcp_server_names,
-    is_delegation_tool_name,
+    is_delegation_tool_name, is_mcp_meta_tool_name,
 };
 use crate::provider::{ModelOutput, ModelProviderRoute, ProviderFailure};
 
 mod multiagent;
+mod step_input;
 use self::multiagent::{snapshot_has_multiagent, validate_resolved_multiagent_snapshot};
+pub use self::step_input::DriverStepInput;
 
 /// Execution lane for a harness driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +38,8 @@ pub enum HarnessLane {
 /// - `server_loop`: enforced at [`crate::registry::HarnessRegistry::register`] and admission time.
 /// - `worker_tool_dispatch`, `custom_tools`, `tool_confirmation`, `mcp_tools`: enforced fail-closed
 ///   at agent creation/update, Admin binding, and session execution/tool commit time.
+/// - `mcp_tool_exposure`: driver-cooperative runtime gate for deferred MCP exposure; drivers
+///   without it remain eager-only and never receive internal MCP meta-tools.
 /// - `subagents`: enforced fail-closed at session execution time via
 ///   [`HarnessCapabilities::validate_session_execution`] so Anthropic `/v1/agents` CRUD can still
 ///   persist `multiagent` metadata without silently executing it on unsupported drivers.
@@ -61,6 +63,8 @@ pub struct HarnessCapabilities {
     pub tool_confirmation: bool,
     /// Supports server-side MCP tool discovery and invocation.
     pub mcp_tools: bool,
+    /// Supports deferred MCP tool exposure and internal MCP meta-tools.
+    pub mcp_tool_exposure: bool,
     /// Supports subagent/task spawning.
     pub subagents: bool,
     /// Supports thread context compaction.
@@ -79,6 +83,7 @@ impl HarnessCapabilities {
             custom_tools: true,
             tool_confirmation: true,
             mcp_tools: true,
+            mcp_tool_exposure: true,
             subagents: true,
             compaction: true,
         }
@@ -91,10 +96,16 @@ impl HarnessCapabilities {
     /// `tool_confirmation` (`always_ask`), and active `mcp_tools`. `multiagent` execution is
     /// checked separately in [`Self::validate_session_execution`] so official Anthropic
     /// `/v1/agents` CRUD can continue persisting `multiagent` fields on `native@1`.
+    /// `mcp_tool_exposure` is a runtime gate only: exposure mode is deployment policy, not
+    /// snapshot data, so drivers without it stay eager legacy instead of rejecting snapshots.
     pub fn validate_agent_snapshot(&self, snapshot: &Value) -> Result<(), String> {
         if !self.server_loop {
             return Err("selected harness does not support server-loop execution".to_owned());
         }
+        ToolCatalog::validate_snapshot_tools(snapshot).map_err(|error| match error {
+            crate::HarnessError::InvalidData(message) => message,
+            other => other.to_string(),
+        })?;
         let catalog = ToolCatalog::from_snapshot(snapshot);
         if !self.worker_tool_dispatch && catalog.has_builtin_tools() {
             return Err(
@@ -161,7 +172,10 @@ impl HarnessCapabilities {
         if !self.worker_tool_dispatch {
             let (custom, mcp) = (&catalog.custom, &catalog.mcp);
             catalog.policies.retain(|name, _| {
-                custom.contains_key(name) || mcp.contains_key(name) || is_delegation_tool_name(name)
+                custom.contains_key(name)
+                    || mcp.contains_key(name)
+                    || is_delegation_tool_name(name)
+                    || is_mcp_meta_tool_name(name)
             });
         }
         if !self.subagents {
@@ -190,6 +204,9 @@ impl HarnessCapabilities {
         catalog
             .tools
             .retain(|entry| policies.contains_key(entry.name()));
+        if catalog.stable_base_tool_count() > catalog.tools.len() {
+            catalog.reset_stable_base_tool_count();
+        }
     }
 }
 
@@ -248,35 +265,6 @@ pub struct HarnessDescriptor {
     pub description: String,
     /// Capability matrix enforced fail-closed at binding and execution time.
     pub capabilities: HarnessCapabilities,
-}
-
-/// Read-only inputs supplied by the control plane for a single driver turn step.
-#[derive(Debug, Clone)]
-pub struct DriverStepInput {
-    /// Owning workspace id.
-    pub workspace_id: String,
-    /// Session id.
-    pub session_id: String,
-    /// Primary thread id.
-    pub thread_id: String,
-    /// Current session status (`idle`, `running`, `rescheduling`, ...).
-    pub session_status: String,
-    /// Whether the session is resuming from `idle(requires_action)`.
-    pub idle_requires_action: bool,
-    /// Frozen agent configuration snapshot.
-    pub agent_snapshot: Value,
-    /// Committed canonical session events in sequence order (shared read-only slice).
-    pub events: Arc<[StoredEvent]>,
-    /// Prior model attempt replay states keyed by `span.model_request_start` id.
-    pub attempts: HashMap<String, AttemptState>,
-    /// Pre-discovered MCP tools keyed by server name (vault credentials stay in host).
-    pub discovered_mcp: BTreeMap<String, Vec<McpDiscoveredTool>>,
-    /// Memory store resources attached to this session.
-    pub memory_stores: Vec<MemoryStoreResource>,
-    /// Maximum model attempts permitted for one step.
-    pub max_attempts: u32,
-    /// Per-attempt execution timeout.
-    pub step_timeout: Duration,
 }
 
 /// Metadata supplied by a driver when recording the start of a model/reasoning attempt.
@@ -438,6 +426,17 @@ pub trait HarnessHost: Send + Sync {
 
     /// Renews the current harness run lease; returns `false` when the lease was lost.
     async fn renew_lease(&self) -> Result<bool, DriverError>;
+
+    /// Resolves a workspace-scoped file reference into inline base64 media for model requests.
+    ///
+    /// Returning `None` (the default) lets projection emit an explicit unavailable placeholder.
+    async fn resolve_media_file(
+        &self,
+        file_id: &str,
+    ) -> Result<Option<crate::media::ResolvedMediaFile>, DriverError> {
+        let _ = file_id;
+        Ok(None)
+    }
 
     /// Recommended interval between periodic lease renewals during long steps.
     fn lease_renew_interval(&self) -> Duration;

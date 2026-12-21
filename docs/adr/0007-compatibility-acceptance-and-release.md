@@ -3,7 +3,7 @@
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0001](0001-official-worker-compatibility.md), [ADR 0002](0002-wire-contract-and-conventions.md)
-- **Amended by**: [ADR 0010](0010-credential-dispatch-and-idempotency.md) (compatibility jobs land with the phase that introduces the surface), [ADR 0014](0014-pre-1.0-release-policy.md) (Tier 2 SDK smokes and scheduled upstream drift deferred before 1.0)
+- **Amended by**: [ADR 0010](0010-credential-dispatch-and-idempotency.md) (compatibility jobs land with the phase that introduces the surface), [ADR 0014](0014-pre-1.0-release-policy.md) (Tier 2 SDK smokes and scheduled upstream drift deferred before 1.0), [ADR 0032](0032-tier2-compatibility-and-upstream-drift.md) (Tier 2 SDK smokes implemented and required by the release gate; scheduled upstream drift implemented as a weekly/manual workflow)
 
 ## Context
 

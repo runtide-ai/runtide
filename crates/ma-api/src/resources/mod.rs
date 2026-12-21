@@ -12,6 +12,7 @@ mod dreams;
 mod environments;
 mod memory;
 mod multiagent;
+mod skills;
 mod tunnels;
 mod user_profiles;
 mod vaults;
@@ -19,6 +20,10 @@ mod vaults;
 #[cfg(test)]
 mod tests;
 
+pub use agent_tools::{
+    BUILTIN_TOOL_NAMES, CUSTOM_TOOL_NAME_PATTERN, MCP_META_TOOL_NAMES, RESERVED_DELEGATE_TOOL_NAME,
+    is_mcp_meta_tool_name, is_valid_custom_tool_name,
+};
 pub use agents::{
     CreateAgentRequest, UpdateAgentRequest, normalize_model, validate_agent_mcp_references,
     validate_mcp_servers, validate_model, validate_skills, validate_tools,
@@ -52,13 +57,14 @@ pub use memory::{
     validate_memory_path_prefix,
 };
 pub use multiagent::validate_multiagent;
+pub use skills::sanitize_skill_directory;
 pub use tunnels::{
     CreateTunnelCertificateRequest, CreateTunnelRequest, MAX_TUNNEL_CERTIFICATE_BYTES,
     MAX_TUNNEL_CERTIFICATES, MAX_TUNNEL_DISPLAY_NAME_CHARS, MAX_TUNNEL_ROTATE_REASON_CHARS,
     ParsedPemCertificate, ParsedTunnelCertificate, RotateTunnelTokenRequest,
     TunnelCertificateListResponse, TunnelCertificateResponse, TunnelCertificateType,
     TunnelListResponse, TunnelResponse, TunnelTokenResponse, TunnelTokenType, TunnelType,
-    parse_tunnel_certificate_pem,
+    parse_tunnel_certificate_pem, parse_tunnel_certificate_pem_at,
 };
 pub use user_profiles::{
     CreateUserProfileRequest, EnrollmentUrlResponse, EnrollmentUrlType,

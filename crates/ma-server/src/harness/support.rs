@@ -41,6 +41,40 @@ pub(super) fn tool_result_event(
     }
 }
 
+/// Materializes a canonical tool result from user-supplied content blocks.
+///
+/// Text-only results keep the legacy joined-text shape. Results containing image/document blocks
+/// preserve the blocks in original order so model projection can deliver real media parts.
+pub(super) fn tool_result_event_from_content(
+    call: &HarnessToolCallRow,
+    content: Option<&Value>,
+    is_error: bool,
+    timestamp: &str,
+) -> EventDraft {
+    if let Some(Value::Array(blocks)) = content {
+        let has_media = blocks.iter().any(|block| {
+            matches!(
+                block.get("type").and_then(Value::as_str),
+                Some("image" | "document")
+            )
+        });
+        if has_media {
+            return if call.family == "mcp" {
+                events::agent_mcp_tool_result(
+                    &call.tool_use_id,
+                    &Value::Array(blocks.clone()),
+                    is_error,
+                    timestamp,
+                )
+            } else {
+                events::agent_tool_result_blocks(&call.tool_use_id, blocks, is_error, timestamp)
+            };
+        }
+    }
+    let text = events::content_text(content);
+    tool_result_event(call, &text, is_error, timestamp)
+}
+
 pub(super) fn route_result_parts<'a>(provider: &'a str, model: &'a str) -> (&'a str, &'a str) {
     (provider, model)
 }
@@ -170,6 +204,18 @@ pub(super) fn find_tool_confirmation<'a>(
     })
 }
 
+fn is_requires_action_idle_event(event: &StoredEvent) -> bool {
+    matches!(
+        event.event_type.as_str(),
+        "session.status_idle" | "session.thread_status_idle"
+    ) && event
+        .data
+        .get("stop_reason")
+        .and_then(|value| value.get("type"))
+        .and_then(Value::as_str)
+        == Some("requires_action")
+}
+
 pub(super) fn has_unhandled_interrupt_for_thread(
     events: &[StoredEvent],
     thread_id: &str,
@@ -187,7 +233,9 @@ pub(super) fn has_unhandled_interrupt_for_thread(
                 | "session.status_terminated"
                 | "session.thread_status_running"
                 | "session.thread_status_idle"
-                | "session.thread_status_terminated" => {
+                | "session.thread_status_terminated"
+                    if !is_requires_action_idle_event(event) =>
+                {
                     pending = false;
                 }
                 _ => {}

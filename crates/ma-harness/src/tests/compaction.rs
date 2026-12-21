@@ -562,6 +562,7 @@ fn checkpoint_override_projection_matches_stored_checkpoint() {
         "model",
         &BTreeMap::new(),
         &[],
+        &[],
         Some(&checkpoint),
     )
     .expect("project with explicit override");

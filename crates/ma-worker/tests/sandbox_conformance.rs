@@ -29,6 +29,8 @@ mod fake_pod_runtime_support;
 
 #[path = "sandbox_conformance/kubernetes.rs"]
 mod kubernetes;
+#[path = "sandbox_conformance/persistent_shell.rs"]
+mod persistent_shell;
 
 fn fresh_root(label: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!(
@@ -513,7 +515,7 @@ async fn container_sandbox_timeout_and_cancel_keep_container_and_stop_processes(
             sandbox
                 .execute(
                     "bash",
-                    &json!({"command": "touch cancel-started && sleep 30"}),
+                    &json!({"command": "touch cancel-started && sleep 30", "restart": true}),
                     &mut stop_rx,
                 )
                 .await

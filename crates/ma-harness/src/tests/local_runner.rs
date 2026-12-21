@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 use crate::StoredEvent;
 use crate::driver::{CompactionTrigger, DriverCompaction, HarnessHost};
+use crate::local_runner::confirmation::{ToolFamily, revalidate_confirmed_tool};
 use crate::local_runner::{
     AgentRunner, ConfirmationDecision, ConfirmationHandler, InMemoryHost, RunOutcome,
     ToolConfirmationRequest, ToolExecutionResult, ToolExecutor, UsageKind,
@@ -23,6 +24,8 @@ use crate::model::{
 };
 use crate::provider::{ModelProviderRoute, ModelRequest, ProviderFailure, ToolCallOutput};
 
+mod confirmations;
+
 const THREAD: &str = "thread_local";
 
 /// One scripted assistant reply for the local loop.
@@ -32,6 +35,8 @@ enum Reply {
     Text(String),
     /// Assistant turn that calls one tool.
     Tool { name: String, input: Value },
+    /// Terminal provider failure.
+    Fail(ProviderFailure),
 }
 
 fn tool(name: &str, input: Value) -> Reply {
@@ -101,6 +106,7 @@ impl ModelProviderRoute for ScriptedRoute {
         let mut events = Vec::new();
         let mut tool_calls = false;
         match reply {
+            Reply::Fail(failure) => return Err(failure),
             Reply::Text(body) => events.extend([
                 ModelStreamEvent::TextStart(TextStartEvent {
                     id: "t0".to_owned(),
@@ -354,117 +360,6 @@ async fn disabled_tool_is_denied_without_reaching_the_executor() {
 }
 
 #[tokio::test]
-async fn always_ask_confirmation_allow_executes_the_tool() {
-    let route = ScriptedRoute::new(vec![tool("bash", json!({"command": "ls"})), text("listed")]);
-    let host = Arc::new(InMemoryHost::new(
-        Arc::clone(&route) as Arc<dyn ModelProviderRoute>
-    ));
-    let executor = RecordingExecutor::new();
-    let confirmation = RecordingConfirmation::new(ConfirmationDecision::Allow);
-    let snapshot = snapshot_with(vec![json!({
-        "name": "bash",
-        "permission_policy": {"type": "always_ask"},
-    })]);
-
-    let outcome = AgentRunner::new(
-        Arc::clone(&host),
-        Arc::clone(&executor) as Arc<dyn ToolExecutor>,
-    )
-    .with_confirmation(Arc::clone(&confirmation) as Arc<dyn ConfirmationHandler>)
-    .run(snapshot, THREAD, "List files")
-    .await
-    .expect("run");
-
-    assert_eq!(
-        outcome,
-        RunOutcome::Completed {
-            final_message: Some("listed".to_owned()),
-        }
-    );
-    assert_eq!(executor.calls(), vec!["bash".to_owned()]);
-
-    let requests = confirmation.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].name, "bash");
-    assert_eq!(requests[0].input, json!({"command": "ls"}));
-    let events = host.events();
-    assert_eq!(requests[0].tool_use_id, only(&events, "agent.tool_use").id);
-    assert_eq!(only(&events, "agent.tool_result").data["is_error"], false);
-}
-
-#[tokio::test]
-async fn always_ask_without_grant_denies_execution() {
-    let snapshot = snapshot_with(vec![json!({
-        "name": "bash",
-        "permission_policy": {"type": "always_ask"},
-    })]);
-
-    // No confirmation handler registered at all.
-    let route = ScriptedRoute::new(vec![
-        tool("bash", json!({"command": "ls"})),
-        text("skipped"),
-    ]);
-    let host = Arc::new(InMemoryHost::new(
-        Arc::clone(&route) as Arc<dyn ModelProviderRoute>
-    ));
-    let executor = RecordingExecutor::new();
-    let outcome = AgentRunner::new(
-        Arc::clone(&host),
-        Arc::clone(&executor) as Arc<dyn ToolExecutor>,
-    )
-    .run(snapshot.clone(), THREAD, "List files")
-    .await
-    .expect("run");
-    assert!(
-        matches!(outcome, RunOutcome::Completed { .. }),
-        "{outcome:?}"
-    );
-    assert_eq!(executor.calls(), Vec::<String>::new());
-    let unhandled = only(&host.events(), "agent.tool_result");
-    assert_eq!(unhandled.data["is_error"], true);
-    assert!(
-        unhandled.data["content"][0]["text"]
-            .as_str()
-            .expect("denial text")
-            .contains("denied"),
-        "{unhandled:?}"
-    );
-
-    // Explicit user denial.
-    let route = ScriptedRoute::new(vec![
-        tool("bash", json!({"command": "ls"})),
-        text("skipped"),
-    ]);
-    let host = Arc::new(InMemoryHost::new(
-        Arc::clone(&route) as Arc<dyn ModelProviderRoute>
-    ));
-    let executor = RecordingExecutor::new();
-    let confirmation = RecordingConfirmation::new(ConfirmationDecision::Deny {
-        message: Some("user rejected the command".to_owned()),
-    });
-    let outcome = AgentRunner::new(
-        Arc::clone(&host),
-        Arc::clone(&executor) as Arc<dyn ToolExecutor>,
-    )
-    .with_confirmation(Arc::clone(&confirmation) as Arc<dyn ConfirmationHandler>)
-    .run(snapshot, THREAD, "List files")
-    .await
-    .expect("run");
-    assert!(
-        matches!(outcome, RunOutcome::Completed { .. }),
-        "{outcome:?}"
-    );
-    assert_eq!(executor.calls(), Vec::<String>::new());
-    assert_eq!(confirmation.requests().len(), 1);
-    let denied = only(&host.events(), "agent.tool_result");
-    assert_eq!(denied.data["is_error"], true);
-    assert_eq!(
-        denied.data["content"][0]["text"],
-        "user rejected the command"
-    );
-}
-
-#[tokio::test]
 async fn cancellation_before_run_and_resume_interrupts_the_loop() {
     let executor = RecordingExecutor::new();
 
@@ -517,6 +412,98 @@ async fn cancellation_before_run_and_resume_interrupts_the_loop() {
     .await
     .expect("resume");
     assert_eq!(outcome, RunOutcome::Interrupted);
+}
+
+#[tokio::test]
+async fn failed_run_closes_the_event_state_machine_and_resume_continues() {
+    let failure = ProviderFailure {
+        message: "provider rejected the request".to_owned(),
+        retryable: false,
+        retry_after: None,
+        error_type: "model_request_failed_error".to_owned(),
+        context_overflow: false,
+    };
+    let route = ScriptedRoute::new(vec![
+        Reply::Fail(failure.clone()),
+        text("recovered after failure"),
+    ]);
+    let host = Arc::new(InMemoryHost::new(
+        Arc::clone(&route) as Arc<dyn ModelProviderRoute>
+    ));
+    let executor = RecordingExecutor::new();
+    let runner = AgentRunner::new(
+        Arc::clone(&host),
+        Arc::clone(&executor) as Arc<dyn ToolExecutor>,
+    );
+    let snapshot = snapshot_with(Vec::new());
+
+    let outcome = runner
+        .run(snapshot.clone(), THREAD, "Say something")
+        .await
+        .expect("run");
+    assert_eq!(
+        outcome,
+        RunOutcome::Failed {
+            message: failure.message.clone(),
+        }
+    );
+    let events = host.events();
+    assert_eq!(
+        event_types(&events),
+        vec![
+            "user.message".to_owned(),
+            "session.status_running".to_owned(),
+            "span.model_request_start".to_owned(),
+            "span.model_request_end".to_owned(),
+            "session.status_idle".to_owned(),
+        ]
+    );
+    let start = only(&events, "span.model_request_start");
+    let end = only(&events, "span.model_request_end");
+    assert_eq!(end.data["is_error"], true);
+    assert_eq!(end.data["model_request_start_id"], start.id.as_str());
+    assert_eq!(end.data["model_usage"]["input_tokens"], 0);
+    assert_eq!(
+        only(&events, "session.status_idle").data["stop_reason"]["type"],
+        "retries_exhausted"
+    );
+
+    let outcome = runner.resume(snapshot, THREAD).await.expect("resume");
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            final_message: Some("recovered after failure".to_owned()),
+        }
+    );
+    let events = host.events();
+    assert_eq!(
+        event_types(&events),
+        vec![
+            "user.message".to_owned(),
+            "session.status_running".to_owned(),
+            "span.model_request_start".to_owned(),
+            "span.model_request_end".to_owned(),
+            "session.status_idle".to_owned(),
+            "session.status_running".to_owned(),
+            "span.model_request_start".to_owned(),
+            "agent.message".to_owned(),
+            "span.model_request_end".to_owned(),
+            "session.status_idle".to_owned(),
+        ]
+    );
+    let ends: Vec<&StoredEvent> = events
+        .iter()
+        .filter(|event| event.event_type == "span.model_request_end")
+        .collect();
+    assert_eq!(ends[0].data["is_error"], true);
+    assert_eq!(ends[1].data["is_error"], false);
+    let idles: Vec<&StoredEvent> = events
+        .iter()
+        .filter(|event| event.event_type == "session.status_idle")
+        .collect();
+    assert_eq!(idles[0].data["stop_reason"]["type"], "retries_exhausted");
+    assert_eq!(idles[1].data["stop_reason"]["type"], "end_turn");
+    assert_eq!(route.calls(), 2);
 }
 
 #[tokio::test]
@@ -576,6 +563,11 @@ async fn durable_replay_resumes_from_the_persisted_event_log() {
     let persisted = first_host.events();
     assert_eq!(count_type(&persisted, "agent.tool_use"), 1);
     assert_eq!(count_type(&persisted, "agent.tool_result"), 1);
+    assert_eq!(
+        count_type(&persisted, "session.status_idle"),
+        1,
+        "a max-turn stop closes the idle state machine"
+    );
 
     // A fresh host over the restored log finishes without repeating the tool call.
     let second_route = ScriptedRoute::new(vec![text("notes.txt read complete")]);

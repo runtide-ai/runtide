@@ -20,9 +20,10 @@ and complete) are implemented; see [`architecture.md`](architecture.md) and
 smokes, Tier 2 official C#, Ruby, and PHP client SDK smokes (`sdk-compat-tier2`), and the official
 Python/TypeScript/Go `EnvironmentWorker` + `ant` CLI worker matrix run in CI and are required on
 every pull request and release. The weekly and manually dispatchable upstream drift workflow
-(`.github/workflows/upstream-drift.yml`) runs `scripts/check-upstream-drift.py` to report live
-SDK/OpenAPI drift (ADR 0032); the live report currently shows upstream Tier 1 version drift for
-TypeScript, Python, and Java, which must not be represented as all pins current.
+(`.github/workflows/upstream-drift.yml`) runs `scripts/check-upstream-drift.py` to report live SDK
+drift and configured OpenAPI digest drift, recording the OpenAPI check as skipped when
+`RUNTIDE_UPSTREAM_OPENAPI_URL` is unconfigured (ADR 0032); check the latest workflow run/job
+summary and `spec/pins.md` for current drift status rather than assuming pins are current.
 
 ## Sessions, events, and SSE
 
@@ -235,8 +236,9 @@ Contract for deployments and models: [ADR 0029](adr/0029-deployments-and-models-
   keys, storing the DER SHA-256 fingerprint and expiry with a two-active-certificate cap.
 - `user_profiles` (5 operations): create/list/get/update and enrollment URL creation, with
   `external`/`resold`/`internal` relationships, metadata limits, and merge-patch updates. Enrollment
-  URLs use a random token stored only as SHA-256, expire after 24 hours, are built from
-  `MA_SERVER_BASE_URL`, and return `Cache-Control: no-store`.
+  URLs use a random token stored only as SHA-256, expire after 24 hours, are built from the
+  effective server base URL (`MA_SERVER_BASE_URL`, falling back to `MA_BASE_URL` when unset or
+  blank, then `http://127.0.0.1:8080`), and return `Cache-Control: no-store`.
 - `complete` (1 operation): `POST /v1/complete` validates the pinned legacy completion request and
   proxies the configured provider's `/v1/complete` endpoint; streaming responses are rejected.
 - Route beta rules: `mcp-tunnels-2026-06-22` is required for tunnels; `dreaming-2026-04-21` or

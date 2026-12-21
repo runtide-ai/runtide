@@ -5,15 +5,22 @@
 use crate::mcp_types::McpDiscoveredTool;
 use crate::model::{ToolDefinition, ToolEntry};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod builtin;
+mod collisions;
+mod mcp_meta;
 mod multiagent;
 use self::builtin::builtin_tools;
+pub use self::mcp_meta::{
+    MCP_MAX_ACTIVE_TOOLS, MCP_SEARCH_RESULT_MAX_BYTES, McpExposurePlan, McpSelectMode,
+    McpSelectOutcome, SEARCH_MCP_TOOLS_TOOL, SELECT_MCP_TOOLS_TOOL, is_mcp_meta_tool_name,
+    mcp_meta_tool_definitions, search_mcp_tools, select_mcp_tools,
+};
+pub(crate) use self::multiagent::resolved_member_shape;
 pub use self::multiagent::{
-    DELEGATE_TO_AGENT_TOOL, RosterMember, delegation_tool_definition,
-    has_reserved_custom_tool_conflict, is_coordinator_snapshot, is_delegation_tool_name,
-    resolved_roster_members,
+    DELEGATE_TO_AGENT_TOOL, RosterMember, delegation_tool_definition, is_coordinator_snapshot,
+    is_delegation_tool_name, resolved_roster_members,
 };
 
 /// Returns whether `name` identifies a server-executed built-in web tool.
@@ -89,6 +96,12 @@ pub struct ToolCatalog {
     /// MCP model-facing names mapped to their server and raw tool name.
     pub mcp: HashMap<String, McpToolBinding>,
     mcp_toolsets: HashMap<String, McpToolsetPolicy>,
+    mcp_definitions: HashMap<String, ToolDefinition>,
+    mcp_exposed: HashSet<String>,
+    deferred_servers: BTreeSet<String>,
+    active_deferred_tools: Vec<String>,
+    exposure_applied: bool,
+    stable_base_tool_count: usize,
 }
 
 impl ToolCatalog {
@@ -221,11 +234,7 @@ impl ToolCatalog {
         snapshot: &Value,
         discovered_mcp: &BTreeMap<String, Vec<McpDiscoveredTool>>,
     ) -> Result<Self, crate::HarnessError> {
-        if has_reserved_custom_tool_conflict(snapshot) {
-            return Err(crate::HarnessError::InvalidData(format!(
-                "reserved tool name collision: {DELEGATE_TO_AGENT_TOOL}"
-            )));
-        }
+        Self::validate_snapshot_tools(snapshot)?;
         let mut catalog = Self::from_snapshot(snapshot);
         for (server_name, discovered) in discovered_mcp {
             catalog.register_mcp_tools(server_name, discovered)?;
@@ -236,13 +245,27 @@ impl ToolCatalog {
     pub(crate) fn clear_mcp_toolsets(&mut self) {
         self.mcp.clear();
         self.mcp_toolsets.clear();
+        self.mcp_definitions.clear();
+        self.mcp_exposed.clear();
+        self.deferred_servers.clear();
+        self.active_deferred_tools.clear();
+        self.exposure_applied = false;
+        self.tools
+            .retain(|entry| !is_mcp_meta_tool_name(entry.name()));
+        for name in ma_api::resources::MCP_META_TOOL_NAMES {
+            self.policies.remove(name);
+        }
+        self.sort_tools_deterministically();
     }
 
     /// Returns whether the catalog enables at least one built-in worker tool.
     #[must_use]
     pub fn has_builtin_tools(&self) -> bool {
         self.policies.keys().any(|name| {
-            !self.is_custom(name) && !self.is_mcp(name) && !is_delegation_tool_name(name)
+            !self.is_custom(name)
+                && !self.is_mcp(name)
+                && !is_delegation_tool_name(name)
+                && !is_mcp_meta_tool_name(name)
         })
     }
 
@@ -276,6 +299,8 @@ impl ToolCatalog {
             let model_name = format!("{server_name}_{}", tool.name);
             if is_delegation_tool_name(&tool.name)
                 || is_delegation_tool_name(&model_name)
+                || is_mcp_meta_tool_name(&tool.name)
+                || is_mcp_meta_tool_name(&model_name)
                 || self.policies.contains_key(&model_name)
                 || self.custom.contains_key(&model_name)
                 || self.mcp.contains_key(&model_name)
@@ -293,6 +318,9 @@ impl ToolCatalog {
                 tool.input_schema.clone(),
             );
             self.policies.insert(model_name.clone(), permission);
+            self.mcp_definitions
+                .insert(model_name.clone(), definition.clone());
+            self.mcp_exposed.insert(model_name.clone());
             self.mcp.insert(
                 model_name,
                 McpToolBinding {
@@ -302,13 +330,18 @@ impl ToolCatalog {
             );
             self.tools.push(ToolEntry::Tool(Box::new(definition)));
         }
-        self.sort_tools_deterministically();
+        if self.exposure_applied {
+            self.rebuild_mcp_exposure();
+        } else {
+            self.sort_tools_deterministically();
+        }
         Ok(())
     }
 
     fn sort_tools_deterministically(&mut self) {
         self.tools
             .sort_by(|left, right| left.name().cmp(right.name()));
+        self.stable_base_tool_count = self.tools.len();
     }
 
     /// Returns whether a tool is an MCP tool.

@@ -24,6 +24,10 @@ pub const PROMPT_ESTIMATE_MARGIN_DIVISOR: u64 = 10;
 pub const DEFAULT_OUTPUT_TOKENS: u64 = 32_000;
 /// Context window shared by the known Claude 4 / 4.5 / 4.6 model families.
 pub const KNOWN_CLAUDE_CONTEXT_WINDOW: u64 = 200_000;
+/// Fixed token estimate for one projected image part (inline base64 is never counted as text).
+pub const IMAGE_TOKEN_ESTIMATE: u64 = 1_600;
+/// Fixed token estimate for one projected document part.
+pub const DOCUMENT_TOKEN_ESTIMATE: u64 = 2_000;
 
 /// Provider-reported prompt size and the projected prefix accounted by that usage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,13 +239,7 @@ fn estimate_tool_tokens(entry: &ToolEntry) -> u64 {
 fn estimate_message_tokens(message: &Message) -> u64 {
     match message {
         Message::System(system) => estimate_text_tokens(&system.content),
-        Message::User(user) => user
-            .content
-            .iter()
-            .map(|part| match part {
-                UserContentPart::Text(text) => estimate_text_tokens(&text.text),
-            })
-            .sum(),
+        Message::User(user) => user.content.iter().map(estimate_user_part_tokens).sum(),
         Message::Assistant(assistant) => assistant
             .content
             .iter()
@@ -263,18 +261,36 @@ fn estimate_message_tokens(message: &Message) -> u64 {
             .content
             .iter()
             .map(|part| {
-                let value = match &part.value {
-                    ToolResultValue::Text { text } | ToolResultValue::Error { text } => text,
+                let value_tokens = match &part.value {
+                    ToolResultValue::Text { text } | ToolResultValue::Error { text } => {
+                        estimate_text_tokens(text)
+                    }
+                    ToolResultValue::Content { content } => {
+                        content.iter().map(estimate_user_part_tokens).sum()
+                    }
                 };
                 estimate_text_tokens(&part.id)
                     .saturating_add(estimate_text_tokens(&part.name))
-                    .saturating_add(estimate_text_tokens(value))
+                    .saturating_add(value_tokens)
             })
             .sum(),
     }
 }
 
-fn estimate_text_tokens(text: &str) -> u64 {
+fn estimate_user_part_tokens(part: &UserContentPart) -> u64 {
+    match part {
+        UserContentPart::Text(text) => estimate_text_tokens(&text.text),
+        UserContentPart::Image(_) => IMAGE_TOKEN_ESTIMATE,
+        UserContentPart::Document(_) => DOCUMENT_TOKEN_ESTIMATE,
+    }
+}
+
+/// Estimates token count for plain text from byte and character length.
+///
+/// Uses the same conservative heuristic as harness output budgeting so
+/// auxiliary callers (for example legacy completions) share one estimator.
+#[must_use]
+pub fn estimate_text_tokens(text: &str) -> u64 {
     if text.is_empty() {
         return 0;
     }

@@ -25,8 +25,9 @@ Individual registry URLs may be overridden for mirrors or offline tests:
 
 A configured source that cannot be fetched fails the run. The OpenAPI digest check cannot pass
 silently: when RUNTIDE_UPSTREAM_OPENAPI_URL is unset the script reports a configuration failure
-unless --skip-openapi is passed explicitly; the scheduled workflow uses that flag to run the
-SDK-only check while recording the OpenAPI check as skipped until the repository variable is set.
+unless --skip-openapi is passed explicitly. Direct script runs remain fail-closed by default; the
+scheduled workflow passes --skip-openapi when the repository variable is unset to run the SDK/CLI
+checks and record the OpenAPI check as skipped.
 """
 
 from __future__ import annotations
@@ -270,7 +271,9 @@ def main() -> int:
         "--skip-openapi",
         action="store_true",
         help=(
-            "Skip the live OpenAPI digest check for a local SDK-only run; never use this in CI."
+            "Skip the live OpenAPI digest check and record it as skipped. Direct script runs "
+            "remain fail-closed by default; the scheduled workflow passes this flag when "
+            "RUNTIDE_UPSTREAM_OPENAPI_URL is unset."
         ),
     )
     parser.add_argument(

@@ -85,10 +85,6 @@ impl SessionContainerManager {
         }
     }
 
-    pub(super) fn runtime(&self) -> &dyn ContainerRuntime {
-        self.runtime.as_ref()
-    }
-
     pub(super) fn runtime_arc(&self) -> Arc<dyn ContainerRuntime> {
         Arc::clone(&self.runtime)
     }
@@ -362,32 +358,6 @@ impl SessionContainerManager {
         }
         if let Some(cleanup) = entry.cleanup {
             cleanup_provision(self.runtime.as_ref(), cleanup).await;
-        }
-    }
-
-    /// Marks one exec as active for `name` so idle reclamation skips it.
-    pub(super) fn begin_exec(&self, name: &str) {
-        let mut state = self.lock_state();
-        if let Some(entry) = state
-            .containers
-            .values_mut()
-            .find(|entry| entry.name == name)
-        {
-            entry.active_execs = entry.active_execs.saturating_add(1);
-            entry.last_used = Instant::now();
-        }
-    }
-
-    /// Marks one exec finished and refreshes the idle timestamp.
-    pub(super) fn end_exec(&self, name: &str) {
-        let mut state = self.lock_state();
-        if let Some(entry) = state
-            .containers
-            .values_mut()
-            .find(|entry| entry.name == name)
-        {
-            entry.active_execs = entry.active_execs.saturating_sub(1);
-            entry.last_used = Instant::now();
         }
     }
 

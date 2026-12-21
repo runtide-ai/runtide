@@ -551,3 +551,62 @@ async fn session_sublists_reject_malformed_query_parameters() {
         "{session}"
     );
 }
+
+#[tokio::test]
+async fn session_updates_are_workspace_isolated() {
+    let (router_a, _store_a, _workspace_a, key_a) = setup().await;
+    let (router_b, _store_b, _workspace_b, key_b) = setup().await;
+    let (agent_id, environment_id) = create_agent_and_environment(&router_a, &key_a).await;
+    let (status, session) = send(
+        &router_a,
+        "POST",
+        "/v1/sessions",
+        &key_a,
+        Some(json!({"agent": agent_id, "environment_id": environment_id})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let session_id = session["id"].as_str().expect("session id").to_owned();
+
+    let (status, response) = send(
+        &router_b,
+        "POST",
+        &format!("/v1/sessions/{session_id}"),
+        &key_b,
+        Some(json!({"title": "cross-workspace"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    let (status, hidden_events) = send(
+        &router_b,
+        "GET",
+        &format!("/v1/sessions/{session_id}/events?types%5B%5D=session.updated"),
+        &key_b,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{hidden_events}");
+    let (status, updated_events) = send(
+        &router_a,
+        "GET",
+        &format!("/v1/sessions/{session_id}/events?types%5B%5D=session.updated"),
+        &key_a,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated_events}");
+    assert!(
+        updated_events["data"].as_array().expect("data").is_empty(),
+        "{updated_events}"
+    );
+    let (status, current) = send(
+        &router_a,
+        "GET",
+        &format!("/v1/sessions/{session_id}"),
+        &key_a,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{current}");
+    assert!(current["title"].is_null(), "{current}");
+}

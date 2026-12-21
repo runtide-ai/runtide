@@ -324,7 +324,9 @@ fn step_input(events: Vec<StoredEvent>) -> DriverStepInput {
         events: Arc::from(events.into_boxed_slice()),
         attempts: HashMap::new(),
         discovered_mcp: BTreeMap::new(),
+        mcp_exposure: crate::policy::McpExposurePlan::default(),
         memory_stores: Vec::new(),
+        skills: Vec::new(),
         max_attempts: 1,
         step_timeout: TIMEOUT,
     }
@@ -638,7 +640,7 @@ async fn driver_completes_uncompacted_when_threshold_compaction_fails() {
         let host = MockHost::new(Arc::clone(&route), Some(WINDOW));
         // Crosses the 80% trigger while the uncompacted prompt still leaves the minimum
         // output room, so the driver is allowed to fall back to it.
-        let mut events = turn_at(0, "a", &filler(11_000), "noted");
+        let mut events = turn_at(0, "a", &filler(10_800), "noted");
         events.push(user_event(5, "u2", "what changed?"));
 
         let step = completed(drive_step(&host, events).await);

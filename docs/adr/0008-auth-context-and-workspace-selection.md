@@ -4,6 +4,7 @@
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0002](0002-wire-contract-and-conventions.md), [ADR 0003](0003-tenancy-and-auth.md), [ADR 0004](0004-events-and-state.md), [ADR 0005](0005-storage-secrets-and-migrations.md), [ADR 0001](0001-official-worker-compatibility.md)
 - **Amended by**: [ADR 0009](0009-provisioning-and-clarifications.md) (workspace and API-key provisioning ownership), [ADR 0010](0010-credential-dispatch-and-idempotency.md) (identity types, route matrix, extractor ownership)
+- **Implementation note**: The historical `RequireWorkspaceApiKey`, `RequireEnvironmentKey`, and `RequireSessionToken` extractor names have evolved into credential-prefix and route-family dispatch in `crates/ma-server/src/middleware/auth.rs`; the decision body is retained as accepted history.
 
 ## Context
 

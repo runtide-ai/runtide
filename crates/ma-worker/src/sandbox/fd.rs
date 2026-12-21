@@ -456,12 +456,12 @@ impl SecureRoot {
 
     /// Walks regular files beneath `search_parts` without following symlinks.
     ///
-    /// Returned names are relative to the sandbox root, paired with their path components.
+    /// Returned names are relative to the sandbox root with path components and metadata.
     pub(super) fn walk(
         &self,
         search_parts: &[String],
         display: &str,
-    ) -> Result<Vec<(String, Vec<String>)>, FsError> {
+    ) -> Result<Vec<(String, Vec<String>, Metadata)>, FsError> {
         let Some((name, parent_parts)) = search_parts.split_last() else {
             let root = self
                 .dir
@@ -492,7 +492,7 @@ impl SecureRoot {
                         "path is not a file or directory: {display}"
                     )));
                 }
-                Ok(vec![(display.to_owned(), search_parts.to_vec())])
+                Ok(vec![(display.to_owned(), search_parts.to_vec(), metadata)])
             }
             Err(Errno::ENOENT) => Err(FsError::io(
                 display,
@@ -506,7 +506,7 @@ impl SecureRoot {
         &self,
         root_dir: File,
         base: Vec<String>,
-    ) -> Result<Vec<(String, Vec<String>)>, FsError> {
+    ) -> Result<Vec<(String, Vec<String>, Metadata)>, FsError> {
         let mut files = Vec::new();
         let mut stack = vec![(root_dir, base)];
         while let Some((dir_file, base)) = stack.pop() {
@@ -537,7 +537,7 @@ impl SecureRoot {
                             continue;
                         };
                         if metadata.is_file() {
-                            files.push((child_parts.join("/"), child_parts));
+                            files.push((child_parts.join("/"), child_parts, metadata));
                         }
                     }
                 }

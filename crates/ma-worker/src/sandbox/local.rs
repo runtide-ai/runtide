@@ -33,6 +33,7 @@ use super::contract::{
 };
 #[cfg(unix)]
 use super::fd::{DirIdentity, FsError, SecureRoot};
+use super::local_shell::set_private_dir;
 
 /// Local filesystem sandbox for development and tests.
 #[derive(Debug)]
@@ -41,6 +42,7 @@ pub struct LocalSandbox {
     #[cfg(unix)]
     secure: SecureRoot,
     pub(super) options: LocalSandboxOptions,
+    pub(super) shell: super::shell::PersistentShell,
     read_only_roots: std::sync::RwLock<Vec<ReadOnlyRoot>>,
 }
 
@@ -113,6 +115,7 @@ impl LocalSandbox {
         let mut options = options;
         options.bash_timeout_ms = options.bash_timeout_ms.clamp(1, MAX_TOOL_TIMEOUT_MS);
         Ok(Self {
+            shell: super::shell::PersistentShell::new(root.clone(), options.max_output_bytes),
             root,
             #[cfg(unix)]
             secure,
@@ -775,7 +778,7 @@ impl LocalSandbox {
     pub(super) async fn walk_search_files(
         &self,
         raw_search: &str,
-    ) -> Result<Vec<(String, Vec<String>)>, String> {
+    ) -> Result<Vec<(String, Vec<String>, std::fs::Metadata)>, String> {
         let (parts, display) = if raw_search.is_empty() || raw_search == "." || raw_search == "/" {
             (Vec::new(), String::new())
         } else {
@@ -806,23 +809,24 @@ impl LocalSandbox {
             };
             let canonical_root = self.root.clone();
             let mut files = Vec::new();
-            if tokio::fs::metadata(&search_path)
-                .await
-                .map(|metadata| metadata.is_file())
-                .unwrap_or(false)
-            {
-                let relative = search_path
-                    .strip_prefix(&canonical_root)
-                    .unwrap_or(&search_path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let file_parts = relative.split('/').map(str::to_owned).collect();
-                files.push((relative, file_parts));
-            } else {
-                for (relative, path) in Self::walk_files_fallback(&search_path, &canonical_root) {
+            match tokio::fs::metadata(&search_path).await {
+                Ok(metadata) if metadata.is_file() => {
+                    let relative = search_path
+                        .strip_prefix(&canonical_root)
+                        .unwrap_or(&search_path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
                     let file_parts = relative.split('/').map(str::to_owned).collect();
-                    let _ = path;
-                    files.push((relative, file_parts));
+                    files.push((relative, file_parts, metadata));
+                }
+                _ => {
+                    for (relative, path, metadata) in
+                        Self::walk_files_fallback(&search_path, &canonical_root)
+                    {
+                        let file_parts = relative.split('/').map(str::to_owned).collect();
+                        let _ = path;
+                        files.push((relative, file_parts, metadata));
+                    }
                 }
             }
             Ok(files)
@@ -830,7 +834,10 @@ impl LocalSandbox {
     }
 
     #[cfg(not(unix))]
-    fn walk_files_fallback(root: &Path, canonical_root: &Path) -> Vec<(String, PathBuf)> {
+    fn walk_files_fallback(
+        root: &Path,
+        canonical_root: &Path,
+    ) -> Vec<(String, PathBuf, std::fs::Metadata)> {
         let mut files = Vec::new();
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
@@ -857,7 +864,7 @@ impl LocalSandbox {
                         .unwrap_or(&path)
                         .to_string_lossy()
                         .replace('\\', "/");
-                    files.push((relative, path));
+                    files.push((relative, path, metadata));
                 }
             }
         }
@@ -948,6 +955,7 @@ impl Sandbox for LocalSandbox {
     }
 
     async fn cleanup(&self) -> Result<(), SandboxError> {
+        self.shell.close().await;
         let roots = self
             .read_only_roots
             .read()
@@ -1111,17 +1119,6 @@ pub(super) async fn write_bytes_no_follow(path: &Path, bytes: &[u8]) -> std::io:
     }
     file.write_all(bytes).await?;
     file.flush().await?;
-    Ok(())
-}
-
-async fn set_private_dir(path: &Path) -> Result<(), SandboxError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
     Ok(())
 }
 

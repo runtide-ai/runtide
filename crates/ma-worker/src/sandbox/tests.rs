@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use tokio::sync::watch;
@@ -9,6 +9,7 @@ use tokio::sync::watch;
 use super::tools::MAX_FILE_READ_BYTES;
 use super::*;
 
+mod shell;
 #[path = "../../../../tests/support/wait.rs"]
 pub(super) mod wait;
 
@@ -18,6 +19,19 @@ async fn sandbox() -> (LocalSandbox, PathBuf) {
         .await
         .expect("sandbox");
     (sandbox, root)
+}
+
+fn set_mtime(path: &Path, timestamp: SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .expect("open for mtime")
+        .set_modified(timestamp)
+        .expect("set mtime");
+}
+
+fn mtime_seconds(seconds: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(seconds)
 }
 
 #[tokio::test]
@@ -113,7 +127,7 @@ async fn path_traversal_and_symlink_escape_are_rejected() {
 }
 
 #[tokio::test]
-async fn glob_and_grep_are_sorted_and_bounded() {
+async fn glob_returns_newest_first_and_grep_stays_path_sorted() {
     let (sandbox, _root) = sandbox().await;
     sandbox
         .write_file("a.txt", b"alpha\nbeta\n")
@@ -127,12 +141,24 @@ async fn glob_and_grep_are_sorted_and_bounded() {
         .write_file("nested/c.rs", b"fn beta() {}\n")
         .await
         .expect("write");
+    set_mtime(
+        &sandbox.workdir().join("a.txt"),
+        mtime_seconds(1_700_000_010),
+    );
+    set_mtime(
+        &sandbox.workdir().join("nested/b.txt"),
+        mtime_seconds(1_700_000_030),
+    );
+    set_mtime(
+        &sandbox.workdir().join("nested/c.rs"),
+        mtime_seconds(1_700_000_020),
+    );
     let (_stop_tx, mut rx) = watch::channel(false);
     let glob = sandbox
         .execute("glob", &json!({"pattern": "**/*.txt"}), &mut rx)
         .await;
     assert!(!glob.is_error, "{}", glob.content);
-    assert_eq!(glob.content, "a.txt\nnested/b.txt");
+    assert_eq!(glob.content, "nested/b.txt\na.txt");
     let grep = sandbox
         .execute("grep", &json!({"pattern": "^beta$"}), &mut rx)
         .await;
@@ -141,114 +167,137 @@ async fn glob_and_grep_are_sorted_and_bounded() {
 }
 
 #[tokio::test]
-async fn bash_sanitizes_environment_and_reports_exit_errors() {
+async fn glob_sorts_by_mtime_then_path_and_ignores_directories() {
     let (sandbox, _root) = sandbox().await;
-    let (_stop_tx, mut rx) = watch::channel(false);
-    let result = sandbox
-            .execute(
-                "bash",
-                &json!({"command": "printf hi; printf '%s' \"$HOME\"; env | grep MA_DATABASE_URL || true"}),
-                &mut rx,
-            )
-            .await;
-    assert!(!result.is_error, "{}", result.content);
-    assert!(result.content.starts_with("hi"));
-    assert!(!result.content.contains("ok"));
-    assert!(!result.content.contains("postgres://"));
-    let failure = sandbox
-        .execute("bash", &json!({"command": "echo bad >&2; exit 7"}), &mut rx)
-        .await;
-    assert!(failure.is_error);
-    assert!(failure.content.contains("bad"));
-    assert!(failure.content.contains("exit code 7"));
-}
-
-#[tokio::test]
-async fn bash_background_child_does_not_hang_tool() {
-    let (sandbox, _root) = sandbox().await;
-    let (_stop_tx, mut rx) = watch::channel(false);
-    let started = tokio::time::Instant::now();
-    let result = sandbox
-        .execute(
-            "bash",
-            &json!({"command": "sleep 30 & echo bg-started", "timeout_ms": 500}),
-            &mut rx,
-        )
-        .await;
-    assert!(!result.is_error, "{}", result.content);
-    assert!(result.content.contains("bg-started"));
-    assert!(started.elapsed() < Duration::from_secs(2));
-}
-
-#[tokio::test]
-async fn bash_timeout_kills_process_group_and_cancel_stops_command() {
-    let (sandbox, _root) = sandbox().await;
-    let (_stop_tx, mut rx) = watch::channel(false);
-    let started = tokio::time::Instant::now();
-    let timed_out = sandbox
-        .execute(
-            "bash",
-            &json!({"command": "sleep 5", "timeout_ms": 100}),
-            &mut rx,
-        )
-        .await;
-    assert!(timed_out.is_error);
-    assert!(timed_out.content.contains("timed out"));
-    assert!(started.elapsed() < Duration::from_secs(2));
-
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-    let marker = sandbox.workdir().join("cancel-started");
-    let sandbox = std::sync::Arc::new(sandbox);
-    let task = tokio::spawn({
-        let sandbox = sandbox.clone();
-        async move {
-            sandbox
-                .execute(
-                    "bash",
-                    &json!({"command": "touch cancel-started && sleep 5"}),
-                    &mut stop_rx,
-                )
-                .await
-        }
-    });
-    assert!(
-        wait::wait_until(Duration::from_secs(2), || async {
-            tokio::fs::metadata(&marker).await.is_ok()
-        })
-        .await,
-        "command did not start"
+    for file in [
+        "beta.txt",
+        "alpha.txt",
+        "nested/zeta.txt",
+        "tie-b.txt",
+        "tie-a.txt",
+        "directory-only.txt/keep.md",
+    ] {
+        sandbox.write_file(file, b"x").await.expect("write");
+    }
+    std::fs::create_dir_all(sandbox.workdir().join("empty.txt")).expect("create directory");
+    set_mtime(
+        &sandbox.workdir().join("alpha.txt"),
+        mtime_seconds(1_700_000_010),
     );
-    stop_tx.send(true).expect("stop");
-    let cancelled = tokio::time::timeout(Duration::from_secs(2), task)
-        .await
-        .expect("cancel timeout")
-        .expect("join");
-    assert!(cancelled.is_error);
-    assert!(cancelled.content.contains("cancelled"));
+    set_mtime(
+        &sandbox.workdir().join("beta.txt"),
+        mtime_seconds(1_700_000_030),
+    );
+    set_mtime(
+        &sandbox.workdir().join("nested/zeta.txt"),
+        mtime_seconds(1_700_000_020),
+    );
+    set_mtime(
+        &sandbox.workdir().join("tie-b.txt"),
+        mtime_seconds(1_700_000_020),
+    );
+    set_mtime(
+        &sandbox.workdir().join("tie-a.txt"),
+        mtime_seconds(1_700_000_020),
+    );
+    set_mtime(
+        &sandbox.workdir().join("directory-only.txt/keep.md"),
+        mtime_seconds(1_700_000_040),
+    );
+    let (_stop_tx, mut rx) = watch::channel(false);
+    let glob = sandbox
+        .execute("glob", &json!({"pattern": "**/*"}), &mut rx)
+        .await;
+    assert!(!glob.is_error, "{}", glob.content);
+    assert_eq!(
+        glob.content,
+        "directory-only.txt/keep.md\nbeta.txt\nnested/zeta.txt\ntie-a.txt\ntie-b.txt\nalpha.txt"
+    );
+    let txt = sandbox
+        .execute("glob", &json!({"pattern": "**/*.txt"}), &mut rx)
+        .await;
+    assert!(!txt.is_error, "{}", txt.content);
+    assert_eq!(
+        txt.content,
+        "beta.txt\nnested/zeta.txt\ntie-a.txt\ntie-b.txt\nalpha.txt"
+    );
 }
 
 #[tokio::test]
-async fn bash_timeout_zero_uses_default_timeout() {
+async fn glob_truncates_after_newest_first_sort() {
     let root = std::env::temp_dir().join(format!("ma-worker-test-{}", uuid::Uuid::now_v7()));
-    let sandbox = LocalSandbox::create(
-        root,
-        LocalSandboxOptions {
-            bash_timeout_ms: 100,
-            ..LocalSandboxOptions::default()
-        },
-    )
-    .await
-    .expect("sandbox");
+    let options = LocalSandboxOptions {
+        max_search_results: 2,
+        ..Default::default()
+    };
+    let sandbox = LocalSandbox::create(root.clone(), options)
+        .await
+        .expect("sandbox");
+    for (file, seconds) in [
+        ("old.txt", 1_700_000_001),
+        ("mid.txt", 1_700_000_002),
+        ("new.txt", 1_700_000_003),
+    ] {
+        sandbox.write_file(file, b"x").await.expect("write");
+        set_mtime(&sandbox.workdir().join(file), mtime_seconds(seconds));
+    }
     let (_stop_tx, mut rx) = watch::channel(false);
     let result = sandbox
+        .execute("glob", &json!({"pattern": "*.txt"}), &mut rx)
+        .await;
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(result.content, "new.txt\nmid.txt\n[results truncated]");
+    sandbox.cleanup().await.expect("cleanup");
+}
+
+#[tokio::test]
+async fn glob_handles_empty_results_and_invalid_requests() {
+    let (sandbox, _root) = sandbox().await;
+    let (_stop_tx, mut rx) = watch::channel(false);
+    let empty = sandbox
+        .execute("glob", &json!({"pattern": "**/*"}), &mut rx)
+        .await;
+    assert!(!empty.is_error, "{}", empty.content);
+    assert_eq!(empty.content, "No files found.");
+    sandbox
+        .write_file("present.txt", b"x")
+        .await
+        .expect("write");
+    let no_match = sandbox
+        .execute("glob", &json!({"pattern": "**/*.rs"}), &mut rx)
+        .await;
+    assert!(!no_match.is_error, "{}", no_match.content);
+    assert_eq!(no_match.content, "No files found.");
+    let direct = sandbox
         .execute(
-            "bash",
-            &json!({"command": "sleep 5", "timeout_ms": 0}),
+            "glob",
+            &json!({"pattern": "*.txt", "path": "present.txt"}),
             &mut rx,
         )
         .await;
-    assert!(result.is_error);
-    assert!(result.content.contains("timed out after 100 ms"));
+    assert!(!direct.is_error, "{}", direct.content);
+    assert_eq!(direct.content, "present.txt");
+    let missing_pattern = sandbox.execute("glob", &json!({}), &mut rx).await;
+    assert!(missing_pattern.is_error);
+    assert!(missing_pattern.content.contains("string pattern"));
+    let non_string = sandbox
+        .execute("glob", &json!({"pattern": 7}), &mut rx)
+        .await;
+    assert!(non_string.is_error);
+    assert!(non_string.content.contains("string pattern"));
+    let missing_dir = sandbox
+        .execute(
+            "glob",
+            &json!({"pattern": "**/*", "path": "missing"}),
+            &mut rx,
+        )
+        .await;
+    assert!(missing_dir.is_error, "{}", missing_dir.content);
+    let traversal = sandbox
+        .execute("glob", &json!({"pattern": "**/*", "path": "../"}), &mut rx)
+        .await;
+    assert!(traversal.is_error);
+    assert!(traversal.content.contains("escapes"));
 }
 
 #[tokio::test]
@@ -431,34 +480,6 @@ async fn read_and_edit_reject_files_over_the_size_limit() {
 }
 
 #[tokio::test]
-async fn bash_timeout_config_is_clamped_to_maximum() {
-    let root = std::env::temp_dir().join(format!("ma-worker-test-{}", uuid::Uuid::now_v7()));
-    let sandbox = LocalSandbox::create(
-        root,
-        LocalSandboxOptions {
-            bash_timeout_ms: u64::MAX,
-            ..LocalSandboxOptions::default()
-        },
-    )
-    .await
-    .expect("sandbox");
-    let (_stop_tx, mut rx) = watch::channel(false);
-    let result = sandbox
-        .execute("bash", &json!({"command": "printf ok"}), &mut rx)
-        .await;
-    assert!(!result.is_error, "{}", result.content);
-    assert_eq!(result.content, "ok");
-    let explicit = sandbox
-        .execute(
-            "bash",
-            &json!({"command": "printf ok", "timeout_ms": u64::MAX}),
-            &mut rx,
-        )
-        .await;
-    assert!(!explicit.is_error, "{}", explicit.content);
-    sandbox.cleanup().await.expect("cleanup");
-}
-#[tokio::test]
 async fn read_only_mounts_block_file_tools_and_symlink_targets_but_allow_reads() {
     let (sandbox, _root) = sandbox().await;
     sandbox
@@ -626,7 +647,7 @@ async fn memory_walk_preserves_backslashes_includes_git_and_rejects_symlink_root
 }
 
 #[cfg(unix)]
-async fn assert_process_gone(pid: i32) {
+pub(super) async fn assert_process_gone(pid: i32) {
     let gone = wait::wait_until(Duration::from_secs(5), || async {
         matches!(
             nix::sys::signal::kill(
@@ -877,124 +898,6 @@ async fn mount_target_cleanup_rejects_swaps_and_removes_owned_trees() {
     assert!(outside.join("second/nested/sentinel.txt").exists());
     let _ = std::fs::remove_dir_all(outside);
     let _ = std::fs::remove_dir_all(direct_outside);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn bash_kills_background_descendants_after_exit_timeout_and_cancel() {
-    let (sandbox, root) = sandbox().await;
-    let (_stop_tx, mut rx) = watch::channel(false);
-
-    let exited = sandbox
-        .execute(
-            "bash",
-            &json!({"command": "sleep 30 & echo $! > bg.pid"}),
-            &mut rx,
-        )
-        .await;
-    assert!(!exited.is_error, "{}", exited.content);
-    let bg_pid: i32 = tokio::fs::read_to_string(root.join("bg.pid"))
-        .await
-        .expect("bg pid")
-        .trim()
-        .parse()
-        .expect("parse bg pid");
-    assert_process_gone(bg_pid).await;
-
-    let timed_out = sandbox
-        .execute(
-            "bash",
-            &json!({
-                "command": "sh -c 'sleep 30 & echo $! > timeout-child.pid; wait' & echo $! > timeout-shell.pid; sleep 30",
-                "timeout_ms": 500
-            }),
-            &mut rx,
-        )
-        .await;
-    assert!(timed_out.is_error);
-    assert!(
-        timed_out.content.contains("timed out"),
-        "{}",
-        timed_out.content
-    );
-    let shell_pid: i32 = tokio::fs::read_to_string(root.join("timeout-shell.pid"))
-        .await
-        .expect("timeout shell pid")
-        .trim()
-        .parse()
-        .expect("parse timeout shell pid");
-    assert_process_gone(shell_pid).await;
-    if let Ok(text) = tokio::fs::read_to_string(root.join("timeout-child.pid")).await {
-        let child_pid: i32 = text.trim().parse().expect("parse timeout child pid");
-        assert_process_gone(child_pid).await;
-    }
-
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-    let marker = root.join("cancel-child.pid");
-    let sandbox = std::sync::Arc::new(sandbox);
-    let task = tokio::spawn({
-        let sandbox = sandbox.clone();
-        async move {
-            sandbox
-                .execute(
-                    "bash",
-                    &json!({"command": "sleep 30 & echo $! > cancel-child.pid; sleep 30"}),
-                    &mut stop_rx,
-                )
-                .await
-        }
-    });
-    assert!(
-        wait::wait_until(Duration::from_secs(2), || async {
-            tokio::fs::read_to_string(&marker)
-                .await
-                .is_ok_and(|text| !text.trim().is_empty())
-        })
-        .await,
-        "child did not start"
-    );
-    stop_tx.send(true).expect("stop");
-    let cancelled = tokio::time::timeout(Duration::from_secs(2), task)
-        .await
-        .expect("cancel timeout")
-        .expect("join");
-    assert!(cancelled.is_error);
-    assert!(
-        cancelled.content.contains("cancelled"),
-        "{}",
-        cancelled.content
-    );
-    let child_pid: i32 = tokio::fs::read_to_string(root.join("cancel-child.pid"))
-        .await
-        .expect("cancel child pid")
-        .trim()
-        .parse()
-        .expect("parse cancel child pid");
-    assert_process_gone(child_pid).await;
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn bash_timeout_kills_setsid_descendant_on_linux() {
-    let (sandbox, root) = sandbox().await;
-    let (_stop_tx, mut rx) = watch::channel(false);
-    let result = sandbox
-        .execute(
-            "bash",
-            &json!({
-                "command": "setsid sleep 30 & echo $! > escaped.pid; sleep 30",
-                "timeout_ms": 500
-            }),
-            &mut rx,
-        )
-        .await;
-    assert!(result.is_error);
-    assert!(result.content.contains("timed out"), "{}", result.content);
-    if let Ok(text) = tokio::fs::read_to_string(root.join("escaped.pid")).await
-        && let Ok(pid) = text.trim().parse::<i32>()
-    {
-        assert_process_gone(pid).await;
-    }
 }
 
 #[tokio::test]

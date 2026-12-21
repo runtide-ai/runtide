@@ -7,9 +7,11 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Map, Value, json};
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
-use crate::sessions::{NewSessionEvent, SessionEventRow};
+use crate::sessions::{
+    NewSessionEvent, SessionEventRow, SessionStatusWrite, format_rfc3339,
+    transition_session_status_tx,
+};
 use crate::{Store, StoreError};
 
 use super::multiagent::{
@@ -20,12 +22,6 @@ use super::{HarnessLease, HarnessSessionUpdate};
 
 fn new_event_id() -> String {
     format!("sevt_{}", uuid::Uuid::now_v7().simple())
-}
-
-fn now_ts() -> String {
-    OffsetDateTime::now_utc()
-        .format(&Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
 
 #[derive(sqlx::FromRow)]
@@ -111,7 +107,7 @@ pub(crate) async fn cancel_active_children_tx(
     if children.is_empty() {
         return Ok(Vec::new());
     }
-    let ts = now_ts();
+    let ts = format_rfc3339(now);
     let mut events = Vec::with_capacity(children.len());
     for child in &children {
         sqlx::query(
@@ -201,6 +197,7 @@ pub(crate) async fn recompute_session_aggregate_tx(
     force_stop_reason: Option<&Value>,
     next_seq: &mut i64,
     outcomes: &mut Vec<Value>,
+    now: OffsetDateTime,
 ) -> Result<(String, Option<Value>, Vec<SessionEventRow>), StoreError> {
     if current_status == "terminated" {
         return Ok((
@@ -226,7 +223,7 @@ pub(crate) async fn recompute_session_aggregate_tx(
         return Ok((agg_status, agg_stop, Vec::new()));
     }
 
-    let ts = now_ts();
+    let ts = format_rfc3339(now);
     let id = new_event_id();
     let (event_type, payload) = aggregate_status_event(&agg_status, agg_stop.as_ref(), &id, &ts);
     let event = NewSessionEvent {
@@ -397,6 +394,7 @@ pub(crate) async fn finalize_commit_session_tx(
             session_update.stop_reason.as_ref(),
             next_seq,
             outcomes,
+            now,
         )
         .await?
     } else {
@@ -425,22 +423,23 @@ pub(crate) async fn finalize_commit_session_tx(
         || usage_delta.is_some()
         || session_update.usage.is_some();
     if new_count > 0 || extra_events > 0 || session_changed {
-        sqlx::query(
-            "UPDATE sessions SET status = $3, stop_reason = $4, usage = $5, \
-                outcome_evaluations = $6, revision = revision + 1, updated_at = now() \
-             WHERE workspace_id = $1 AND id = $2",
+        let outcome_evaluations = Value::Array(outcomes.clone());
+        let _ = transition_session_status_tx(
+            tx,
+            &lease.workspace_id,
+            &lease.session_id,
+            &SessionStatusWrite {
+                status: &status_owned,
+                stop_reason: stop_reason.as_ref(),
+                usage: Some(&usage),
+                outcome_evaluations: Some(&outcome_evaluations),
+                at: now,
+            },
         )
-        .bind(&lease.workspace_id)
-        .bind(&lease.session_id)
-        .bind(&status_owned)
-        .bind(&stop_reason)
-        .bind(&usage)
-        .bind(Value::Array(outcomes.clone()))
-        .execute(&mut **tx)
         .await?;
     }
     if status_owned == "terminated" {
-        Store::stop_session_work_and_revoke_tokens(tx, &lease.workspace_id, &lease.session_id)
+        Store::stop_session_work_and_revoke_tokens(tx, &lease.workspace_id, &lease.session_id, now)
             .await?;
     }
     Ok((status_owned, extra_events))

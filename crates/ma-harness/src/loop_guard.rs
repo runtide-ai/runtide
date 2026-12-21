@@ -121,12 +121,13 @@ fn evaluate_scoped(
     thread_id: Option<&str>,
     config: &LoopGuardConfig,
 ) -> LoopGuardDecision {
-    let (rounds, results) = events::collect(events, thread_id);
-    let (repeat_streak, last_name, error_streak) = streaks(&rounds, &results);
     let repeat_soft = config.repeat_soft.max(1);
     let repeat_hard = config.repeat_hard.max(repeat_soft);
     let error_soft = config.error_rounds_soft.max(1);
     let error_hard = config.error_rounds_hard.max(error_soft);
+    let trailing_rounds = repeat_hard.max(error_hard);
+    let (rounds, results) = events::collect(events, thread_id, trailing_rounds);
+    let (repeat_streak, last_name, error_streak) = streaks(&rounds, &results);
     let repeat_reason = || {
         format!(
             "repeated identical tool call {} {repeat_streak} times in a row",

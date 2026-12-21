@@ -13,7 +13,7 @@ use crate::events;
 use crate::model::{
     AssistantContentPart, AssistantMessage, FinishDetails, FinishEvent, FinishReason, Message,
     ModelEventStream, ModelStreamEvent, ModelUsage, ReasoningPart, TextDeltaEvent, TextEndEvent,
-    TextStartEvent,
+    TextStartEvent, ToolEntry,
 };
 use crate::policy::{EvaluatedPermission, ToolCatalog};
 use crate::provider::{
@@ -21,20 +21,29 @@ use crate::provider::{
 };
 use crate::retry::{
     ErrorClass, ProviderErrorKind, classify_failure, official_error_type, retry_delay,
+    retry_delay_with_entropy,
 };
 use crate::{HarnessError, StoredEvent};
 
 mod budget;
 mod cache;
+mod collisions;
 mod compaction;
 mod compaction_anchor;
 mod compaction_driver;
 mod compaction_guard;
+mod content;
 #[cfg(feature = "local-runner")]
 mod local_runner;
+#[cfg(feature = "local-runner")]
+mod local_runner_host;
 mod loop_guard;
 #[cfg(feature = "mcp")]
 mod mcp;
+#[cfg(feature = "mcp")]
+mod mcp_discovery;
+mod mcp_exposure;
+mod mcp_meta;
 mod multiagent;
 #[cfg(feature = "local-runner")]
 mod native_failures;
@@ -42,6 +51,8 @@ mod native_failures;
 mod native_retry;
 #[cfg(feature = "local-runner")]
 mod native_streaming;
+mod outcome;
+mod skills;
 mod truncation;
 mod web;
 
@@ -380,17 +391,40 @@ fn retry_classification_and_backoff_are_bounded() {
         official_error_type(ProviderErrorKind::QuotaExceeded),
         "billing_error"
     );
-    assert_eq!(
+    let assert_jittered = |actual: Duration, base: Duration| {
+        assert!(
+            actual >= base && actual <= base + base / 4,
+            "{actual:?} must stay within +25% of {base:?}"
+        );
+    };
+    assert_jittered(
         retry_delay(1, Some(Duration::from_secs(10))),
-        Duration::from_secs(10)
+        Duration::from_secs(10),
     );
     assert_eq!(
         retry_delay(1, Some(Duration::from_secs(90))),
-        Duration::from_secs(30)
+        Duration::from_secs(30),
+        "jitter never exceeds the Retry-After cap"
     );
-    assert_eq!(retry_delay(1, None), Duration::from_millis(250));
-    assert_eq!(retry_delay(2, None), Duration::from_millis(500));
-    assert_eq!(retry_delay(10, None), Duration::from_secs(2));
+    assert_jittered(retry_delay(1, None), Duration::from_millis(250));
+    assert_jittered(retry_delay(2, None), Duration::from_millis(500));
+    assert_eq!(
+        retry_delay(10, None),
+        Duration::from_secs(2),
+        "jitter never exceeds the exponential backoff cap"
+    );
+    assert_eq!(
+        retry_delay_with_entropy(1, None, 0),
+        Duration::from_millis(250),
+        "injected zero entropy yields the base delay"
+    );
+    assert_eq!(
+        retry_delay_with_entropy(1, Some(Duration::from_secs(30)), u64::MAX),
+        Duration::from_secs(30),
+        "a capped base delay leaves no jitter headroom"
+    );
+    let upper = retry_delay_with_entropy(1, None, u64::MAX);
+    assert!(upper >= Duration::from_millis(250) && upper <= Duration::from_micros(312_500));
 
     let auth = ProviderFailure {
         message: "bad key".to_owned(),
@@ -709,6 +743,25 @@ fn mcp_events_round_trip_into_model_context() {
             .iter()
             .any(|message| format!("{message:?}").contains("missing"))
     );
+}
+
+#[test]
+fn builtin_bash_schema_describes_persistent_shell_and_restart() {
+    let snapshot = json!({"tools": [{"type": "agent_toolset_20260401"}]});
+    let catalog = ToolCatalog::from_snapshot(&snapshot);
+    let bash = catalog
+        .tools
+        .iter()
+        .find(|entry| entry.name() == "bash")
+        .expect("bash definition");
+    let ToolEntry::Tool(definition) = bash;
+    assert!(definition.description.contains("persistent shell"));
+    assert_eq!(
+        definition.input_schema["properties"]["restart"]["type"],
+        "boolean"
+    );
+    assert!(definition.input_schema["properties"]["command"]["type"] == "string");
+    assert!(definition.input_schema.get("required").is_none());
 }
 
 #[test]

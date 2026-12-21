@@ -3,7 +3,7 @@
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0003](0003-tenancy-and-auth.md), [ADR 0008](0008-auth-context-and-workspace-selection.md), [ADR 0010](0010-credential-dispatch-and-idempotency.md)
-- **Amended by**: [ADR 0034](0034-pgbouncer-transaction-pooling-and-rls.md) (PgBouncer transaction-pooler mode with `statement_cache_capacity(0)`, transaction-local `set_config(..., true)` via `begin_scoped_tx`/`scoped_conn`, and dedicated `MA_DATABASE_LISTEN_URL`)
+- **Amended by**: [ADR 0023](0023-oidc-jwt-verification-backed-by-jsonwebtoken.md) (OIDC JWT verification implemented; SAML/SSO remains deferred), [ADR 0034](0034-pgbouncer-transaction-pooling-and-rls.md) (PgBouncer transaction-pooler mode with `statement_cache_capacity(0)`, transaction-local `set_config(..., true)` via `begin_scoped_tx`/`scoped_conn`, and dedicated `MA_DATABASE_LISTEN_URL`)
 
 ## Context
 

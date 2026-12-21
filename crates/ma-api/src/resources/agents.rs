@@ -10,7 +10,9 @@ use serde_json::{Map, Value};
 use crate::error::ApiError;
 use crate::sessions::Present;
 
-use super::agent_tools::{validate_tool_configs, validate_tool_default_config};
+use super::agent_tools::{
+    validate_tool_collisions, validate_tool_configs, validate_tool_default_config,
+};
 use super::common::{
     deserialize_null_default_string, invalid, reject_unknown_keys, require_limited_string,
     require_non_empty, require_object, validate_metadata,
@@ -149,7 +151,7 @@ pub fn validate_tools(tools: &[Value]) -> Result<(), ApiError> {
             )));
         }
     }
-    Ok(())
+    validate_tool_collisions(tools)
 }
 
 /// Validates the agent `mcp_servers` array.
@@ -223,7 +225,7 @@ pub fn validate_agent_mcp_references(tools: &[Value], servers: &[Value]) -> Resu
             )));
         }
     }
-    Ok(())
+    validate_tool_collisions(tools)
 }
 
 /// Validates the agent `skills` array.

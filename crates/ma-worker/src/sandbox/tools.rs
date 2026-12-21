@@ -2,19 +2,14 @@
 
 //! Built-in sandbox tool implementations and process helpers.
 
-use std::process::Stdio;
-use std::time::Duration;
-
 use regex::Regex;
 use serde_json::Value;
-use tokio::process::Command;
 use tokio::sync::watch;
 
-use super::contract::{MAX_TOOL_TIMEOUT_MS, ToolExecution};
+use super::contract::ToolExecution;
 use super::local::{EditOutcome, LocalSandbox};
 use super::truncate;
 
-const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 const MAX_READ_LINES: usize = 2_000;
 const MAX_READ_BYTES: usize = 50 * 1024;
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -25,203 +20,12 @@ impl LocalSandbox {
         truncate::truncate_head(&text, self.options.max_output_bytes, "\n[output truncated]")
     }
 
-    pub(super) async fn truncate_bash_output(
-        &self,
-        text: String,
-        total_bytes: u64,
-        capture_truncated: bool,
-    ) -> String {
-        truncate::bash_output(
-            &self.root,
-            self.options.max_output_bytes,
-            text,
-            total_bytes,
-            capture_truncated,
-        )
-        .await
-    }
-
     fn read_output(&self, content: String, hint: Option<String>) -> ToolExecution {
         let hint = hint.unwrap_or_default();
         let budget = self.options.max_output_bytes.saturating_sub(hint.len());
         let mut output = truncate::truncate_head(&content, budget, "\n[output truncated]");
         output.push_str(&hint);
         ToolExecution::ok(output)
-    }
-
-    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-    async fn bash_tool(&self, input: &Value, stop: &mut watch::Receiver<bool>) -> ToolExecution {
-        let Some(command) = input.get("command").and_then(Value::as_str) else {
-            return ToolExecution::error("bash requires a string command");
-        };
-        if command.trim().is_empty() {
-            return ToolExecution::error("bash command must not be empty");
-        }
-        let default_timeout_ms = self.options.bash_timeout_ms.clamp(1, MAX_TOOL_TIMEOUT_MS);
-        let timeout_ms = match input.get("timeout_ms") {
-            None | Some(Value::Null) => default_timeout_ms,
-            Some(value) => match value.as_u64() {
-                Some(0) => default_timeout_ms,
-                Some(ms) => ms.clamp(1, MAX_TOOL_TIMEOUT_MS),
-                None => return ToolExecution::error("timeout_ms must be an integer"),
-            },
-        };
-        if *stop.borrow() {
-            return ToolExecution::error("command cancelled");
-        }
-        if let Err(error) = tokio::fs::create_dir_all(self.root.join(".tmp")).await {
-            return ToolExecution::error(format!("failed to prepare sandbox tmp: {error}"));
-        }
-        // Anchor the process group with a child we do not reap until after every group signal.
-        // While the anchor is unreaped its PID (and therefore the PGID) cannot be reused, so
-        // killpg cannot misfire onto an unrelated process if the shell exits first.
-        let anchor_stdin = self.spawn_group_anchor().await;
-        let (pgid, anchor, anchor_stdin) = match anchor_stdin {
-            Ok(value) => value,
-            Err(error) => {
-                return ToolExecution::error(format!(
-                    "failed to start sandbox process guard: {error}"
-                ));
-            }
-        };
-        let mut guard = ProcessGroupGuard {
-            pgid: Some(pgid),
-            anchor: Some(anchor),
-            anchor_stdin,
-        };
-        let mut command_builder = Command::new("/bin/bash");
-        command_builder
-            .arg("-c")
-            .arg(command)
-            .current_dir(&self.root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env_clear()
-            .env("PATH", DEFAULT_PATH)
-            .env("HOME", &self.root)
-            .env("PWD", &self.root)
-            .env("TMPDIR", self.root.join(".tmp"))
-            .env("TERM", "dumb")
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        command_builder.process_group(pgid);
-        let mut child = match command_builder.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                guard.reap_anchor().await;
-                return ToolExecution::error(format!("failed to start bash: {error}"));
-            }
-        };
-        let pid = child.id().map(|id| id as i32);
-        let capture_limit = truncate::bash_capture_limit(self.options.max_output_bytes);
-        let stdout_task = truncate::spawn_pipe_reader(child.stdout.take(), capture_limit);
-        let stderr_task = truncate::spawn_pipe_reader(child.stderr.take(), capture_limit);
-        let stdout_abort = stdout_task.abort_handle();
-        let stderr_abort = stderr_task.abort_handle();
-        let mut stop_wait = stop.clone();
-        let deadline_at = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        let deadline = tokio::time::sleep_until(deadline_at);
-        tokio::pin!(deadline);
-        enum WaitOutcome {
-            Exited(std::io::Result<std::process::ExitStatus>),
-            TimedOut,
-            Cancelled,
-        }
-        let outcome = tokio::select! {
-            status = child.wait() => WaitOutcome::Exited(status),
-            () = &mut deadline => WaitOutcome::TimedOut,
-            () = wait_for_stop(&mut stop_wait) => WaitOutcome::Cancelled,
-        };
-        let mut cancelled_by_stop = matches!(outcome, WaitOutcome::Cancelled);
-        let mut timed_out = matches!(outcome, WaitOutcome::TimedOut);
-        let mut child_reaped = matches!(outcome, WaitOutcome::Exited(_));
-        if child_reaped {
-            // Kill any descendants left in the process group, including background jobs started
-            // by a shell that already exited.
-            guard.signal_group();
-        } else {
-            // The shell is still alive here, so best-effort descendant collection can also see
-            // children that started a new session. Kill the group first, then escaped children,
-            // then reap the shell.
-            let descendants = collect_descendants(pid).await;
-            guard.signal_group();
-            kill_tracked_descendants(&descendants);
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            child_reaped = true;
-        }
-        let mut readers_done = false;
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut stdout_total = 0u64;
-        let mut stderr_total = 0u64;
-        if !timed_out && !cancelled_by_stop {
-            let mut stop_wait = stop.clone();
-            tokio::select! {
-                () = async {
-                    (stdout, stdout_total) = stdout_task.await.unwrap_or_default();
-                    (stderr, stderr_total) = stderr_task.await.unwrap_or_default();
-                    readers_done = true;
-                } => {}
-                () = &mut deadline => { timed_out = true; }
-                () = wait_for_stop(&mut stop_wait) => { cancelled_by_stop = true; }
-            }
-        }
-        if !readers_done {
-            stdout_abort.abort();
-            stderr_abort.abort();
-            guard.signal_group();
-            if !child_reaped {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-            }
-        }
-        guard.reap_anchor().await;
-        let mut text = String::new();
-        if !stdout.is_empty() {
-            text.push_str(&String::from_utf8_lossy(&stdout));
-        }
-        if !stderr.is_empty() {
-            if !text.is_empty() && !text.ends_with('\n') {
-                text.push('\n');
-            }
-            text.push_str(&String::from_utf8_lossy(&stderr));
-        }
-        let capture_truncated =
-            stdout_total > capture_limit as u64 || stderr_total > capture_limit as u64;
-        let text = self
-            .truncate_bash_output(text, stdout_total + stderr_total, capture_truncated)
-            .await;
-        if cancelled_by_stop {
-            return ToolExecution::error(if text.is_empty() {
-                "command cancelled".to_owned()
-            } else {
-                format!("command cancelled\n{text}")
-            });
-        }
-        if timed_out {
-            return ToolExecution::error(if text.is_empty() {
-                format!("command timed out after {timeout_ms} ms")
-            } else {
-                format!("command timed out after {timeout_ms} ms\n{text}")
-            });
-        }
-        match outcome {
-            WaitOutcome::Exited(Ok(status)) if status.success() => ToolExecution::ok(text),
-            WaitOutcome::Exited(Ok(status)) => {
-                let code = status.code().unwrap_or(-1);
-                ToolExecution::error(if text.is_empty() {
-                    format!("command failed with exit code {code}")
-                } else {
-                    format!("{text}\nexit code {code}")
-                })
-            }
-            WaitOutcome::Exited(Err(error)) => {
-                ToolExecution::error(format!("bash wait failed: {error}"))
-            }
-            WaitOutcome::TimedOut | WaitOutcome::Cancelled => unreachable!("handled above"),
-        }
     }
 
     async fn read_tool(&self, input: &Value) -> ToolExecution {
@@ -393,17 +197,15 @@ impl LocalSandbox {
             Ok(files) => files,
             Err(error) => return ToolExecution::error(error),
         };
-        let mut matches = Vec::new();
-        let mut truncated = false;
-        for (relative, _) in files {
-            if regex.is_match(&relative) {
-                if matches.len() >= self.options.max_search_results {
-                    truncated = true;
-                    break;
-                }
-                matches.push(relative);
-            }
-        }
+        let mut matches: Vec<(String, Option<std::time::SystemTime>)> = files
+            .into_iter()
+            .filter(|(relative, _, _)| regex.is_match(relative))
+            .map(|(relative, _, metadata)| (relative, metadata.modified().ok()))
+            .collect();
+        matches.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+        let truncated = matches.len() > self.options.max_search_results;
+        matches.truncate(self.options.max_search_results);
+        let matches: Vec<&str> = matches.iter().map(|(path, _)| path.as_str()).collect();
         let mut output = if matches.is_empty() {
             "No files found.".to_owned()
         } else {
@@ -435,7 +237,7 @@ impl LocalSandbox {
         let max_line_chars = self.options.max_output_bytes.max(256);
         let mut matches = Vec::new();
         let mut truncated = false;
-        for (relative, parts) in files {
+        for (relative, parts, _) in files {
             let Ok(bytes) = self
                 .read_relative(&parts, &relative, MAX_GREP_FILE_BYTES as usize)
                 .await
@@ -501,80 +303,6 @@ pub(super) async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
             }
             Err(_) => std::future::pending::<()>().await,
         }
-    }
-}
-
-impl LocalSandbox {
-    /// Spawns a sleeping process-group anchor and returns its PID as the group id.
-    ///
-    /// The anchor is kept unreaped until every group signal has been sent. On Unix an unreaped
-    /// child keeps its PID allocated, so the PGID cannot be recycled onto an unrelated process.
-    pub(super) async fn spawn_group_anchor(
-        &self,
-    ) -> std::io::Result<(
-        i32,
-        tokio::process::Child,
-        Option<tokio::process::ChildStdin>,
-    )> {
-        let mut anchor = Command::new("/bin/bash");
-        anchor
-            .arg("-c")
-            .arg("read -r _")
-            .current_dir(&self.root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .env_clear()
-            .env("PATH", DEFAULT_PATH)
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        anchor.process_group(0);
-        let mut child = anchor.spawn()?;
-        let stdin = child.stdin.take();
-        let Some(pid) = child.id().map(|id| id as i32) else {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return Err(std::io::Error::other("sandbox process guard has no PID"));
-        };
-        Ok((pid, child, stdin))
-    }
-}
-
-pub(super) struct ProcessGroupGuard {
-    pgid: Option<i32>,
-    anchor: Option<tokio::process::Child>,
-    anchor_stdin: Option<tokio::process::ChildStdin>,
-}
-
-impl ProcessGroupGuard {
-    pub(super) fn signal_group(&self) {
-        #[cfg(unix)]
-        if let Some(pgid) = self.pgid {
-            let _ = nix::sys::signal::killpg(
-                nix::unistd::Pid::from_raw(pgid),
-                nix::sys::signal::Signal::SIGKILL,
-            );
-        }
-        #[cfg(not(unix))]
-        let _ = self.pgid;
-    }
-
-    pub(super) async fn reap_anchor(&mut self) {
-        // Send the final group signal while the anchor is still unreaped, then disarm before
-        // reaping so a later Drop cannot signal a recycled PGID.
-        self.signal_group();
-        self.pgid = None;
-        self.anchor_stdin.take();
-        if let Some(mut anchor) = self.anchor.take() {
-            let _ = anchor.start_kill();
-            let _ = anchor.wait().await;
-        }
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        self.signal_group();
     }
 }
 

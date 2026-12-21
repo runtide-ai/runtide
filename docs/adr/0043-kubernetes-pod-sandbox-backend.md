@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0001](0001-official-worker-compatibility.md), [ADR 0006](0006-deployment-and-sandbox-isolation.md), [ADR 0018](0018-region-deployment-and-sandbox-boundary.md), [ADR 0024](0024-container-sandbox-docker-api-with-bollard.md), [ADR 0040](0040-session-containers-and-egress-proxy.md), [ADR 0042](0042-proxied-egress-host-firewall-prerequisite.md), [sandbox and egress threat model](../threat-model-sandbox-egress.md)
+- **Amended by**: [ADR 0050](0050-persistent-bash-shell-and-restart.md) (persistent bash shell over `pods/exec` with the stdin channel, `restart`/Gone semantics, and unchanged claim cleanup)
 
 ## Context
 
@@ -176,4 +177,3 @@ combinations at render time.
   expose per Pod.** Rejected because production admission must fail closed rather than claim
   enforcement it does not have; the acknowledgement plus manual gate keeps the residual
   dependency visible.
-```

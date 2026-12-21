@@ -247,8 +247,20 @@ pub(crate) fn session_resource(row: &SessionResourceRow) -> Value {
 
 /// Renders a session with its attached resources.
 pub(crate) fn session(row: &SessionRow, resources: &[SessionResourceRow]) -> Value {
-    let end = row.archived_at.unwrap_or_else(OffsetDateTime::now_utc);
+    session_at(row, resources, OffsetDateTime::now_utc())
+}
+
+/// Renders a session at an explicit clock, applying the live running interval.
+pub(crate) fn session_at(
+    row: &SessionRow,
+    resources: &[SessionResourceRow],
+    now: OffsetDateTime,
+) -> Value {
+    let end = row.archived_at.unwrap_or(now);
     let elapsed = (end - row.created_at).as_seconds_f64().max(0.0);
+    let active_end = row.archived_at.map_or(now, |archived| now.min(archived));
+    let live = row.active_since.filter(|_| row.status == "running");
+    let live = live.map_or(0.0, |since| (active_end - since).as_seconds_f64().max(0.0));
     json!({
         "type": "session",
         "id": row.id,
@@ -266,7 +278,7 @@ pub(crate) fn session(row: &SessionRow, resources: &[SessionResourceRow]) -> Val
         "usage": row.usage,
         "stats": {
             "duration_seconds": elapsed,
-            "active_seconds": 0.0,
+            "active_seconds": (row.active_seconds + live).max(0.0),
         },
         "archived_at": row.archived_at.map(format_timestamp),
     })

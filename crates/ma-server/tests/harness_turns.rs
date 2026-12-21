@@ -790,7 +790,7 @@ async fn requires_action_partial_resolution_reemits_remaining_and_resumes() {
 }
 
 #[tokio::test]
-async fn interrupt_closes_open_tool_and_idle_requires_action_interrupt_is_noop() {
+async fn interrupt_closes_open_tool_while_running() {
     let (router, store, workspace_id, admin_key) = setup().await;
     let agent_id = create_agent(&router, &admin_key, builtin_toolset()).await;
     let env_id = create_environment(&router, &admin_key).await;
@@ -804,14 +804,6 @@ async fn interrupt_closes_open_tool_and_idle_requires_action_interrupt_is_noop()
     let runtime = make_runtime(&store, &route);
     assert!(runtime.run_once(Some(&workspace_id)).await.expect("run"));
     let (_work_id, _token) = claim_work(&router, &env_key, &env_id, "worker-3").await;
-    let listing = events(&router, &admin_key, &session_id).await;
-    if let Some(tool) = listing
-        .iter()
-        .find(|event| event["type"] == "agent.tool_use")
-    {
-        let tool_id = tool["id"].as_str().expect("id");
-        let _ = tool_id;
-    }
     let (status, _) = send(
         &router,
         "POST",
@@ -869,52 +861,6 @@ async fn interrupt_closes_open_tool_and_idle_requires_action_interrupt_is_noop()
         !runtime.run_once(Some(&workspace_id)).await.expect("run"),
         "interrupt cancellation must not requeue and re-execute the run"
     );
-
-    // Idle requires_action interrupt is a no-op and does not resolve pending event ids.
-    let tools = json!([
-        {"type": "custom", "name": "lookup", "description": "lookup", "input_schema": {"type": "object"}}
-    ]);
-    let agent_id = create_agent(&router, &admin_key, tools).await;
-    let session_id = create_session(&router, &admin_key, &agent_id, &env_id).await;
-    let route = MockRoute::new(vec![MockReply::Tool {
-        text: None,
-        name: "lookup".to_owned(),
-        input: json!({"q": "x"}),
-    }]);
-    let runtime = make_runtime(&store, &route);
-    assert!(runtime.run_once(Some(&workspace_id)).await.expect("run"));
-    let before = events(&router, &admin_key, &session_id).await;
-    let (status, _) = send(
-        &router,
-        "POST",
-        &format!("/v1/sessions/{session_id}/events"),
-        Auth::ApiKey(&admin_key),
-        Some(json!({"events": [{"type": "user.interrupt"}]})),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(!runtime.run_once(Some(&workspace_id)).await.expect("run"));
-    let after = events(&router, &admin_key, &session_id).await;
-    assert_eq!(before.len() + 1, after.len());
-    assert_eq!(after.last().expect("interrupt")["type"], "user.interrupt");
-    let (status, session) = send(
-        &router,
-        "GET",
-        &format!("/v1/sessions/{session_id}"),
-        Auth::ApiKey(&admin_key),
-        None,
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(session["status"], "idle");
-    let idle = after
-        .iter()
-        .rev()
-        .find(|event| event["type"] == "session.status_idle")
-        .expect("idle");
-    assert_eq!(idle["stop_reason"]["type"], "requires_action");
 }
 
 #[tokio::test]
@@ -1906,11 +1852,11 @@ async fn status_running_commit_races_with_interrupt_atomically() {
         .await
         .expect_err("status_running must not clear a pending interrupt");
     assert!(
-        matches!(error, StoreError::Conflict(ref message) if message == INTERRUPT_PENDING_CONFLICT),
+        matches!(&error, StoreError::Conflict(message) if message == INTERRUPT_PENDING_CONFLICT),
         "{error:?}"
     );
 
-    // An interrupt while idle requires_action is a no-op and may be cleared by a later turn.
+    // An interrupt while idle requires_action stays pending and blocks a starting_running commit.
     let second_id = create_session(&router, &admin_key, &agent_id, &env_id).await;
     store
         .set_session_status(&workspace_id, &second_id, "running", None, "test")
@@ -1942,11 +1888,15 @@ async fn status_running_commit_races_with_interrupt_atomically() {
             "test",
         )
         .await
-        .expect("no-op interrupt append");
-    store
+        .expect("interrupt append");
+    let second_error = store
         .commit_harness(&second_claim.lease, status_running_commit())
         .await
-        .expect("idle requires_action interrupt must be a no-op");
+        .expect_err("idle requires_action interrupt must block status_running");
+    assert!(
+        matches!(&second_error, StoreError::Conflict(message) if message == INTERRUPT_PENDING_CONFLICT),
+        "{second_error:?}"
+    );
 }
 
 struct HangingRoute;

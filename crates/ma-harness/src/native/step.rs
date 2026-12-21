@@ -2,18 +2,19 @@
 
 //! Step preparation, request budgeting, and context-overflow recovery helpers.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::compaction::{CompactionRun, checkpoint_for, compaction_pressure, run_compaction};
-use crate::context::{
-    CompactionCheckpoint, ModelContext, derive_model_context_with_resources_and_checkpoint,
-};
+use crate::context::{CompactionCheckpoint, ModelContext, derive_model_context_with_mcp_exposure};
 use crate::driver::{
     CompactionTrigger, DriverAttemptRef, DriverAttemptRetry, DriverCompaction, DriverError,
     DriverStepFailure, DriverStepInput, DriverStepOutcome, HarnessHost,
 };
 use crate::loop_guard::{LoopGuardConfig, LoopGuardDecision};
+use crate::media::ResolvedMediaFile;
 use crate::model::Message;
+use crate::policy::McpExposurePlan;
 use crate::provider::{ModelProviderRoute, ModelRequest, ProviderFailure};
 use crate::retry::{ProviderErrorKind, official_error_type};
 
@@ -28,8 +29,10 @@ pub(super) async fn prepare_step(
     route: &dyn ModelProviderRoute,
     context_window: Option<u64>,
     loop_guard: LoopGuardConfig,
+    resolved_files: &HashMap<String, ResolvedMediaFile>,
 ) -> Result<Result<StepSetup, DriverStepOutcome>, DriverError> {
-    let mut context = match derive_context(input, route, None) {
+    let mut context = match derive_context(input, route, None, resolved_files, &input.mcp_exposure)
+    {
         Ok(context) => context,
         Err(outcome) => return Ok(Err(outcome)),
     };
@@ -48,7 +51,14 @@ pub(super) async fn prepare_step(
         .await?
         {
             StepCompaction::Applied { checkpoint } => {
-                context = match derive_context(input, route, Some(&checkpoint)) {
+                let exposure = input.mcp_exposure.with_active_tools_cleared();
+                context = match derive_context(
+                    input,
+                    route,
+                    Some(&checkpoint),
+                    resolved_files,
+                    &exposure,
+                ) {
                     Ok(context) => context,
                     Err(outcome) => return Ok(Err(outcome)),
                 };
@@ -79,6 +89,7 @@ pub(super) enum OverflowRecovery {
     Outcome(DriverStepOutcome),
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn recover_context_overflow(
     host: &dyn HarnessHost,
     input: &DriverStepInput,
@@ -87,6 +98,7 @@ pub(super) async fn recover_context_overflow(
     attempt: &DriverAttemptRef,
     failure: &ProviderFailure,
     tokens_before: u64,
+    resolved_files: &HashMap<String, ResolvedMediaFile>,
 ) -> Result<OverflowRecovery, DriverError> {
     match compact_step(
         host,
@@ -103,10 +115,12 @@ pub(super) async fn recover_context_overflow(
                 failure: failure.clone(),
             })
             .await?;
-            let context = match derive_context(input, route, Some(&checkpoint)) {
-                Ok(context) => context,
-                Err(outcome) => return Ok(OverflowRecovery::Outcome(outcome)),
-            };
+            let exposure = input.mcp_exposure.with_active_tools_cleared();
+            let context =
+                match derive_context(input, route, Some(&checkpoint), resolved_files, &exposure) {
+                    Ok(context) => context,
+                    Err(outcome) => return Ok(OverflowRecovery::Outcome(outcome)),
+                };
             match prepare_request(host, loop_guard, input, route, context) {
                 Ok(prepared) => Ok(OverflowRecovery::Applied(prepared)),
                 Err(outcome) => Ok(OverflowRecovery::Outcome(outcome)),
@@ -139,8 +153,10 @@ pub(super) fn derive_context(
     input: &DriverStepInput,
     route: &dyn ModelProviderRoute,
     checkpoint: Option<&CompactionCheckpoint>,
+    resolved_files: &HashMap<String, ResolvedMediaFile>,
+    mcp_exposure: &McpExposurePlan,
 ) -> Result<ModelContext, DriverStepOutcome> {
-    derive_model_context_with_resources_and_checkpoint(
+    derive_model_context_with_mcp_exposure(
         &input.events,
         &input.agent_snapshot,
         &input.thread_id,
@@ -149,7 +165,10 @@ pub(super) fn derive_context(
         route.wire_model(),
         &input.discovered_mcp,
         &input.memory_stores,
+        &input.skills,
         checkpoint,
+        resolved_files,
+        mcp_exposure,
     )
     .map_err(|error| {
         failed_before_attempt(ProviderFailure {
@@ -236,10 +255,11 @@ pub(super) fn prepare_request(
             exhausted: false,
         })));
     }
-    let cache = crate::cache::request_cache_breakpoints(
+    let cache = crate::cache::request_cache_breakpoints_with_stable_base(
         &context.system,
         &context.tools.tools,
         &context.messages,
+        context.tools.stable_base_tool_count(),
     );
     let mut request_messages = context.messages.clone();
     if let Some(hint) = loop_decision.hint() {

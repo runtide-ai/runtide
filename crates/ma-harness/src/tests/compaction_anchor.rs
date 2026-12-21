@@ -87,6 +87,7 @@ fn project_with_override(
         "model",
         &BTreeMap::new(),
         &[],
+        &[],
         Some(checkpoint),
     )
     .expect("project with explicit checkpoint")

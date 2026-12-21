@@ -2,15 +2,15 @@
 
 //! Minimal RFC 6455 client framing for the Kubernetes `pods/exec` WebSocket subprotocol.
 //!
-//! Only what the exec subresource needs is implemented: masked client control frames, unmasked
-//! binary server frames, and the `v4.channel.k8s.io` accept-key verification. No extension
-//! negotiation, fragmentation, or client data frames are required.
+//! Only what the exec subresource needs is implemented: masked client control/data frames,
+//! unmasked binary server frames, and the `v4.channel.k8s.io` accept-key verification. No
+//! extension negotiation or fragmentation support is included.
 
 use std::io;
 
 use base64::Engine;
 use ring::rand::{SecureRandom, SystemRandom};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf, split};
 
 use super::runtime::PodRuntimeError;
 
@@ -39,27 +39,13 @@ pub(in crate::sandbox) enum WsFrame {
     Other,
 }
 
-/// WebSocket connection with buffered leftover bytes from the HTTP upgrade.
-pub(in crate::sandbox) struct WsConn {
-    io: Box<dyn AsyncIo>,
+/// Read half of a WebSocket connection with buffered leftover bytes from the HTTP upgrade.
+pub(in crate::sandbox) struct WsReader {
+    read: ReadHalf<Box<dyn AsyncIo>>,
     buffer: Vec<u8>,
 }
 
-impl std::fmt::Debug for WsConn {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("WsConn").finish_non_exhaustive()
-    }
-}
-
-impl WsConn {
-    /// Wraps an upgraded stream plus any bytes read past the HTTP headers.
-    pub(in crate::sandbox) fn new(io: Box<dyn AsyncIo>, leftover: Vec<u8>) -> Self {
-        Self {
-            io,
-            buffer: leftover,
-        }
-    }
-
+impl WsReader {
     async fn read_exact(&mut self, mut buf: &mut [u8]) -> io::Result<()> {
         while !buf.is_empty() {
             if !self.buffer.is_empty() {
@@ -69,7 +55,7 @@ impl WsConn {
                 buf = &mut buf[take..];
                 continue;
             }
-            let read = self.io.read(buf).await?;
+            let read = self.read.read(buf).await?;
             if read == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -141,7 +127,14 @@ impl WsConn {
             )),
         }
     }
+}
 
+/// Write half of a WebSocket connection.
+pub(in crate::sandbox) struct WsWriter {
+    write: WriteHalf<Box<dyn AsyncIo>>,
+}
+
+impl WsWriter {
     async fn write_masked(&mut self, opcode: u8, payload: &[u8]) -> Result<(), PodRuntimeError> {
         let mask = random_bytes::<4>()?;
         let length = payload.len();
@@ -160,12 +153,24 @@ impl WsConn {
         for (index, byte) in payload.iter().enumerate() {
             frame.push(byte ^ mask[index % 4]);
         }
-        self.io.write_all(&frame).await.map_err(|error| {
+        self.write.write_all(&frame).await.map_err(|error| {
             PodRuntimeError::Message(format!("kubernetes exec write failed: {error}"))
         })?;
-        self.io.flush().await.map_err(|error| {
+        self.write.flush().await.map_err(|error| {
             PodRuntimeError::Message(format!("kubernetes exec write failed: {error}"))
         })
+    }
+
+    /// Sends one masked binary frame with a Kubernetes channel prefix byte.
+    pub(in crate::sandbox) async fn write_channel(
+        &mut self,
+        channel: u8,
+        data: &[u8],
+    ) -> Result<(), PodRuntimeError> {
+        let mut payload = Vec::with_capacity(data.len() + 1);
+        payload.push(channel);
+        payload.extend_from_slice(data);
+        self.write_masked(0x2, &payload).await
     }
 
     /// Sends a masked pong control frame.
@@ -176,6 +181,37 @@ impl WsConn {
     /// Sends a masked close control frame.
     pub(in crate::sandbox) async fn close(&mut self) -> Result<(), PodRuntimeError> {
         self.write_masked(0x8, &[]).await
+    }
+}
+
+/// WebSocket connection with buffered leftover bytes from the HTTP upgrade.
+pub(in crate::sandbox) struct WsConn {
+    reader: WsReader,
+    writer: WsWriter,
+}
+
+impl std::fmt::Debug for WsConn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsConn").finish_non_exhaustive()
+    }
+}
+
+impl WsConn {
+    /// Wraps an upgraded stream plus any bytes read past the HTTP headers.
+    pub(in crate::sandbox) fn new(io: Box<dyn AsyncIo>, leftover: Vec<u8>) -> Self {
+        let (read, write) = split(io);
+        Self {
+            reader: WsReader {
+                read,
+                buffer: leftover,
+            },
+            writer: WsWriter { write },
+        }
+    }
+
+    /// Splits this connection into independent read and write halves.
+    pub(in crate::sandbox) fn split(self) -> (WsReader, WsWriter) {
+        (self.reader, self.writer)
     }
 }
 

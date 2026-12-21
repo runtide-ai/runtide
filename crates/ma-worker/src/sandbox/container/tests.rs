@@ -20,8 +20,21 @@ use crate::sandbox::session::{
 use backend::{ContainerSpec, ExecSpec};
 use spec::{
     MAX_CONTAINER_MEMORY_MB, MAX_CONTAINER_PIDS_LIMIT, build_container_create_args,
-    build_container_create_config, combine_stream_text,
+    build_container_create_config,
 };
+
+fn combine_stream_text(stdout: &[u8], stderr: &[u8]) -> String {
+    let out = String::from_utf8_lossy(stdout);
+    let err = String::from_utf8_lossy(stderr);
+    if out.is_empty() {
+        return err.into_owned();
+    }
+    if err.is_empty() {
+        return out.into_owned();
+    }
+    let sep = if out.ends_with('\n') { "" } else { "\n" };
+    format!("{out}{sep}{err}")
+}
 
 #[path = "../../../../../tests/support/fake_container_runtime.rs"]
 mod fake_runtime;
@@ -30,6 +43,31 @@ use fake_runtime::FakeContainerRuntime;
 
 fn options() -> ContainerSandboxOptions {
     ContainerSandboxOptions::new("alpine:3.20", LocalSandboxOptions::default())
+}
+
+fn tool_exec_spec(
+    container: &str,
+    user: &str,
+    working_dir: &str,
+    env: Vec<String>,
+    command: &str,
+) -> ExecSpec {
+    let pid_file = format!("/tmp/.runtide-exec-{}.pid", uuid::Uuid::now_v7().simple());
+    ExecSpec {
+        container: container.to_owned(),
+        command: vec![
+            "/bin/bash".to_owned(),
+            "-lc".to_owned(),
+            r#"printf '%s\n' "$$" > "$1"; /bin/bash -lc "$2"; status=$?; rm -f "$1"; exit "$status""#.to_owned(),
+            "runtide-exec".to_owned(),
+            pid_file,
+            command.to_owned(),
+        ],
+        user: Some(user.to_owned()),
+        working_dir: Some(working_dir.to_owned()),
+        env: Some(env),
+        attach_stdin: false,
+    }
 }
 
 fn labels() -> SessionContainerLabels {
@@ -63,6 +101,7 @@ mod api_network_and_errors;
 mod cli_and_provision;
 #[path = "../kubernetes/tests.rs"]
 mod kubernetes_unit_tests;
+mod persistent_shell;
 mod plan_contract;
 #[path = "../egress/proxy_process_tests.rs"]
 mod proxy_process_tests;
@@ -189,7 +228,7 @@ async fn cli_backend_creates_reuses_and_execs_the_session_container() {
     assert_eq!(second.content, "second");
     assert_eq!(runtime.count("create "), 1, "container must be reused");
     assert_eq!(runtime.count("start "), 1);
-    assert_eq!(runtime.count("exec "), 2);
+    assert_eq!(runtime.count("exec "), 1, "long-lived shell exec reused");
 
     let created = runtime.invocations("create ");
     let line = &created[0];
@@ -268,7 +307,10 @@ async fn cli_backend_reports_exit_code_and_truncates_output() {
     let large = sandbox
         .execute(
             "bash",
-            &json!({"command": "i=0; while [ $i -lt 2000 ]; do printf a; i=$((i+1)); done"}),
+            &json!({
+                "command": "i=0; while [ $i -lt 2000 ]; do printf a; i=$((i+1)); done",
+                "restart": true
+            }),
             &mut stop,
         )
         .await;
@@ -291,152 +333,6 @@ async fn assert_process_gone(pid: i32) {
     })
     .await;
     assert!(gone, "process {pid} is still alive");
-}
-
-#[tokio::test]
-async fn timeout_and_cancel_kill_process_tree_and_keep_healthy_container() {
-    let runtime = FakeContainerRuntime::new("cli-timeout");
-    let base = fresh_root("cli-timeout");
-    std::fs::create_dir_all(&base).expect("base");
-    let mut opts = fake_options(&runtime);
-    opts.local.bash_timeout_ms = 10_000;
-    let factory = ContainerSandboxFactory::new(opts);
-    let sandbox = Arc::new(
-        factory
-            .create_for_claim(base.join("root"), &claim("work-timeout", 1))
-            .await
-            .expect("sandbox"),
-    );
-    let (_stop_tx, mut stop) = watch::channel(false);
-    let child_file = sandbox.workdir().join("timeout-child.pid");
-    let timed_out = sandbox
-        .execute(
-            "bash",
-            &json!({
-                "command": "sleep 30 & echo $! > timeout-child.pid; sleep 30",
-                "timeout_ms": 200
-            }),
-            &mut stop,
-        )
-        .await;
-    assert!(timed_out.is_error);
-    assert!(
-        timed_out.content.contains("timed out"),
-        "{}",
-        timed_out.content
-    );
-    let pid: i32 = std::fs::read_to_string(&child_file)
-        .expect("child pid")
-        .trim()
-        .parse()
-        .expect("parse pid");
-    assert_process_gone(pid).await;
-    assert_eq!(
-        runtime.container_names().len(),
-        1,
-        "container must stay alive"
-    );
-    assert_eq!(runtime.count("create "), 1);
-    assert_eq!(
-        runtime.count("rm "),
-        0,
-        "timeouts must not remove the container"
-    );
-
-    let after = sandbox
-        .execute("bash", &json!({"command": "printf healthy"}), &mut stop)
-        .await;
-    assert!(!after.is_error, "{}", after.content);
-    assert_eq!(after.content, "healthy");
-    assert_eq!(
-        runtime.count("create "),
-        1,
-        "healthy container reused after timeout"
-    );
-
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-    let task = tokio::spawn({
-        let sandbox = Arc::clone(&sandbox);
-        async move {
-            sandbox
-                .execute(
-                    "bash",
-                    &json!({"command": "sleep 30 & echo $! > cancel-child.pid; sleep 30"}),
-                    &mut stop_rx,
-                )
-                .await
-        }
-    });
-    let started = crate::sandbox::tests::wait::wait_until(Duration::from_secs(5), || async {
-        sandbox.workdir().join("cancel-child.pid").exists()
-    })
-    .await;
-    assert!(started, "cancellation command did not start");
-    stop_tx.send(true).expect("send stop");
-    let cancelled = tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .expect("cancel timeout")
-        .expect("join");
-    assert!(cancelled.is_error);
-    assert!(
-        cancelled.content.contains("cancelled"),
-        "{}",
-        cancelled.content
-    );
-    let cancel_pid: i32 = std::fs::read_to_string(sandbox.workdir().join("cancel-child.pid"))
-        .expect("cancel pid")
-        .trim()
-        .parse()
-        .expect("parse cancel pid");
-    assert_process_gone(cancel_pid).await;
-    assert_eq!(
-        runtime.container_names().len(),
-        1,
-        "cancellation keeps container"
-    );
-    assert_eq!(runtime.count("rm "), 0);
-
-    sandbox.cleanup().await.expect("cleanup");
-    assert!(runtime.container_names().is_empty());
-    assert_eq!(runtime.count("rm "), 1);
-    runtime.cleanup();
-    let _ = std::fs::remove_dir_all(base);
-}
-
-#[tokio::test]
-async fn dropped_exec_future_triggers_process_tree_cleanup() {
-    let runtime = FakeContainerRuntime::new("cli-drop");
-    let base = fresh_root("cli-drop");
-    std::fs::create_dir_all(&base).expect("base");
-    let factory = ContainerSandboxFactory::new(fake_options(&runtime));
-    let sandbox = factory
-        .create_for_claim(base.join("root"), &claim("work-drop", 1))
-        .await
-        .expect("sandbox");
-    let workdir = sandbox.workdir().to_path_buf();
-    let task = {
-        let sandbox = Arc::clone(&sandbox);
-        tokio::spawn(async move {
-            let mut stop_rx = watch::channel(false).1;
-            let input = json!({"command": "sleep 30 & echo $! > drop-child.pid; sleep 30"});
-            let future = sandbox.execute("bash", &input, &mut stop_rx);
-            let started = async {
-                crate::sandbox::tests::wait::wait_until(Duration::from_secs(5), || async {
-                    workdir.join("drop-child.pid").exists()
-                })
-                .await
-            };
-            let _ = futures_util::future::select(Box::pin(future), Box::pin(started)).await;
-        })
-    };
-    task.await.expect("drop task");
-    let pid_text =
-        std::fs::read_to_string(sandbox.workdir().join("drop-child.pid")).expect("drop child pid");
-    let pid: i32 = pid_text.trim().parse().expect("parse drop pid");
-    assert_process_gone(pid).await;
-    sandbox.cleanup().await.expect("cleanup");
-    runtime.cleanup();
-    let _ = std::fs::remove_dir_all(base);
 }
 
 #[tokio::test]
@@ -735,7 +631,11 @@ async fn idle_reclamation_removes_container_and_next_call_recreates() {
         "idle container reclaimed"
     );
     let second = sandbox
-        .execute("bash", &json!({"command": "printf two"}), &mut stop)
+        .execute(
+            "bash",
+            &json!({"command": "printf two", "restart": true}),
+            &mut stop,
+        )
         .await;
     assert!(!second.is_error, "{}", second.content);
     assert_eq!(runtime.count("create "), 2);

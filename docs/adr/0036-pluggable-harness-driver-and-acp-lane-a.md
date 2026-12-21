@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0001](0001-official-worker-compatibility.md), [ADR 0004](0004-events-and-state.md), [ADR 0035](0035-provider-acl-and-harness-model-types.md)
+- **Amended by**: [ADR 0037](0037-standard-zed-acp-v1-driver.md) (standard Zed ACP v1 driver over stdio and HTTP; UDS transport not adopted)
 
 ## Context
 

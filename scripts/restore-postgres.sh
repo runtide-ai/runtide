@@ -241,6 +241,14 @@ BEGIN
           AND t.resource_type IN ('session', 'session_events')
           AND t.workspace_id = o.workspace_id
           AND t.resource_id = o.session_id;
+        IF to_regclass('session_deleted_events') IS NOT NULL THEN
+            DELETE FROM session_deleted_events AS d
+            USING deletion_tombstones AS t
+            WHERE t.workspace_id = workspace.id
+              AND t.resource_type IN ('session', 'session_events')
+              AND t.workspace_id = d.workspace_id
+              AND t.resource_id = d.session_id;
+        END IF;
         UPDATE deletion_tombstones AS t
         SET status = 'completed',
             completed_at = COALESCE(t.completed_at, now()),

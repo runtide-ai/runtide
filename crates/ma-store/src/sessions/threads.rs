@@ -9,8 +9,8 @@ use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 
 use super::{
-    EVENT_COLUMNS, NewSessionEvent, SessionEventRow, SessionThreadRow, StoreError, THREAD_COLUMNS,
-    now_rfc3339,
+    NewSessionEvent, SessionStatusWrite, SessionThreadRow, StoreError, THREAD_COLUMNS,
+    format_rfc3339, transition_session_status_tx,
 };
 use crate::Store;
 
@@ -108,6 +108,7 @@ pub(crate) async fn terminate_child_threads_tx(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: &str,
     session_id: &str,
+    now: OffsetDateTime,
 ) -> Result<usize, StoreError> {
     let active_children = sqlx::query_as::<_, SessionThreadRow>(&format!(
         "SELECT {THREAD_COLUMNS} FROM session_threads \
@@ -130,8 +131,7 @@ pub(crate) async fn terminate_child_threads_tx(
     .bind(session_id)
     .fetch_one(&mut **tx)
     .await?;
-    let now = OffsetDateTime::now_utc();
-    let ts = now_rfc3339();
+    let ts = format_rfc3339(now);
     let mut events = Vec::with_capacity(active_children.len());
     for child in &active_children {
         let (active_seconds, stats) = compute_frozen_thread_stats(child, now);
@@ -326,29 +326,6 @@ impl Store {
         .map_err(Into::into)
     }
 
-    /// Returns raw unprojected events across all threads with `seq > after_seq` (for fan-out pumps).
-    pub async fn list_session_events_after_raw(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-        after_seq: i64,
-        limit: i64,
-    ) -> Result<Vec<SessionEventRow>, StoreError> {
-        let mut conn = self.scoped_conn(workspace_id).await?;
-        sqlx::query_as::<_, SessionEventRow>(&format!(
-            "SELECT {EVENT_COLUMNS} FROM session_events \
-             WHERE workspace_id = $1 AND session_id = $2 AND seq > $3 \
-             ORDER BY seq ASC LIMIT $4"
-        ))
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(after_seq)
-        .bind(limit)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(Into::into)
-    }
-
     /// Archives a child session thread, cancelling active execution and waking any waiting parent.
     pub async fn archive_session_thread(
         &self,
@@ -399,8 +376,8 @@ impl Store {
         let (active_seconds, stats) = compute_frozen_thread_stats(&thread, now);
         let row = sqlx::query_as::<_, SessionThreadRow>(&format!(
             "UPDATE session_threads \
-             SET status = 'terminated', archived_at = now(), stop_reason = NULL, active_since = NULL, \
-                 active_seconds = $4, stats = $5, updated_at = now() \
+             SET status = 'terminated', archived_at = $6::timestamptz, stop_reason = NULL, \
+                 active_since = NULL, active_seconds = $4, stats = $5, updated_at = now() \
              WHERE workspace_id = $1 AND session_id = $2 AND id = $3 \
              RETURNING {THREAD_COLUMNS}"
         ))
@@ -409,6 +386,7 @@ impl Store {
         .bind(thread_id)
         .bind(active_seconds)
         .bind(&stats)
+        .bind(now)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -419,7 +397,7 @@ impl Store {
         .bind(session_id)
         .fetch_one(&mut *tx)
         .await?;
-        let ts = now_rfc3339();
+        let ts = format_rfc3339(now);
         let agent_name = thread_agent_name(&thread.agent_snapshot);
         let terminated_ev = thread_terminated_event(thread_id, &agent_name, &ts);
         let mut outcomes = Vec::new();
@@ -469,17 +447,21 @@ impl Store {
             None,
             &mut next_seq,
             &mut outcomes,
+            now,
         )
         .await?;
-        sqlx::query(
-            "UPDATE sessions SET status = $3, stop_reason = $4, revision = revision + 1, updated_at = now() \
-             WHERE workspace_id = $1 AND id = $2",
+        let _ = transition_session_status_tx(
+            &mut tx,
+            workspace_id,
+            session_id,
+            &SessionStatusWrite {
+                status: &agg_status,
+                stop_reason: agg_stop.as_ref(),
+                usage: None,
+                outcome_evaluations: None,
+                at: now,
+            },
         )
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(&agg_status)
-        .bind(&agg_stop)
-        .execute(&mut *tx)
         .await?;
         Self::notify_session(&mut tx, workspace_id, session_id).await?;
         self.append_audit(

@@ -9,10 +9,12 @@ mod egress;
 mod fd;
 mod kubernetes;
 mod local;
+mod local_shell;
 #[path = "egress/proxy_process.rs"]
 pub(crate) mod proxy_process;
 mod runtime;
 mod session;
+mod shell;
 mod tools;
 mod truncate;
 

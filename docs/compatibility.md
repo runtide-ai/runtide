@@ -52,28 +52,29 @@ The surface is enforced by `python3 scripts/check-spec-surface.py` (run as part 
 
 | Area | Status |
 | --- | --- |
-| Agents | Create, list, get, update (immutable versions), archive, list versions. Strict `version` check on update. Coordinator `multiagent` rosters are validated and resolved to versioned agent references at create/update; resolution locks referenced agent rows in deterministic order, rejects missing/archived/nested/duplicate members and unresolved roster snapshots, and preserves the previous resolved roster when an update omits `multiagent`. |
+| Agents | Create, list, get, update (immutable versions), archive, list versions. Strict `version` check on update. Coordinator `multiagent` rosters are validated and resolved to versioned agent references at create/update; resolution locks referenced agent rows in deterministic order, rejects missing/archived/nested/duplicate members and unresolved roster snapshots, and preserves the previous resolved roster when an update omits `multiagent`. Agent `model` accepts a bare id or `{id, effort, speed}`; `effort` (`low`, `medium`, `high`, `xhigh`, `max`) accepts a bare level string or `{"type": level}` and normalizes to the object form, and `speed` accepts `standard` or `fast`; `native@1` provider calls (including outcome judge and compaction) forward stored options to Anthropic Messages (`output_config.effort` and `speed`), while absent options leave the request unchanged (see Known deltas). Tool configuration strictly rejects duplicate `agent_toolset_20260401`/`mcp_toolset` entries (including duplicate `mcp_server_name`), duplicate custom names or toolset config names, custom names colliding with the eight built-in tools or `delegate_to_agent`, MCP configs whose `{server}_{tool}` flattened name equals `delegate_to_agent`, and custom names outside `[A-Za-z0-9_-]{1,128}` with `400 invalid_request_error` on agent create/update and session overrides/updates; harness snapshot admission validates the same snapshot-decidable collisions fail-closed before catalog construction. |
 | Environments | Create, list, get, update, delete, archive. Only `config.type = self_hosted` is accepted; `cloud` returns `400`. |
 | Files | Multipart upload (`file`), list, metadata, content download, delete. Contents stored via `BlobStore`. |
 | Memory stores | Store CRUD + archive; memories CRUD with `content_sha256` precondition and path-conflict errors; memory versions list/get/redact. |
-| Skills | Create/list/get/delete skills; version create/list/get/delete; version content returns a zip bundle. Multipart `files`/`files[]` must share a top-level directory containing `SKILL.md`; `display_title` and the SDK alias `display_name` are accepted, and skill responses expose both (`display_title`/`display_name`, `latest_version`/`latest_version_id`). |
+| Skills | Create/list/get/delete skills; version create/list/get/delete; version content returns a zip bundle. Only custom skills are stored: list accepts `source=custom` (workspace skills) and `source=anthropic` (always an empty collection with `has_more: false` and `next_page: null`, without querying storage), rejects other `source` values with `400 invalid_request_error`, and normalizes/validates pagination parameters for every accepted source (`limit` is clamped to 1..=100, malformed `page` cursors return `400`). Multipart `files`/`files[]` must share a top-level directory containing `SKILL.md`; `display_title` and the SDK alias `display_name` are accepted, and skill responses expose both (`display_title`/`display_name`, `latest_version`/`latest_version_id`). |
 | Vaults and credentials | Vault CRUD + archive; credential CRUD + archive; `mcp_oauth_validate` performs a guarded live MCP `initialize` probe and refreshes on 401/403 when refresh metadata exists, returning probe/refresh diagnostics with redacted captures. OAuth refreshes use a database single-flight lease and CAS persistence of rotated tokens. Secret values are encrypted at rest with workspace DEKs wrapped by versioned KMS envelopes (LocalKms development or Vault Transit in production) and never returned. |
-| Sessions | Create/list/get/update/delete/archive with title/metadata patches, pinned agent snapshot, initial events/resources, optional `deployment_id` and list filter, revision tracking, and status lifecycle driven by `SessionStatus`. A coordinator snapshot's resolved roster is re-resolved at session creation into full `SessionThreadAgent` definitions (including `agent_with_overrides` for `self`); unresolved legacy rosters, missing/archived/nested members, conflicting roster skill versions, reserved `delegate_to_agent` custom or MCP tool collisions, and mixed-harness rosters fail closed. Session creation requires a driver declaring `subagents: true` (`native@1` supports multiagent execution; ACP and other drivers declaring `subagents: false` remain fail-closed). |
-| Session events & SSE | Append-only log with per-session `seq`, sendable-event validation, per-thread and session settle-only gates, per-event idempotency (`id` or `Idempotency-Key`), cursor list filters, and SSE streams (`event:`/`id: <seq>`/`data:`) with `Last-Event-ID` and `?replay=1` resume extensions. Primary/session reads and SSE project rows with `primary_visible = true`, injecting `session_thread_id` on cross-posted child tool-use events while omitting it on child thread streams. `user.tool_confirmation`, `user.tool_result`, and `user.custom_tool_result` accept an optional `session_thread_id` and route by `harness_tool_calls.thread_id` when omitted (matching official write-side SDK schemas and unmodified workers), populating `session_thread_id` on read projections and primary visibility for child settle events. Multi-instance wakeups use Postgres `LISTEN/NOTIFY` with a polling fallback. Native context compaction appends server-generated `agent.thread_context_compacted` checkpoints (ADR 0039) that list and SSE streams render with only the official `type`, `id`, and `processed_at` fields. |
+| Sessions | Create/list/get/update/delete/archive with title/metadata patches, pinned agent snapshot, initial events/resources, optional `deployment_id` and list filter, revision tracking, and status lifecycle driven by `SessionStatus`. UpdateSession emits one `session.updated` event atomically with any actual change to `title`, `metadata`, or agent `tools`/`mcp_servers`: the payload carries only changed fields (`title` including explicit `null`, non-empty full `metadata`, and the full materialized `agent` snapshot when tools or MCP servers change), while no-op, rejected, unauthorized, conflicting, and archived-session updates emit no event and append no outbox row. A coordinator snapshot's resolved roster is re-resolved at session creation into full `SessionThreadAgent` definitions (including `agent_with_overrides` for `self`); unresolved legacy rosters, missing/archived/nested members, conflicting roster skill versions, reserved `delegate_to_agent` custom or MCP tool collisions, and mixed-harness rosters fail closed. Session creation requires a driver declaring `subagents: true` (`native@1` supports multiagent execution; ACP and other drivers declaring `subagents: false` remain fail-closed). Session responses include `stats.duration_seconds` (elapsed from creation to `archived_at` once archived, otherwise now) and `stats.active_seconds`, which accumulates only time in `running` status—`idle`, `requires_action`, `rescheduling`, and terminated intervals are excluded. Multiagent sessions count the session-level union of thread-running intervals once rather than summing per-thread active time; archiving closes a running interval without changing `status`, and archive or termination freezes the value. Sessions created before migration `0050_session_active_seconds.sql` start at `0.0` with no historical backfill. |
+| Session events & SSE | Append-only log with per-session `seq`, sendable-event validation, per-thread and session settle-only gates, per-event idempotency (`id` or `Idempotency-Key`), cursor list filters, and SSE streams (`event:`/`id: <seq>`/`data:`) with `Last-Event-ID` and `?replay=1` resume extensions. Primary/session reads and SSE project rows with `primary_visible = true`, injecting `session_thread_id` on cross-posted child tool-use events while omitting it on child thread streams. `user.tool_confirmation`, `user.tool_result`, and `user.custom_tool_result` accept an optional `session_thread_id` and route by `harness_tool_calls.thread_id` when omitted (matching official write-side SDK schemas and unmodified workers), populating `session_thread_id` on read projections and primary visibility for child settle events. Multi-instance wakeups use Postgres `LISTEN/NOTIFY` with a polling fallback. Native context compaction appends server-generated `agent.thread_context_compacted` checkpoints (ADR 0039) that list and SSE streams render with only the official `type`, `id`, and `processed_at` fields. `session.updated` events are stored on the primary thread, visible in session and primary-thread list/replay, mirrored to `event_outbox`, and delivered over live SSE with the event type and sequence id. Deleting a session hard-deletes the session cascade and records one strict `session.deleted` sentinel (`type`, `id`, `processed_at`; no other fields) that is merged into live session and thread stream reads (never client-sendable, not stored in `session_events` or `event_outbox`); active session and thread SSE streams deliver buffered events, then the canonical `session.deleted` frame, and close. Event listing and stream reconnects after deletion (default, `?replay=1`, and `Last-Event-ID`) still return `404 not_found_error`. |
+| Outcome evaluation | `user.define_outcome` is actionable and wakes the primary harness run (initial events included). At the primary end-of-turn the server harness runs the rubric judge in the same claimed run while the session stays `running`, emitting strict `span.outcome_evaluation_start` → one immediate `span.outcome_evaluation_ongoing` → `span.outcome_evaluation_end` events with the agent snapshot model, canonical redacted primary-visible evidence (including cross-posted child clues), 50k-character evidence budget, incomplete/failed-evidence non-satisfaction, retry/usage merging, and workspace-scoped file rubric resolution. `sessions.outcome_evaluations` is projected in the same transaction as canonical events (`pending` after definition, `running` when a primary model request starts while the active outcome is `pending`/`needs_revision`, `evaluating` on start/ongoing spans, then the end verdict; terminal `satisfied`/`max_iterations_reached`/`failed`/`interrupted` set `completed_at`, `needs_revision` stays non-terminal), `max_iterations` defaults to 3 and clamps to 20, and `needs_revision` injects a server-written `<outcome_feedback iteration="N">...</outcome_feedback>` `user.message` before the revision turn. New client `user.message` or `user.interrupt` before a start span supersedes the active outcome without a span while leaving the old aggregate row unchanged. Judge usage is recorded in `usage_ledger` under a deterministic synthetic `attempt_id` and on the end span; `sessions.usage`/thread usage keep aggregating harness model attempts only. Workspace budget exhaustion stops evaluation/revision with idle `budget_reached`; primary interrupts before start emit no span, during judging emit `interrupted`, and orphan start spans are closed with deterministic idempotent `interrupted` end spans on recovery (ADR 0047). |
 | Session threads | List (primary first, then children in ascending `spawn_seq` with opaque cursor pagination), get, archive (child threads only—cancelling active runs, emitting `session.thread_status_terminated`, freezing stats, waking waiting parents, and rejecting primary-thread archive with `409`), thread event listing, and thread SSE stream. Primary and child thread responses carry live `status`, `usage` (null until the first idle transition), and `stats` (null until the first status transition); `stats.startup_seconds` is the elapsed time from thread creation to the primary thread's first `running` transition and `0` for child threads, which start immediately, while archived or terminated child stats freeze `duration_seconds` and `active_seconds`. Archiving or terminating a session cancels active runs and terminates every non-terminated child thread—including idle and `requires_action` children—emitting one `session.thread_status_terminated` per child; archived children are already terminated and receive no second event. |
 | Session resources | Attach/list/get/update/delete `file`, `memory_store`, and `github_repository` resources; GitHub tokens are encrypted at rest and never returned. The worker-only `POST /v1/runtide/session-resources/{resource_id}/git-credential` extension returns one active resource credential to the claiming session token with `Cache-Control: no-store`. |
 | Environment work | List, long-poll (`block_ms`, `reclaim_older_than_ms` default 5000), stats, retrieve/update metadata, ack, heartbeat with optimistic `expected_last_heartbeat`, and graceful/forced stop over `queued → starting → active → stopping → stopped`. `FOR UPDATE SKIP LOCKED` claims; poll-only base64url JSON `secret` carrying `sessions_token`; claim generation rotation fences stale tokens with `412`. Abandoned `stopping` work is finalized to `stopped` by the background maintenance reaper (5-second cadence) after a 300s grace period and is never reclaimed to a new worker; expired `stopping` rows no longer block subsequent work or session updates while awaiting reaper settlement. Archiving an environment rejects all work endpoints with `404`. |
 | Credentials & admin | Workspace API keys (work retrieve/update and client routes), environment service keys (`ma_env_...`, Bearer-only and path-scoped to one environment's work list/poll/stats/ack/heartbeat/stop), claim-bound session tokens (`ma_st_...`, allowed on worker-reachable session routes, attached files/declared skills/attached memory stores, and own heartbeat/stop), and `/v1/runtide/admin/**` management routes with CLI wrappers. Session tokens are fenced inside write transactions and streams; archiving/terminating a session stops work and revokes tokens. |
-| Server harness | Pluggable Lane A `HarnessDriver` contract and `HarnessRegistry` (ADR 0036) with built-in `native@1` driver (`subagents: true`, ADR 0045) plus `/v1/runtide/admin/harnesses`, `/v1/runtide/admin/workspaces/harness`, and `/v1/runtide/admin/agents/{agent_id}/harness` management endpoints (zero intrusion on `/v1/agents`). `HarnessRegistry::register` enforces descriptor identity and Lane A `server_loop` invariants; agent creation, update, and Admin harness binding validate `HarnessCapabilities` atomically inside `FOR UPDATE` / `FOR KEY SHARE` transactions; `HarnessRuntime` builds the authoritative `ToolCatalog` itself (drivers never supply tool policies), guards driver steps with a bounded outer timeout, and enforces `validate_session_execution` fail-closed at runtime (including rejecting `multiagent` execution when `subagents` is `false`, while preserving Anthropic `/v1/agents` CRUD storage of `multiagent`). On multiagent `native@1` sessions, coordinators delegate to pinned roster members via the server-internal `delegate_to_agent` tool (depth limit 1, bounded by `MA_MULTIAGENT_MAX_CONCURRENT_THREADS` and `MA_MULTIAGENT_MAX_THREADS_PER_SESSION`), spawning durable per-thread `session_threads` and `harness_runs` with atomic mixed-call commits, wait-state priority (`waiting_confirmation` > `waiting_custom_tool` > `waiting_worker` > `waiting_thread`), thread-scoped context projection and per-thread/aggregate status and usage accounting, targeted vs broadcast interrupts, and shared session `environment_work` lifecycle. Provides durable runs, lease-epoch fencing, recovery, tool confirmation/custom tools, `requires_action`, interrupt, retries with `retrying`/`exhausted`/`terminal` statuses, deterministic provider context/replay metadata, and SSE live `event_start`/`event_delta` preview frames. MCP servers use Streamable HTTP; active `mcp_toolset` tools are discovered and exposed as `{server}_{tool}`, permissions follow the toolset config, vault `static_bearer` and `mcp_oauth` credentials inject Bearer auth (proactively refreshing near expiry and refreshing once after a 401/403 initialize failure), and calls emit canonical `agent.mcp_tool_use`/`agent.mcp_tool_result` events. Configured `AcpBridgeDriver` drivers (`MA_ACP_HARNESSES_JSON`, ADR 0037) are standard Zed ACP v1 JSON-RPC 2.0 clients: `initialize` (integer protocolVersion 1) → `session/new` (absolute `cwd`, `mcpServers: []`) → `session/prompt` (camelCase `sessionId`, text content blocks). Stdio sessions use a full-duplex pump for forward-compatible `session/update` notifications, answer `session/request_permission` with `deny` (default) or explicit `allow_once` and return JSON-RPC `-32601` for unsupported reverse methods such as `fs/*`/`terminal/*`; normal completion sends no `session/cancel`, while cancellation sends standard camelCase `sessionId`. Default capabilities advertise only `server_loop` and `interrupt` (worker tool dispatch, custom/MCP tools, confirmation, subagents, steering, and compaction are false), so agents requiring Runtide-managed tools fail closed on admission. Production requires absolute stdio `cwd`/command plus `MA_ACP_ALLOW_STDIO_IN_PRODUCTION=true`, or public HTTPS HTTP endpoints. |
+| Server harness | Pluggable Lane A `HarnessDriver` contract and `HarnessRegistry` (ADR 0036) with built-in `native@1` driver (`subagents: true`, ADR 0045) plus `/v1/runtide/admin/harnesses`, `/v1/runtide/admin/workspaces/harness`, and `/v1/runtide/admin/agents/{agent_id}/harness` management endpoints (zero intrusion on `/v1/agents`). `HarnessRegistry::register` enforces descriptor identity and Lane A `server_loop` invariants and rejects duplicate `(id, version)` registrations; agent creation, update, and Admin harness binding validate `HarnessCapabilities` atomically inside `FOR UPDATE` / `FOR KEY SHARE` transactions; `HarnessRuntime` builds the authoritative `ToolCatalog` itself (drivers never supply tool policies), guards driver steps with a bounded outer timeout, and enforces `validate_session_execution` fail-closed at runtime (including rejecting `multiagent` execution when `subagents` is `false`, while preserving Anthropic `/v1/agents` CRUD storage of `multiagent`). On multiagent `native@1` sessions, coordinators delegate to pinned roster members via the server-internal `delegate_to_agent` tool (depth limit 1, bounded by `MA_MULTIAGENT_MAX_CONCURRENT_THREADS` and `MA_MULTIAGENT_MAX_THREADS_PER_SESSION`), spawning durable per-thread `session_threads` and `harness_runs` with atomic mixed-call commits, wait-state priority (`waiting_confirmation` > `waiting_custom_tool` > `waiting_worker` > `waiting_thread`), thread-scoped context projection and per-thread/aggregate status and usage accounting, targeted vs broadcast interrupts, and shared session `environment_work` lifecycle. Provides durable runs, lease-epoch fencing, recovery, tool confirmation/custom tools, `requires_action`, interrupt (including waking idle `requires_action` turns to close open calls and settle idle `end_turn`, while normal-idle interrupts are no-ops), retries with `retrying`/`exhausted`/`terminal` statuses, deterministic provider context/replay metadata, and SSE live `event_start`/`event_delta` preview frames. For `native@1`, each step's system prompt appends a deterministic `<available_skills>` catalog for the executing thread's own declared custom skills, resolved per thread to name, description, and the worker-aligned `skills/<sanitized-directory>/SKILL.md` location (built-in/unresolvable/conflicting entries skipped, descriptions normalized, XML-escaped, and bounded to 1024 characters, sorted by name/location/description, with no empty section); ACP drivers keep their own context assembly and receive no injected skills catalog. MCP servers use Streamable HTTP; active `mcp_toolset` tools are discovered and exposed as `{server}_{tool}`, permissions follow the toolset config, vault `static_bearer` and `mcp_oauth` credentials inject Bearer auth (proactively refreshing near expiry and refreshing once after a 401/403 initialize failure), and calls emit canonical `agent.mcp_tool_use`/`agent.mcp_tool_result` events. MCP tool discovery uses explicit paginated `tools/list` under one overall deadline and fails closed on deployment-configured limits (`MA_MCP_DISCOVERY_TIMEOUT_SECONDS=30`, `MA_MCP_MAX_LIST_PAGES=64`, `MA_MCP_MAX_TOOLS=2048`, `MA_MCP_MAX_CURSOR_BYTES=65536`, `MA_MCP_MAX_TOOL_NAME_BYTES=256`, `MA_MCP_MAX_TOOL_SCHEMA_BYTES=65536`, `MA_MCP_MAX_CATALOG_BYTES=4194304`, `MA_MCP_MAX_PAGE_RESPONSE_BYTES=8388608`, `MA_MCP_MAX_DESCRIPTION_CHARS=2048`); successful discovery is cached in memory per workspace, canonical server URL, credential binding, and token fingerprint for `MA_MCP_LIST_CACHE_TTL_SECONDS=60` (`0` disables caching), with global LRU caps `MA_MCP_LIST_CACHE_MAX_BYTES=67108864` and `MA_MCP_LIST_CACHE_MAX_ENTRIES=256`; failed discovery is not cached, entries expire or invalidate on authentication failure and credential refresh/rotation, and the cache does not subscribe to `tools/list_changed`; raw JSON/SSE pages are capped before parsing at `max(MA_MCP_MAX_PAGE_RESPONSE_BYTES, 2 * MA_MCP_MAX_CATALOG_BYTES)`, descriptions strip Unicode tag and invisible control characters, normalize whitespace, and truncate by Unicode scalar value, and overlong tool names are rejected rather than renamed. Discovery violations return no partial catalog and surface `mcp_connection_failed_error` with the server name, limit name, and observed value or cap. Configured `AcpBridgeDriver` drivers (`MA_ACP_HARNESSES_JSON`, ADR 0037) are standard Zed ACP v1 JSON-RPC 2.0 clients: `initialize` (integer protocolVersion 1) → `session/new` (absolute `cwd`, `mcpServers: []`) → `session/prompt` (camelCase `sessionId`, text content blocks). Stdio sessions use a full-duplex pump for forward-compatible `session/update` notifications, answer `session/request_permission` with `deny` (default) or explicit `allow_once` and return JSON-RPC `-32601` for unsupported reverse methods such as `fs/*`/`terminal/*`; normal completion sends no `session/cancel`, while cancellation sends standard camelCase `sessionId`. Default capabilities advertise only `server_loop` and `interrupt` (worker tool dispatch, custom/MCP tools, confirmation, subagents, steering, and compaction are false), so agents requiring Runtide-managed tools fail closed on admission. Production requires absolute stdio `cwd`/command plus `MA_ACP_ALLOW_STDIO_IN_PRODUCTION=true`, or public HTTPS HTTP endpoints. |
 | Built-in web tools | `agent_toolset_20260401` `web_fetch` and `web_search` are validated/enabled per toolset configs and executed server-side by the harness (ADR 0044); canonical `agent.tool_use`/`agent.tool_result` events and `harness_tool_calls` family `web` (never worker-dispatched). `web_fetch` enforces SSRF/DNS pinning, redirect, timeout, size, and text content-type limits; `web_search` uses the configured Tavily-compatible backend and fails closed when unconfigured. |
-| Reference worker | `ma-worker` official-protocol worker: poll/ack/heartbeat/stop, claim-bound session token, resumable session event stream, per-thread `SessionToolState` scheduling (unconfirmed `always_ask` calls block only their own thread), optional `session_thread_id` echo on `user.tool_result`, deterministic `user.tool_result` submission, hydration of attached files, deduplicated union of coordinator and resolved multiagent roster custom skills (failing closed on version/directory conflicts; unmodified official SDK/CLI workers hydrate only top-level `session.agent.skills`), memory stores, and `github_repository` clones, read-write memory write-back with CAS preconditions, and sandbox tools (bash with process-group timeout/cancellation, read/write/edit/glob/grep with path confinement). Production uses the container sandbox provider or the Kubernetes Pod sandbox provider (ADR 0043): each claimed work item runs a persistent session container/Pod reused across `bash` tool calls with CPU/memory/PID/disk limits, read-only mounts, and either `none` egress (default, no network) or, for the container provider only, `proxied` egress (per-session internal network with DNS pinned to `127.0.0.1` plus a fixed-port per-session host-side HTTP(S) proxy listener), driven through the Docker API (`bollard`) for the default `docker` runtime and through the runtime CLI for `podman` or absolute-path runtimes. In `proxied` mode the proxy intercepts TLS with an ephemeral per-session CA whose public certificate is mounted read-only via `SSL_CERT_FILE`/`GIT_SSL_CAINFO`, enforces the exact host/port allowlist with strict DNS/global-IP checks and pinned addresses, rejects ambiguous request paths and chunked trailers, strips hop-by-hop and client credential headers, and injects host-side credentials resolved from the existing session Git credential endpoint only after destination and SNI/Host validation; redirects are not followed and non-HTTP egress is blocked. Docker internal networking still exposes the host bridge gateway, so `proxied` mode requires the deployment-enforced host/network firewall prerequisite in [ADR 0042](adr/0042-proxied-egress-host-firewall-prerequisite.md), a fixed proxy port (`MA_SANDBOX_CONTAINER_EGRESS_PROXY_PORT`, default `3128`), and `MA_SANDBOX_CONTAINER_EGRESS_HOST_GATEWAY_FIREWALL_ACKNOWLEDGED=true`; worker startup and Helm rendering fail closed without them. Containers carry `runtide.managed`, `runtide.worker_id`, `runtide.work_id`, and `runtide.claim_generation` labels, reuse only an exact active claim, and are reconciled/reclaimed on startup, idle timeout, quota, work completion, stop, lease loss, and shutdown; timeouts/cancellation kill only the in-container process tree; the local subprocess sandbox stays development-only. |
-| Deployments | Create/list/get/update/archive/pause/unpause/run deployments and list/get deployment runs. Strict wire validation (including cron expression/IANA timezone and reject-unknown-fields), synchronous manual run session creation, encrypted deployment GitHub resource tokens, workspace RLS, and a restart-safe background scheduler with per-occurrence dedupe, deterministic 0-29s jitter, stale-run sweep, and auto-pause on fatal scheduled failures. |
+| Reference worker | `ma-worker` official-protocol worker: poll/ack/heartbeat/stop, claim-bound session token, resumable session event stream, per-thread `SessionToolState` scheduling (unconfirmed `always_ask` calls block only their own thread), optional `session_thread_id` echo on `user.tool_result`, deterministic `user.tool_result` submission, hydration of attached files, deduplicated union of coordinator and resolved multiagent roster custom skills (custom-only hydration: `type: anthropic` entries are skipped with a debug log carrying only `skill_id` and never fetched, malformed entries without `skill_id` are skipped, and version/directory conflicts fail closed; unmodified official SDK/CLI workers hydrate only top-level `session.agent.skills`), memory stores, and `github_repository` clones, read-write memory write-back with CAS preconditions, and sandbox tools (bash in a persistent per-claim shell with cwd/env/background-job state across calls, per-call timeout/cancellation, `restart`, and Gone-until-restart semantics per ADR 0050; read/write/edit/glob/grep with path confinement and newest-first glob ordering). Production uses the container sandbox provider or the Kubernetes Pod sandbox provider (ADR 0043): each claimed work item runs a persistent session container/Pod reused across `bash` tool calls, with the persistent shell bounded to that claim with CPU/memory/PID/disk limits, read-only mounts, and either `none` egress (default, no network) or, for the container provider only, `proxied` egress (per-session internal network with DNS pinned to `127.0.0.1` plus a fixed-port per-session host-side HTTP(S) proxy listener), driven through the Docker API (`bollard`) for the default `docker` runtime and through the runtime CLI for `podman` or absolute-path runtimes. In `proxied` mode the proxy intercepts TLS with an ephemeral per-session CA whose public certificate is mounted read-only at `/run/runtide/ca.pem` and exposed through the standard CA trust variables `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `PIP_CERT` (system trust store unchanged; ADR 0051), enforces the exact host/port allowlist with strict DNS/global-IP checks and pinned addresses, rejects ambiguous request paths and chunked trailers, strips hop-by-hop and client credential headers, and injects host-side credentials resolved from the existing session Git credential endpoint only after destination and SNI/Host validation; redirects are not followed and non-HTTP egress is blocked. Docker internal networking still exposes the host bridge gateway, so `proxied` mode requires the deployment-enforced host/network firewall prerequisite in [ADR 0042](adr/0042-proxied-egress-host-firewall-prerequisite.md), a fixed proxy port (`MA_SANDBOX_CONTAINER_EGRESS_PROXY_PORT`, default `3128`), and `MA_SANDBOX_CONTAINER_EGRESS_HOST_GATEWAY_FIREWALL_ACKNOWLEDGED=true`; worker startup and Helm rendering fail closed without them. Containers carry `runtide.managed`, `runtide.worker_id`, `runtide.work_id`, and `runtide.claim_generation` labels, reuse only an exact active claim, and are reconciled/reclaimed on startup, idle timeout, quota, work completion, stop, lease loss, and shutdown; timeouts/cancellation/exit/transport loss kill the persistent shell and its background jobs while keeping the healthy container/Pod, and further calls are refused until `restart: true`; claim cleanup kills the shell; the local subprocess sandbox stays development-only. |
+| Deployments | Create/list/get/update/archive/pause/unpause/run deployments and list/get deployment runs. Strict wire validation (including cron expression/IANA timezone and reject-unknown-fields), synchronous manual run session creation, encrypted deployment GitHub resource tokens, workspace RLS, and a restart-safe background scheduler with bounded oldest-first catch-up (at most 20 occurrences per deployment per tick), per-occurrence dedupe, deterministic 0-29s jitter, stale-run sweep, and auto-pause on fatal scheduled failures. |
 | Models | Read-only `GET /v1/models` and `GET /v1/models/{model_id}` proxy the configured Anthropic-compatible provider, forwarding cursor/limit/`beta=true` parameters and returning the provider's cursor envelope unchanged. |
 | Dreams | Create/list/get/cancel/archive persisted dreams (`pending`, `running`, `completed`, `failed`, `canceled`) with strict input/model/instruction validation, `memory_store` and `sessions` reference checks, workspace RLS, and audit records. Creation stores a `pending` dream with empty outputs and zero usage; cancel is idempotent for `canceled` and rejects terminal dreams; archive requires a terminal status. Dream execution is not performed by a background worker in this repository. |
-| Tunnels and certificates | Control-plane resources and credentials only: tunnel create/list/get/archive, reveal/rotate connector token, and certificate create/list/get/archive. Connector tokens are encrypted at rest with the workspace DEK and AAD and returned only by reveal/rotate with `Cache-Control: no-store`; rotation audit records the optional reason. CA certificates must be a single PEM X.509 certificate without private-key material; the server stores the DER SHA-256 fingerprint and expiry, enforces at most two non-archived certificates, and archiving a tunnel archives its certificates. No tunnel data-plane or connector runtime is implemented: generated `t-*.tunnels...` domain values are stored identifiers and do not route MCP traffic. |
-| User profiles | Create/list/get/update profiles and create enrollment URLs. Relationships are `external`, `resold` (requires `name`), or `internal`; metadata enforces 16 pairs/64-character keys/512-character values on create and merge-patch update. Enrollment URLs use a 256-bit random token stored only as SHA-256, expire after 24 hours, are built from `MA_SERVER_BASE_URL` under `/user-profiles/enrollment/{token}`, and return `Cache-Control: no-store`. |
-| Legacy completions | `POST /v1/complete` validates the pinned legacy completion request shape (`model`, `prompt`, `max_tokens_to_sample`, sampling parameters, metadata, optional `stream: false`) and proxies the configured provider's `/v1/complete` endpoint. Streaming and invalid/unknown fields return `400`. |
-| Operations & enterprise | Structured JSON/text logs with sensitive-field redaction, Prometheus `/metrics`, optional OTLP/HTTP request-span export, per-workspace rate limits, active-session quotas, token usage/cost ledger and budget enforcement, OIDC/JWT auth, RBAC roles, principals and service accounts, audit-log query routes, and forced PostgreSQL RLS under non-owner application roles. Pre-authentication per-TCP-peer-IP rate limiting for `/v1/**` routes (`/healthz`, `/readyz`, `/metrics` exempt; bounded per-entry bucket eviction; buckets are per server replica and ignore `X-Forwarded-For`) and a global concurrent-auth budget run before credential extraction (`MA_AUTH_RATE_LIMIT_PER_MINUTE`, `MA_AUTH_MAX_CONCURRENT`). |
+| Tunnels and certificates | Control-plane resources and credentials only: tunnel create/list/get/archive, reveal/rotate connector token, and certificate create/list/get/archive. Connector tokens are encrypted at rest with the workspace DEK and AAD and returned only by reveal/rotate with `Cache-Control: no-store`; rotation audit records the optional reason. CA certificates must be a single PEM X.509 certificate without private-key material and must be within their inclusive UTC `notBefore`..`notAfter` validity window at registration time (expired, not-yet-valid, or reversed-window certificates return `400 invalid_request_error`); the server stores the DER SHA-256 fingerprint and expiry, enforces at most two non-archived certificates, and archiving a tunnel archives its certificates. No tunnel data-plane or connector runtime is implemented: generated `t-*.tunnels...` domain values are stored identifiers and do not route MCP traffic. |
+| User profiles | Create/list/get/update profiles and create enrollment URLs. Relationships are `external`, `resold` (requires `name`), or `internal`; metadata enforces 16 pairs/64-character keys/512-character values on create and merge-patch update. Enrollment URLs use a 256-bit random token stored only as SHA-256, expire after 24 hours, are built from the effective server base URL under `/user-profiles/enrollment/{token}`, and return `Cache-Control: no-store`. The effective base URL comes from `MA_SERVER_BASE_URL`, falls back to `MA_BASE_URL` when unset or blank, and otherwise defaults to `http://127.0.0.1:8080`; config loading rejects non-http(s) URLs, credentials, query, and fragment, and the production profile requires https. Issuance revalidates the in-memory base URL as a runtime guard before generating a token or storing a row, returning `500 api_error` for an empty or invalid state value without inserting an enrollment row. The URL targets an external frontend/consumer: Runtide does not serve `/user-profiles/enrollment/{token}`, so the link is not directly consumable on a standalone Runtide deployment. `trust_grants` is a response-only pinned schema field (`BetaUserProfile` requires it; the pinned create/update request bodies have no setter): Runtide stores `{}` at creation and has no path to populate it (no trust-grant issuance, update, or state transitions), so responses return `{}`. |
+| Legacy completions | `POST /v1/complete` validates the pinned legacy completion request shape (`model`, `prompt`, `max_tokens_to_sample`, sampling parameters, metadata, optional `stream: false`) and proxies the configured provider's `/v1/complete` endpoint. Streaming and invalid/unknown fields return `400`. After request validation it checks the workspace monthly token budget and returns `429 rate_limit_error` without calling the provider when the budget is already reached. After a successful provider response it records one `usage_ledger` row priced from workspace `model_prices`, using `session_id` `sys:v1/complete` and attempt id `compl_<workspace id>_<upstream completion id>`; the response shape is unchanged and never includes usage. |
+| Operations & enterprise | Structured JSON/text logs with sensitive-field redaction, Prometheus `/metrics`, optional OTLP/HTTP request-span export, per-workspace rate limits, active-session quotas, token usage/cost ledger and budget enforcement (harness model attempts and legacy `/v1/complete`), OIDC/JWT auth, RBAC roles, principals and service accounts, audit-log query routes, and forced PostgreSQL RLS under non-owner application roles. Pre-authentication per-TCP-peer-IP rate limiting for `/v1/**` routes (`/healthz`, `/readyz`, `/metrics` exempt; bounded per-entry bucket eviction; buckets are per server replica and ignore `X-Forwarded-For`) and a global concurrent-auth budget run before credential extraction (`MA_AUTH_RATE_LIMIT_PER_MINUTE`, `MA_AUTH_MAX_CONCURRENT`). |
 | Request pipeline | Route-specific `anthropic-beta` validation: `managed-agents-2026-04-01` on Managed Agents routes; `managed-agents-2026-04-01` or `agent-memory-2026-07-22` on memory-store routes; `mcp-tunnels-2026-06-22` required on tunnel routes; `dreaming-2026-04-21` or `managed-agents-2026-04-01` on dream routes; optional on Files, Skills, Models, User profiles, and Complete for the official SDK defaults. `anthropic-version` validation (`2023-06-01`/`2026-10-21`), body size cap, route-family credential dispatch, `anthropic-workspace-id` binding, `Idempotency-Key` replay/conflict handling, and centralized `Cache-Control: no-store` / `Pragma: no-cache` on `/v1` responses. |
 | Probes | `GET /healthz`, `GET /readyz` (database ping + full migration set, order, and checksum check). |
 
@@ -85,6 +86,18 @@ configured, with https required for the server public base URL, OIDC issuer/JWKS
 OTLP, and `MA_WEB_SEARCH_ENDPOINT` endpoints; the local KMS, local blob directory, and local subprocess sandbox remain
 development-only. The `production` profile also requires a separate privileged
 `MA_DATABASE_BACKGROUND_URL` and rejects `MA_AUTO_MIGRATE=true`.
+
+Webhook subscriptions and delivery are out of scope. The pinned snapshot declares no webhook
+subscription or delivery operation under `paths`; its top-level `webhooks` section defines 43
+webhook delivery payload operations (`webhooks[<event>].post`, for example
+`BetaSessionCreatedWebhook`), and its components define 45 `BetaWebhook*` schemas (44 event-data
+schemas plus `BetaWebhookEvent`). Those payload operations and schemas do not mean Runtide delivers
+webhooks: Runtide implements no webhook subscription API, outbound webhook deliverer, or
+retry/signing machinery, so none of the 43 pinned webhook events is delivered. Event delivery in
+Runtide is limited to the session and thread event log, cursor listing, and SSE streams
+(`GET /v1/sessions/{id}/events`, `GET /v1/sessions/{id}/events/stream`, and the thread `/events` and
+`/stream` equivalents); those implemented event surfaces are separate from webhooks and emit
+nothing to external webhook endpoints.
 
 ## Release checks
 
@@ -99,11 +112,13 @@ smokes, the Tier 2 official C# (`Anthropic` 13.22.0), Ruby (`anthropic` 2.22.0),
 matrix (Python/TypeScript/Go `EnvironmentWorker` and `ant` CLI), the pinned OpenAPI surface and
 pin consistency checks, the real MinIO/S3 integration test, and the container sandbox Docker API
 end-to-end test (ADR 0032). The weekly and manually dispatched `upstream-drift` workflow runs
-`scripts/check-upstream-drift.py` against live SDK registries, the latest
-`anthropics/anthropic-cli` GitHub release, and a configured upstream OpenAPI URL
-(`RUNTIDE_UPSTREAM_OPENAPI_URL`); missing or unreachable upstream sources fail the run, and the live
-report currently shows upstream Tier 1 version drift (TypeScript, Python, Java) and the pinned
-`ant` CLI release behind the latest GitHub release rather than all pins being current. The
+`scripts/check-upstream-drift.py` against live SDK registries and the latest
+`anthropics/anthropic-cli` GitHub release, and compares the pinned OpenAPI digest against a
+configured upstream URL (`RUNTIDE_UPSTREAM_OPENAPI_URL`). When that URL is unset, the workflow runs
+the script with `--skip-openapi` and records OpenAPI as skipped rather than failing; a configured
+but unreachable OpenAPI URL, an unreachable SDK/CLI source, or reported drift exits non-zero. Live
+drift status is reported by the latest `upstream-drift` workflow run/job summary; `spec/pins.md`
+records the pinned versions, which must not be assumed current without checking that report. The
 automated tag workflow builds and publishes container images, SBOM,
 checksums, and conditional signatures; `release-publish` adds development-preview release notes
 for `0.x` versions and marks `0.x`/prerelease versions as GitHub pre-releases, while stable releases
@@ -131,17 +146,111 @@ page:
 - SSE streams support the resume extension (`?replay=1` and `Last-Event-ID: <seq>`) on session and
   thread event streams; without either, the default stream delivers only events emitted after open.
   A session event stream closes after delivering `session.status_terminated`; a stream opened for an
-  already-terminated session closes after replaying any backlog.
+  already-terminated session closes after replaying any backlog. Session deletion emits
+  `session.deleted` and terminates active session and thread streams after any earlier buffered
+  events; streams opened after deletion return `404 not_found_error` (ADR 0048).
 - Acceptance matrix ([ADR 0007](adr/0007-compatibility-acceptance-and-release.md),
   [ADR 0010](adr/0010-credential-dispatch-and-idempotency.md),
   [ADR 0032](adr/0032-tier2-compatibility-and-upstream-drift.md), superseding the deferral clauses
   of [ADR 0014](adr/0014-pre-1.0-release-policy.md)): Tier 1 official SDKs (Python, TypeScript, Go,
   Java) and official worker helpers are required on every PR and release; Tier 2 official SDKs
   (C#, Ruby, PHP) run in `sdk-compat-tier2` and are required by `release-gate`; the scheduled
-  upstream drift workflow reports SDK/CLI/OpenAPI drift and fails on missing/unreachable upstream
-  sources.
+  upstream drift workflow reports SDK/CLI drift and configured OpenAPI digest drift, records the
+  OpenAPI check as skipped when `RUNTIDE_UPSTREAM_OPENAPI_URL` is unconfigured, and fails on
+  configured unreachable sources or reported drift.
 
 ## Known deltas
+
+- Persistent bash shell and `restart` (ADR 0050): the `agent_toolset_20260401` bash tool schema
+  advertises a persistent shell and optional `restart: boolean`; an upgraded `ma-worker` keeps
+  cwd/env/background jobs within one claim and refuses commands after the shell is gone until
+  `restart: true`, while a healthy container/Pod stays. Older Runtide worker binaries remain
+  wire-compatible but predate this behavior: they run one-shot commands, ignore `restart` when a
+  command is also present, and reject restart-only calls as a missing command. The official
+  SDK/CLI workers implement the pinned persistent-shell and `restart` semantics. No worker protocol
+  event shape or database schema changes.
+- Agent model options: agent create/update and session model overrides validate and normalize
+  `model.effort` (`low`, `medium`, `high`, `xhigh`, `max`; bare string or `{"type": level}`) and
+  `model.speed` (`standard`, `fast`). Every Anthropic Messages request made by the built-in
+  `native@1` harness through `ma-provider` (normal steps, compaction, retries, and the outcome
+  judge, which resolves the same agent snapshot model) forwards stored options through pinned
+  `opencode-ai` 0.1.1 `AnthropicOptions`: `effort` becomes `output_config.effort`, and `speed`
+  becomes the Messages `speed` field while the SDK adds the `fast-mode-2026-02-01`
+  `anthropic-beta` value (including when `speed` is explicitly `standard`). When both fields are
+  absent (or given as `null` at the API boundary and omitted from the stored model), no
+  `provider_options` are attached, so the provider request body and headers stay unchanged (no
+  `output_config`, `speed`, or fast-mode beta entry). Omitting `model.effort` does not resolve to
+  a per-model default at save time as the upstream spec prose describes; it stays absent and the
+  provider default applies. Runtide does not pre-validate per-model effort/speed capability;
+  unsupported combinations pass through and are rejected by the upstream provider as request
+  errors. Malformed stored option values fail route resolution with a non-retryable
+  `model_request_failed_error` before any request is sent rather than being dropped. ACP Lane A
+  harnesses receive only the model id through `session/set_config_option` and do not forward
+  `effort` or `speed`.
+- Outcome evaluation (ADR 0047): `user.define_outcome` starts work and evaluation spans/aggregates
+  follow the pinned event schemas without new wire fields or migrations. Current deviations from
+  spec prose/reference details: `max_iterations_reached` settles idle `end_turn` directly without
+  a final acknowledgment model turn; each start span is followed by one immediate
+  `span.outcome_evaluation_ongoing` heartbeat (no periodic additional heartbeats); file rubrics are
+  resolved lazily on each evaluation iteration (not cached across iterations or restarts; files
+  over 1 MiB or 262,144 characters fail) and a rubric-resolution failure emits a `failed` end span
+  linked to its start span instead of an unlinked verdict; `needs_revision` followed by budget
+  exhaustion or supersession leaves a non-terminal `needs_revision` aggregate row while the turn
+  settles idle; interrupt or budget stop before a start span leaves the aggregate at its last
+  non-terminal state (`pending`, `running`, or `needs_revision`) with `completed_at = null`, and
+  `running` retains the latest verdict explanation while revising; the judge reuses the primary thread's agent snapshot model through the existing
+  provider route (no auxiliary judge model configuration) and its usage appears on the end span
+  and in `usage_ledger` under a synthetic `matt_outcome_` attempt id but not in `sessions.usage`
+  or thread usage. Server feedback `user.message` events are written only by the harness with the
+  exact `<outcome_feedback iteration="N">...</outcome_feedback>` envelope; a client `user.message`
+  or `user.interrupt` before a start span supersedes the active outcome without a span and leaves
+  its existing aggregate row unchanged. Because `user.message` has no server-marker field, a
+  client-authored `user.message` matching that exact envelope is indistinguishable from server
+  feedback for outcome derivation (clients must not author it). Judge explanations are trimmed and
+  capped at 4,096 characters on end spans, aggregates, and feedback. Evidence redaction treats
+  secret/token/password/authorization/authentication/credential/cookie/api-key keys (including
+  `auth` segments and camelCase auth headers) and bearer/key-prefixed values as sensitive while
+  leaving unrelated names such as `author` and bare `key` fields unredacted; any historical tool
+  error, `session.error`, or non-zero `exit_code` in the session trajectory is sticky and prevents
+  `satisfied` even if a later retry succeeds. Outcome evaluation skips while any session tool call
+  is open (including parked children) and resumes after the settling result; multiagent evaluation
+  is primary-thread/session scoped and judges primary-visible evidence with child thread ids.
+- Multimodal content projection (ADR 0046): `user.message` and tool-result `image`/`document`
+  blocks are preserved verbatim in canonical events and SSE and projected to providers in original
+  order. API validation rejects empty or malformed base64 (including mixed standard/URL-safe
+  alphabets and non-canonical trailing bits), image MIME types outside `image/png`, `image/jpeg`
+  (`image/jpg` normalizes to `image/jpeg`), `image/gif`, `image/webp`, document base64 MIME types
+  outside `application/pdf`/`text/plain`, non-`text/plain` document text sources, non-`http(s)` or
+  credential-bearing URLs, and media limits (5 MiB per image, 32 MiB per document or per content
+  array, 100 media blocks per content array, URLs ≤4096 bytes, file ids ≤128 bytes). The 100-block
+  and 32 MiB platform limits apply per content array and do not bound media accumulated across
+  multi-turn history or MCP-generated media outside a single MCP result's budget; aggregate
+  requests exceeding provider limits may be explicitly rejected by the provider.
+  Unknown/malformed stored blocks, redacted markers, unavailable files, and unsupported provider
+  media become deterministic text placeholders rather than JSON dumps or silent drops; media-only
+  messages get `(see attached image)`, `(see attached document)`, or `(see attached content)`.
+  Workspace `file` sources are resolved per native driver step for `native@1` from active
+  post-checkpoint thread events through workspace-scoped file metadata plus blob storage and
+  inlined as base64 (no cross-step cache);
+  missing, unreadable, oversized, or cross-workspace files become
+  `[image: file <id> unavailable]` / `[document: file <id> unavailable]`. URL sources are validated
+  but not fetched by Runtide; user-message and tool-result URL media are forwarded to the
+  configured provider. Client-side invalid or oversized URLs degrade to placeholders, while
+  upstream acceptance of valid URL media (especially inside tool results) depends on provider/API
+  support, is not verified against a live Anthropic API offline, and upstream rejection surfaces
+  as an explicit request error rather than silent degradation. Document `title`/`context`/
+  `citations` pass through Anthropic native metadata for user messages; tool-result documents pass
+  `title` as the SDK filename and render `context`/`citations` as explicit text annotations because
+  the pinned SDK tool-result file part has no native metadata field. Error tool results degrade
+  media to text placeholders while preserving `is_error`. MCP image blocks and embedded image
+  resources become canonical image blocks subject to a per-result budget of 100 image blocks and
+  32 MiB decoded bytes, with over-budget images replaced by
+  `[MCP image omitted: media limit exceeded]`; audio, resource links, non-image binary resources,
+  and unknown MCP blocks become short text placeholders while `structured_content` keeps its JSON
+  fallback. Budgeting uses fixed per-media token estimates (1600 image, 2000 document), not
+  estimates derived from base64 byte size; truncation applies only to text, and compaction/ACP
+  output use deterministic `[image omitted: <media_type>]` /
+  `[document omitted: <media_type>]` placeholders without base64.
 
 - Built-in web tools (ADR 0044): `web_fetch` and `web_search` are executed by the server harness
   (`harness_tool_calls.family = "web"`), not by workers; worker result fencing still accepts only
@@ -154,6 +263,14 @@ page:
   `results` contract; optional bearer `MA_WEB_SEARCH_API_KEY`) and fails closed with `unavailable`
   when unset; production requires HTTPS and non-global destinations are rejected unless named in
   `MA_WEB_ALLOWED_HOSTS`. Managed Agents usage has no web-request counters, so none are reported.
+
+- `native@1` system-prompt skill exposure lists custom skills declared by the executing thread's
+  agent snapshot; it does not inline `SKILL.md` bodies, does not expose Anthropic built-in skill
+  entries, and omits unresolved or conflicting skill references. Worker hydration is custom-only:
+  `type: anthropic` entries are skipped and logged at debug level (with the `skill_id` only; their
+  contents are not fetched or logged), while custom skills load as the deduplicated union across
+  coordinator and roster threads. Both the worker and prompt exposure sanitize skill directories
+  identically. ACP drivers keep their own skill handling.
 
 - ACP Lane A harness behavior (ADR 0037): stdio uses a persistent multiplexed process pool with
   workspace/config-isolated keys by default (`max_processes=1`, `max_sessions_per_process=16`,
@@ -171,6 +288,15 @@ page:
   (`AcpToolCallObservation`) and are never projected into canonical `agent.tool_use` /
   `agent.tool_result` events, preserving SDK event pairing and avoiding `MissingToolResult`.
 
+- Loop guard: the built-in `native@1` driver runs with fixed `LoopGuardConfig::default()`
+  thresholds—a soft corrective hint at 3 consecutive identical tool calls or 5 consecutive
+  all-error tool rounds, and a hard step stop at 5 repeats or 7 error rounds. Evaluation scans only
+  the trailing model-request rounds bounded by the effective hard thresholds (see
+  [`crates/ma-harness/README.md`](../crates/ma-harness/README.md#loop-guard) and
+  `crates/ma-harness/src/loop_guard.rs`). There is no per-agent, per-session, or server
+  configuration path for these thresholds: `MA_*` environment variables and the admin harness
+  binding endpoints do not change them, and the server registry constructs `native@1` with the
+  default `NativeHarnessDriver`.
 - Models proxy: an upstream `404` on `GET /v1/models` is returned as `not_found_error` with
   message `model provider does not support listing models`; an upstream `404` on
   `GET /v1/models/{model_id}` remains `model not found`.
@@ -181,19 +307,54 @@ page:
   (including an empty string) upserts the key and only `null` deletes it; omitted keys are
   preserved. This deliberately differs from the upstream environment-metadata prose that
   describes empty-string deletion.
-- Session `stats.active_seconds` is currently a placeholder `0.0`; `stats.duration_seconds`
-  stops at `archived_at` once archived.
 - Work metadata patches accept at most 16 keys with key length ≤64 and string values ≤512 characters; `null` deletes a key.
 - `mcp_oauth_validate` is probe-first: a 2xx MCP initialize probe returns `valid` without calling
   the token endpoint; 401/403 triggers refresh when configured, and transport/429/5xx/redirect
   outcomes report `unknown` with scrubbed captures. OAuth refresh persists rotated tokens through a
   database lease and CAS before use; see ADR 0030.
+- MCP tool discovery and deferred exposure are bounded and fail-closed (ADR 0053 Phases 1-3):
+  unusually large but legitimate MCP servers may be rejected unless deployment limits are raised,
+  exceeding limits fails discovery and terminates the session through
+  `mcp_connection_failed_error` rather than truncating the catalog or returning an empty list,
+  and descriptions are Unicode-sanitized and truncated while tool names are never renamed.
+  Discovery runs from the harness step path on cache misses. Successful discovery is cached per
+  workspace/canonical URL/credential binding/token fingerprint with
+  `MA_MCP_LIST_CACHE_TTL_SECONDS` (default 60, `0` disables) and global LRU caps
+  `MA_MCP_LIST_CACHE_MAX_BYTES` (64 MiB) and `MA_MCP_LIST_CACHE_MAX_ENTRIES` (256); failed
+  discovery is not cached, eviction only causes rediscovery, and `tools/list_changed`
+  notifications are not subscribed. MCP exposure mode and thresholds are deployment configuration
+  only (`MA_MCP_LOAD_MODE`, `MA_MCP_MAX_EAGER_TOOLS`, `MA_MCP_MAX_EAGER_CATALOG_BYTES`,
+  `MA_MCP_SERVER_POLICIES_JSON`) and add no fields to the public agents, sessions, tools, or
+  events schemas. Under the default `auto` mode, large catalogs are deferred per thread; when any
+  server is deferred, the model request and canonical session event stream can contain Runtide's
+  internal `search_mcp_tools` and `select_mcp_tools` tools (reserved names, no new session event
+  types, only in deferred mode) recorded as canonical `agent.tool_use`/`agent.tool_result` with
+  `evaluated_permission: "allow"` when executed and completed `builtin` tool-call rows. A reserved
+  meta-tool name invoked on a thread without a deferred exposure plan is recorded with
+  `evaluated_permission: "deny"` and returns a fail-closed error result. Active deferred tool
+  selection is persisted internally in `harness_mcp_tool_state` in the same commit; agent
+  tool/MCP snapshot updates reset it and compaction clears the active set. Calls to inactive
+  deferred MCP tools fail closed with an error result instructing the model to call
+  `select_mcp_tools` first; active and eager MCP tools keep the existing canonical MCP event and
+  permission behavior. Clients consuming session events should tolerate these reserved internal
+  tool names.
 - Deployment schedules use a strict 5-field POSIX cron parser with IANA timezones. Archived
   deployments render `status: "active"` with `archived_at` set and empty `upcoming_runs_at`.
-  Scheduled fires apply a deterministic 0-29 second per-occurrence jitter; dedupe uses the
-  unjittered scheduled time. `POST /v1/deployments/{id}/run` executes synchronously and returns a
-  completed or failed run with HTTP 200. Deployment params reject `budget` because it is absent from
-  the pinned schema.
+  Background ticks run per server replica and each active scheduled deployment considers at most
+  20 occurrences per tick, oldest-first, between its last run (or schedule anchor, else creation
+  time) and the tick time. Recovery after downtime is bounded catch-up: due occurrences fire
+  oldest-first, and a claim advances `schedule_last_run_at` to the tick time, so when more than 20
+  occurrences are pending, the oldest 20 fire in that tick and the remaining pending occurrences
+  from that backlog are skipped rather than retried on later ticks. A batch that includes a
+  candidate whose deterministic 0-29 second per-occurrence jitter has not elapsed is deferred to a
+  later tick instead of advancing past it. Each occurrence is claimed atomically and deduplicated
+  on its unjittered scheduled time across replicas and restarts; pending runs older than 300
+  seconds are swept to `unknown_error` and their occurrence is not retried. Failed scheduled runs
+  record their error and later occurrences in the batch continue, except errors other than
+  `session_rate_limited_error` and `session_creation_rejected_error` auto-pause the deployment and
+  stop the batch, while those two leave it active. `POST /v1/deployments/{id}/run` executes
+  synchronously and returns a completed or failed run with HTTP 200. Deployment params reject
+  `budget` because it is absent from the pinned schema.
 - `/v1/models` proxies the configured provider; its exact model catalog is whatever that provider
   returns, and an unconfigured provider returns a typed server error. `anthropic-beta` is optional
   on Models routes for official SDK compatibility.
@@ -201,13 +362,50 @@ page:
   implemented: created dreams stay `pending` until canceled or archived; `running`,
   `completed`, and `failed` are accepted stored states in responses. `POST /v1/complete` proxies
   the configured provider's legacy completion endpoint and rejects streaming.
+- `POST /v1/complete` accounting is an operational extension layered on the provider proxy:
+  - Usage comes from the provider response's top-level `usage` object when it has at least one
+    valid non-negative integer token count (including nested `cache_creation` buckets). Omitted
+    recognized fields are recorded as `0` with the same `TokenUsage::from_json` semantics as the
+    harness; the server does not infer or fabricate missing fields. When `usage` is absent or
+    malformed, the server estimates `input_tokens` from the request `prompt` and `output_tokens`
+    from the response `completion` with the shared text-token estimator, logs a warning containing
+    only the fallback status and response key names, and records the estimate. The ledger row has
+    no estimated/measured marker; admin cost reports cannot distinguish the two.
+  - Rows are written only after the provider response validates and use provider id `anthropic`,
+    the response `model` for pricing, the fixed sentinel `session_id` `sys:v1/complete`, and
+    `attempt_id` `compl_<workspace id>_<upstream completion id>`. The workspace id keeps identical
+    upstream completion ids from different workspaces from colliding under the global
+    `usage_ledger.attempt_id` unique constraint. The sentinel is not a real session: it appears as
+    its own row in admin `GET /v1/runtide/admin/usage` `by_session`, while `sessions.usage` and
+    thread usage remain harness-model-attempt only. Reusing the same upstream completion id within
+    one workspace is a no-op via the `usage_ledger.attempt_id` unique constraint. An
+    `Idempotency-Key` replay returns the stored response without calling the provider or writing
+    another ledger row.
+  - The workspace monthly token budget is checked after request validation and before the provider
+    call; a reached budget returns `429 rate_limit_error` and skips the provider. Like the harness
+    path, enforcement is check-before-call and record-after-response, so concurrent requests can
+    slightly overshoot the configured budget. The shared request pipeline stores every non-5xx
+    response for 24 hours under an `Idempotency-Key`, so a budget `429` is replayed for that key
+    until the record expires; retrying after the budget is raised requires a new key.
+  - A ledger write failure is logged at error level and the already-produced `200` completion
+    response is still returned; the response wire shape is unchanged and never exposes usage.
 - Tunnel create ignores caller-supplied domains (the request has no domain field) and assigns a
   globally unique generated domain; revealing or rotating a token on an archived tunnel returns a
-  conflict error, and archiving a tunnel also archives its certificates. Tunnel support is
-  control-plane only: no connector or data-plane runtime serves MCP traffic through the generated
-  `t-*.tunnels...` domains. User-profile enrollment
-  URL creation stores only the token hash and expiry; there is no enrollment-token consumption
-  endpoint in the pinned surface.
+  conflict error, archiving a tunnel also archives its certificates, and registering a CA
+  certificate checks its X.509 validity window against the server's current UTC time. Tunnel
+  support is control-plane only: no connector or data-plane runtime serves MCP traffic through the
+  generated `t-*.tunnels...` domains. User-profile enrollment URL creation stores only the token hash and
+  24-hour expiry and returns `{base}/user-profiles/enrollment/{token}` using the effective server base
+  URL (`MA_SERVER_BASE_URL`, falling back to `MA_BASE_URL` when unset or blank, then the
+  `http://127.0.0.1:8080` default) for an external frontend/consumer to serve. Config loading
+  validates that base URL at startup (rejecting non-http(s) URLs, credentials, query, and fragment;
+  the production profile requires https), while the issuance handler revalidates the in-memory value
+  as a defense-in-depth guard and returns `500 api_error` before generating a token or inserting a
+  row if it is empty or invalid. Self-hosted Runtide does not implement a
+  `/user-profiles/enrollment/{token}` route (nor does the pinned surface define an enrollment-token
+  consumption endpoint), so the issued link returns `404` on a standalone Runtide deployment and is
+  not directly consumable there. Expired enrollment rows are not pruned automatically by the
+  retention job; rows remain until the owning user profile or workspace is deleted (cascade).
 - Production HTTPS guards reject non-https server public base URL (`MA_SERVER_BASE_URL`, falling
   back to `MA_BASE_URL`), OIDC issuer/JWKS, Vault address, S3 endpoint, and OTLP endpoint; S3
   plaintext `http` is accepted only for loopback development endpoints. Admin CLI credentials come
@@ -227,8 +425,16 @@ page:
 - Memory `view=basic|full` is supported; memory get/create/update default to `full` while the
   pinned spec defaults list to `basic` and caps `full` list reads at 20. Memory list `depth` and
   memory-version `session_id`/`api_key_id`/`operation` filters are rejected with `400`.
+- Proxied container egress trusts the ephemeral per-session CA through the standard client CA
+  environment variables `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS`,
+  `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `PIP_CERT` pointing at the read-only
+  `/run/runtide/ca.pem`; the container root filesystem is read-only, so the system trust store is
+  not modified and clients that ignore these variables still fail TLS verification (ADR 0051).
 - Skills content download returns the stored zip built from the uploaded files; files must share a
   top-level directory containing `SKILL.md`.
+- Skills list accepts `source=custom` and `source=anthropic`; `source=anthropic` always returns an
+  empty collection because Runtide stores only custom skills, and other source values return
+  `400 invalid_request_error`.
 - Skill responses carry both the pinned-spec field names and the official TypeScript SDK aliases
   (`display_title`/`display_name`, `latest_version`/`latest_version_id`) while the pinned spec and
   SDK versions carry different names (ADR 0012).
@@ -238,15 +444,18 @@ page:
   in CI against a local mock model provider, along with the pinned OpenAPI surface and
   dependency/image pin checks (`make spec-check`) and a real MinIO/S3 integration test against the
   MinIO digest pinned in `spec/pins.md`; `v*` tag pushes run the release checks above. The weekly
-  and manually dispatched upstream drift workflow reports live SDK/CLI/OpenAPI drift (ADR 0032);
-  the live report currently shows upstream Tier 1 version drift (TypeScript, Python, Java) and the
-  pinned `ant` CLI release behind the latest GitHub release, so pins are not claimed current.
+  and manually dispatched upstream drift workflow reports live SDK/CLI drift and configured
+  OpenAPI digest drift (ADR 0032), recording the OpenAPI check as skipped when
+  `RUNTIDE_UPSTREAM_OPENAPI_URL` is unconfigured; check the latest workflow run/job summary for
+  current drift status rather than assuming pins are current.
 - The local subprocess sandbox and local KMS implementation are development-only; the `production`
   deployment profile requires Vault Transit KMS + S3 blobs on the server and `container` or
   `kubernetes` sandbox + an https server URL on the worker, and rejects local providers. The `ma-worker` local sandbox
   confines built-in file tools with descriptor-relative no-follow walks (symlink and path-swap
-  escapes are rejected) and executes `bash` with process-group timeouts, but it is not a hardened
-  OS sandbox (`LocalProcess` isolation, no read-only mount, resource-limit, or egress enforcement).
+  escapes are rejected) and executes `bash` in a persistent per-claim shell with process-group
+  timeout/cancellation, `restart`, and Gone-until-restart semantics (ADR 0050; sanitized baseline
+  environment including `PS1`/`PS2`/`TERM`/`HISTFILE`), but it is not a hardened OS sandbox
+  (`LocalProcess` isolation, no read-only mount, resource-limit, or egress enforcement).
   The container provider runs one persistent session container per claimed work item and reuses
   it across `bash` tool calls; containers carry `runtide.managed`, `runtide.worker_id`,
   `runtide.work_id`, and `runtide.claim_generation` labels and are reused only for an exact active
@@ -256,10 +465,16 @@ page:
   workspace that is bind-mounted into the container). `proxied` egress adds a per-session internal
   network with DNS pinned to `127.0.0.1`, a host-side ephemeral-CA credential-injecting HTTP(S)
   proxy bound to the network gateway at a fixed port, exact allowlist/SSRF/path checks, and the
-  ADR 0042 host firewall acknowledgement; real upstream credentials stay host-side. Tool commands
-  execute through `docker exec` or the Docker
-  API exec endpoint; timeout or cancellation terminates only the in-container process tree and
-  keeps the healthy container, while work completion, stop, lease loss, idle reclamation,
+  ADR 0042 host firewall acknowledgement; the container receives the proxy URL variables and the
+  read-only public CA path through `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS`,
+  `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `PIP_CERT` (ADR 0051), while the root filesystem
+  stays read-only and the system trust store is not modified; real upstream credentials stay
+  host-side. Bash runs in one long-lived interactive shell process through `docker exec -i` or the
+  Docker API exec endpoint with attached stdin (`attach_stdin: true`); each shell records its pid file, and
+  timeout, cancellation, exit, restart, or cleanup kills the shell and background jobs through the
+  existing kill exec without removing the healthy container. A timeout/cancel/exit/transport loss
+  marks the shell gone and subsequent calls are refused until `restart: true`; the container is
+  reused across bash calls, while work completion, stop, lease loss, idle reclamation,
   per-worker container caps, and worker shutdown force-remove containers within the bounded
   cleanup timeout. Startup reconciliation removes only this worker's stale labeled containers and
   leaves foreign or unmanaged containers untouched; runtime-unavailable admission and
@@ -280,8 +495,9 @@ page:
   configured runtime as described in `docs/helm.md`.
   The Kubernetes Pod sandbox provider (`MA_SANDBOX_PROVIDER=kubernetes`) runs one persistent Pod
   per claimed work item in a dedicated namespace with the same claim labels, reuse, orphan/idle/
-  quota cleanup, and bounded removal, executing `bash` through the Kubernetes `pods/exec`
-  subresource and mounting only that sandbox's workdir and sealed read-only mirrors by `subPath`
+  quota cleanup, and bounded removal, executing `bash` in one long-lived shell over the Kubernetes
+  `pods/exec` WebSocket subresource with `stdin=true` channel-0 client frames and mounting only
+  that sandbox's workdir and sealed read-only mirrors by `subPath`
   from a shared PVC or node `hostPath` volume. Pods run as the worker workdir UID/GID with a
   read-only root filesystem, capabilities dropped, `allowPrivilegeEscalation: false`,
   `seccompProfile: RuntimeDefault`, no ServiceAccount token or service links, and a fixed

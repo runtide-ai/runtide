@@ -143,7 +143,7 @@ impl DockerApiBackend {
     #[allow(clippy::cognitive_complexity)]
     async fn start_exec(&self, spec: &ExecSpec) -> Result<ExecProcess, RuntimeError> {
         let exec_config = CreateExecOptions {
-            attach_stdin: Some(false),
+            attach_stdin: Some(spec.attach_stdin),
             attach_stdout: Some(true),
             attach_stderr: Some(true),
             tty: Some(false),
@@ -179,7 +179,7 @@ impl DockerApiBackend {
                 "container exec did not attach an output stream".to_owned(),
             ));
         };
-        drop(input);
+        let stdin = if spec.attach_stdin { Some(input) } else { None };
         let stream = output.filter_map(|item| async move {
             match item {
                 Ok(LogOutput::StdOut { message }) => Some(Ok(ExecChunk::Stdout(message.to_vec()))),
@@ -217,7 +217,11 @@ impl DockerApiBackend {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         });
-        Ok(ExecProcess { output, exit })
+        Ok(ExecProcess {
+            output,
+            exit,
+            stdin,
+        })
     }
 
     async fn inspect_network_gateway(&self, name: &str) -> Result<Option<IpAddr>, RuntimeError> {

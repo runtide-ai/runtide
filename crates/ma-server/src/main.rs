@@ -122,6 +122,8 @@ mod tests {
             harness_model_timeout_seconds: 300,
             harness_concurrency: 4,
             mcp_allowed_hosts: Vec::new(),
+            mcp_discovery: ma_server::config::McpDiscoveryConfig::default(),
+            mcp_exposure: ma_server::config::McpExposureConfig::default(),
             log_format: ma_server::config::LogFormat::Text,
             metrics_token: None,
             otel_exporter_otlp_endpoint: None,

@@ -114,12 +114,14 @@ impl StreamAccumulator {
     async fn apply(&mut self, host: &dyn HarnessHost, event: ModelStreamEvent) {
         match event {
             ModelStreamEvent::TextStart(ev) => {
-                let index = self.content.len();
-                let block_index = self.text_block_count;
-                self.text_block_count += 1;
-                self.content
-                    .push(AssistantContentPart::Text(TextPart::new("")));
-                self.text_slots.insert(ev.id, (index, block_index));
+                if !self.text_slots.contains_key(&ev.id) {
+                    let index = self.content.len();
+                    let block_index = self.text_block_count;
+                    self.text_block_count += 1;
+                    self.content
+                        .push(AssistantContentPart::Text(TextPart::new("")));
+                    self.text_slots.insert(ev.id, (index, block_index));
+                }
                 self.ensure_message_started(host).await;
             }
             ModelStreamEvent::TextDelta(ev) => {
@@ -158,14 +160,23 @@ impl StreamAccumulator {
                 }
             }
             ModelStreamEvent::ReasoningStart(ev) => {
-                let index = self.content.len();
-                let block_index = self.reasoning_block_count;
-                self.reasoning_block_count += 1;
-                let mut reasoning = ReasoningPart::new("");
-                reasoning.native = ev.native;
-                self.content
-                    .push(AssistantContentPart::Reasoning(reasoning));
-                self.reasoning_slots.insert(ev.id, (index, block_index));
+                if let Some(&(index, _)) = self.reasoning_slots.get(&ev.id) {
+                    if let Some(native) = ev.native
+                        && let Some(AssistantContentPart::Reasoning(reasoning)) =
+                            self.content.get_mut(index)
+                    {
+                        reasoning.native = Some(native);
+                    }
+                } else {
+                    let index = self.content.len();
+                    let block_index = self.reasoning_block_count;
+                    self.reasoning_block_count += 1;
+                    let mut reasoning = ReasoningPart::new("");
+                    reasoning.native = ev.native;
+                    self.content
+                        .push(AssistantContentPart::Reasoning(reasoning));
+                    self.reasoning_slots.insert(ev.id, (index, block_index));
+                }
                 self.ensure_thinking_started(host).await;
             }
             ModelStreamEvent::ReasoningDelta(ev) => {

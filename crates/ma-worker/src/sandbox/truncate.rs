@@ -4,8 +4,6 @@
 
 use std::path::Path;
 
-use tokio::io::{AsyncRead, AsyncReadExt};
-
 /// Maximum `read`/`bash` retained lines.
 pub(super) const MAX_TAIL_LINES: usize = 2_000;
 /// Maximum bash tail output bytes retained for the model.
@@ -225,34 +223,4 @@ async fn cleanup_spills(tmp: &Path) {
         total = total.saturating_sub(size);
         spills.remove(0);
     }
-}
-
-pub(super) fn spawn_pipe_reader<R>(
-    pipe: Option<R>,
-    limit: usize,
-) -> tokio::task::JoinHandle<(Vec<u8>, u64)>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        let Some(mut pipe) = pipe else {
-            return (Vec::new(), 0);
-        };
-        let mut buffer = Vec::new();
-        let mut total = 0u64;
-        let mut chunk = [0u8; 8192];
-        loop {
-            match pipe.read(&mut chunk).await {
-                Ok(0) | Err(_) => break,
-                Ok(read) => {
-                    total = total.saturating_add(read as u64);
-                    if buffer.len() < limit {
-                        let remaining = limit - buffer.len();
-                        buffer.extend_from_slice(&chunk[..read.min(remaining)]);
-                    }
-                }
-            }
-        }
-        (buffer, total)
-    })
 }

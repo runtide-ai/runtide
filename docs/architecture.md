@@ -19,13 +19,13 @@ flowchart LR
 | Crate               | Role                                                                 |
 | ------------------- | -------------------------------------------------------------------- |
 | `crates/ma-tls`     | Shared rustls `ring` crypto-provider initialization (`ensure_crypto_provider`) used by store, harness, server, and worker libraries/binaries. |
-| `crates/ma-api`     | Wire-level JSON types: `ApiError` / `ErrorEnvelope`, prefixed identifiers (`new_id`), `ListResponse`, request DTOs and validation (`agents`, `environments`, `files`, `memory_stores`, `skills`, `vaults`, `sessions`, `work`, `deployments`, `dreams`, `tunnels`, `user_profiles`, `complete`), cron/timezone scheduling, constants (`MANAGED_AGENTS_BETA`, `DREAMING_BETA`, `MCP_TUNNELS_BETA`, `SUPPORTED_ANTHROPIC_VERSION`). |
+| `crates/ma-api`     | Wire-level JSON types: `ApiError` / `ErrorEnvelope`, prefixed identifiers (`new_id`), `ListResponse`, request DTOs and validation (`agents`, `environments`, `files`, `memory_stores`, `skills`, `vaults`, `sessions`, `work`, `deployments`, `dreams`, `tunnels`, `user_profiles`, `complete`), shared media source validation/limits and base64 helpers (ADR 0046), cron/timezone scheduling, constants (`MANAGED_AGENTS_BETA`, `DREAMING_BETA`, `MCP_TUNNELS_BETA`, `SUPPORTED_ANTHROPIC_VERSION`). |
 | `crates/ma-domain`  | Pure types: `SessionStatus` and `WorkState` transition rules; `WorkspaceId`, `Principal`, `Scope`, `Binding`, `AuthContext`; shared `net::is_global_ip` for outbound URL guards. No I/O. |
 | `crates/ma-store`   | Postgres pools (handler pool + idempotency lock pool), migrations, resource/work/credential queries, harness persistence/leases, audit log, idempotency locks, `BlobStore` on the `object_store` crate (local filesystem + S3-compatible), `Kms` trait + local KMS, AES-256-GCM envelope helpers. |
-| `crates/ma-harness` | Provider-neutral harness core: canonical event builders, model context derivation, tool policy, MCP Streamable HTTP client and tool registration, retries, provider port, executable `HarnessDriver`/`HarnessHost` pluggable contract (ADR 0036), built-in `NativeHarnessDriver` (`native@1`) with layered context compaction checkpoints (ADR 0039), `HarnessRegistry`, and the optional `local-runner` embedded host/runner feature (ADR 0039). |
-| `crates/ma-provider` | Provider routing and Anthropic Messages adapter over pinned `opencode-ai`, plus the configured Anthropic-compatible Models and legacy complete API clients. |
-| `crates/ma-server`  | axum application: typed config with optional `runtide.toml` file and `config check`/`doctor` diagnostics, request pipeline (pre-auth rate limit, body limit, strict headers, credential dispatch, idempotency, no-store), HTTP handlers across all 14 implemented resource groups (including dreams/tunnels/user_profiles/complete), MCP runtime/vault resolver and OAuth refresh service, server-side web tool runtime (`web_fetch`/`web_search`, ADR 0044), deployment scheduler, harness scheduler, SSE streaming (shared per-session fan-out + LISTEN/NOTIFY wakeups + polling fallback + local lossy preview frames), `/healthz`, `/readyz`, `migrate`/`bootstrap` and admin HTTP client subcommands. |
-| `crates/ma-worker`  | Separate official-protocol reference worker binary/library: poll/claim/heartbeat/stop, session event streaming, hydration of files/skills/memory stores/GitHub repositories, memory write-back, and `Sandbox` tools with local (development), container, and Kubernetes Pod (production) providers (persistent claim-labeled session containers/Pods; read-only resources mirrored outside the writable workdir). |
+| `crates/ma-harness` | Provider-neutral harness core: canonical event builders, model context derivation with ordered multimodal text/image/document projection and deterministic placeholders (ADR 0046), outcome active-state/evidence/feedback and strict evaluation-span helpers (ADR 0047), tool policy, MCP Streamable HTTP client and tool registration (media-aware content mapping), retries, provider port, executable `HarnessDriver`/`HarnessHost` pluggable contract (ADR 0036) with workspace-scoped media file resolution, built-in `NativeHarnessDriver` (`native@1`) with layered context compaction checkpoints (ADR 0039), `HarnessRegistry`, and the optional `local-runner` embedded host/runner feature (ADR 0039). |
+| `crates/ma-provider` | Provider routing and Anthropic Messages adapter over pinned `opencode-ai` (agent model `effort`/`speed` propagation through typed `AnthropicOptions`, text, image/document media parts with document title/context/citations, and rich tool results, ADR 0046), plus the configured Anthropic-compatible Models and legacy complete API clients. |
+| `crates/ma-server`  | axum application: typed config with optional `runtide.toml` file and `config check`/`doctor` diagnostics, request pipeline (pre-auth rate limit, body limit, strict headers, credential dispatch, idempotency, no-store), HTTP handlers across all 14 implemented resource groups (including dreams/tunnels/user_profiles/complete), MCP runtime/vault resolver and OAuth refresh service, server-side web tool runtime (`web_fetch`/`web_search`, ADR 0044), outcome evaluation judge loop with rubric resolution and recovery (ADR 0047), deployment scheduler, harness scheduler, SSE streaming (shared per-session fan-out + LISTEN/NOTIFY wakeups + polling fallback + local lossy preview frames), `/healthz`, `/readyz`, `migrate`/`bootstrap` and admin HTTP client subcommands. |
+| `crates/ma-worker`  | Separate official-protocol reference worker binary/library: poll/claim/heartbeat/stop, session event streaming, hydration of files/skills/memory stores/GitHub repositories, memory write-back, and `Sandbox` tools with local (development), container, and Kubernetes Pod (production) providers (persistent claim-labeled session containers/Pods; persistent bash shell per claim via `bash`/`restart` per ADR 0050; read-only resources mirrored outside the writable workdir). |
 
 Dependency rule: `ma-api`, `ma-domain`, and `ma-tls` are leaves; `ma-store` depends on `ma-domain` and
 `ma-tls`; `ma-harness` owns provider-neutral model/stream types (ADR 0035) and depends on
@@ -34,6 +34,80 @@ Dependency rule: `ma-api`, `ma-domain`, and `ma-tls` are leaves; `ma-store` depe
 `ma-domain`, `ma-tls`, `ma-store`, `ma-harness`, and `ma-provider` (with no direct `opencode-ai` dependency);
 `ma-worker` depends on `ma-api`, `ma-domain`, `ma-tls`, and HTTP/transport crates (no server, store,
 harness, or provider dependency).
+
+## Multimodal content projection (ADR 0046)
+
+`user.message` and tool results may carry ordered `text`, `image`, and `document` blocks. The
+HTTP boundary validates base64, MIME types (`image/png`, `image/jpeg`/`image/jpg`, `image/gif`,
+`image/webp`; documents `application/pdf` and `text/plain`), credential-free HTTP(S) URLs, and
+media limits (5 MiB per image, 32 MiB per document or content array, 100 media blocks per content
+array), while canonical events and SSE preserve accepted blocks verbatim. Projection maps blocks
+to provider-neutral `TextPart`/`ImagePart`/`DocumentPart` content in original order and keeps
+rich tool-result content; unknown or malformed stored blocks, redacted markers, unavailable files,
+oversized files, and unsupported provider formats become deterministic text placeholders, never
+JSON dumps. Media-only messages and rich results receive a deterministic text placeholder
+(`(see attached image)`, `(see attached document)`, or `(see attached content)`). Text-only
+projection bytes and prompt-cache prefixes stay unchanged; budgeting charges fixed media token
+estimates and truncation only applies to text, never base64 payloads.
+
+For `native@1`, the server host resolves `source.type = "file"` blocks in the active post-checkpoint
+thread events with a workspace-scoped `files` lookup plus `BlobStore` read and inline-encodes base64
+before the provider request; missing,
+unreadable, oversized, or cross-workspace files become `[image|document: file <id> unavailable]`
+placeholders. Runtide does not fetch URL media itself: validated HTTP(S) URLs are handed to the
+configured Anthropic-compatible provider. `ma-provider` maps images/documents to `opencode-ai`
+media parts, passes document `title`/`context`/`citations` through Anthropic native metadata, and
+maps rich tool results to SDK tool-result content parts; unsupported media or unresolved files
+degrade to explicit placeholders rather than being dropped. MCP `ContentBlock::Image` and embedded
+image resources become canonical image blocks, while audio, resource links, non-image binary
+resources, and unknown MCP blocks become short text placeholders and `structured_content` keeps
+its empty-content JSON fallback. Compaction transcripts and ACP prompts render deterministic media
+placeholders and never echo base64.
+
+## Outcome evaluation (ADR 0047)
+
+`user.define_outcome` is an actionable primary-thread event that wakes the harness run and records
+a `pending` `sessions.outcome_evaluations` row. The active outcome and its next 0-indexed iteration
+are derived from the canonical event log; a new client `user.message` or a primary/broadcast
+`user.interrupt` before an iteration starts supersedes it without emitting spans (the old aggregate
+row stays at its last value), while server-written feedback messages with the exact
+`<outcome_feedback iteration="N">...</outcome_feedback>` envelope do not supersede it.
+
+At the primary thread's end-of-turn the server harness evaluates the active outcome in the same
+claimed run/turn while the session stays `running`. The end-of-turn model output and the start/
+ongoing spans commit atomically: `span.outcome_evaluation_start`, immediately one
+`span.outcome_evaluation_ongoing`, then after judging `span.outcome_evaluation_end` linked by
+`outcome_evaluation_start_id` and carrying `result`, `explanation`, and mandatory aggregate `usage`.
+The same transaction projects `sessions.outcome_evaluations` (`pending` after definition, `running`
+when a primary model request starts for the active `pending`/`needs_revision` outcome, `evaluating`
+on start/ongoing spans, then the verdict; `completed_at` only for terminal
+`satisfied`/`max_iterations_reached`/`failed`/`interrupted`; `needs_revision` stays non-terminal).
+`max_iterations` defaults to 3 and clamps to 20; a `needs_revision` on the last allowed cycle
+becomes terminal `max_iterations_reached` and settles idle `end_turn` directly (no separate
+acknowledgment turn).
+
+The judge calls the primary thread's agent snapshot model through the existing provider resolver
+(inheriting its `model.effort` / `model.speed` options) with a claims-are-not-proof/untrusted-tool-data system prompt, strict `{"result": "satisfied" |
+"needs_revision", "explanation": "..."}` validation, and up to three retries with merged usage.
+Evidence comes from primary-visible canonical events (including cross-posted child tool/thread
+clues), redacted (secret/token/password/authorization/authentication/credential/cookie/api-key
+keys and auth segments, plus bearer/key-prefixed values), bounded to 50,000 characters, and
+flagged incomplete/failed so incomplete or error evidence can never satisfy; historical failures
+stay sticky across the session trajectory. Judge explanations are trimmed and capped at 4,096
+characters on end spans, aggregates, and feedback. Text rubrics use inline content; file rubrics resolve lazily per
+iteration through workspace-scoped file metadata and `BlobStore` (failures yield a `failed` verdict
+with a sanitized reason). Judge usage is recorded on the end span and in `usage_ledger` under a
+deterministic synthetic `matt_outcome_<start id suffix>` attempt key; `sessions.usage` and thread
+usage continue to aggregate harness model attempts only. Workspace budget checks include pending
+model and judge usage and take precedence over revision.
+
+A non-terminal `needs_revision` commits its end span plus a server-written feedback `user.message`
+atomically, then the harness runs the revision model turn with that feedback in context before the
+next evaluation. Evaluation is skipped while any session tool call (including parked children) is
+open and resumes when the settling result arrives. Primary interrupts during judging end the cycle
+`interrupted`; before a start span they emit no span. Recovery closes orphan start spans with a
+deterministic `interrupted` end event id and idempotent payload while settling the primary thread
+idle under the lease fence.
 
 ## ACP Lane A harness bridge
 
@@ -61,7 +135,11 @@ error `-32601` so the agent never hangs. Cancellation sends standard `session/ca
 the one-shot process without sending cancellation, while a pooled process stays alive and retains
 its session binding until TTL/close/crash invalidation. Streamed deltas emit
 `HarnessHost::emit_preview` events, and lease renewal, `user.interrupt` polling, bounded retries,
-and step timeouts run around every transport.
+and step timeouts run around every transport. One attempt's `open` and streaming phases share a
+single `step_timeout` deadline, and retries wait with bounded backoff. One-shot stdio `open`
+enforces its timeout across process spawn, session setup, and prompt write, while stream cleanup
+bounds `session/cancel` before closing and killing the child (2-second reap wait) so a child that
+stops reading stdin cannot stall cleanup or lease renewal.
 
 Transports:
 
@@ -97,7 +175,9 @@ Standard model selection and observability:
   `Model`-category (or id `model`) `select` config option containing that value, Runtide sends the
   stable `session/set_config_option` request before `session/prompt`. Agents that omit the option
   or answer `-32601`/another JSON-RPC error keep their default model with a debug log; no vendor
-  model naming is assumed and the session never aborts for model negotiation.
+  model naming is assumed and the session never aborts for model negotiation. Only the model id
+  is propagated over ACP; agent `model.effort` and `model.speed` are not mapped to ACP config
+  options.
 - Standard `usage_update.used`/`size` are context-window occupancy only and are exposed as
   `AcpContextUsage { used_tokens, window_tokens }` diagnostics; they are never mapped to
   `ModelUsage.input_tokens` or added to the usage ledger/token budgets. When `session/prompt`
@@ -197,9 +277,14 @@ remain readable but fail closed at session creation, as do archived/missing/nest
 mixed-harness rosters, and conflicting roster skill versions. Session creation re-resolves the roster
 into full `SessionThreadAgent` definitions in `sessions.agent_snapshot.multiagent` (using the
 session-effective coordinator snapshot for `self`, including `agent_with_overrides`) while
-`SessionThread.agent` strips `multiagent`. Coordinator and roster snapshots that declare the reserved
-`delegate_to_agent` name as a custom tool or MCP toolset configuration fail closed at session
-creation and on session tool updates.
+`SessionThread.agent` strips `multiagent`. Agent create/update and session tool overrides/updates
+strictly reject duplicate toolsets, duplicate custom or toolset config names, custom tool names
+colliding with the eight built-in tools or `delegate_to_agent`, MCP configs whose predicted
+`{server}_{tool}` flattened name equals `delegate_to_agent`, and custom names outside
+`[A-Za-z0-9_-]{1,128}` with `400 invalid_request_error`. Harness snapshot admission validates the
+same snapshot-decidable collisions fail-closed before catalog construction, and legacy snapshots
+declaring a reserved custom or MCP tool name still fail closed at session creation and on session
+tool updates.
 
 Threads are durable rows in `session_threads` (one primary thread plus spawned children with
 monotonic `spawn_seq`, `parent_thread_id`, `spawn_tool_use_id`, status, agent snapshot, internal
@@ -213,11 +298,21 @@ thread returns `409 conflict_error`; session archive/termination cancels active 
 terminates every non-terminated child thread—including idle and `requires_action` children—emitting
 one `session.thread_status_terminated` per child (archived children are already terminated and
 receive no second event), while session deletion removes the session and its cascaded thread/run
-rows.
+rows after recording one `session.deleted` sentinel in `session_deleted_events` (same transaction,
+`seq = max + 1`, `LISTEN/NOTIFY`, no outbox row) that terminates active session and thread SSE
+streams; post-delete reads and stream reconnects remain `404 not_found_error` (ADR 0048).
 
-One session log stores thread events once with `session_events.primary_visible` set at insert.
+`UpdateSession` appends one `session.updated` event on the primary thread in the same transaction as
+any actual `title`, `metadata`, or agent `tools`/`mcp_servers` change (changed fields only, mirrored
+to `event_outbox` and announced via `LISTEN/NOTIFY`); no-op, rejected, unauthorized, conflicting, and
+archived-session updates emit no event. One session log stores thread events once with
+`session_events.primary_visible` set at insert.
 Primary/session reads and SSE return rows where `primary_visible = true`; child reads/streams return
-rows owned by that thread. Child `agent.tool_use`, `agent.mcp_tool_use` (when `ask`),
+rows owned by that thread. Session/thread SSE catch-up and fan-out reads also merge the
+`session_deleted_events` sentinel (`thread_id = NULL`, `primary_visible = true`,
+`type = session.deleted`, ordered by `seq`) so active streams observe deletion on either view and
+close after writing the final frame; `max_session_event_seq` and stream cursor resolution still
+require the session row and return `404` after deletion. Child `agent.tool_use`, `agent.mcp_tool_use` (when `ask`),
 `agent.custom_tool_use`, status events, tool results, and routed settle events are visible on the
 primary stream; the primary projection adds `session_thread_id` to cross-posted child tool-use
 events while child views omit it, and the stored child payload is never mutated. Child messages,
@@ -228,8 +323,10 @@ resolve the owning thread from `harness_tool_calls` when omitted, are stored wit
 `primary_visible = true` and `session_thread_id` in both views, and reject missing/archived/mismatched
 targets fail-closed. `user.interrupt` with `session_thread_id` targets one thread; without it, a
 single broadcast interrupt is stored on the primary thread and observed by every active non-archived
-thread run; targeted interrupts on an idle `requires_action` thread preserve the existing no-op
-behavior.
+thread run. An interrupt against an idle `requires_action` session or thread wakes the parked run
+and settles it by closing every unresolved open call with the interrupted error result, stopping
+dispatched work, and transitioning the session to idle `end_turn` (a targeted child thread
+terminates); normal-idle interrupts remain no-ops.
 
 `native@1` exposes the server-internal `delegate_to_agent` tool only on a coordinator's primary
 thread when capabilities declare `subagents: true`. Delegation validation runs before the atomic
@@ -247,20 +344,47 @@ child failures emit child-stream errors and settle the parent call with a bounde
 terminating the parent. Recovery resolves open delegation calls from durable child state, and a
 parent lease loss never cancels children.
 
+For threads with MCP servers, the server harness freezes the exposure baseline and ordered active
+deferred tool state in `harness_mcp_tool_state` (`mode`, per-server classification, deferred
+summary, `active_tools`, baseline fingerprint, revision; migration
+`0051_harness_mcp_tool_state.sql`). Agent `tools`/`mcp_servers` snapshot updates reset the session's
+state in the same transaction, a fingerprint mismatch recomputes the baseline with an empty active
+set, and compaction clears active deferred tools in the checkpoint commit. When a server is
+deferred, the thread's model request includes internal `search_mcp_tools` and `select_mcp_tools`
+tools executed synchronously by the server harness without worker dispatch or confirmation: calls
+are recorded as canonical `agent.tool_use`/`agent.tool_result` with `evaluated_permission: "allow"`
+and completed `harness_tool_calls` rows with family `builtin`, and a successful selection persists
+`active_tools` in the same `HarnessCommit`. Calls to inactive deferred MCP tools fail closed with a
+select-first error; active and eager MCP tools keep the existing canonical
+`agent.mcp_tool_use`/`agent.mcp_tool_result` handling. `native@1` advertises
+`mcp_tool_exposure`; ACP and the embedded local runner stay eager-only.
+
 All threads share the session environment, worker sandbox, attached resources, and vault
 credentials. `environment_work` is owned by the session aggregate: the first built-in call from any
 thread creates/reuses it and automatic stop is suppressed while another non-archived thread still
 needs work. `ma-worker` executes built-in tool calls from cross-posted child events, blocks an
 unconfirmed `always_ask` call only for its own `session_thread_id`, and echoes `session_thread_id`
 on `user.tool_result` while servers also route results by tool-call id when it is omitted. Worker
-hydration loads the deduplicated union of coordinator and resolved roster custom skills and fails
-closed on version or directory conflicts; unmodified official Python/TypeScript/Go and `ant`
-workers hydrate only top-level `session.agent.skills`. Thread `status`/`usage`/`stats` are updated
+hydration is custom-only: it loads the deduplicated union of coordinator and resolved roster custom
+skills, skips `type: anthropic` entries (logged with only the `skill_id`), and fails closed on
+version or directory conflicts; unmodified official Python/TypeScript/Go and `ant` workers hydrate
+only top-level `session.agent.skills`. For `native@1`, each thread's step system
+prompt also appends its own resolved custom-skill catalog (`<available_skills>` with name,
+description, and `skills/<sanitized-directory>/SKILL.md`) so coordinator and child threads announce
+only their own skills; ACP drivers do not receive this catalog and keep their own skill handling. Thread `status`/`usage`/`stats` are updated
 from harness commits for both primary and child threads; usage snapshots cumulative model attempts
 on first idle/transition, `stats` is null before the first status transition, `startup_seconds`
 records elapsed time from thread creation to the primary thread's first `running` transition (and
 `0` for child threads, which start immediately), and archived or terminated child stats freeze
-`duration_seconds` and `active_seconds`. Session usage aggregates all attempts; workspace budget
+`duration_seconds` and `active_seconds`. Session `stats.duration_seconds` runs from `created_at`
+to `archived_at` once archived (otherwise now); session `stats.active_seconds` accumulates only
+`running` intervals—idle, `requires_action`, `rescheduling`, and terminated time are excluded—
+counting multiagent sessions by the session-running union rather than summing per-thread active
+time. Every session status transition settles active time atomically in one SQL statement, archive
+closes a running interval without changing `status`, termination and archive freeze the value, and
+responses add the live running delta clamped to `min(now, archived_at)` and non-negative. Sessions
+created before migration `0050_session_active_seconds.sql` default to `0.0` with no historical
+backfill. Session usage aggregates all attempts; workspace budget
 exhaustion terminates active child threads and settles their parent calls with a budget error while
 the session pauses at `budget_reached`.
 
@@ -269,7 +393,9 @@ the session pauses at `budget_reached`.
 `agent_toolset_20260401` includes `web_fetch` and `web_search` alongside the six worker sandbox
 tools (ADR 0044). The server harness executes them in-process: it never dispatches them to
 `environment_work` or a worker sandbox, and workers ignore `agent.tool_use` events for those tool
-names. Calls use canonical `agent.tool_use`/`agent.tool_result` events and persist
+names. The worker sandbox `bash` tool is a persistent per-claim shell with optional `restart`
+(ADR 0050); cwd, environment, and background jobs persist across calls within one claim, and a
+gone shell rejects further calls until `restart: true`. Calls use canonical `agent.tool_use`/`agent.tool_result` events and persist
 `harness_tool_calls` rows with family `web` (`work_id` always null).
 
 `web_fetch` fetches one HTTP(S) URL with a 2048-character URL limit, manual redirects bounded by
@@ -352,6 +478,19 @@ passes through `ma-server::middleware::api_pipeline` and receives `Cache-Control
    (`MA_IDEMPOTENCY_LOCK_CONNECTIONS`), replay a matching stored response, return `409` for a
    payload mismatch, or execute and store the response (status < 500) for 24 hours.
 
+The legacy `POST /v1/complete` route uses the same workspace monthly token-budget check as the
+harness, run after request validation and before the provider call; a reached budget returns
+`429 rate_limit_error` without contacting the provider. After a valid provider response it records
+one `usage_ledger` row (`session_id` `sys:v1/complete`, attempt id `compl_<workspace id>_<upstream
+completion id>`, provider id `anthropic`, response model) priced through workspace `model_prices`.
+Provider `usage` is used when present and valid, with omitted recognized fields recorded as `0`;
+missing or malformed usage falls back to estimating the prompt and completion tokens with the
+shared text estimator and a warning limited to status and response keys. Ledger writes are
+best-effort after the response is produced: write failures log an error and still return the
+unchanged completion response. The sentinel session appears in admin usage-report `by_session` rows
+without affecting session usage fields. Budget `429` responses follow the shared idempotency
+pipeline and are replayed under the same `Idempotency-Key` until the stored record expires.
+
 ## HTTP surface
 
 | Area | Routes |
@@ -368,8 +507,8 @@ passes through `ma-server::middleware::api_pipeline` and receives `Cache-Control
 | Deployment runs | `GET /v1/deployment_runs`, `GET /v1/deployment_runs/{id}` |
 | Dreams | `POST/GET /v1/dreams`, `GET /v1/dreams/{id}`, `POST /v1/dreams/{id}/cancel`, `POST /v1/dreams/{id}/archive` |
 | Tunnels | `POST/GET /v1/tunnels`, `GET /v1/tunnels/{id}`, `POST .../archive`, `POST .../reveal_token`, `POST .../rotate_token`, `POST/GET .../certificates`, `GET .../certificates/{certificate_id}`, `POST .../certificates/{certificate_id}/archive` |
-| User profiles | `POST/GET /v1/user_profiles`, `GET/POST /v1/user_profiles/{id}`, `POST /v1/user_profiles/{id}/enrollment_url` |
-| Legacy completions | `POST /v1/complete` (configured provider proxy; streaming rejected) |
+| User profiles | `POST/GET /v1/user_profiles`, `GET/POST /v1/user_profiles/{id}`, `POST /v1/user_profiles/{id}/enrollment_url` (issuance only; the server does not serve `/user-profiles/enrollment/{token}`) |
+| Legacy completions | `POST /v1/complete` (configured provider proxy with `usage_ledger` accounting and monthly budget precheck; streaming rejected) |
 | Sessions | `POST/GET /v1/sessions` (list accepts `deployment_id`), `GET/POST/DELETE /v1/sessions/{id}`, `POST /v1/sessions/{id}/archive`, `POST/GET /v1/sessions/{id}/events`, `GET /v1/sessions/{id}/events/stream` |
 | Session resources | `POST/GET /v1/sessions/{id}/resources`, `GET/POST/DELETE /v1/sessions/{id}/resources/{resource_id}` |
 | Session threads | `GET /v1/sessions/{id}/threads`, `GET /v1/sessions/{id}/threads/{thread_id}`, `POST .../archive`, `GET .../events`, `GET .../stream` |
@@ -392,9 +531,9 @@ Every non-2xx response uses `ma_api::ApiError::envelope`. Internal error details
 - Tables: `idempotency_keys`, `workspaces`, `api_keys`, `audit_log`, `agents`, `agent_versions`,
   `environments`, `files`, `memory_stores`, `memories`, `memory_versions`, `skills`,
   `skill_versions`, `vaults`, `credentials`, `workspace_data_keys`, `workspace_data_key_versions`, `sessions`,
-  `session_threads`, `session_events`, `session_resources`, `environment_work`,
+  `session_threads`, `session_events`, `session_deleted_events`, `session_resources`, `environment_work`,
   `environment_work_workers`, `session_tokens`, `environment_keys`, `harness_runs`,
-  `harness_model_attempts`, `harness_tool_calls`, `event_outbox`, `deletion_tombstones`,
+  `harness_model_attempts`, `harness_tool_calls`, `harness_mcp_tool_state`, `event_outbox`, `deletion_tombstones`,
   `principals`, `principal_roles`, `workspace_limits`, `workspace_rate_windows`, `usage_ledger`,
   `model_prices`, `organizations`, `deployments`, `deployment_resource_secrets`,
   `deployment_runs`, `dreams`, `tunnels`, `tunnel_certificates`, `user_profiles`, and
@@ -422,13 +561,14 @@ Every non-2xx response uses `ma_api::ApiError::envelope`. Internal error details
   present). OIDC subject mappings are workspace-scoped by migration
   `0021_oidc_principal_workspace_scope.sql`; new principals start as read-only viewers and
   existing mappings keep their managed roles. Tunnel connector tokens are encrypted with the
-  workspace DEK/AAD; enrollment URL tokens are stored only as SHA-256 hashes. Expired `idempotency_keys` rows are deleted in
+  workspace DEK/AAD; enrollment URL tokens are stored only as SHA-256 hashes with a 24-hour expiry and
+  are neither consumed nor pruned automatically by the server. Expired `idempotency_keys` rows are deleted in
   bounded `FOR UPDATE SKIP LOCKED` batches by a background maintenance task started by `ma-server`
   (every 5 minutes while serving, stopping on shutdown), and expired `stopping` environment work is
   finalized by the background reaper every 5 seconds in workspace-scoped batches. Legacy
   single-column foreign keys covered by the composite workspace foreign keys are removed by
   migrations `0043`-`0046`, and audited index additions/redundancy removals are governed by
-  migrations `0024`-`0042` (ADR 0038). Canonical session events are mirrored to a transactional `event_outbox` by a background worker, and retention sweeps mark and physically purge expired sessions/events under workspace policy overrides with deletion tombstones recorded for restore reconciliation.
+  migrations `0024`-`0042` (ADR 0038). Canonical session events are mirrored to a transactional `event_outbox` by a background worker, and retention sweeps mark and physically purge expired sessions/events under workspace policy overrides with deletion tombstones recorded for restore reconciliation. `session_deleted_events` sentinel rows survive the session hard-delete cascade, are purged in bounded batches by `sweep_retention` after the workspace `session_events_days` retention window, and are removed with `session`/`session_events` tombstones by `replay_deletion_tombstones` and restore reconciliation (ADR 0048).
 - Blobs: `BlobStore` is implemented on the `object_store` crate as `LocalBlobStore` (development,
   `object_store::local::LocalFileSystem`) and `S3BlobStore` (`object_store::aws::AmazonS3` against
   an S3-compatible endpoint, path-style with `allow_http` only for loopback development endpoints;
@@ -525,6 +665,22 @@ checks as environment values, and secrets are never logged or printed.
 | `harness_model_timeout_seconds` | `MA_HARNESS_MODEL_TIMEOUT_SECONDS` |
 | `harness_concurrency` | `MA_HARNESS_CONCURRENCY` |
 | `mcp_allowed_hosts` | `MA_MCP_ALLOWED_HOSTS` |
+| `mcp_discovery_timeout_seconds` | `MA_MCP_DISCOVERY_TIMEOUT_SECONDS` |
+| `mcp_max_list_pages` | `MA_MCP_MAX_LIST_PAGES` |
+| `mcp_max_tools` | `MA_MCP_MAX_TOOLS` |
+| `mcp_max_cursor_bytes` | `MA_MCP_MAX_CURSOR_BYTES` |
+| `mcp_max_tool_name_bytes` | `MA_MCP_MAX_TOOL_NAME_BYTES` |
+| `mcp_max_tool_schema_bytes` | `MA_MCP_MAX_TOOL_SCHEMA_BYTES` |
+| `mcp_max_catalog_bytes` | `MA_MCP_MAX_CATALOG_BYTES` |
+| `mcp_max_page_response_bytes` | `MA_MCP_MAX_PAGE_RESPONSE_BYTES` |
+| `mcp_max_description_chars` | `MA_MCP_MAX_DESCRIPTION_CHARS` |
+| `mcp_list_cache_ttl_seconds` | `MA_MCP_LIST_CACHE_TTL_SECONDS` |
+| `mcp_list_cache_max_bytes` | `MA_MCP_LIST_CACHE_MAX_BYTES` |
+| `mcp_list_cache_max_entries` | `MA_MCP_LIST_CACHE_MAX_ENTRIES` |
+| `mcp_load_mode` | `MA_MCP_LOAD_MODE` |
+| `mcp_max_eager_tools` | `MA_MCP_MAX_EAGER_TOOLS` |
+| `mcp_max_eager_catalog_bytes` | `MA_MCP_MAX_EAGER_CATALOG_BYTES` |
+| `mcp_server_policies_json` | `MA_MCP_SERVER_POLICIES_JSON` |
 | `oidc_issuer` | `MA_OIDC_ISSUER` |
 | `oidc_audience` | `MA_OIDC_AUDIENCE` |
 | `oidc_jwks_uri` | `MA_OIDC_JWKS_URI` |
@@ -599,7 +755,7 @@ the command exits nonzero when any check fails.
 | `MA_DEPLOYMENT_PROFILE` | no | `production` | `production` requires Vault Transit KMS + S3 blobs (server) and container or kubernetes sandbox + https worker URL (worker) with a unique worker identity (`MA_WORKER_ID`/`--worker-id`, stable per worker for crash reconciliation), plus https for server base URL/OIDC/S3/OTLP, a separate background DB role, and `MA_AUTO_MIGRATE=false`; `development` allows local providers and loopback HTTP |
 | `MA_SANDBOX_PROVIDER` | no | `local` | Worker sandbox provider: `container` or `kubernetes` required in production, `local` allowed only with `development` |
 | `MA_SANDBOX_CONTAINER_IMAGE` / `MA_SANDBOX_CONTAINER_RUNTIME` / `MA_SANDBOX_CONTAINER_CPUS` / `MA_SANDBOX_CONTAINER_MEMORY_MB` / `MA_SANDBOX_CONTAINER_PIDS_LIMIT` / `MA_SANDBOX_CONTAINER_DISK_MB` / `MA_SANDBOX_CONTAINER_EGRESS` | container or kubernetes | — / `docker` / `1.0` / `512` / `256` / `1024` / `none` | Container sandbox image/runtime selector (`docker` uses the Docker API socket; `podman`/absolute path invokes the CLI) and shared resource limits (CPU, memory, PID, storage quota; also used by the Kubernetes provider). Egress mode (`none` or `proxied`; `proxied` is container-only) |
-| `MA_SANDBOX_CONTAINER_EGRESS_ALLOWLIST` / `MA_SANDBOX_CONTAINER_EGRESS_ALLOW_HTTP` / `MA_SANDBOX_CONTAINER_EGRESS_*_TIMEOUT_SECONDS` / `MA_SANDBOX_CONTAINER_EGRESS_MAX_*` / `MA_SANDBOX_CONTAINER_EGRESS_CA_VALIDITY_SECONDS` / `MA_SANDBOX_CONTAINER_EGRESS_PROXY_PORT` / `MA_SANDBOX_CONTAINER_EGRESS_HOST_GATEWAY_FIREWALL_ACKNOWLEDGED` | proxied | empty / `false` / `5` / `10` / `120` / `32` / `32768` / `16777216` / `67108864` / `86400` / `3128` / `false` | Proxied egress exact `host[:port]` allowlist, development-only plaintext HTTP opt-in, bounded proxy timeouts/concurrency/header and body sizes, ephemeral CA lifetime, fixed gateway listener port (`>= 1024`), and ADR 0042 host/network firewall acknowledgement required when `proxied`; validated at startup |
+| `MA_SANDBOX_CONTAINER_EGRESS_ALLOWLIST` / `MA_SANDBOX_CONTAINER_EGRESS_ALLOW_HTTP` / `MA_SANDBOX_CONTAINER_EGRESS_*_TIMEOUT_SECONDS` / `MA_SANDBOX_CONTAINER_EGRESS_MAX_*` / `MA_SANDBOX_CONTAINER_EGRESS_CA_VALIDITY_SECONDS` / `MA_SANDBOX_CONTAINER_EGRESS_PROXY_PORT` / `MA_SANDBOX_CONTAINER_EGRESS_HOST_GATEWAY_FIREWALL_ACKNOWLEDGED` | proxied | empty / `false` / `5` / `10` / `120` / `32` / `32768` / `16777216` / `67108864` / `86400` / `3128` / `false` | Proxied egress exact `host[:port]` allowlist, development-only plaintext HTTP opt-in, bounded proxy timeouts/concurrency/header and body sizes, ephemeral CA lifetime, fixed gateway listener port (`>= 1024`), and ADR 0042 host/network firewall acknowledgement required when `proxied`; validated at startup. Proxied containers receive `HTTPS_PROXY`/`https_proxy` (plus plaintext `HTTP_PROXY`/`http_proxy` only when `ALLOW_HTTP` is enabled) and the read-only public CA path via `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `PIP_CERT` (ADR 0051); `none` egress receives neither and the system trust store is unchanged |
 | `MA_SANDBOX_CONTAINER_SESSION_MAX_CONTAINERS` / `MA_SANDBOX_CONTAINER_SESSION_IDLE_TIMEOUT_SECONDS` / `MA_SANDBOX_CONTAINER_SESSION_CLEANUP_TIMEOUT_SECONDS` | no | `8` / `1800` / `10` | Persistent session container/Pod lifecycle bounds: per-worker cap, idle reclamation timeout, and force-removal cleanup timeout (validated at startup; shared by container and kubernetes providers) |
 | `MA_SANDBOX_KUBERNETES_IMAGE` / `MA_SANDBOX_KUBERNETES_NAMESPACE` / `MA_SANDBOX_KUBERNETES_API_URL` / `MA_SANDBOX_KUBERNETES_TOKEN_FILE` / `MA_SANDBOX_KUBERNETES_CA_CERT_FILE` / `MA_SANDBOX_KUBERNETES_WORK_VOLUME` / `MA_SANDBOX_KUBERNETES_NODE_NAME` / `MA_SANDBOX_KUBERNETES_QUOTA_ENFORCEMENT_ACKNOWLEDGED` | kubernetes | — / — / `https://kubernetes.default.svc` / `/var/run/secrets/kubernetes.io/serviceaccount/token` / `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt` / — / — / `false` | Kubernetes Pod sandbox provider (ADR 0043): image, sandbox namespace, `https` API URL (production), per-request ServiceAccount token file, CA bundle, shared work volume (`pvc:<claim>` or `hostPath:<absolute path>`), worker node pinning for `hostPath`, and required PID/disk/NetworkPolicy enforcement acknowledgement. `proxied` egress is rejected; the worker creates per-Pod deny-all NetworkPolicies |
 | `MA_AUTO_MIGRATE` | no | `false` | Apply migrations at startup (development only) |
@@ -633,6 +789,22 @@ the command exits nonzero when any check fails.
 | `MA_ACP_HARNESSES_JSON` | no | empty | JSON array of standard Zed ACP v1 harness drivers (id, version, description, transport with absolute stdio `cwd`, `permission_mode` deny/allow_once, optional pool settings `max_processes` default 1, `max_sessions_per_process` default 16 (`0` = ephemeral), `idle_ttl_seconds` default 300, `ephemeral` default false, `shared_trusted_execution_domain` default false, capabilities); stdio env is explicit or selected via `env_allowlist`; production HTTP URLs require HTTPS and reject loopback/private/link-local hosts |
 | `MA_ACP_ALLOW_STDIO_IN_PRODUCTION` | no | `false` | Explicit operator opt-in for stdio ACP commands in the `production` deployment profile; commands and `cwd` must be absolute paths |
 | `MA_MCP_ALLOWED_HOSTS` | no | empty | Optional comma-separated allowlist of MCP hostnames permitted to resolve to loopback, link-local, or private addresses in the `production` deployment profile; HTTPS is still required |
+| `MA_MCP_DISCOVERY_TIMEOUT_SECONDS` | no | `30` | Single overall MCP tool discovery deadline in seconds covering connection initialization and all pages (must be positive) |
+| `MA_MCP_MAX_LIST_PAGES` | no | `64` | Maximum MCP `tools/list` pages requested per server (must be positive) |
+| `MA_MCP_MAX_TOOLS` | no | `2048` | Maximum MCP tools accepted per server before discovery fails closed (must be positive) |
+| `MA_MCP_MAX_CURSOR_BYTES` | no | `65536` | Maximum MCP `nextCursor` size in UTF-8 bytes (must be positive) |
+| `MA_MCP_MAX_TOOL_NAME_BYTES` | no | `256` | Maximum MCP tool name size in UTF-8 bytes; overlong names fail discovery rather than being renamed (must be positive) |
+| `MA_MCP_MAX_TOOL_SCHEMA_BYTES` | no | `65536` | Maximum compact serialized MCP tool input-schema size in bytes (must be positive) |
+| `MA_MCP_MAX_CATALOG_BYTES` | no | `4194304` | Maximum accumulated compact MCP catalog size in bytes per server (must be positive) |
+| `MA_MCP_MAX_PAGE_RESPONSE_BYTES` | no | `8388608` | Maximum raw MCP page JSON/SSE response size in bytes enforced before parsing (must be positive and at least `MA_MCP_MAX_CATALOG_BYTES`); the effective transport cap is `max(MA_MCP_MAX_PAGE_RESPONSE_BYTES, 2 * MA_MCP_MAX_CATALOG_BYTES)` |
+| `MA_MCP_MAX_DESCRIPTION_CHARS` | no | `2048` | Maximum sanitized MCP tool description length in Unicode characters before accounting (must be positive) |
+| `MA_MCP_LIST_CACHE_TTL_SECONDS` | no | `60` | Successful MCP discovery cache TTL in seconds (`0` disables caching; must be non-negative); entries are scoped by workspace, canonical URL, credential binding, and token fingerprint |
+| `MA_MCP_LIST_CACHE_MAX_BYTES` | no | `67108864` | Global MCP discovery cache weight cap in bytes with LRU eviction (must be positive); weight is catalog bytes plus fixed per-entry/per-tool structural overhead and entries larger than the cap are not cached |
+| `MA_MCP_LIST_CACHE_MAX_ENTRIES` | no | `256` | Global MCP discovery cache entry cap with LRU eviction (must be positive) |
+| `MA_MCP_LOAD_MODE` | no | `auto` | Default MCP exposure mode: `auto`, `essential`, or `discoverable` |
+| `MA_MCP_MAX_EAGER_TOOLS` | no | `24` | Auto-group eager MCP tool-count threshold (must be positive) |
+| `MA_MCP_MAX_EAGER_CATALOG_BYTES` | no | `32768` | Auto-group eager MCP catalog-byte threshold (must be positive) |
+| `MA_MCP_SERVER_POLICIES_JSON` | no | `{}` | JSON object of per-server MCP overrides keyed by canonical server URL; accepted keys are `load_mode`, `max_tools`, `max_catalog_bytes`, and `list_cache_ttl_secs` (`0` disables caching for that server); unknown keys, invalid modes/values, non-HTTP(S) URLs, and duplicate canonical keys are rejected |
 | `MA_WEB_ALLOWED_HOSTS` | no | empty | Optional comma-separated allowlist of `web_fetch`/`web_search` target hostnames permitted to resolve to non-global addresses in the `production` deployment profile |
 | `MA_WEB_TIMEOUT_SECONDS` | no | `30` | Per-operation timeout in seconds for `web_fetch` and `web_search` (must be positive) |
 | `MA_WEB_FETCH_MAX_BYTES` | no | `1048576` | Maximum response bytes read for one `web_fetch` request; larger bodies are truncated and flagged (must be positive) |
@@ -664,7 +836,8 @@ fenced commits, provider adapter over `opencode-ai`, scheduler, SSE preview fram
 server-side `web_fetch`/`web_search` execution per ADR 0044, and multiagent coordinator
 threads/delegation per ADR 0045), the
 reference worker (`ma-worker`: official protocol client, resumable event streaming, hydration,
-local/container/Kubernetes sandbox tools, heartbeat/stop/cleanup), and MCP/resource mounting
+local/container/Kubernetes sandbox tools including persistent per-claim bash/`restart` (ADR 0050),
+heartbeat/stop/cleanup), and MCP/resource mounting
 (Streamable HTTP execution with vault credentials, worker GitHub clone/checkout through the
 session-token credential extension, and memory write-back with CAS preconditions) are implemented.
 Their execution contract is defined in [ADR 0001](adr/0001-official-worker-compatibility.md),
