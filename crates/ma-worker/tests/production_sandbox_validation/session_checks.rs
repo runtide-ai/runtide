@@ -37,6 +37,12 @@ pub(super) async fn check_persistent_reuse(
     ))
 }
 
+fn child_exit_check_command(child_pid: u32) -> String {
+    format!(
+        "i=0; gone=0; while [ $i -lt 50 ]; do if [ ! -d /proc/{child_pid} ]; then printf 'CHILD=gone\\n'; gone=1; break; fi; i=$((i+1)); sleep 0.1; done; if [ \"$gone\" -eq 0 ]; then printf 'CHILD=alive\\n'; fi"
+    )
+}
+
 pub(super) async fn check_timeout_cleanup(
     sandbox: &ContainerSandbox,
     runtime: &str,
@@ -87,9 +93,7 @@ pub(super) async fn check_timeout_cleanup(
             rejected.content
         ));
     }
-    let child_check = format!(
-        "i=0; while [ $i -lt 50 ]; do if [ ! -d /proc/{child_pid} ]; then printf 'CHILD=gone\\n'; exit 0; fi; i=$((i+1)); sleep 0.1; done; printf 'CHILD=alive\\n'"
-    );
+    let child_check = child_exit_check_command(child_pid);
     let child = execute_tool(
         sandbox,
         "bash",
@@ -196,9 +200,7 @@ pub(super) async fn check_cancellation_cleanup(
             "cancellation must keep exactly one healthy persistent session container, found {retained:?}"
         ));
     }
-    let child_check = format!(
-        "i=0; while [ $i -lt 50 ]; do if [ ! -d /proc/{child_pid} ]; then printf 'CHILD=gone\\n'; exit 0; fi; i=$((i+1)); sleep 0.1; done; printf 'CHILD=alive\\n'"
-    );
+    let child_check = child_exit_check_command(child_pid);
     let child = execute_tool(
         sandbox.as_ref(),
         "bash",
