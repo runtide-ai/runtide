@@ -182,6 +182,93 @@ fn preview_filter_caps_and_clears_pending_ids() {
 }
 
 #[test]
+fn preview_filter_enforces_agent_thinking_start_only() {
+    let official_start = preview(
+        "event_start",
+        json!({"type": "event_start", "event": {"id": "evt_t", "type": "agent.thinking"}}),
+    );
+    let official_delta = preview(
+        "event_delta",
+        json!({
+            "type": "event_delta",
+            "event_id": "evt_t",
+            "delta": {
+                "type": "content_delta",
+                "index": 0,
+                "content": {"type": "thinking", "text": "chunk"}
+            }
+        }),
+    );
+    let mut official_only = PreviewFilter::new(BTreeSet::from(["agent.thinking".to_owned()]));
+    assert!(official_only.accept(&official_start));
+    assert!(
+        !official_only.accept(&official_delta),
+        "official agent.thinking never carries content deltas"
+    );
+
+    let mut filter = PreviewFilter::new(BTreeSet::from([
+        "agent.thinking".to_owned(),
+        "runtide.thinking".to_owned(),
+    ]));
+    assert!(filter.accept(&official_start));
+    assert!(!filter.accept(&official_delta));
+
+    let extension_start = preview(
+        "event_start",
+        json!({"type": "event_start", "event": {"id": "evt_rt", "type": "runtide.thinking"}}),
+    );
+    let extension_delta = preview(
+        "event_delta",
+        json!({
+            "type": "event_delta",
+            "event_id": "evt_rt",
+            "delta": {
+                "type": "content_delta",
+                "index": 0,
+                "content": {"type": "thinking", "text": "piece"}
+            }
+        }),
+    );
+    assert!(filter.accept(&extension_start));
+    assert!(filter.accept(&extension_delta));
+    filter.mark_canonical("evt_rt");
+    assert!(
+        !filter.accept(&extension_delta),
+        "canonical settle suppresses live extension previews"
+    );
+}
+
+#[test]
+fn preview_filter_rejects_extension_frames_for_official_only_requests() {
+    let mut filter = PreviewFilter::new(BTreeSet::from([
+        "agent.message".to_owned(),
+        "agent.thinking".to_owned(),
+    ]));
+    let extension_start = preview(
+        "event_start",
+        json!({"type": "event_start", "event": {"id": "evt_rt", "type": "runtide.thinking"}}),
+    );
+    assert!(!filter.accept(&extension_start));
+    assert!(!filter.accept(&message_delta("evt_rt")));
+}
+
+#[test]
+fn stream_query_accepts_thinking_extension_and_rejects_unknown_deltas() {
+    let query = vec![("event_deltas[]".to_owned(), "runtide.thinking".to_owned())];
+    assert!(
+        crate::handlers::session_events::stream_after_seq(None, &query)
+            .expect("extension delta value accepted")
+            .is_none()
+    );
+    for invalid in ["runtide.unknown", "agent.tool_use", ""] {
+        let query = vec![("event_deltas[]".to_owned(), invalid.to_owned())];
+        let error = crate::handlers::session_events::stream_after_seq(None, &query)
+            .expect_err("unknown delta value rejected");
+        assert!(format!("{error:?}").contains("unsupported event_deltas value"));
+    }
+}
+
+#[test]
 fn preview_filter_tracks_multiple_requested_types() {
     let mut filter = PreviewFilter::new(BTreeSet::from([
         "agent.message".to_owned(),
@@ -192,7 +279,10 @@ fn preview_filter_tracks_multiple_requested_types() {
         json!({"type": "event_start", "event": {"id": "evt_t", "type": "agent.thinking"}}),
     );
     assert!(filter.accept(&thinking_start));
-    assert!(filter.accept(&message_delta("evt_t")));
+    assert!(
+        !filter.accept(&message_delta("evt_t")),
+        "official agent.thinking deltas are rejected even when requested"
+    );
     assert!(filter.accept(&message_start("evt_m")));
     assert!(filter.accept(&message_delta("evt_m")));
 }

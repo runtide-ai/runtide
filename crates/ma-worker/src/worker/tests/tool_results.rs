@@ -3,6 +3,8 @@
 //! Tool-result posting semantics: transient failures retry with a stable idempotency identity,
 //! permanent rejections stop the work item, and a stop signal never leaves a result half posted.
 
+use std::time::Duration;
+
 use tokio::sync::watch;
 
 use crate::client::WorkerClient;
@@ -10,7 +12,7 @@ use crate::client::tests::mock_server::{MockServer, Reply, WAIT_TIMEOUT, route};
 use crate::sandbox::ToolExecution;
 use serde_json::json;
 
-use super::super::sse::ToolDrive;
+use super::super::results::{ToolDrive, post_result_with_retry};
 use super::super::tools::{ToolUseCall, tool_result_event_id};
 use super::harness::*;
 
@@ -55,12 +57,17 @@ async fn post_with_retry(server: &MockServer, stop_after_request: Option<usize>)
         let _ = stop_tx.send(true);
     };
     let call = bash_call("sevt_bash", None);
-    let posting =
-        worker.post_result_with_retry(&client, &work, &call, &execution, &mut stop_rx, &stop_tx);
+    let posting = post_result_with_retry(
+        worker.config.max_output_bytes,
+        &client,
+        &work,
+        &call,
+        &execution,
+        &mut stop_rx,
+    );
     tokio::time::timeout(WAIT_TIMEOUT, async { tokio::join!(posting, posted).0 })
         .await
         .expect("retry loop returns")
-        .expect("no transport error")
 }
 
 #[tokio::test]
@@ -124,18 +131,22 @@ async fn permanently_rejected_tool_result_stops_the_work_item() {
         let worker = dev_worker(|_| {});
         let client = WorkerClient::new(&server.base_url).expect("client");
         let work = work_item();
-        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
         let execution = execution();
         let call = bash_call("sevt_bash", None);
-        let drive = worker
-            .post_result_with_retry(&client, &work, &call, &execution, &mut stop_rx, &stop_tx)
-            .await
-            .expect("no transport error");
+        let drive = post_result_with_retry(
+            worker.config.max_output_bytes,
+            &client,
+            &work,
+            &call,
+            &execution,
+            &mut stop_rx,
+        )
+        .await;
         assert!(
             matches!(drive, ToolDrive::Fatal),
             "status {status} must stop the work item"
         );
-        assert!(*stop_rx.borrow(), "the session loop must be told to stop");
         assert_eq!(
             server.count("POST", "/v1/sessions/session_1/events"),
             1,
@@ -145,23 +156,73 @@ async fn permanently_rejected_tool_result_stops_the_work_item() {
 }
 
 #[tokio::test]
-async fn stopping_work_abandons_the_retry_backoff() {
-    let server =
-        tool_result_server(vec![Reply::envelope(500, "api_error", "boom"), Reply::Hang]).await;
-    let drive = post_with_retry(&server, Some(1)).await;
-    assert!(
-        matches!(drive, ToolDrive::Continue),
-        "a stopped work item must not report a fatal result"
-    );
-    assert_eq!(
-        server.count("POST", "/v1/sessions/session_1/events"),
-        1,
-        "stopping during the backoff must not post again"
-    );
+async fn stopping_before_a_result_post_flushes_once_best_effort() {
+    for reply in [
+        Reply::json(200, json!({"data": []})),
+        Reply::envelope(412, "precondition_failed_error", "stale claim"),
+    ] {
+        let server = tool_result_server(vec![reply]).await;
+        let worker = dev_worker(|_| {});
+        let client = WorkerClient::new(&server.base_url).expect("client");
+        let work = work_item();
+        let (_stop_tx, mut stop_rx) = watch::channel(true);
+        let call = bash_call("sevt_bash", None);
+        let drive = post_result_with_retry(
+            worker.config.max_output_bytes,
+            &client,
+            &work,
+            &call,
+            &execution(),
+            &mut stop_rx,
+        )
+        .await;
+        assert!(
+            matches!(drive, ToolDrive::Continue),
+            "a stopped claim must not report a fatal rejection"
+        );
+        let posted = server.matching("POST", "/v1/sessions/session_1/events");
+        assert_eq!(
+            posted.len(),
+            1,
+            "stop must trigger exactly one flush attempt"
+        );
+        let event = &posted[0].json()["events"][0];
+        assert_eq!(event["id"], tool_result_event_id("sevt_bash"));
+        assert_eq!(event["tool_use_id"], "sevt_bash");
+        assert_eq!(event["content"][0]["text"], "hi\n");
+        assert_eq!(event["is_error"], false);
+    }
 }
 
 #[tokio::test]
-async fn stopping_work_cancels_an_in_flight_tool_result_post() {
+async fn stopping_while_result_post_is_in_flight_waits_for_a_bounded_flush() {
+    for reply in [
+        Reply::Delayed(
+            Duration::from_millis(200),
+            Box::new(Reply::json(200, json!({"data": []}))),
+        ),
+        Reply::Delayed(
+            Duration::from_millis(200),
+            Box::new(Reply::envelope(
+                412,
+                "precondition_failed_error",
+                "stale claim",
+            )),
+        ),
+    ] {
+        let server = tool_result_server(vec![reply]).await;
+        let drive = post_with_retry(&server, Some(1)).await;
+        assert!(matches!(drive, ToolDrive::Continue));
+        assert_eq!(
+            server.count("POST", "/v1/sessions/session_1/events"),
+            1,
+            "an in-flight flush must not start a retry loop after stop"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stopping_while_result_post_hangs_returns_after_the_bounded_flush_timeout() {
     let server = tool_result_server(vec![Reply::Hang]).await;
     let drive = post_with_retry(&server, Some(1)).await;
     assert!(matches!(drive, ToolDrive::Continue));
@@ -175,13 +236,18 @@ async fn failed_tool_output_is_posted_as_an_error_result() {
     let worker = dev_worker(|_| {});
     let client = WorkerClient::new(&server.base_url).expect("client");
     let work = work_item();
-    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let (_stop_tx, mut stop_rx) = watch::channel(false);
     let failed = ToolExecution::error("exit code 7");
     let call = bash_call("sevt_bash", None);
-    worker
-        .post_result_with_retry(&client, &work, &call, &failed, &mut stop_rx, &stop_tx)
-        .await
-        .expect("no transport error");
+    post_result_with_retry(
+        worker.config.max_output_bytes,
+        &client,
+        &work,
+        &call,
+        &failed,
+        &mut stop_rx,
+    )
+    .await;
     let posted = server.matching("POST", "/v1/sessions/session_1/events");
     assert_eq!(posted.len(), 1);
     assert_eq!(posted[0].json()["events"][0]["is_error"], true);
@@ -202,12 +268,17 @@ async fn child_tool_result_echoes_session_thread_id() {
     let worker = dev_worker(|_| {});
     let client = WorkerClient::new(&server.base_url).expect("client");
     let work = work_item();
-    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let (_stop_tx, mut stop_rx) = watch::channel(false);
     let call = bash_call("sevt_child_bash", Some("sthr_child_1"));
-    worker
-        .post_result_with_retry(&client, &work, &call, &execution(), &mut stop_rx, &stop_tx)
-        .await
-        .expect("no transport error");
+    post_result_with_retry(
+        worker.config.max_output_bytes,
+        &client,
+        &work,
+        &call,
+        &execution(),
+        &mut stop_rx,
+    )
+    .await;
     let posted = server.matching("POST", "/v1/sessions/session_1/events");
     assert_eq!(posted.len(), 1);
     assert_eq!(

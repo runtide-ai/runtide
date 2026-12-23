@@ -410,6 +410,7 @@ pub(crate) fn workspace(row: &WorkspaceRow) -> Value {
         "id": row.id,
         "name": row.name,
         "created_at": format_timestamp(row.created_at),
+        "archived_at": row.archived_at.map(format_timestamp),
     })
 }
 

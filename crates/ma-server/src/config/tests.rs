@@ -230,12 +230,13 @@ fn accepts_overrides() {
 fn oidc_claims_default_and_partial_config_is_rejected() {
     let config = Config::from_source(lookup(&[
         (ENV_DATABASE_URL, "postgres://db/runtide"),
-        (ENV_OIDC_ISSUER, "https://idp.example"),
+        (ENV_OIDC_ISSUER, "  https://idp.example///  "),
         (ENV_OIDC_AUDIENCE, "runtide"),
         (ENV_OIDC_JWKS_URI, "https://idp.example/jwks"),
     ]))
     .expect("config");
     let oidc = config.oidc.expect("oidc enabled");
+    assert_eq!(oidc.issuer, "https://idp.example");
     assert_eq!(oidc.workspace_claim, DEFAULT_OIDC_WORKSPACE_CLAIM);
     assert_eq!(oidc.roles_claim, DEFAULT_OIDC_ROLES_CLAIM);
     assert_eq!(oidc.subject_claim, DEFAULT_OIDC_SUBJECT_CLAIM);
@@ -301,6 +302,10 @@ fn rejects_invalid_numeric_and_blob_settings() {
         (ENV_DEK_CACHE_TTL_SECONDS, "forever"),
         (ENV_HARNESS_CONCURRENCY, "0"),
         (ENV_HARNESS_CONCURRENCY, "many"),
+        (ENV_HARNESS_MAX_MODEL_ATTEMPTS, "0"),
+        (ENV_HARNESS_MAX_MODEL_ATTEMPTS, "11"),
+        (ENV_HARNESS_MODEL_TIMEOUT_SECONDS, "0"),
+        (ENV_HARNESS_MODEL_TIMEOUT_SECONDS, "3601"),
         (ENV_RETENTION_INTERVAL_SECONDS, "0"),
         (ENV_RETENTION_INTERVAL_SECONDS, "-1"),
         (ENV_RETENTION_INTERVAL_SECONDS, "soon"),
@@ -646,6 +651,7 @@ fn rejects_invalid_oidc_issuer_and_s3_endpoint_urls() {
     for (name, value) in [
         (ENV_OIDC_ISSUER, "ftp://idp.example.test"),
         (ENV_OIDC_ISSUER, "not a url"),
+        (ENV_OIDC_ISSUER, "https://idp.example.test\u{1f}"),
         (ENV_OIDC_ISSUER, "https://user:secret@idp.example.test"),
         (
             ENV_OIDC_JWKS_URI,
@@ -776,4 +782,6 @@ mod file;
 mod load;
 mod mcp;
 mod multiagent;
+mod providers;
+mod thinking;
 mod web;

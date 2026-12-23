@@ -10,6 +10,10 @@
 mod cache_contract;
 #[path = "complete/models_api.rs"]
 mod models_api;
+#[path = "complete/models_catalog.rs"]
+mod models_catalog;
+#[path = "complete/models_providers.rs"]
+mod models_providers;
 #[path = "complete/routing.rs"]
 mod routing;
 #[path = "complete/support.rs"]

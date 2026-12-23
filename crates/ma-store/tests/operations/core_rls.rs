@@ -19,7 +19,7 @@ use super::seed_agent_and_environment;
 use super::support::db::{create_temp_database, database_url, drop_temp_database, unique};
 use super::support::rls;
 
-const CORE_TABLES: [&str; 15] = [
+const CORE_TABLES: [&str; 16] = [
     "sessions",
     "session_events",
     "session_deleted_events",
@@ -35,6 +35,7 @@ const CORE_TABLES: [&str; 15] = [
     "event_outbox",
     "workspace_rate_windows",
     "workspace_limits",
+    "workspace_runtime_settings",
 ];
 
 /// Counts each core table under the current connection context in one query.
@@ -106,6 +107,14 @@ async fn seed_workspace_core_rows(
         .check_rate_limit(workspace_id)
         .await
         .map_err(|error| format!("seed rate window: {error}"))?;
+    admin
+        .set_workspace_runtime_settings(
+            workspace_id,
+            &json!({"thinking_content_enabled": true}),
+            "test",
+        )
+        .await
+        .map_err(|error| format!("seed runtime settings override: {error}"))?;
     let vault_id = unique(&format!("vlt_{label}"));
     admin
         .create_vault(&vault_id, workspace_id, "core vault", &json!({}), "test")
@@ -509,8 +518,16 @@ async fn core_tables_enforce_workspace_rls_under_application_role() {
             .bind(&ws_a)
             .bind("e".repeat(64))
         );
-        if rejected != 12 {
-            return Err(format!("expected 12 rejected cross-workspace inserts, got {rejected}"));
+        expect_rejected!(
+            "workspace_runtime_settings",
+            sqlx::query(
+                "INSERT INTO workspace_runtime_settings (workspace_id, settings) \
+                 VALUES ($1, '{}'::jsonb)"
+            )
+            .bind(&ws_a)
+        );
+        if rejected != 13 {
+            return Err(format!("expected 13 rejected cross-workspace inserts, got {rejected}"));
         }
 
         // Cross-workspace updates match zero rows instead of failing loudly.
@@ -534,10 +551,22 @@ async fn core_tables_enforce_workspace_rls_under_application_role() {
                         .execute(app_store.pool())
                         .await
                         .map_err(|error| error.to_string())?;
+                let runtime_settings_update = sqlx::query(
+                    "UPDATE workspace_runtime_settings SET settings = '{}'::jsonb \
+                     WHERE workspace_id = $1",
+                )
+                .bind(&ws_a)
+                .execute(app_store.pool())
+                .await
+                .map_err(|error| error.to_string())?;
                 Ok::<_, String>(vec![
                     ("sessions", session_update.rows_affected()),
                     ("environment_work", work_update.rows_affected()),
                     ("harness_runs", run_update.rows_affected()),
+                    (
+                        "workspace_runtime_settings",
+                        runtime_settings_update.rows_affected(),
+                    ),
                 ])
             })
             .await?;

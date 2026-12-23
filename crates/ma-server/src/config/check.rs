@@ -84,9 +84,23 @@ fn explain_notes(loaded: &LoadedConfig) -> Vec<String> {
             ));
         }
     }
-    if config.anthropic_api_key.is_none() {
+    if config
+        .model_providers
+        .iter()
+        .any(|provider| provider.catalog.is_some())
+    {
         notes.push(
-            "model requests require MA_ANTHROPIC_API_KEY (or ANTHROPIC_API_KEY); missing keys fail model calls cleanly"
+            "provider profile catalog blocks decouple model discovery from the inference protocol; omitted catalog base_url/api_key/list_models inherit the profile values, and top-level models remain the explicit fallback"
+                .to_owned(),
+        );
+    }
+    if !config
+        .model_providers
+        .iter()
+        .any(|provider| provider.api_key.is_some())
+    {
+        notes.push(
+            "model requests require provider credentials in MA_MODEL_PROVIDERS_JSON or MA_ANTHROPIC_API_KEY (or ANTHROPIC_API_KEY); missing keys fail model calls cleanly"
                 .to_owned(),
         );
     }

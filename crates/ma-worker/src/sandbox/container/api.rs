@@ -99,7 +99,11 @@ impl DockerApiBackend {
                     .unwrap_or_default()
                     .into_iter()
                     .collect();
-                Ok(Some(ContainerInspect { running, labels }))
+                Ok(Some(ContainerInspect {
+                    running,
+                    id: inspected.id.unwrap_or_default(),
+                    labels,
+                }))
             }
             Err(DockerError::DockerResponseServerError {
                 status_code: 404, ..

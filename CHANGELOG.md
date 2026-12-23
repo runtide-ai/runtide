@@ -9,6 +9,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional Runtide thinking-content extension (ADR 0059): `MA_THINKING_CONTENT_ENABLED`
+  (default `false`) and `MA_THINKING_CONTENT_MAX_BYTES` (default `65536`, range
+  `1024..=1048576`) opt in to server-generated `runtide.thinking` canonical events
+  (`type`, `id`, `processed_at`, `text`, `truncated`) committed once per completed readable
+  reasoning block in successful model steps — ordered after `agent.thinking` and before
+  `agent.message`/tool-use events, with UTF-8-safe truncation on copies and exclusion from model
+  context, compaction, retry/replay state, and budget accounting — plus best-effort per-block
+  `event_start`/`event_delta` previews with `content.type = "thinking"` and the additive
+  `event_deltas[]=runtide.thinking` session/thread stream query value. Official `agent.thinking`
+  previews remain start-only (ACP content deltas removed), the default wire contract, OpenAPI
+  schema, database schema, and worker protocol are unchanged, failed/retried/interrupted attempts
+  persist no speculative thinking, public event writes reject the extension type, tracing logs only
+  metadata, and the extension remains thread-local with existing RLS/replay/idempotency/retention.
+
+- Worker attachment parking and execution-capacity decoupling (ADR 0058 Phase 1): `ma-worker`
+  now runs one shared attachment manager, one global FIFO execution-permit scheduler, and one
+  poll/claim loop per process using the process `worker_id`. `MA_WORKER_CONCURRENCY` directly sizes
+  concurrent sandbox execution units (permits held only for admission/hydration, replay/tool
+  batches, result posting, and memory sync; model/HITL/SSE waits park without a permit), while
+  `MA_WORKER_MAX_ATTACHMENTS` bounds live attachments including in-flight poll reservations and
+  attachments waiting for admission or a permit (default `max(8, MA_WORKER_CONCURRENCY)`, clamped
+  to a finite configured provider session container/Pod cap with a warning; explicit values below
+  concurrency or above the provider cap fail startup, as does an unset default whose clamp falls
+  below concurrency). Each attachment has a single-consumer actor with bounded canonical-event
+  backpressure and a separate priority control/result inbox; cancellation is signaled directly to
+  execution tasks, cleanup is single-flight with visible `CleanupFailed` retention and bounded
+  exponential retry, and capacity is released only after provider absence is confirmed. Sandbox
+  providers capture provider instance identity (container ID, Kubernetes Pod UID plus generation,
+  local workdir identity), report idle reclamation as
+  `(work_id, claim_generation, session_id, instance_identity)` for exact attachment matching, and
+  verify presence/identity plus hydration markers before every execution unit so missing, replaced,
+  or partially hydrated sandboxes are fully re-admitted and idempotently rehydrated under the same
+  claim (out-of-band deletion included; mid-tool disappearance remains a normal tool error without
+  replay). Worker probe metrics add attachment/permit/queue/reaper/cleanup/lease-loss gauges and
+  counters. Resource impact: a worker may now hold live sandboxes, SSE connections, and heartbeats
+  up to the effective attachment cap instead of only its execution-permit count; Phase 1 has no
+  logical idle eviction, so archive/terminate unused Sessions or add worker capacity when capped.
+- Multi-provider model catalog (ADR 0057): `MA_MODEL_PROVIDERS_JSON` configures unique typed
+  `anthropic` and `openai-compatible` provider profiles (`base_url`, mutually exclusive
+  `api_key`/`api_key_env`, `list_models`, explicit `models`) with legacy
+  `MA_MODEL_PROVIDER`/`MA_ANTHROPIC_*` single-profile compatibility and default-provider
+  validation that fails configuration loading fast when the default is absent from the effective
+  profiles. `GET /v1/models` and `GET /v1/models/{model_id}` keep the pinned Anthropic envelope,
+  `ModelInfo` required fields, single-segment ids, and `beta=true` behavior, adding an optional
+  Runtide `provider=<id>` query extension (`400` for empty/duplicate query values, `404` for
+  unknown profiles). Anthropic profiles retain native cursor passthrough; profiles with explicit
+  `models` fall back on `list_models=false` or `404`/`405`/`501`; without explicit models those
+  statuses return route-specific `not_found_error` messages (`model provider does not support
+  listing models` for list, `model not found` for retrieve), intentionally reclassifying upstream
+  `405`/`501` from `api_error`. OpenAI-compatible profiles normalize `/models` responses (`data[]`
+  preferred when both shapes appear, `models[]`, `models` maps) with sorted/deduplicated local
+  pagination, epoch sentinel for missing dates, `null` Anthropic-only metadata, and
+  `allowed_fallback_models: null` only under `beta=true`. Successful normalized catalogs use a
+  bounded 5-minute per-provider in-process cache that failures never overwrite; list/get requests
+  enforce a 10-second timeout, 2 MiB streamed body cap, disabled redirects, and typed errors without
+  leaking keys or URLs. Anthropic-protocol profiles route inference by configured id prefix;
+  OpenAI-compatible profiles remain catalog-only and reject inference, and `/v1/complete` keeps
+  legacy Anthropic default-provider semantics.
+- Provider catalog discovery decoupling and layered fallback (ADR 0057 amendment):
+  `MA_MODEL_PROVIDERS_JSON` profiles accept an optional `catalog` block (`protocol`
+  `anthropic`/`openai-compatible`, optional inherited `base_url`/`api_key`/`api_key_env`/
+  `list_models`, optional openai-compatible `path`/`models_path`) so Models API discovery no
+  longer has to share the inference protocol; top-level `models` remains the explicit fallback and
+  profiles without `catalog` plus legacy environment configuration keep their existing behavior.
+  Provider-native discovery tries `<base>/v1/models` then `<base>/models` (or `<base>/models` when
+  the base path ends in `/v1`, or an explicit path), continuing only on `404`/`405`/`501`;
+  authentication, permission, rate-limit, 5xx, network, timeout, redirect, oversized, and
+  malformed failures never fall back. OpenAI-compatible catalogs accept `data[]`, `models[]`, and
+  `models` maps with object, string (display name), or `null` values and normalize to the pinned
+  `ModelInfo` shape. Successful non-empty catalogs are cached for 5 minutes per provider id with
+  bounded entries; expired last-good catalogs are revalidated with ETag/`If-None-Match` (`304`
+  refreshes the TTL), failures and empty lists never overwrite last-good, and an empty success
+  serves last-good when present without fabricating model ids. Catalog protocol
+  `openai-compatible` is discovery-only: inference remains Anthropic-protocol (Anthropic Messages)
+  and does not enable OpenAI Responses or Chat Completions; other native provider APIs remain
+  unimplemented.
 - Bounded MCP tool discovery (ADR 0053 Phase 1): `ma-harness` discovery now uses explicit
   `tools/list` pagination under one overall deadline with deployment-configurable fail-closed
   limits (`MA_MCP_DISCOVERY_TIMEOUT_SECONDS`, `MA_MCP_MAX_LIST_PAGES`, `MA_MCP_MAX_TOOLS`,
@@ -56,6 +132,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- MCP tool-call outcome-unknown handling and same-input retry authorization (ADR 0056): failures
+  after `tools/call` is dispatched (timeout, disconnect, transport/service/protocol errors) and
+  interrupts or recovery of dispatched MCP calls now close the call with the shared
+  `UNKNOWN_TOOL_RESULT` error result instead of an ordinary connection error, while pre-dispatch
+  URL/argument/credential/initialize failures and authentication (`401`/`403`) failures keep their
+  existing typed error results and refresh behavior. An event-derived gate keyed by
+  `(mcp_server_name, raw tool name, canonical input)` escalates a later `always_allow` call with
+  the same input to `ask` through the existing confirmation/`requires_action` flow when the latest
+  result for that key was outcome-unknown; a known result from an `allow`/`ask` evaluation (including
+  explicit user denial) clears the gate while synthetic `deny` results do not, a new `tool_use_id`
+  with the same input remains gated, and a second identical allowed call in one model batch is
+  escalated to `ask`. No canonical event types or fields, public wire fields, or database
+  migrations are added.
+- Worker stop and reclaim reliability (ADR 0055): a tool that completes just as stop is requested
+  is no longer discarded; `ma-worker` flushes its real result with one bounded best-effort POST
+  using the deterministic event id and does not turn a stale-claim `412` into a fatal result, and a
+  stop-cancelled memory write-back no longer rewrites the real tool output into a memory error.
+  Reclaimed Runtide workers read an internal `claim_generation` hint from the opaque poll secret
+  and skip replayed unsettled tool calls from earlier claim generations (closed by server recovery
+  as outcome-unknown) so side effects are not re-executed; generation 1 and hint-less secrets keep
+  existing behavior, and public Work fields, canonical events, and the database schema are
+  unchanged.
+- The embedded local runner now settles persisted tool calls whose execution was lost before a
+  result was recorded (for example after a process crash between `agent.tool_use` and its result)
+  by appending a family-matched `is_error: true` outcome-unknown result instead of failing context
+  projection; orphaned tools are never re-run automatically, fully paired logs are unchanged, and
+  repeated `run`/`resume` calls stay idempotent.
+- Transient MCP discovery failures (connection, transport, DNS, and overall discovery timeout) now
+  degrade only the affected server instead of terminating the session: the server harness emits a
+  non-terminal `session.error` (`mcp_connection_failed_error`,
+  `retry_status: {"type": "retrying"}`, `mcp_server_name`) and continues the current step with the
+  remaining servers, retrying discovery on the next step/turn so recovered tools reappear without
+  serving stale catalogs. Incomplete discovery never persists a new `harness_mcp_tool_state`
+  baseline (a matching existing baseline remains applied; otherwise available eager tools are
+  used). Authentication, OAuth definitive refresh, URL/SSRF/credential policy, configuration,
+  malformed credential URL, multiple matching credentials, and `MA_MCP_*` discovery limit failures
+  remain terminal. No wire fields, session event types, migrations, or configuration are added
+  (ADR 0054).
+- ACP prompt turns no longer retry after `session/prompt` dispatch: setup (`initialize`,
+  `session/new`, optional model selection) and prompt phases use independent `turn_timeout_seconds`
+  deadlines (default 300) configured per harness in `MA_ACP_HARNESSES_JSON` instead of the model
+  `step_timeout`. Post-dispatch timeouts, HTTP 5xx/429/connect failures, stream errors, and
+  unexpected stream ends are terminal with an `ACP prompt outcome unknown` failure after bounded
+  best-effort `session/cancel`/close cleanup, preventing duplicate external agent tool side effects;
+  setup failures remain retryable and never dispatch a prompt.
+- Provider and ACP usage is normalized at the adapter boundary so `model_usage.input_tokens` and
+  session/thread `usage.input_tokens` are non-cached input with cache read/write reported
+  separately; usage ledger rows, cost reports, and monthly budgets count cached tokens once, and
+  context-window usage anchors continue to sum the full prompt.
 - Agent and session tool configurations now strictly reject duplicate toolsets, duplicate custom or
   toolset config names, custom names colliding with built-in tools or `delegate_to_agent`, MCP
   configs whose `{server}_{tool}` flattening equals `delegate_to_agent`, and custom names outside
@@ -137,6 +262,6 @@ runtime, and official Environment Work queue.
   OIDC/JWT authentication, RBAC principals/service accounts, audit log queries, pre-authentication
   rate limiting, and per-workspace quotas, token budgets, and cost reports.
 - Local `make quickstart` stack, runnable TypeScript/Python-HITL/Zed-ACP starter kits under
-  `examples/starter-kits/`, optional Compose `--profile web` integration for `runtide-web`,
-  reproducible release benchmarks (`docs/benchmarks.md`), backup/PITR/restore-drill tooling
+  `examples/starter-kits/`, reproducible release benchmarks (`docs/benchmarks.md`),
+  backup/PITR/restore-drill tooling
   (`deploy/backup/`), and a hardened Helm chart (`charts/runtide/`).

@@ -12,14 +12,19 @@ pub(crate) struct McpRuntimeFailure {
     pub server_name: String,
     pub error_type: String,
     pub message: String,
+    pub transient: bool,
+    pub(crate) outcome_unknown: bool,
 }
 
 impl McpRuntimeFailure {
     pub(super) fn from_mcp(server_name: &str, error: McpError) -> Self {
+        let outcome_unknown = error.is_outcome_unknown();
         Self {
             server_name: server_name.to_owned(),
             error_type: error.error_type().to_owned(),
             message: error.message,
+            transient: false,
+            outcome_unknown,
         }
     }
 
@@ -33,6 +38,8 @@ impl McpRuntimeFailure {
             server_name: server_name.to_owned(),
             error_type: error.error_type().to_owned(),
             message,
+            transient: error.is_discovery_transient(),
+            outcome_unknown: false,
         }
     }
 
@@ -41,6 +48,15 @@ impl McpRuntimeFailure {
             server_name: server_name.to_owned(),
             error_type: "mcp_connection_failed_error".to_owned(),
             message: message.into(),
+            transient: false,
+            outcome_unknown: false,
+        }
+    }
+
+    pub(super) fn transient_connection(server_name: &str, message: impl Into<String>) -> Self {
+        Self {
+            transient: true,
+            ..Self::connection(server_name, message)
         }
     }
 
@@ -49,6 +65,8 @@ impl McpRuntimeFailure {
             server_name: server_name.to_owned(),
             error_type: "mcp_authentication_failed_error".to_owned(),
             message: message.into(),
+            transient: false,
+            outcome_unknown: false,
         }
     }
 }

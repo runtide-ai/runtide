@@ -13,6 +13,15 @@ use crate::sandbox::{LocalSandbox, LocalSandboxOptions};
 
 use super::*;
 
+fn test_work_item() -> WorkItem {
+    WorkItem {
+        id: "work_1".to_owned(),
+        session_id: "session_1".to_owned(),
+        session_token: "token_1".into(),
+        claim_generation: None,
+    }
+}
+
 #[test]
 fn read_only_mount_blocks_write_and_edit_only() {
     let hydrated = HydratedResources {
@@ -199,11 +208,7 @@ async fn sync_memory_deletes_stale_baselines_before_creating_files() {
     ])
     .await;
     let client = WorkerClient::new(&base_url).expect("client");
-    let work = WorkItem {
-        id: "work_1".to_owned(),
-        session_id: "session_1".to_owned(),
-        session_token: "token_1".into(),
-    };
+    let work = test_work_item();
     let mut hydrated = memory_mount(
         "mnt/memory/notes",
         BTreeMap::from([
@@ -269,11 +274,7 @@ async fn sync_memory_recreates_after_update_404_and_handles_delete_404() {
     ])
     .await;
     let client = WorkerClient::new(&base_url).expect("client");
-    let work = WorkItem {
-        id: "work_1".to_owned(),
-        session_id: "session_1".to_owned(),
-        session_token: "token_1".into(),
-    };
+    let work = test_work_item();
     let mut hydrated = memory_mount(
         "mnt/memory/notes",
         BTreeMap::from([
@@ -332,11 +333,7 @@ async fn sync_memory_skips_invalid_utf8_and_suppresses_repeated_errors() {
     let (base_url, seen, server) =
         start_memory_server(vec![(200, json!({"id": "mem_good"}))]).await;
     let client = WorkerClient::new(&base_url).expect("client");
-    let work = WorkItem {
-        id: "work_1".to_owned(),
-        session_id: "session_1".to_owned(),
-        session_token: "token_1".into(),
-    };
+    let work = test_work_item();
     let mut hydrated = memory_mount(
         "mnt/memory/notes",
         BTreeMap::from([(
@@ -384,11 +381,7 @@ async fn sync_memory_conflict_blocks_mount_without_overwriting() {
     )])
     .await;
     let client = WorkerClient::new(&base_url).expect("client");
-    let work = WorkItem {
-        id: "work_1".to_owned(),
-        session_id: "session_1".to_owned(),
-        session_token: "token_1".into(),
-    };
+    let work = test_work_item();
     let mut hydrated = memory_mount(
         "mnt/memory/notes",
         BTreeMap::from([(
@@ -454,11 +447,7 @@ async fn sync_memory_rejects_symlink_mount_root_without_uploading_host_files() {
         .expect("symlink");
     let (base_url, seen, server) = start_memory_server(Vec::new()).await;
     let client = WorkerClient::new(&base_url).expect("client");
-    let work = WorkItem {
-        id: "work_1".to_owned(),
-        session_id: "session_1".to_owned(),
-        session_token: "token_1".into(),
-    };
+    let work = test_work_item();
     let mut hydrated = memory_mount("mnt/memory/notes", BTreeMap::new());
     let result = hydrated
         .sync_memory(&client, &work, &sandbox, None, true)
@@ -486,11 +475,7 @@ async fn sync_memory_aligns_local_file_size_with_server_limit() {
         .expect("write big");
     let (base_url, seen, server) = start_memory_server(vec![(200, json!({"id": "mem_ok"}))]).await;
     let client = WorkerClient::new(&base_url).expect("client");
-    let work = WorkItem {
-        id: "work_1".to_owned(),
-        session_id: "session_1".to_owned(),
-        session_token: "token_1".into(),
-    };
+    let work = test_work_item();
     let mut hydrated = memory_mount("mnt/memory/notes", BTreeMap::new());
     let first = hydrated
         .sync_memory(&client, &work, &sandbox, None, true)
@@ -602,11 +587,7 @@ async fn sync_memory_retains_idempotency_key_across_cancelled_inflight_write() {
     });
 
     let client = WorkerClient::new(&format!("http://{addr}")).expect("client");
-    let work = WorkItem {
-        id: "work_1".to_owned(),
-        session_id: "session_1".to_owned(),
-        session_token: "token_1".into(),
-    };
+    let work = test_work_item();
     let mut hydrated = memory_mount("mnt/memory/notes", BTreeMap::new());
     let (stop_tx, stop_rx) = watch::channel(false);
     let cancel_task = tokio::spawn(async move {
@@ -668,11 +649,7 @@ async fn sync_memory_reconciles_create_conflict_when_server_matches_local_conten
     ])
     .await;
     let client = WorkerClient::new(&base_url).expect("client");
-    let work = WorkItem {
-        id: "work_1".to_owned(),
-        session_id: "session_1".to_owned(),
-        session_token: "token_1".into(),
-    };
+    let work = test_work_item();
     let mut hydrated = memory_mount("mnt/memory/notes", BTreeMap::new());
     hydrated
         .sync_memory(&client, &work, &sandbox, None, true)
@@ -717,11 +694,7 @@ async fn sync_memory_reconciles_update_conflict_when_server_matches_local_conten
     ])
     .await;
     let client = WorkerClient::new(&base_url).expect("client");
-    let work = WorkItem {
-        id: "work_1".to_owned(),
-        session_id: "session_1".to_owned(),
-        session_token: "token_1".into(),
-    };
+    let work = test_work_item();
     let mut hydrated = memory_mount(
         "mnt/memory/notes",
         BTreeMap::from([(

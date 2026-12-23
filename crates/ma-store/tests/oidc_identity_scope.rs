@@ -10,36 +10,15 @@
     clippy::unwrap_used
 )]
 
-use std::path::{Path, PathBuf};
-
 use ma_store::Store;
 
 #[path = "../../../tests/support/mod.rs"]
 mod support;
 
-use support::db::{create_temp_database, database_url, drop_temp_database, unique};
-
-fn migrations_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations")
-}
-
-fn migration_paths() -> Vec<(i64, PathBuf)> {
-    let mut paths: Vec<(i64, PathBuf)> = std::fs::read_dir(migrations_dir())
-        .expect("read migrations directory")
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let path = entry.path();
-            let name = path.file_name()?.to_str()?.to_owned();
-            if !name.ends_with(".sql") {
-                return None;
-            }
-            let version: i64 = name.split('_').next()?.parse().ok()?;
-            Some((version, path))
-        })
-        .collect();
-    paths.sort_by_key(|(version, _)| *version);
-    paths
-}
+use support::db::{
+    apply_migration, apply_migrations_through, create_temp_database, database_url,
+    drop_temp_database, unique,
+};
 
 #[tokio::test]
 async fn migration_0021_preserves_existing_mappings_and_scopes_lookup_by_workspace() {
@@ -50,22 +29,7 @@ async fn migration_0021_preserves_existing_mappings_and_scopes_lookup_by_workspa
         let store = Store::connect(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
-        let paths = migration_paths();
-        let migration_0021 = paths
-            .iter()
-            .find(|(version, _)| *version == 21)
-            .map(|(_, path)| path.clone())
-            .ok_or_else(|| "missing migration 0021".to_owned())?;
-        for (version, path) in &paths {
-            if *version > 20 {
-                continue;
-            }
-            let sql = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-            sqlx::raw_sql(&sql)
-                .execute(store.pool())
-                .await
-                .map_err(|error| format!("migration {}: {error}", path.display()))?;
-        }
+        apply_migrations_through(&store, 20).await?;
 
         let workspace_a = unique("ws_oidc_a");
         let workspace_b = unique("ws_oidc_b");
@@ -102,11 +66,7 @@ async fn migration_0021_preserves_existing_mappings_and_scopes_lookup_by_workspa
         .await
         .map_err(|error| error.to_string())?;
 
-        let sql = std::fs::read_to_string(&migration_0021).map_err(|error| error.to_string())?;
-        sqlx::raw_sql(&sql)
-            .execute(store.pool())
-            .await
-            .map_err(|error| format!("apply 0021: {error}"))?;
+        apply_migration(&store, 21).await?;
 
         let old_index: bool =
             sqlx::query_scalar("SELECT to_regclass('principals_idp_subject_uidx') IS NOT NULL")
@@ -140,38 +100,20 @@ async fn migration_0021_preserves_existing_mappings_and_scopes_lookup_by_workspa
             ));
         }
 
-        let resolved_a: (String, String) = sqlx::query_as(
-            "SELECT principal_id, role FROM runtide_oidc_principal($1, $2, $3, $4, $5)",
+        let second_workspace_principal = unique("prin_oidc_b");
+        sqlx::query(
+            "INSERT INTO principals \
+             (id, organization_id, workspace_id, kind, display_name, \
+              identity_provider, external_subject) \
+             VALUES ($1, 'org_default', $2, 'user', 'Workspace B User', $3, $4)",
         )
-        .bind(unique("prin_new_a"))
-        .bind(&workspace_a)
-        .bind(issuer)
-        .bind(&subject)
-        .bind("A")
-        .fetch_one(store.pool())
-        .await
-        .map_err(|error| format!("resolve workspace A: {error}"))?;
-        if resolved_a.0 != existing_principal || resolved_a.1 != "viewer" {
-            return Err(format!("workspace A resolved unexpectedly: {resolved_a:?}"));
-        }
-
-        let new_principal_b = unique("prin_new_b");
-        let resolved_b: (String, String) = sqlx::query_as(
-            "SELECT principal_id, role FROM runtide_oidc_principal($1, $2, $3, $4, $5)",
-        )
-        .bind(&new_principal_b)
+        .bind(&second_workspace_principal)
         .bind(&workspace_b)
         .bind(issuer)
         .bind(&subject)
-        .bind("B")
-        .fetch_one(store.pool())
+        .execute(store.pool())
         .await
-        .map_err(|error| format!("resolve workspace B: {error}"))?;
-        if resolved_b.0 != new_principal_b || resolved_b.1 != "viewer" {
-            return Err(format!(
-                "workspace B must provision its own principal: {resolved_b:?}"
-            ));
-        }
+        .map_err(|error| format!("workspace B must allow the same identity: {error}"))?;
 
         let duplicate = sqlx::query(
             "INSERT INTO principals \

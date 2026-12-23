@@ -59,11 +59,13 @@ impl KubernetesPodSandboxFactory {
         &self,
         root: PathBuf,
         labels: SessionContainerLabels,
+        session_id: &str,
     ) -> Result<Arc<dyn Sandbox>, SandboxError> {
         let sandbox = KubernetesPodSandbox::create_with_manager(
             root,
             self.options.clone(),
             labels,
+            session_id,
             Arc::clone(&self.manager),
         )
         .await?;
@@ -85,7 +87,7 @@ impl SandboxFactory for KubernetesPodSandboxFactory {
             1,
         )
         .map_err(|error| SandboxError::Rejected(error.to_string()))?;
-        self.create_with_labels(root, labels).await
+        self.create_with_labels(root, labels, "standalone").await
     }
 
     async fn create_for_claim(
@@ -98,14 +100,15 @@ impl SandboxFactory for KubernetesPodSandboxFactory {
                 .map_err(|error| {
                 SandboxError::Rejected(format!("invalid sandbox pod claim labels: {error}"))
             })?;
-        self.create_with_labels(root, labels).await
+        self.create_with_labels(root, labels, &claim.session_id)
+            .await
     }
 
     async fn reconcile_startup(&self, worker_id: &str) -> Result<(), SandboxError> {
         self.manager.reconcile_startup(worker_id).await
     }
 
-    async fn reap_idle(&self) -> Result<(), SandboxError> {
+    async fn reap_idle(&self) -> Result<Vec<super::super::contract::ReapedSandbox>, SandboxError> {
         self.manager.reap_idle(tokio::time::Instant::now()).await
     }
 

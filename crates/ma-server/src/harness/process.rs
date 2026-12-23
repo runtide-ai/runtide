@@ -2,12 +2,9 @@
 
 //! Control-plane harness turn loop: recovery, admission, budget, and driver dispatch.
 
-use std::time::Duration;
-
-use ma_harness::driver::{DriverStepInput, DriverStepOutcome};
+use ma_harness::driver::DriverStepOutcome;
 use ma_harness::events;
 use ma_harness::policy::ToolCatalog;
-use ma_harness::retry::MAX_RETRY_AFTER_DELAY;
 use ma_store::StoreError;
 use ma_store::harness::{
     CancelChildrenMode, ClaimedRun, HarnessAttemptWrite, HarnessCommit, HarnessLease,
@@ -18,13 +15,14 @@ use serde_json::{Value, json};
 
 use super::history::HarnessHistory;
 use super::host::ServerHarnessHost;
-use super::mcp_exposure::{McpThreadExposure, PreparedStepTools};
+use super::mcp_exposure::McpThreadExposure;
 use super::recovery::RecoveryAction;
 use super::subagent::ThreadContext;
-use super::support::{
-    attempt_map, is_open_call, model_usage, new_event, park_state, route_result_parts,
-};
-use super::{HarnessError, HarnessRuntime};
+use super::support::{is_open_call, model_usage, new_event, park_state, route_result_parts};
+use super::{HarnessError, HarnessRuntime, StepRuntimeSettings};
+
+mod step;
+use self::step::PreparedDriverStep;
 
 impl HarnessRuntime {
     /// Claims up to `limit` runnable harness runs in one store transaction.
@@ -138,45 +136,31 @@ impl HarnessRuntime {
             }
 
             let capabilities = driver.descriptor().capabilities;
-            let Some(prepared) = self.prepare_step_tools(&lease, &ctx, &capabilities).await? else {
+            let Some(PreparedDriverStep {
+                mut tools,
+                mut mcp_exposure,
+                runtime_settings,
+                input,
+                step_timeout,
+            }) = self
+                .prepare_driver_step(
+                    &lease,
+                    &ctx,
+                    &capabilities,
+                    &mut history,
+                    idle_requires_action,
+                )
+                .await?
+            else {
                 return Ok(());
             };
-            let PreparedStepTools {
-                mut tools,
-                discovered_mcp,
-                mut mcp_exposure,
-            } = prepared;
-
-            let memory_stores =
-                super::resources::load_memory_store_resources(&self.store, &lease).await?;
-            let skills = super::resources::load_skill_resources(
-                &self.store,
-                &lease.workspace_id,
-                &ctx.thread.agent_snapshot,
-            )
-            .await?;
-            let thread_attempts = history.attempts_for_thread(&lease.thread_id);
-            let input = DriverStepInput {
-                workspace_id: lease.workspace_id.clone(),
-                session_id: ctx.session.id.clone(),
-                thread_id: lease.thread_id.clone(),
-                session_status: ctx.effective_status().to_owned(),
-                idle_requires_action,
-                agent_snapshot: ctx.thread.agent_snapshot.clone(),
-                events: history.thread_events_arc(&lease.thread_id),
-                attempts: attempt_map(&thread_attempts),
-                discovered_mcp,
-                mcp_exposure: mcp_exposure
-                    .as_ref()
-                    .map(|exposure| exposure.plan.clone())
-                    .unwrap_or_default(),
-                memory_stores,
-                skills,
-                max_attempts: self.max_model_attempts,
-                step_timeout: self.model_timeout,
-            };
-            let host = ServerHarnessHost::new(self, &lease, &ctx, &interrupt);
-            let step_timeout = self.driver_step_timeout(capabilities.compaction);
+            let host = ServerHarnessHost::new(
+                self,
+                &lease,
+                &ctx,
+                &interrupt,
+                runtime_settings.thinking_content,
+            );
             let outcome = match tokio::time::timeout(
                 step_timeout,
                 driver.execute_step(&host, &input),
@@ -207,6 +191,7 @@ impl HarnessRuntime {
                 &open_calls,
                 &mut history,
                 mcp_exposure.as_ref(),
+                runtime_settings,
                 outcome,
             ))
             .await?
@@ -215,22 +200,6 @@ impl HarnessRuntime {
             }
             return Ok(());
         }
-    }
-
-    fn driver_step_timeout(&self, compaction: bool) -> Duration {
-        let attempts = self.max_model_attempts.max(1);
-        let retry_budget = MAX_RETRY_AFTER_DELAY.saturating_mul(attempts.saturating_sub(1));
-        let slack = self.model_timeout.min(Duration::from_secs(5));
-        let compaction_budget = if compaction {
-            self.model_timeout
-        } else {
-            Duration::ZERO
-        };
-        self.model_timeout
-            .saturating_mul(attempts)
-            .saturating_add(retry_budget)
-            .saturating_add(compaction_budget)
-            .saturating_add(slack)
     }
 
     async fn resolve_admitted_driver(
@@ -426,6 +395,7 @@ impl HarnessRuntime {
         open_calls: &[HarnessToolCallRow],
         history: &mut HarnessHistory,
         mcp_exposure: Option<&McpThreadExposure>,
+        runtime_settings: StepRuntimeSettings,
         outcome: DriverStepOutcome,
     ) -> Result<bool, HarnessError> {
         match outcome {
@@ -440,9 +410,12 @@ impl HarnessRuntime {
                     &step.attempt.manifest,
                     step.output,
                     step.thinking_event_id,
+                    step.thinking_blocks,
                     step.message_event_id,
                     &step.invalid_tool_inputs,
                     mcp_exposure,
+                    runtime_settings,
+                    history.events(),
                 ))
                 .await
             }

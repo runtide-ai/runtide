@@ -23,6 +23,7 @@ pub(crate) mod middleware;
 pub mod observability;
 pub(crate) mod render;
 mod router;
+pub mod runtime_settings;
 pub mod session_fanout;
 pub mod startup;
 pub mod state;

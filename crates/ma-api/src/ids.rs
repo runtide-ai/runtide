@@ -67,6 +67,8 @@ pub enum IdPrefix {
     UserProfile,
     /// User profile enrollment URL record.
     UserProfileEnrollment,
+    /// Workspace invitation record.
+    Invitation,
 }
 
 impl IdPrefix {
@@ -103,6 +105,7 @@ impl IdPrefix {
             Self::TunnelCertificate => "tcrt",
             Self::UserProfile => "uprof",
             Self::UserProfileEnrollment => "upe",
+            Self::Invitation => "invt",
         }
     }
 }

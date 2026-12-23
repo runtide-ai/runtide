@@ -14,7 +14,9 @@ pub mod outcome;
 pub mod session;
 pub mod work;
 
-pub use identity::{AuthContext, Binding, Principal, Scope, WorkspaceId};
+pub use identity::{
+    AuthContext, AuthSource, Binding, ErrorCode, Principal, Scope, UserAuthContext, WorkspaceId,
+};
 pub use net::is_global_ip;
 pub use session::SessionStatus;
 pub use work::WorkState;

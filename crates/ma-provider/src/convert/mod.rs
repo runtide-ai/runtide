@@ -332,12 +332,13 @@ fn to_oc_tool_entry(entry: ToolEntry) -> oc_tools::ToolEntry {
 }
 
 fn from_oc_usage(usage: OcUsage) -> ModelUsage {
-    ModelUsage {
-        input_tokens: usage.input_tokens,
-        output_tokens: usage.output_tokens,
-        cache_read_input_tokens: usage.cache_read_input_tokens,
-        cache_write_input_tokens: usage.cache_write_input_tokens,
-    }
+    ModelUsage::from_inclusive_input(
+        usage.input_tokens,
+        usage.non_cached_input_tokens,
+        usage.output_tokens,
+        usage.cache_read_input_tokens,
+        usage.cache_write_input_tokens,
+    )
 }
 
 fn from_oc_finish(finish: OcFinishDetails) -> FinishDetails {

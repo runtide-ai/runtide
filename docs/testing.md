@@ -45,6 +45,31 @@ This document describes the test strategy enforced locally and in CI.
 - `crates/ma-server/tests/maintenance.rs` verifies that expired `idempotency_keys` rows are pruned
   in bounded batches while live rows remain.
 
+## Identity and workspace test gates
+
+Identity, workspace membership, invitations, and current-context behavior use the existing layers
+above without a separate harness. Every database suite below requires a real PostgreSQL database
+through `MA_DATABASE_URL` and fails with an explicit message when it is missing; none is skipped.
+
+| Gate | Command | Requirements and purpose |
+| --- | --- | --- |
+| Offline unit and contract | `cargo test --workspace --lib --bins --all-features`, `cargo test -p ma-api --test contract --all-features`, `cargo test -p ma-worker --test sandbox_conformance --all-features` (`make test` with `MA_DATABASE_URL` unset) | No database or network; identity normalization, domain identity rules, route/header contracts, and deterministic request validation. |
+| Offline lint, docs, and hygiene | `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --all-features -- -D warnings`; `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`; `bash scripts/check-doc-drift.sh`; `bash scripts/check-test-hygiene.sh`; `bash scripts/check-license-headers.sh`; `bash scripts/check-env-example.sh`; `python3 scripts/check-dependency-hygiene.py` | No database or network; formatting, lints, rustdoc, documentation drift, test placement, headers, documented environment variables, and dependency hygiene. `make check` bundles these with the local test mode. |
+| Tenancy foundation | `cargo test -p ma-store --test tenancy_foundation` | Real PostgreSQL; migration `0054`-`0056` schema/backfill/reconciliation, first-login identity resolution creating only a global user (no workspace/principal), old-JIT-absent and `0056` cutover checks, global-table privilege boundary, forced RLS on workspace-owned tables, membership/invitation/owner guards, security-definer grants, and failure/rollback paths. |
+| Identity RBAC and admin flows | `cargo test -p ma-server --test identity_rbac` | Real PostgreSQL; OIDC/human identity behavior, Workspace selection and membership enforcement, invitation/member/admin routes (including invitation idempotency rejection), owner-role immutability, scope/capability checks, audit behavior, and rate/idempotency contract for identity routes. |
+| OIDC identity scope | `cargo test -p ma-store --test oidc_identity_scope` | Real PostgreSQL; migration `0021` workspace-scoped legacy OIDC lookup isolation and existing-mapping retention. |
+| Extended resources secret issuance | `cargo test -p ma-server --test extended_resources secret_issuance` | Real PostgreSQL; secret-issuance idempotency rejection and behavior for tunnel token reveal/rotate, user-profile enrollment URLs, and environment-key issuance routes. |
+
+The `tenancy_foundation` suite includes the migration, role/grant, RLS, concurrency, invitation,
+membership, owner-guard, old-JIT-absent, and `0056` cutover coverage listed in
+[`release-checklist.md`](release-checklist.md); `oidc_identity_scope` covers the legacy migration
+`0021` workspace-scoped OIDC mapping isolation. Keep the migration and role tests on real
+PostgreSQL; unit mocks are not evidence for RLS, SECURITY DEFINER grants, or concurrent locking.
+Record fresh-schema and upgrade/backfill results, the `0054`-`0056` migration order/checksum
+output, and backup/restore or restore-drill evidence for the release commit; see
+[Database tests](#database-tests), [Production validation, backup, and sandbox commands](#production-validation-backup-and-sandbox-commands),
+and [`backup-restore.md`](backup-restore.md).
+
 ## Determinism
 
 - Tests must not use fixed sleeps to order concurrent operations; use channels, barriers, or

@@ -161,6 +161,9 @@ fn validate_resource_mounts(resources: &[Value]) -> Result<(), WorkerError> {
 }
 
 /// Hydrates all non-skill session resources in declaration order.
+///
+/// When `rehydrate` is true, existing resource mount targets and the skills tree are removed
+/// first so a re-admission reconciles desired state from scratch without duplicating mounts.
 pub(crate) async fn hydrate_resources(
     client: &WorkerClient,
     session: &Value,
@@ -168,12 +171,28 @@ pub(crate) async fn hydrate_resources(
     sandbox: &dyn Sandbox,
     profile: DeploymentProfile,
     stop_rx: &mut watch::Receiver<bool>,
+    rehydrate: bool,
 ) -> Result<HydratedResources, WorkerError> {
     let mut hydrated = HydratedResources::default();
     let Some(resources) = session.get("resources").and_then(Value::as_array) else {
+        if rehydrate {
+            clear_hydrated_path(sandbox, "skills").await?;
+        }
         return Ok(hydrated);
     };
     validate_resource_mounts(resources)?;
+    if rehydrate {
+        clear_hydrated_path(sandbox, "skills").await?;
+        for resource in resources {
+            let Some(raw_mount) = resource.get("mount_path").and_then(Value::as_str) else {
+                continue;
+            };
+            let normalized = normalize_mount_root(raw_mount)?;
+            if !normalized.is_empty() {
+                clear_hydrated_path(sandbox, &normalized).await?;
+            }
+        }
+    }
     for resource in resources {
         if *stop_rx.borrow() {
             return Ok(hydrated);
@@ -229,6 +248,18 @@ pub(crate) async fn hydrate_resources(
         sandbox.register_read_only_root(read_only).await?;
     }
     Ok(hydrated)
+}
+
+async fn clear_hydrated_path(sandbox: &dyn Sandbox, path: &str) -> Result<(), WorkerError> {
+    let target = sandbox
+        .resolve_logical_path(path)
+        .map_err(WorkerError::Sandbox)?
+        .0;
+    if target == sandbox.workdir() {
+        return Ok(());
+    }
+    sandbox.remove_mount_target(&target).await?;
+    Ok(())
 }
 
 async fn hydrate_file(

@@ -217,6 +217,10 @@ impl Debug for PodExecProcess {
 pub struct PodInspect {
     /// Whether the Pod and its sandbox container are running and ready.
     pub running: bool,
+    /// Kubernetes metadata.uid (unique per created Pod).
+    pub uid: String,
+    /// Kubernetes metadata.generation.
+    pub generation: i64,
     /// Pod labels.
     pub labels: BTreeMap<String, String>,
 }

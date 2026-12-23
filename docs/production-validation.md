@@ -147,12 +147,25 @@ for objects created before default privileges were set:
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO runtide_app, runtide_bg;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO runtide_app, runtide_bg;
 
+-- Migration 0054 revokes global identity table access; do not re-grant it here.
+REVOKE ALL ON TABLE users, user_identities FROM runtide_app, runtide_bg;
+
 -- Required when the application role is not named runtide_app:
 GRANT EXECUTE ON FUNCTION runtide_authenticate_api_key(bytea) TO runtide_app;
 GRANT EXECUTE ON FUNCTION runtide_authenticate_environment_key(bytea) TO runtide_app;
 GRANT EXECUTE ON FUNCTION runtide_authenticate_session_token(bytea) TO runtide_app;
-GRANT EXECUTE ON FUNCTION runtide_oidc_principal(text,text,text,text,text) TO runtide_app;
+GRANT EXECUTE ON FUNCTION runtide_identity_resolve(text,text,text) TO runtide_app;
+GRANT EXECUTE ON FUNCTION runtide_workspace_member_list() TO runtide_app;
+GRANT EXECUTE ON FUNCTION runtide_workspace_membership_list(text) TO runtide_app;
+GRANT EXECUTE ON FUNCTION runtide_invitation_lookup(bytea) TO runtide_app;
 ```
+
+The validation script checks the five pre-context auth/identity helpers
+(`runtide_authenticate_api_key`, `runtide_authenticate_environment_key`,
+`runtide_authenticate_session_token`, `runtide_identity_resolve`, and
+`runtide_workspace_member_list`); the `0055` membership-list and invitation-lookup helpers are
+also required for user-level and invitation flows and must be granted when the application role
+is not named `runtide_app`.
 
 The application role must not be a superuser, must not have `BYPASSRLS`, and must not own public
 tables. The background role must be distinct and have `BYPASSRLS` (or superuser). `FORCE ROW LEVEL
@@ -160,11 +173,34 @@ SECURITY` applies even to table owners, so a plain owner is not sufficient for b
 Keep `MA_DATABASE_MIGRATE_URL` privileged and distinct from the application URL; the server never
 auto-migrates in production and the migration hook Job uses that URL.
 
+`ma-server migrate` applies pending migrations first and then, only when OIDC is configured,
+compares distinct stored `user_identities.issuer` values with `MA_OIDC_ISSUER` after ASCII-space
+trimming and trailing-`/` removal. A mismatch fails with `OIDC issuer preflight failed`. Because
+migrations (including 0054) commit before preflight runs, 0054 may already be recorded when
+preflight fails; keep the server stopped, align the configured issuer or stored identity rows,
+and re-run `ma-server migrate` before rolling Deployments. Migrations `0054`, `0055`, and `0056`
+require a privileged schema-owner/BYPASSRLS migration role and fail loudly under a non-bypass
+role. Migration `0056` reconciles mapped `kind='user'` principals created by the legacy OIDC JIT
+helper after 0054 into global users, identities, and memberships, then drops
+`runtide_oidc_principal(text,text,text,text,text)` and revokes its execute privileges. Complete the
+migration Job before replacing server binaries; old server binaries that call the dropped JIT
+helper are unsupported, and old OIDC JIT provisioning mixed with the new membership schema is
+unsupported. Deploy together with a matching client that supports the Workspace selector
+contract, not independently ahead of that client. Validation also fails if
+`runtide_oidc_principal` still exists. OIDC
+bearer first login creates only a global user, workspace-selected routes require active membership
+via the non-authorizing `x-runtide-workspace-id` selector or verified claim default, and
+`anthropic-workspace-id` is an assertion only. Archived Workspaces deny human OIDC and Workspace
+API key data/admin routes with `403 workspace_archived` while active human members retain read-only
+context/workspace-list access; no archive endpoint is exposed in this release.
+
 ## Validate the target deployment
 
 `scripts/validate-production-deployment.sh` prints and optionally writes a concise pass/fail
 evidence report. It never prints secret values or database URLs. Exit status is 0 only when every
-executed check passes; skipped checks are reported explicitly.
+executed check passes; skipped checks are reported explicitly. When OIDC is configured and
+`user_identities` exists, the script also verifies that the configured issuer matches the
+migrated issuer set after ASCII-space and trailing-`/` normalization.
 
 ### Kubernetes / Helm target
 
@@ -183,8 +219,12 @@ endpoints, and effective container env/args. It checks:
 - production profile env for server and worker, Vault/S3/sandbox settings, secret presence, and
   distinct database role URLs;
 - live database connections and role attributes (`rolsuper`, `rolbypassrls`, table ownership),
-  forced RLS on all `workspace_id` tables, app-role `EXECUTE` on the four auth helpers, app-role
-  read access to `_sqlx_migrations`, background/migration role privilege separation;
+  forced RLS on all `workspace_id` tables, app-role `EXECUTE` on the five pre-context auth/identity
+  helpers (`runtide_authenticate_api_key(bytea)`, `runtide_authenticate_environment_key(bytea)`,
+  `runtide_authenticate_session_token(bytea)`, `runtide_identity_resolve(text,text,text)`, and
+  `runtide_workspace_member_list()`), absence of the retired
+  `runtide_oidc_principal(text,text,text,text,text)` JIT helper, app-role read access to
+  `_sqlx_migrations`, and background/migration role privilege separation;
 - applied migration count, success flags, order, and SHA-384 checksums against `migrations/*.sql`
   (use `--migrations-dir DIR` to validate a target against another checkout/release directory);
 - `GET /healthz` (`200` + `{"status":"ok"}`), `GET /readyz` (`200` + `{"status":"ready"}`), and

@@ -12,6 +12,7 @@ use super::{map_ai_error, to_oc_assistant_message};
 mod cache_breakpoints;
 mod media;
 mod model_options;
+mod usage;
 
 #[test]
 fn persisted_opencode_assistant_message_deserializes_into_harness_model() {
@@ -240,7 +241,8 @@ fn converts_all_message_tool_and_usage_shapes() {
     );
 
     let usage = Usage {
-        input_tokens: Some(10),
+        input_tokens: Some(13),
+        non_cached_input_tokens: Some(10),
         output_tokens: Some(4),
         cache_read_input_tokens: Some(2),
         cache_write_input_tokens: Some(1),
@@ -760,8 +762,9 @@ async fn cache_usage_flows_through_streamed_response() {
         .expect("stream");
     let response = stream.collect_response().await.expect("response");
     let usage = response.usage.expect("usage");
-    // The SDK normalizes total input tokens to non-cached + cache-read + cache-write.
-    assert_eq!(usage.input_tokens, Some(22));
+    // The SDK exposes an inclusive input total plus the non-cached count; Runtide
+    // persists only the non-cached count as input_tokens.
+    assert_eq!(usage.input_tokens, Some(10));
     assert_eq!(usage.output_tokens, Some(3));
     assert_eq!(usage.cache_read_input_tokens, Some(5));
     assert_eq!(usage.cache_write_input_tokens, Some(7));

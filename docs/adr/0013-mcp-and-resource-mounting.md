@@ -4,7 +4,7 @@
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0001](0001-official-worker-compatibility.md), [ADR 0002](0002-wire-contract-and-conventions.md), [ADR 0003](0003-tenancy-and-auth.md), [ADR 0004](0004-events-and-state.md), [ADR 0005](0005-storage-secrets-and-migrations.md), [ADR 0006](0006-deployment-and-sandbox-isolation.md), [ADR 0007](0007-compatibility-acceptance-and-release.md), [ADR 0011](0011-session-version-and-event-extensions.md), [Harness design](../design/ma-harness.md)
 - **Amends**: [ADR 0010](0010-credential-dispatch-and-idempotency.md) (adds the session-token-only worker git-credential route to the route-to-extractor matrix)
-- **Amended by**: [ADR 0030](0030-mcp-oauth-refresh-and-live-validation.md) (implements OAuth refresh and live validation; post-clone git push/fetch remains deferred), [ADR 0053](0053-mcp-discovery-budgets-and-deferred-tool-exposure.md) (MCP tool discovery becomes bounded and fail-closed)
+- **Amended by**: [ADR 0030](0030-mcp-oauth-refresh-and-live-validation.md) (implements OAuth refresh and live validation; post-clone git push/fetch remains deferred), [ADR 0053](0053-mcp-discovery-budgets-and-deferred-tool-exposure.md) (MCP tool discovery becomes bounded and fail-closed), [ADR 0056](0056-mcp-outcome-unknown-retry-authorization.md) (post-dispatch MCP call failures become outcome-unknown and same-input retries require confirmation)
 
 ## Context
 

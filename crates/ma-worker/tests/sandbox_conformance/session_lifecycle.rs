@@ -211,7 +211,15 @@ async fn idle_reclamation_quota_shutdown_and_concurrent_cleanup() {
     assert!(rejected.content.contains("quota"), "{}", rejected.content);
     assert_eq!(runtime.count("create "), 1);
 
-    factory.reap_idle().await.expect("reap idle");
+    let identity = first
+        .instance_identity()
+        .expect("claimed container identity");
+    let reports = factory.reap_idle().await.expect("reap idle");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].work_id, "work_1");
+    assert_eq!(reports[0].claim_generation, 1);
+    assert_eq!(reports[0].session_id, "session-1");
+    assert_eq!(reports[0].instance_identity, identity);
     assert!(
         runtime.container_names().is_empty(),
         "idle container reclaimed"

@@ -80,6 +80,16 @@ impl AcpTransportError {
     }
 }
 
+pub(super) fn prompt_outcome_unknown(message: impl Into<String>) -> AcpTransportError {
+    let message = message.into();
+    let message = if message.contains("ACP prompt outcome unknown") {
+        message
+    } else {
+        format!("ACP prompt outcome unknown: {message}")
+    };
+    AcpTransportError::terminal(message)
+}
+
 pub(super) fn trim_line(line: &[u8]) -> &[u8] {
     let mut end = line.len();
     while end > 0 && matches!(line[end - 1], b'\n' | b'\r') {
@@ -243,11 +253,29 @@ pub struct AcpOpenRequest {
 #[async_trait]
 pub trait AcpTransport: Send + Sync {
     /// Opens an ACP session (reusing a pooled binding when allowed) and starts one prompt turn.
+    ///
+    /// Compatibility wrapper around [`AcpTransport::open_session`] followed by
+    /// [`AcpStepStream::start_prompt`] sharing one timeout.
     async fn open(
         &self,
         request: AcpOpenRequest,
         timeout: Duration,
     ) -> Result<Box<dyn AcpStepStream>, AcpTransportError>;
+
+    /// Performs only the session setup phase (`initialize`, `session/new`, optional model
+    /// selection). No prompt is dispatched until [`AcpStepStream::start_prompt`] is called.
+    ///
+    /// The default implementation delegates to [`AcpTransport::open`] for backwards-compatible
+    /// test/mock transports that do not dispatch prompts. Production transports MUST override
+    /// this method; otherwise an `open` that dispatches a prompt would have its failures
+    /// classified as retryable setup failures and could replay the prompt.
+    async fn open_session(
+        &self,
+        request: AcpOpenRequest,
+        timeout: Duration,
+    ) -> Result<Box<dyn AcpStepStream>, AcpTransportError> {
+        self.open(request, timeout).await
+    }
 
     /// Shuts down persistent resources held by this transport (no-op for stateless transports).
     async fn shutdown(&self) -> Result<(), AcpTransportError> {
@@ -260,6 +288,16 @@ pub trait AcpTransport: Send + Sync {
 pub trait AcpStepStream: Send {
     /// Returns the next standard update or terminal finish event.
     async fn next_event(&mut self) -> Result<Option<AcpStepEvent>, AcpTransportError>;
+
+    /// Dispatches the prepared prompt for this session within `timeout`.
+    ///
+    /// The default is a no-op for backwards-compatible test/mock streams whose `open` has
+    /// already dispatched the prompt. Transports that override [`AcpTransport::open_session`]
+    /// must override this method to dispatch under the prompt-phase deadline.
+    async fn start_prompt(&mut self, timeout: Duration) -> Result<(), AcpTransportError> {
+        let _ = timeout;
+        Ok(())
+    }
 
     /// Sends the standard `session/cancel` notification for this ACP session.
     async fn cancel(&mut self) -> Result<(), AcpTransportError>;

@@ -452,7 +452,7 @@ async fn prompt_result_usage_populates_billing_usage() {
     assert_eq!(
         output.output.usage,
         Some(crate::model::ModelUsage {
-            input_tokens: Some(13080),
+            input_tokens: Some(13023),
             output_tokens: Some(100),
             cache_read_input_tokens: Some(50),
             cache_write_input_tokens: Some(7),

@@ -3,7 +3,7 @@
 //! Administrative audit-log query endpoint.
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, State};
 use ma_api::ApiError;
 use ma_api::format_timestamp;
 use ma_domain::AuthContext;
@@ -183,15 +183,5 @@ pub(crate) async fn list_current_audit_log(
     ApiRawQuery(query): ApiRawQuery,
 ) -> ApiResult<Json<Value>> {
     let workspace_id = context.workspace_id.as_str().to_owned();
-    list_audit_for(&state, &context, &workspace_id, &query).await
-}
-
-/// `GET /v1/runtide/admin/workspaces/{workspace_id}/audit_log`
-pub(crate) async fn list_workspace_audit_log(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    Path(workspace_id): Path<String>,
-    ApiRawQuery(query): ApiRawQuery,
-) -> ApiResult<Json<Value>> {
     list_audit_for(&state, &context, &workspace_id, &query).await
 }

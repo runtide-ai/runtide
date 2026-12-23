@@ -6,12 +6,14 @@ use std::fmt;
 
 use secrecy::SecretString;
 
-use super::env::{optional, parse_positive, parse_usize, validate_public_url};
+use super::env::{optional, parse_usize, validate_public_url};
+use super::limits::parse_bounded_positive;
 use super::{
     ConfigError, DEFAULT_WEB_FETCH_MAX_BYTES, DEFAULT_WEB_FETCH_MAX_REDIRECTS,
     DEFAULT_WEB_TIMEOUT_SECONDS, ENV_WEB_ALLOWED_HOSTS, ENV_WEB_FETCH_MAX_BYTES,
     ENV_WEB_FETCH_MAX_REDIRECTS, ENV_WEB_SEARCH_API_KEY, ENV_WEB_SEARCH_ENDPOINT,
-    ENV_WEB_TIMEOUT_SECONDS, MAX_WEB_FETCH_MAX_REDIRECTS,
+    ENV_WEB_TIMEOUT_SECONDS, MAX_WEB_FETCH_MAX_BYTES, MAX_WEB_FETCH_MAX_REDIRECTS,
+    MAX_WEB_TIMEOUT_SECONDS,
 };
 
 /// Runtime configuration for `web_fetch` and `web_search`.
@@ -75,15 +77,17 @@ where
                 .collect()
         })
         .unwrap_or_default();
-    let timeout_seconds = parse_positive::<u64>(
+    let timeout_seconds = parse_bounded_positive::<u64>(
         ENV_WEB_TIMEOUT_SECONDS,
         optional(lookup, ENV_WEB_TIMEOUT_SECONDS),
         DEFAULT_WEB_TIMEOUT_SECONDS,
+        MAX_WEB_TIMEOUT_SECONDS,
     )?;
-    let fetch_max_bytes = parse_positive::<usize>(
+    let fetch_max_bytes = parse_bounded_positive::<usize>(
         ENV_WEB_FETCH_MAX_BYTES,
         optional(lookup, ENV_WEB_FETCH_MAX_BYTES),
         DEFAULT_WEB_FETCH_MAX_BYTES,
+        MAX_WEB_FETCH_MAX_BYTES,
     )?;
     let fetch_max_redirects = match optional(lookup, ENV_WEB_FETCH_MAX_REDIRECTS) {
         None => DEFAULT_WEB_FETCH_MAX_REDIRECTS,

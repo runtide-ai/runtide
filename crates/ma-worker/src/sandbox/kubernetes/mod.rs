@@ -64,8 +64,10 @@ pub struct KubernetesPodSandbox {
     options: KubernetesPodSandboxOptions,
     shell: super::shell::PersistentShell,
     labels: SessionContainerLabels,
+    session_id: String,
     manager: Arc<PodSessionManager>,
     runtime_user: (u32, u32),
+    pod_identity: Mutex<Option<String>>,
     work_root: PathBuf,
     work_sub_path: String,
     mirror_root: PathBuf,
@@ -94,13 +96,14 @@ impl KubernetesPodSandbox {
             1,
         )
         .map_err(|error| SandboxError::Rejected(error.to_string()))?;
-        Self::create_with_manager(root, options, labels, manager).await
+        Self::create_with_manager(root, options, labels, "standalone", manager).await
     }
 
     async fn create_with_manager(
         root: PathBuf,
         options: KubernetesPodSandboxOptions,
         labels: SessionContainerLabels,
+        session_id: &str,
         manager: Arc<PodSessionManager>,
     ) -> Result<Self, SandboxError> {
         options.validate().map_err(SandboxError::Rejected)?;
@@ -141,8 +144,10 @@ impl KubernetesPodSandbox {
             local,
             options,
             labels,
+            session_id: session_id.to_owned(),
             manager,
             runtime_user,
+            pod_identity: Mutex::new(None),
             work_root: canonical_work_root,
             work_sub_path,
             mirror_root,
@@ -168,6 +173,9 @@ impl KubernetesPodSandbox {
             && slot.as_deref() == Some(name)
         {
             *slot = None;
+        }
+        if let Ok(mut identity) = self.pod_identity.lock() {
+            identity.take();
         }
     }
 
@@ -210,11 +218,14 @@ impl KubernetesPodSandbox {
         let _lifecycle = self.lifecycle_lock.lock().await;
         let proposed_name = format!("ma-worker-{}", uuid::Uuid::now_v7().simple());
         let spec = self.build_spec(&proposed_name)?;
-        let name = self
+        let (name, identity) = self
             .manager
-            .ensure_pod(&self.labels, &proposed_name, &spec)
+            .ensure_pod(&self.labels, &proposed_name, &self.session_id, &spec)
             .await?;
         self.set_pod_name(Some(name.clone()));
+        if let Ok(mut slot) = self.pod_identity.lock() {
+            *slot = Some(identity);
+        }
         Ok(name)
     }
 
@@ -237,6 +248,9 @@ impl KubernetesPodSandbox {
             .await;
         if result.is_ok() {
             self.set_pod_name(None);
+            if let Ok(mut identity) = self.pod_identity.lock() {
+                identity.take();
+            }
         }
         result
     }

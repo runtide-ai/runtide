@@ -10,6 +10,8 @@
 )]
 
 mod common;
+#[path = "mcp_runtime/runtime_settings.rs"]
+mod runtime_settings;
 
 #[path = "../../../tests/support/mod.rs"]
 mod support;
@@ -829,7 +831,7 @@ async fn disabled_mcp_tool_denies_model_call_without_execution() {
 }
 
 #[tokio::test]
-async fn mcp_call_timeout_returns_error_result() {
+async fn mcp_call_timeout_returns_unknown_outcome_result() {
     let (addr, state, mcp_task) = MockMcp::start(None, true).await;
     let server = setup().await;
     let agent_id = create_agent(
@@ -867,61 +869,12 @@ async fn mcp_call_timeout_returns_error_result() {
         .find(|event| event["type"] == "agent.mcp_tool_result")
         .expect("timed-out mcp result");
     assert_eq!(result["is_error"], true, "{result}");
-    assert!(
-        result["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("timed out")),
+    assert_eq!(
+        result["content"][0]["text"],
+        "Tool outcome unknown: operation may have committed; another attempt requires explicit authorization.",
         "{result}"
     );
     assert_eq!(state.call_calls.load(Ordering::SeqCst), 1);
-    mcp_task.abort();
-    server.stop().await;
-}
-
-#[tokio::test]
-async fn mcp_discovery_timeout_is_reported_as_connection_failure() {
-    let (addr, state, mcp_task) = MockMcp::start_with_holds(None, true, false).await;
-    let server = setup().await;
-    let agent_id = create_agent(
-        &server,
-        "p5-discovery-timeout",
-        &format!("http://{addr}/mcp"),
-        auto_ask_toolset("always_allow"),
-    )
-    .await;
-    let env_id = create_environment(&server).await;
-    let session_id = create_session(&server, &agent_id, &env_id, Vec::new()).await;
-    let route = MockRoute::new(vec![]);
-    let runtime = make_runtime_with_mcp_timeout(
-        &server.store,
-        &route,
-        "p5-discovery-timeout",
-        30,
-        Duration::from_millis(500),
-    );
-    assert!(
-        runtime
-            .run_once(Some(&server.workspace_id))
-            .await
-            .expect("run")
-    );
-    let listing = events(&server, &session_id).await;
-    let error = listing
-        .iter()
-        .find(|event| event["type"] == "session.error")
-        .expect("discovery timeout error");
-    assert_eq!(
-        error["error"]["type"], "mcp_connection_failed_error",
-        "{error}"
-    );
-    assert!(
-        error["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("timed out")),
-        "{error}"
-    );
-    assert_eq!(state.list_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(state.call_calls.load(Ordering::SeqCst), 0);
     mcp_task.abort();
     server.stop().await;
 }
@@ -1155,7 +1108,7 @@ async fn recovery_after_dispatched_mcp_call_closes_unknown_without_reexecution()
 }
 
 #[tokio::test]
-async fn interrupt_during_slow_mcp_call_closes_interrupted_result() {
+async fn interrupt_during_slow_mcp_call_closes_unknown_outcome_result() {
     let (addr, state, mcp_task) = MockMcp::start(None, true).await;
     let server = setup().await;
     let agent_id = create_agent(
@@ -1190,10 +1143,9 @@ async fn interrupt_during_slow_mcp_call_closes_interrupted_result() {
         .find(|event| event["type"] == "agent.mcp_tool_result")
         .expect("interrupted mcp result");
     assert_eq!(result["is_error"], true, "{result}");
-    assert!(
-        result["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("interrupted")),
+    assert_eq!(
+        result["content"][0]["text"],
+        "Tool outcome unknown: operation may have committed; another attempt requires explicit authorization.",
         "{result}"
     );
     assert_eq!(state.call_calls.load(Ordering::SeqCst), 1);

@@ -292,28 +292,6 @@ impl PoolInner {
         self.notify.notify_waiters();
         Some(entry)
     }
-
-    pub(super) fn drop_active_slot(
-        &self,
-        process_id: u64,
-        acp_session_id: &str,
-        prompt_id: &RequestId,
-    ) {
-        let entry = {
-            let state = lock(&self.state);
-            state.processes.get(&process_id).cloned()
-        };
-        if let Some(entry) = entry {
-            let mut runtime = lock(&entry.runtime);
-            runtime.active.remove(acp_session_id);
-            runtime.pending.remove(prompt_id);
-            runtime.used_slots = runtime.used_slots.saturating_sub(1);
-            if runtime.used_slots == 0 {
-                runtime.last_activity = tokio::time::Instant::now();
-            }
-        }
-        self.notify.notify_waiters();
-    }
 }
 
 fn permission_mode_code(mode: AcpPermissionMode) -> u8 {

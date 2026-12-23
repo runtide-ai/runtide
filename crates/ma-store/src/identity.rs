@@ -10,6 +10,7 @@ use ma_domain::{AuthContext, Binding, Principal, Scope, WorkspaceId};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
+use crate::identity_global::count_active_human_owners;
 use crate::work::SessionTokenAuth;
 use crate::{Store, StoreError, map_unique_conflict};
 
@@ -22,6 +23,8 @@ pub struct WorkspaceRow {
     pub name: String,
     /// Creation timestamp.
     pub created_at: OffsetDateTime,
+    /// Archive timestamp, when archived.
+    pub archived_at: Option<OffsetDateTime>,
 }
 
 /// Newly issued bearer credential; the plaintext key is shown once.
@@ -137,6 +140,22 @@ pub fn generate_bearer(prefix: &str) -> Result<(String, Vec<u8>, String), StoreE
     Ok((key, hash, key_prefix))
 }
 
+/// Derives the deterministic canonical Workspace service principal id:
+/// `prin_` plus the lowercase hex MD5 of `workspace:<workspace_id>`.
+pub async fn canonical_workspace_principal_id<'e, E>(
+    executor: E,
+    workspace_id: &str,
+) -> Result<String, StoreError>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    sqlx::query_scalar("SELECT 'prin_' || md5('workspace:' || $1)")
+        .bind(workspace_id)
+        .fetch_one(executor)
+        .await
+        .map_err(StoreError::from)
+}
+
 pub(crate) fn validate_workspace_name(name: &str) -> Result<&str, StoreError> {
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.chars().count() > 255 {
@@ -148,7 +167,7 @@ pub(crate) fn validate_workspace_name(name: &str) -> Result<&str, StoreError> {
 }
 
 impl Store {
-    /// Creates (or finds) a workspace and issues one API key for it.
+    /// Creates (or finds) a workspace and issues one API key for its owner service principal.
     pub async fn bootstrap_workspace(
         &self,
         workspace_id: &str,
@@ -161,7 +180,7 @@ impl Store {
         let workspace = sqlx::query_as::<_, WorkspaceRow>(
             "INSERT INTO workspaces (id, name) VALUES ($1, $2) \
              ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name \
-             RETURNING id, name, created_at",
+             RETURNING id, name, created_at, archived_at",
         )
         .bind(workspace_id)
         .bind(trimmed)
@@ -172,14 +191,11 @@ impl Store {
         if admin {
             scopes.push(Scope::WorkspaceAdmin);
         }
-        let role = if admin { Role::Owner } else { Role::Developer };
+        let role = Role::Owner;
         // Workspace-bound tables are protected by RLS; set the transaction
         // context before touching principals, roles, keys, or audit records.
         crate::rls::apply_transaction_workspace_context(&mut tx, &workspace.id).await?;
-        let principal_id: String = sqlx::query_scalar("SELECT 'prin_' || md5('workspace:' || $1)")
-            .bind(&workspace.id)
-            .fetch_one(&mut *tx)
-            .await?;
+        let principal_id = canonical_workspace_principal_id(&mut *tx, &workspace.id).await?;
         sqlx::query(
             "INSERT INTO principals (id, organization_id, workspace_id, kind, display_name) \
              SELECT $1, w.organization_id, w.id, 'service_account', \
@@ -344,7 +360,7 @@ impl Store {
     /// Fetches the authenticated workspace.
     pub async fn get_workspace(&self, workspace_id: &str) -> Result<WorkspaceRow, StoreError> {
         sqlx::query_as::<_, WorkspaceRow>(
-            "SELECT id, name, created_at FROM workspaces WHERE id = $1",
+            "SELECT id, name, created_at, archived_at FROM workspaces WHERE id = $1",
         )
         .bind(workspace_id)
         .fetch_optional(self.pool())
@@ -362,7 +378,8 @@ impl Store {
         let trimmed = validate_workspace_name(name)?;
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let row = sqlx::query_as::<_, WorkspaceRow>(
-            "UPDATE workspaces SET name = $2 WHERE id = $1              RETURNING id, name, created_at",
+            "UPDATE workspaces SET name = $2 WHERE id = $1 \
+             RETURNING id, name, created_at, archived_at",
         )
         .bind(workspace_id)
         .bind(trimmed)
@@ -385,195 +402,6 @@ impl Store {
         Ok(row)
     }
 
-    /// Issues a new workspace API key attached to a fresh service-account
-    /// principal whose role is derived from the requested scopes.
-    pub async fn create_api_key(
-        &self,
-        workspace_id: &str,
-        key_id: &str,
-        scopes: &[Scope],
-        actor: &str,
-    ) -> Result<IssuedKey, StoreError> {
-        let role = Role::for_scopes(scopes);
-        self.issue_api_key(workspace_id, key_id, scopes, actor, None, role, false)
-            .await
-    }
-
-    /// Issues a workspace API key attached to an existing principal, whose
-    /// role bounds the requested scopes. `allow_owner` must be true only when
-    /// the caller has owner-role authority (`Permission::AssignOwner`).
-    pub async fn create_api_key_for_principal(
-        &self,
-        workspace_id: &str,
-        principal_id: &str,
-        key_id: &str,
-        scopes: &[Scope],
-        actor: &str,
-        allow_owner: bool,
-    ) -> Result<IssuedKey, StoreError> {
-        self.issue_api_key(
-            workspace_id,
-            key_id,
-            scopes,
-            actor,
-            Some(principal_id),
-            Role::Viewer,
-            allow_owner,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn issue_api_key(
-        &self,
-        workspace_id: &str,
-        key_id: &str,
-        scopes: &[Scope],
-        actor: &str,
-        existing_principal_id: Option<&str>,
-        new_principal_role: Role,
-        allow_owner: bool,
-    ) -> Result<IssuedKey, StoreError> {
-        if scopes.is_empty() {
-            return Err(StoreError::Invalid(
-                "at least one scope is required".to_owned(),
-            ));
-        }
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        let exists: Option<String> = sqlx::query_scalar("SELECT id FROM workspaces WHERE id = $1")
-            .bind(workspace_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if exists.is_none() {
-            return Err(StoreError::NotFound);
-        }
-        let (principal_id, created_principal) = match existing_principal_id {
-            Some(principal_id) => {
-                // Lock the principal row inside the issuing transaction so
-                // concurrent role revocation or principal disabling cannot
-                // race with scope/owner validation (TOCTOU).
-                let valid: Option<String> = sqlx::query_scalar(
-                    "SELECT id FROM principals \
-                     WHERE workspace_id = $1 AND id = $2 AND disabled_at IS NULL \
-                     FOR UPDATE",
-                )
-                .bind(workspace_id)
-                .bind(principal_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-                if valid.is_none() {
-                    return Err(StoreError::NotFound);
-                }
-                let role_name: Option<String> = sqlx::query_scalar(
-                    "SELECT r.role FROM principal_roles r \
-                     WHERE r.workspace_id = $1 AND r.principal_id = $2 \
-                     ORDER BY runtide_role_rank(r.role) DESC \
-                     LIMIT 1",
-                )
-                .bind(workspace_id)
-                .bind(principal_id)
-                .fetch_optional(&mut *tx)
-                .await?;
-                let role = role_name
-                    .as_deref()
-                    .and_then(Role::parse)
-                    .ok_or(StoreError::NotFound)?;
-                if role == Role::Owner && !allow_owner {
-                    return Err(StoreError::Forbidden(
-                        "owner principal requires owner permission".to_owned(),
-                    ));
-                }
-                let allowed = role.scopes();
-                for scope in scopes {
-                    if !allowed.contains(scope) {
-                        return Err(StoreError::Invalid(format!(
-                            "scope {:?} cannot exceed the principal's role",
-                            scope.as_str()
-                        )));
-                    }
-                }
-                (principal_id.to_owned(), false)
-            }
-            None => {
-                let principal_id = format!("prin_{}", uuid::Uuid::now_v7().simple());
-                sqlx::query(
-                    "INSERT INTO principals \
-                     (id, organization_id, workspace_id, kind, display_name) \
-                     SELECT $1, w.organization_id, w.id, 'service_account', $2 \
-                     FROM workspaces w WHERE w.id = $3",
-                )
-                .bind(&principal_id)
-                .bind(format!("API key {key_id}"))
-                .bind(workspace_id)
-                .execute(&mut *tx)
-                .await?;
-                (principal_id, true)
-            }
-        };
-        if created_principal {
-            sqlx::query(
-                "INSERT INTO principal_roles (principal_id, workspace_id, role) \
-                 VALUES ($1, $2, $3) \
-                 ON CONFLICT (principal_id, workspace_id, role) DO NOTHING",
-            )
-            .bind(&principal_id)
-            .bind(workspace_id)
-            .bind(new_principal_role.as_str())
-            .execute(&mut *tx)
-            .await?;
-        }
-        let (key, hash, prefix) = generate_bearer("ma_key_")?;
-        let scope_names: Vec<String> = scopes
-            .iter()
-            .map(|scope| scope.as_str().to_owned())
-            .collect();
-        sqlx::query(
-            "INSERT INTO api_keys \
-             (id, workspace_id, principal_id, key_prefix, key_hash, scopes) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(key_id)
-        .bind(workspace_id)
-        .bind(&principal_id)
-        .bind(&prefix)
-        .bind(&hash)
-        .bind(&scope_names)
-        .execute(&mut *tx)
-        .await?;
-        if created_principal {
-            self.append_audit(
-                &mut tx,
-                workspace_id,
-                actor,
-                "principal.create",
-                Some("principal"),
-                Some(&principal_id),
-                "success",
-                None,
-            )
-            .await?;
-        }
-        self.append_audit(
-            &mut tx,
-            workspace_id,
-            actor,
-            "api_key.create",
-            Some("api_key"),
-            Some(key_id),
-            "success",
-            None,
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(IssuedKey {
-            id: key_id.to_owned(),
-            principal_id: Some(principal_id),
-            key,
-            prefix,
-            scopes: scopes.to_vec(),
-        })
-    }
-
     /// Lists workspace API keys without secret material.
     pub async fn list_api_keys(&self, workspace_id: &str) -> Result<Vec<ApiKeyRow>, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
@@ -591,7 +419,8 @@ impl Store {
     ///
     /// Revoking a key owned by an owner principal requires `allow_owner`
     /// (caller has owner-role authority) and must not remove the workspace's
-    /// last active owner credential.
+    /// last active owner credential (remaining owner API keys plus active
+    /// human owner memberships).
     pub async fn revoke_api_key(
         &self,
         workspace_id: &str,
@@ -630,31 +459,23 @@ impl Store {
                 ));
             }
             if target.revoked_at.is_none() && target.disabled_at.is_none() {
-                let remaining_owner_credentials: i64 = sqlx::query_scalar(
-                    "SELECT \
-                        (SELECT count(*) FROM api_keys k \
-                         JOIN principals p \
-                           ON p.id = k.principal_id AND p.workspace_id = k.workspace_id \
-                         JOIN principal_roles r \
-                           ON r.principal_id = p.id AND r.workspace_id = p.workspace_id \
-                          AND r.role = 'owner' \
-                         WHERE k.workspace_id = $1 AND k.revoked_at IS NULL \
-                           AND k.id <> $2 AND p.disabled_at IS NULL) \
-                        + \
-                        (SELECT count(*) FROM principals p \
-                         WHERE p.workspace_id = $1 AND p.disabled_at IS NULL \
-                           AND p.identity_provider IS NOT NULL \
-                           AND p.external_subject IS NOT NULL \
-                           AND EXISTS (SELECT 1 FROM principal_roles r \
-                                       WHERE r.principal_id = p.id \
-                                         AND r.workspace_id = p.workspace_id \
-                                         AND r.role = 'owner'))",
+                let remaining_owner_keys: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM api_keys k \
+                     JOIN principals p \
+                       ON p.id = k.principal_id AND p.workspace_id = k.workspace_id \
+                     JOIN principal_roles r \
+                       ON r.principal_id = p.id AND r.workspace_id = p.workspace_id \
+                      AND r.role = 'owner' \
+                     WHERE k.workspace_id = $1 AND k.revoked_at IS NULL \
+                       AND k.id <> $2 AND p.disabled_at IS NULL",
                 )
                 .bind(workspace_id)
                 .bind(key_id)
                 .fetch_one(&mut *tx)
                 .await?;
-                if remaining_owner_credentials == 0 {
+                let remaining_active_human_owners =
+                    count_active_human_owners(&mut tx, workspace_id, None).await?;
+                if remaining_owner_keys + remaining_active_human_owners == 0 {
                     return Err(StoreError::Conflict(
                         "workspace must retain at least one owner credential".to_owned(),
                     ));

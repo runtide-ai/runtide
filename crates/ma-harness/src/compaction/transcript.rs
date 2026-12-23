@@ -184,7 +184,10 @@ fn serialize_event(event: &StoredEvent, parts: &mut Vec<String>) {
         }
         // Reasoning/thinking blocks are stripped from summary input; spans, lifecycle events,
         // and checkpoints carry no conversation content.
-        "agent.thinking" | "span.model_request_start" | "span.model_request_end" => {}
+        "agent.thinking"
+        | crate::events::RUNTIDE_THINKING_EVENT_TYPE
+        | "span.model_request_start"
+        | "span.model_request_end" => {}
         _ => {}
     }
 }

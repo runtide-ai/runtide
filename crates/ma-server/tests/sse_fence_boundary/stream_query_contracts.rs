@@ -118,6 +118,10 @@ async fn stream_routes_reject_invalid_cursors_and_parameters_with_typed_envelope
             "?event_deltas%5B%5D=agent.message&event_deltas%5B%5D=agent.thinking",
             &[][..],
         ),
+        (
+            "?event_deltas%5B%5D=runtide.thinking&event_deltas%5B%5D=agent.thinking",
+            &[][..],
+        ),
         ("?beta=true", &[("last-event-id", " 2 ")][..]),
         ("", &[("last-event-id", "0")][..]),
     ] {

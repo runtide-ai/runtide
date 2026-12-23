@@ -31,7 +31,7 @@ fn role_round_trips_and_orders() {
     assert!(Role::Admin > Role::Developer);
     assert!(Role::Developer > Role::Viewer);
     assert_eq!(
-        Role::highest([&Role::Viewer, &Role::Admin, &Role::Developer]),
+        Role::highest(["viewer", "admin", "developer"]),
         Some(Role::Admin)
     );
 }
@@ -395,5 +395,14 @@ fn oidc_and_api_key_roles_are_taken_from_the_principal_record() {
         Role::for_scopes(&oidc.role().scopes()),
         Role::Viewer,
         "the role's own scope set must map back to the same role",
+    );
+}
+
+#[test]
+fn auth_source_and_error_code_expose_wire_strings() {
+    assert_eq!(AuthSource::WorkspaceApiKey.as_str(), "workspace_api_key");
+    assert_eq!(
+        ErrorCode::WorkspaceArchived.to_string(),
+        "workspace_archived"
     );
 }

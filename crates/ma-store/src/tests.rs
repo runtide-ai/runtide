@@ -14,6 +14,9 @@ use crate::{
 #[path = "dek/tests.rs"]
 mod dek_tests;
 
+#[path = "identity_global/tests.rs"]
+mod identity_global_tests;
+
 #[test]
 fn workspace_name_length_counts_characters() {
     assert_eq!(

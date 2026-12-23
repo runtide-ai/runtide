@@ -220,7 +220,7 @@ impl Config {
         let oidc = match (oidc_issuer, oidc_audience, oidc_jwks_uri) {
             (None, None, None) => None,
             (Some(issuer), Some(audience), Some(jwks_uri)) => {
-                validate_public_url(ENV_OIDC_ISSUER, &issuer)?;
+                let issuer = oidc::validate_oidc_issuer(&issuer)?;
                 validate_public_url(ENV_OIDC_JWKS_URI, &jwks_uri)?;
                 Some(OidcConfig {
                     issuer,
@@ -299,6 +299,19 @@ impl Config {
                 ),
             };
         validate_public_url(anthropic_base_url_env, &anthropic_base_url)?;
+        let (thinking_content_enabled, thinking_content_max_bytes) = thinking::parse(&lookup)?;
+        let model_provider = optional(&lookup, ENV_MODEL_PROVIDER)
+            .unwrap_or_else(|| DEFAULT_MODEL_PROVIDER.to_owned());
+        let anthropic_api_key = optional(&lookup, ENV_MA_ANTHROPIC_API_KEY)
+            .or_else(|| optional(&lookup, ENV_ANTHROPIC_API_KEY));
+        let (model_providers, model_providers_explicit) = providers::parse(
+            optional(&lookup, ENV_MODEL_PROVIDERS_JSON),
+            &lookup,
+            &deployment_profile,
+            &model_provider,
+            anthropic_api_key.as_deref(),
+            &anthropic_base_url,
+        )?;
         Ok(Self {
             bind_addr,
             server_base_url,
@@ -332,11 +345,10 @@ impl Config {
             s3_access_key_id: optional(&lookup, ENV_S3_ACCESS_KEY_ID),
             s3_secret_access_key: optional(&lookup, ENV_S3_SECRET_ACCESS_KEY)
                 .map(SecretString::from),
-            model_provider: optional(&lookup, ENV_MODEL_PROVIDER)
-                .unwrap_or_else(|| DEFAULT_MODEL_PROVIDER.to_owned()),
-            anthropic_api_key: optional(&lookup, ENV_MA_ANTHROPIC_API_KEY)
-                .or_else(|| optional(&lookup, ENV_ANTHROPIC_API_KEY))
-                .map(SecretString::from),
+            model_provider,
+            model_providers,
+            model_providers_explicit,
+            anthropic_api_key: anthropic_api_key.map(SecretString::from),
             anthropic_base_url,
             anthropic_base_url_env,
             harness_lease_ttl_seconds: {
@@ -353,21 +365,25 @@ impl Config {
                 }
                 ttl
             },
-            harness_max_model_attempts: parse_positive::<u32>(
+            harness_max_model_attempts: parse_bounded_positive::<u32>(
                 ENV_HARNESS_MAX_MODEL_ATTEMPTS,
                 optional(&lookup, ENV_HARNESS_MAX_MODEL_ATTEMPTS),
                 DEFAULT_HARNESS_MAX_MODEL_ATTEMPTS,
+                MAX_HARNESS_MAX_MODEL_ATTEMPTS,
             )?,
-            harness_model_timeout_seconds: parse_positive::<u64>(
+            harness_model_timeout_seconds: parse_bounded_positive::<u64>(
                 ENV_HARNESS_MODEL_TIMEOUT_SECONDS,
                 optional(&lookup, ENV_HARNESS_MODEL_TIMEOUT_SECONDS),
                 DEFAULT_HARNESS_MODEL_TIMEOUT_SECONDS,
+                MAX_HARNESS_MODEL_TIMEOUT_SECONDS,
             )?,
             harness_concurrency: parse_positive::<u32>(
                 ENV_HARNESS_CONCURRENCY,
                 optional(&lookup, ENV_HARNESS_CONCURRENCY),
                 DEFAULT_HARNESS_CONCURRENCY,
             )?,
+            thinking_content_enabled,
+            thinking_content_max_bytes,
             mcp_allowed_hosts: optional(&lookup, ENV_MCP_ALLOWED_HOSTS)
                 .map(|value| {
                     value
@@ -405,7 +421,7 @@ where
         .filter(|value| !value.is_empty())
 }
 
-fn parse_bool(name: &'static str, value: &str) -> Result<bool, ConfigError> {
+pub(super) fn parse_bool(name: &'static str, value: &str) -> Result<bool, ConfigError> {
     match value.trim() {
         "true" | "1" => Ok(true),
         "false" | "0" => Ok(false),

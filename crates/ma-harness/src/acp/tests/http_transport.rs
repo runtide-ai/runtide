@@ -503,6 +503,13 @@ async fn http_client_error_never_retries_while_server_error_retries_to_exhaustio
         2,
         "a server error retries up to max_attempts"
     );
+    assert!(
+        !broken
+            .methods()
+            .iter()
+            .any(|method| method == "session/prompt"),
+        "a setup failure must never dispatch a prompt"
+    );
     assert_eq!(host.attempts.lock().expect("attempts").len(), 2);
     assert_eq!(host.retries.lock().expect("retries").len(), 1);
     assert!(failed.failure.retryable, "503 must stay retryable");

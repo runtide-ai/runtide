@@ -16,6 +16,7 @@ use ma_harness::driver::{
 };
 use ma_harness::events;
 use ma_harness::provider::{ModelProviderRoute, ProviderFailure};
+use ma_harness::thinking::ThinkingContentPolicy;
 use ma_store::blob::BlobStore;
 use ma_store::files::FileRow;
 use ma_store::harness::{
@@ -35,6 +36,7 @@ pub(super) struct ServerHarnessHost<'a> {
     lease: &'a HarnessLease,
     ctx: &'a ThreadContext,
     interrupt: &'a InterruptSubscription,
+    thinking_content: ThinkingContentPolicy,
     thread_status: Mutex<String>,
     session_usage: Mutex<Value>,
     mcp_compacted: AtomicBool,
@@ -78,12 +80,14 @@ impl<'a> ServerHarnessHost<'a> {
         lease: &'a HarnessLease,
         ctx: &'a ThreadContext,
         interrupt: &'a InterruptSubscription,
+        thinking_content: ThinkingContentPolicy,
     ) -> Self {
         Self {
             runtime,
             lease,
             ctx,
             interrupt,
+            thinking_content,
             thread_status: Mutex::new(ctx.effective_status().to_owned()),
             session_usage: Mutex::new(ctx.session.usage.clone()),
             mcp_compacted: AtomicBool::new(false),
@@ -173,6 +177,10 @@ impl HarnessHost for ServerHarnessHost<'_> {
         self.runtime.lease_renew_interval()
     }
 
+    fn thinking_content_policy(&self) -> ThinkingContentPolicy {
+        self.thinking_content
+    }
+
     async fn resolve_media_file(
         &self,
         file_id: &str,
@@ -194,6 +202,11 @@ impl HarnessHost for ServerHarnessHost<'_> {
     }
 
     async fn emit_preview(&self, event: &str, data: Value) {
+        if !self.thinking_content.enabled
+            && ma_harness::thinking::is_thinking_content_preview(event, &data)
+        {
+            return;
+        }
         let store = self
             .runtime
             .preview_store

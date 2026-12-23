@@ -67,14 +67,18 @@ fn parse_prompt_usage(result: &Value) -> Option<ModelUsage> {
             .or_else(|| usage.get(snake))
             .and_then(Value::as_u64)
     };
-    let parsed = ModelUsage {
-        input_tokens: read("inputTokens", "input_tokens"),
-        output_tokens: read("outputTokens", "output_tokens"),
-        cache_read_input_tokens: read("cachedReadTokens", "cached_read_tokens")
-            .or_else(|| read("cacheReadTokens", "cache_read_input_tokens")),
-        cache_write_input_tokens: read("cachedWriteTokens", "cached_write_tokens")
-            .or_else(|| read("cacheWriteTokens", "cache_write_input_tokens")),
-    };
+    let cache_read_input_tokens = read("cachedReadTokens", "cached_read_tokens")
+        .or_else(|| read("cacheReadTokens", "cache_read_input_tokens"));
+    let cache_write_input_tokens = read("cachedWriteTokens", "cached_write_tokens")
+        .or_else(|| read("cacheWriteTokens", "cache_write_input_tokens"));
+    // ACP reports `inputTokens` inclusive of cached read/write tokens.
+    let parsed = ModelUsage::from_inclusive_input(
+        read("inputTokens", "input_tokens"),
+        None,
+        read("outputTokens", "output_tokens"),
+        cache_read_input_tokens,
+        cache_write_input_tokens,
+    );
     if parsed.input_tokens.is_none()
         && parsed.output_tokens.is_none()
         && parsed.cache_read_input_tokens.is_none()

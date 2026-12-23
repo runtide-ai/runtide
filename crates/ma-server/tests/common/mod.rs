@@ -32,6 +32,82 @@ use tower::ServiceExt;
 
 pub const KMS_KEY: &str = "integration-test-master-key";
 
+/// Creates a human member (global user, identity mapping, active workspace
+/// principal, role, and membership) for OIDC workspace-selected route tests.
+pub async fn create_human_member(
+    store: &Store,
+    workspace_id: &str,
+    issuer: &str,
+    subject: &str,
+    display_name: &str,
+    role: &str,
+) -> String {
+    let resolved = store
+        .resolve_oidc_identity(issuer, subject, display_name)
+        .await
+        .expect("resolve oidc identity");
+    let issuer = ma_store::identity_global::normalize_oidc_issuer(issuer).expect("issuer");
+    let subject = ma_store::identity_global::normalize_oidc_subject(subject).expect("subject");
+    let principal_id = new_id(IdPrefix::Principal);
+    sqlx::query(
+        "INSERT INTO principals \
+         (id, organization_id, workspace_id, kind, display_name, \
+          identity_provider, external_subject) \
+         VALUES ($1, 'org_default', $2, 'user', $3, $4, $5)",
+    )
+    .bind(&principal_id)
+    .bind(workspace_id)
+    .bind(display_name)
+    .bind(&issuer)
+    .bind(&subject)
+    .execute(store.pool())
+    .await
+    .expect("insert human principal");
+    sqlx::query(
+        "INSERT INTO principal_roles (principal_id, workspace_id, role) \
+         VALUES ($1, $2, $3)",
+    )
+    .bind(&principal_id)
+    .bind(workspace_id)
+    .bind(role)
+    .execute(store.pool())
+    .await
+    .expect("grant human role");
+    sqlx::query(
+        "INSERT INTO workspace_memberships (workspace_id, user_id, principal_id) \
+         VALUES ($1, $2, $3)",
+    )
+    .bind(workspace_id)
+    .bind(&resolved.user_id)
+    .bind(&principal_id)
+    .execute(store.pool())
+    .await
+    .expect("insert human membership");
+    principal_id
+}
+
+/// Returns whether a global user row exists for `user_id`.
+pub async fn global_user_exists(store: &Store, user_id: &str) -> bool {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)")
+        .bind(user_id)
+        .fetch_one(store.pool())
+        .await
+        .expect("global user lookup")
+}
+
+/// Counts mapped human principals for a verified OIDC identity.
+pub async fn count_human_principals(store: &Store, issuer: &str, subject: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM principals \
+         WHERE identity_provider = $1 AND external_subject = $2",
+    )
+    .bind(issuer)
+    .bind(subject)
+    .fetch_one(store.pool())
+    .await
+    .expect("human principal count")
+}
+
 /// Connects to `MA_DATABASE_URL` and applies migrations.
 pub async fn connect_store() -> Store {
     let database_url = std::env::var("MA_DATABASE_URL")
@@ -97,6 +173,15 @@ impl TestContext {
     }
 
     pub fn state(&self) -> AppState {
+        self.state_with_runtime_settings(|_| {})
+    }
+
+    pub fn state_with_runtime_settings(
+        &self,
+        configure: impl FnOnce(&mut ma_server::runtime_settings::RuntimeSettings),
+    ) -> AppState {
+        let mut runtime_settings_defaults = ma_server::runtime_settings::RuntimeSettings::default();
+        configure(&mut runtime_settings_defaults);
         AppState {
             store: self.store.clone(),
             blob: Arc::new(LocalBlobStore::new(self.blob_dir.clone())),
@@ -109,6 +194,7 @@ impl TestContext {
             oidc_issuer: None,
             oauth_runtime: ma_server::mcp_oauth::OAuthRuntimeConfig::default(),
             harnesses: Arc::new(ma_harness::registry::HarnessRegistry::new()),
+            runtime_settings_defaults,
         }
     }
 }

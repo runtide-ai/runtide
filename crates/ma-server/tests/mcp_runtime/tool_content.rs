@@ -330,3 +330,6 @@ async fn optional_and_unknown_tool_fields_stay_discoverable_and_executable() {
     mcp_task.abort();
     server.stop().await;
 }
+
+#[path = "degradation.rs"]
+mod degradation;

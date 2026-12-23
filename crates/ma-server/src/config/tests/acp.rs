@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! ACP harness configuration tests.
 
-use ma_harness::acp::AcpPermissionMode;
+use ma_harness::acp::{AcpPermissionMode, MAX_ACP_TURN_TIMEOUT_SECONDS};
 use ma_harness::driver::HarnessCapabilities;
 
 use super::super::*;
@@ -14,6 +14,7 @@ fn acp_harnesses_parse_standard_transports_defaults_and_redact() {
             "id": "codex",
             "version": 2,
             "description": "Codex ACP",
+            "turn_timeout_seconds": 45,
             "transport": {
                 "type": "stdio",
                 "command": "/usr/local/bin/codex-acp",
@@ -43,6 +44,8 @@ fn acp_harnesses_parse_standard_transports_defaults_and_redact() {
     .expect("ACP config");
     assert_eq!(config.acp_harnesses.len(), 2);
     let first = &config.acp_harnesses[0];
+    assert_eq!(first.turn_timeout_seconds, 45);
+    assert_eq!(config.acp_harnesses[1].turn_timeout_seconds, 300);
     assert_eq!(
         first.capabilities,
         HarnessCapabilities {
@@ -90,6 +93,7 @@ fn acp_harnesses_parse_standard_transports_defaults_and_redact() {
     assert!(!debug.contains("acp-token-secret"), "{debug}");
     assert!(!debug.contains("acp-bearer-secret"), "{debug}");
     assert!(debug.contains("<redacted>"), "{debug}");
+    assert!(debug.contains("turn_timeout_seconds: 45"), "{debug}");
 
     let registry = crate::harness::registry_loader::load(&config).expect("registry");
     let descriptors = registry.list_descriptors();
@@ -311,6 +315,8 @@ fn acp_harnesses_reject_bad_transport_identity_and_capabilities() {
         r#"[{"id":"unsupported-mcp","version":1,"transport":{"type":"stdio","command":"/bin/true","cwd":"/tmp"},"capabilities":{"mcp_tools":true}}]"#,
         r#"[{"id":"unsupported-confirm","version":1,"transport":{"type":"stdio","command":"/bin/true","cwd":"/tmp"},"capabilities":{"tool_confirmation":true}}]"#,
         r#"[{"id":"server-loop-off","version":1,"transport":{"type":"stdio","command":"/bin/true","cwd":"/tmp"},"capabilities":{"server_loop":false}}]"#,
+        r#"[{"id":"zero-turn-timeout","version":1,"turn_timeout_seconds":0,"transport":{"type":"stdio","command":"/bin/true","cwd":"/tmp"}}]"#,
+        r#"[{"id":"unknown-field","version":1,"unknown_field":1,"transport":{"type":"stdio","command":"/bin/true","cwd":"/tmp"}}]"#,
     ] {
         let error = Config::from_source(lookup(&[
             (ENV_DATABASE_URL, "postgres://localhost/runtide"),
@@ -322,6 +328,20 @@ fn acp_harnesses_reject_bad_transport_identity_and_capabilities() {
             "{error:?}"
         );
     }
+
+    let too_large = format!(
+        r#"[{{"id":"large-turn-timeout","version":1,"turn_timeout_seconds":{},"transport":{{"type":"stdio","command":"/bin/true","cwd":"/tmp"}}}}]"#,
+        MAX_ACP_TURN_TIMEOUT_SECONDS + 1
+    );
+    let error = Config::from_source(lookup(&[
+        (ENV_DATABASE_URL, "postgres://localhost/runtide"),
+        (ENV_ACP_HARNESSES_JSON, too_large.as_str()),
+    ]))
+    .expect_err("turn timeout above maximum must be rejected");
+    assert!(
+        matches!(error, ConfigError::Invalid { name, .. } if name == ENV_ACP_HARNESSES_JSON),
+        "{error:?}"
+    );
 }
 
 #[test]

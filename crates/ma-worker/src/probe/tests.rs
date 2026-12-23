@@ -10,6 +10,7 @@ fn test_config(probe_addr: Option<SocketAddr>) -> WorkerConfig {
     let mut config = WorkerConfig::new("http://127.0.0.1:8080", "env_probe", "ma_env_key");
     config.worker_id = "worker-probe-1".to_owned();
     config.concurrency = 3;
+    config.max_attachments = Some(5);
     config.probe_addr = probe_addr;
     config
 }
@@ -123,6 +124,24 @@ async fn serves_health_readiness_and_metrics_over_http() {
     assert!(body.contains("runtide_worker_up 1"), "{body}");
     assert!(body.contains("runtide_worker_active 1"), "{body}");
     assert!(body.contains("runtide_worker_concurrency 3"), "{body}");
+    assert!(body.contains("runtide_worker_max_attachments 5"), "{body}");
+    assert!(
+        body.contains("runtide_worker_execution_permit_limit 3"),
+        "{body}"
+    );
+    assert!(body.contains("runtide_worker_attachments 0"), "{body}");
+    assert!(
+        body.contains("runtide_worker_attachment_reservations 0"),
+        "{body}"
+    );
+    assert!(
+        body.contains("runtide_worker_execution_queue_depth 0"),
+        "{body}"
+    );
+    assert!(
+        body.contains("runtide_worker_cleanup_failures_total 0"),
+        "{body}"
+    );
     assert!(
         body.contains(
             "runtide_worker_info{worker_id=\"worker-probe-1\",environment_id=\"env_probe\"} 1"
@@ -146,6 +165,72 @@ async fn serves_health_readiness_and_metrics_over_http() {
 
     task.abort();
     let _ = task.await;
+}
+
+#[test]
+fn probe_renders_bound_runtime_metrics() {
+    let config = test_config(None);
+    let metrics = Arc::new(WorkerRuntimeMetrics::default());
+    metrics.attachment_added();
+    metrics.initial_waiting_added();
+    metrics.executing_added();
+    metrics.permit_acquired(Duration::from_millis(5));
+    metrics.record_reaper_report();
+    metrics.record_reaper_ignored_unmatched();
+    metrics.cleanup_failure();
+    metrics.lease_loss();
+    metrics.admission_succeeded();
+    metrics.admission_failed();
+    metrics.execution_unit_started();
+    metrics.canonical_backpressure();
+    let probe = WorkerProbe::with_metrics(&config, Arc::clone(&metrics));
+    let body = probe.render_metrics(true);
+    assert!(body.contains("runtide_worker_attachments 1"), "{body}");
+    assert!(
+        body.contains("runtide_worker_initial_admission_waiting 1"),
+        "{body}"
+    );
+    assert!(body.contains("runtide_worker_executing_units 1"), "{body}");
+    assert!(
+        body.contains("runtide_worker_execution_permits_in_use 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("runtide_worker_permit_wait_count 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("runtide_worker_reaper_reports_total 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("runtide_worker_reaper_ignored_total 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("runtide_worker_cleanup_failures_total 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("runtide_worker_lease_losses_total 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("runtide_worker_admission_successes_total 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("runtide_worker_admission_failures_total 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("runtide_worker_execution_units_total 1"),
+        "{body}"
+    );
+    assert!(
+        body.contains("runtide_worker_canonical_backpressure_total 1"),
+        "{body}"
+    );
 }
 
 #[tokio::test]

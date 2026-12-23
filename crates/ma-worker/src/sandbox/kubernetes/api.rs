@@ -300,6 +300,15 @@ impl PodRuntime for KubernetesApiRuntime {
         let value = parse_json(&body)?;
         Ok(Some(PodInspect {
             running: parse_pod_running(&value),
+            uid: value
+                .pointer("/metadata/uid")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            generation: value
+                .pointer("/metadata/generation")
+                .and_then(Value::as_i64)
+                .unwrap_or_default(),
             labels: parse_labels(&value),
         }))
     }

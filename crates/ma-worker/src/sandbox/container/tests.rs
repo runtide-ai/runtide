@@ -12,6 +12,7 @@ use super::super::contract::{
     LocalSandboxOptions, Sandbox, SandboxError, SandboxFactory, SandboxIsolation,
 };
 use super::*;
+use crate::sandbox::SandboxBindingState;
 use crate::sandbox::runtime::ContainerRuntimeAvailability;
 use crate::sandbox::session::{
     CONTAINER_LABEL_CLAIM_GENERATION, CONTAINER_LABEL_MANAGED, CONTAINER_LABEL_WORK_ID,
@@ -624,12 +625,37 @@ async fn idle_reclamation_removes_container_and_next_call_recreates() {
         .execute("bash", &json!({"command": "printf one"}), &mut stop)
         .await;
     assert!(!first.is_error, "{}", first.content);
+    let first_identity = sandbox.instance_identity().expect("container identity");
+    assert!(!first_identity.is_empty());
+    sandbox
+        .write_file(crate::sandbox::HYDRATION_MARKER_PATH, b"ok")
+        .await
+        .expect("marker");
+    assert!(matches!(
+        sandbox.verify_binding().await.expect("verify"),
+        SandboxBindingState::Ready { identity } if identity == first_identity
+    ));
     assert_eq!(runtime.container_names().len(), 1);
-    factory.reap_idle().await.expect("reap idle");
+    cli_and_provision::assert_replaced_container_binding(&runtime, &*sandbox, &first_identity)
+        .await;
+    let reports = factory.reap_idle().await.expect("reap idle");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].work_id, "work-idle");
+    assert_eq!(reports[0].claim_generation, 1);
+    assert_eq!(reports[0].session_id, "session-1");
+    assert_eq!(reports[0].instance_identity, first_identity);
     assert!(
         runtime.container_names().is_empty(),
         "idle container reclaimed"
     );
+    assert!(matches!(
+        sandbox.verify_binding().await.expect("verify missing"),
+        SandboxBindingState::Missing
+    ));
+    sandbox
+        .cleanup_containers()
+        .await
+        .expect("cleanup after provider absence is idempotent");
     let second = sandbox
         .execute(
             "bash",
@@ -639,6 +665,8 @@ async fn idle_reclamation_removes_container_and_next_call_recreates() {
         .await;
     assert!(!second.is_error, "{}", second.content);
     assert_eq!(runtime.count("create "), 2);
+    let second_identity = sandbox.instance_identity().expect("new identity");
+    assert_ne!(first_identity, second_identity);
     sandbox.cleanup().await.expect("cleanup");
     runtime.cleanup();
     let _ = std::fs::remove_dir_all(base);

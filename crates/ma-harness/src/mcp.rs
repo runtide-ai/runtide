@@ -45,6 +45,8 @@ pub struct McpError {
     /// Operator-safe message without secrets.
     pub message: String,
     connect_phase: bool,
+    discovery_transient: bool,
+    outcome_unknown: bool,
 }
 
 impl McpError {
@@ -64,11 +66,47 @@ impl McpError {
         self.connect_phase
     }
 
+    /// Returns whether a discovery failure is transient and may be retried
+    /// without terminating the session (ADR 0054).
+    #[must_use]
+    pub const fn is_discovery_transient(&self) -> bool {
+        self.discovery_transient
+    }
+
+    /// Returns whether a tool call failed after its request was dispatched, so
+    /// the server may have executed the tool and the outcome is unknown (ADR 0056).
+    #[must_use]
+    pub const fn is_outcome_unknown(&self) -> bool {
+        self.outcome_unknown
+    }
+
     fn connection(message: impl Into<String>) -> Self {
         Self {
             kind: McpErrorKind::Connection,
             message: message.into(),
             connect_phase: false,
+            discovery_transient: true,
+            outcome_unknown: false,
+        }
+    }
+
+    fn outcome_unknown_connection(message: impl Into<String>) -> Self {
+        Self {
+            kind: McpErrorKind::Connection,
+            message: message.into(),
+            connect_phase: false,
+            discovery_transient: true,
+            outcome_unknown: true,
+        }
+    }
+
+    fn permanent_connection(message: impl Into<String>) -> Self {
+        Self {
+            kind: McpErrorKind::Connection,
+            message: message.into(),
+            connect_phase: false,
+            discovery_transient: false,
+            outcome_unknown: false,
         }
     }
 
@@ -77,6 +115,8 @@ impl McpError {
             kind: McpErrorKind::Authentication,
             message: message.into(),
             connect_phase: false,
+            discovery_transient: false,
+            outcome_unknown: false,
         }
     }
 
@@ -85,7 +125,14 @@ impl McpError {
             kind: McpErrorKind::Authentication,
             message: message.into(),
             connect_phase: true,
+            discovery_transient: false,
+            outcome_unknown: false,
         }
+    }
+
+    fn into_outcome_unknown(mut self) -> Self {
+        self.outcome_unknown = true;
+        self
     }
 }
 
@@ -118,34 +165,34 @@ pub fn validate_outbound_url(
     allowed_hosts: &[String],
 ) -> Result<Url, McpError> {
     let parsed = Url::parse(raw_url)
-        .map_err(|error| McpError::connection(format!("invalid {subject}: {error}")))?;
+        .map_err(|error| McpError::permanent_connection(format!("invalid {subject}: {error}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(McpError::connection(format!(
+        return Err(McpError::permanent_connection(format!(
             "{subject} must use http or https"
         )));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(McpError::connection(format!(
+        return Err(McpError::permanent_connection(format!(
             "{subject} must not contain embedded credentials"
         )));
     }
     if parsed.fragment().is_some() {
-        return Err(McpError::connection(format!(
+        return Err(McpError::permanent_connection(format!(
             "{subject} must not contain a fragment"
         )));
     }
     if production && parsed.scheme() != "https" {
-        return Err(McpError::connection(format!(
+        return Err(McpError::permanent_connection(format!(
             "{subject} must use https in production"
         )));
     }
     let host = normalized_host(
         parsed
             .host_str()
-            .ok_or_else(|| McpError::connection(format!("{subject} has no host")))?,
+            .ok_or_else(|| McpError::permanent_connection(format!("{subject} has no host")))?,
     );
     if production && is_private_or_local_host(&host) && !host_allowlisted(&host, allowed_hosts) {
-        return Err(McpError::connection(format!(
+        return Err(McpError::permanent_connection(format!(
             "{subject} targets a private or local host without an allowlist entry"
         )));
     }
@@ -226,11 +273,11 @@ pub async fn resolve_outbound_addrs(
 ) -> Result<(Vec<SocketAddr>, Option<String>), McpError> {
     let raw_host = parsed
         .host_str()
-        .ok_or_else(|| McpError::connection(format!("{subject} has no host")))?;
+        .ok_or_else(|| McpError::permanent_connection(format!("{subject} has no host")))?;
     let host = normalized_host(raw_host);
     let port = parsed
         .port_or_known_default()
-        .ok_or_else(|| McpError::connection(format!("{subject} has no port")))?;
+        .ok_or_else(|| McpError::permanent_connection(format!("{subject} has no port")))?;
     let address = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
     } else {
@@ -253,7 +300,7 @@ pub async fn resolve_outbound_addrs(
         && !host_allowlisted(&host, allowed_hosts)
         && address.iter().any(|addr| !is_global_ip(addr.ip()))
     {
-        return Err(McpError::connection(format!(
+        return Err(McpError::permanent_connection(format!(
             "{subject} host resolves to a non-global address without an allowlist entry"
         )));
     }
@@ -295,7 +342,7 @@ async fn connect(
     }
     let http = builder
         .build()
-        .map_err(|_| McpError::connection("MCP HTTP client could not be configured"))?;
+        .map_err(|_| McpError::permanent_connection("MCP HTTP client could not be configured"))?;
     let transport = StreamableHttpClientTransport::with_client(http, config);
     let client = tokio::time::timeout(timeout, ClientConfig::default().serve(transport))
         .await
@@ -346,7 +393,7 @@ pub async fn call_tool(
         Value::Object(map) => map,
         Value::Null => Map::new(),
         _ => {
-            return Err(McpError::connection(
+            return Err(McpError::permanent_connection(
                 "MCP tool arguments must be a JSON object",
             ));
         }
@@ -358,11 +405,17 @@ pub async fn call_tool(
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
             let _ = tokio::time::timeout(CANCEL_TIMEOUT, client.cancel()).await;
-            return Err(map_service_error(error));
+            let mapped = map_service_error(error);
+            if mapped.kind == McpErrorKind::Authentication {
+                return Err(mapped);
+            }
+            return Err(mapped.into_outcome_unknown());
         }
         Err(_) => {
             let _ = tokio::time::timeout(CANCEL_TIMEOUT, client.cancel()).await;
-            return Err(McpError::connection("MCP tool call timed out"));
+            return Err(McpError::outcome_unknown_connection(
+                "MCP tool call timed out",
+            ));
         }
     };
     let _ = tokio::time::timeout(CANCEL_TIMEOUT, client.cancel()).await;

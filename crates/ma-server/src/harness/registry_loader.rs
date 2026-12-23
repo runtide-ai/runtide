@@ -61,7 +61,8 @@ pub fn load(config: &Config) -> Result<Arc<HarnessRegistry>, String> {
             harness.description.clone(),
             transport,
             harness.capabilities.clone(),
-        );
+        )
+        .with_turn_timeout(Duration::from_secs(harness.turn_timeout_seconds));
         let driver = AcpBridgeDriver::new(bridge).map_err(|error| error.to_string())?;
         registry
             .register(Arc::new(driver))

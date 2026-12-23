@@ -24,8 +24,9 @@ use super::support::{
 };
 use super::{
     ConfirmedMcpCall, FencedOutcome, HarnessError, HarnessRuntime, INTERRUPTED_RESULT,
-    McpDiscoveryOutcome,
+    McpDiscoveryOutcome, UNKNOWN_TOOL_RESULT,
 };
+use crate::runtime_settings::RuntimeSettingsOverrides;
 
 impl HarnessRuntime {
     pub(super) async fn run_with_lease<T>(
@@ -99,10 +100,14 @@ impl HarnessRuntime {
         &self,
         lease: &HarnessLease,
         session: &SessionRow,
+        overrides: RuntimeSettingsOverrides,
     ) -> Result<McpDiscoveryOutcome, HarnessError> {
         let active_servers = active_mcp_server_names(&session.agent_snapshot);
         if active_servers.is_empty() {
-            return Ok(McpDiscoveryOutcome::Ready(BTreeMap::new()));
+            return Ok(McpDiscoveryOutcome::Ready {
+                tools: BTreeMap::new(),
+                degraded: Vec::new(),
+            });
         }
         let Some(runtime) = &self.mcp else {
             return Ok(McpDiscoveryOutcome::Failed(McpRuntimeFailure {
@@ -112,13 +117,51 @@ impl HarnessRuntime {
                     .unwrap_or_else(|| "mcp".to_owned()),
                 error_type: "mcp_connection_failed_error".to_owned(),
                 message: "MCP runtime is not configured".to_owned(),
+                transient: false,
+                outcome_unknown: false,
             }));
         };
-        match Box::pin(self.run_with_lease(lease, runtime.discover(session))).await? {
-            FencedOutcome::Completed(Ok(tools)) => Ok(McpDiscoveryOutcome::Ready(tools)),
+        match Box::pin(self.run_with_lease(lease, runtime.discover(session, overrides))).await? {
+            FencedOutcome::Completed(Ok(batch)) => Ok(McpDiscoveryOutcome::Ready {
+                tools: batch.tools,
+                degraded: batch.degraded,
+            }),
             FencedOutcome::Completed(Err(failure)) => Ok(McpDiscoveryOutcome::Failed(failure)),
             FencedOutcome::Interrupted => Ok(McpDiscoveryOutcome::Interrupted),
         }
+    }
+
+    /// Commits one non-terminal `session.error` per transiently degraded MCP server.
+    ///
+    /// The session and run stay active so the current step continues with the
+    /// remaining servers and the next discovery attempt can recover tools.
+    pub(super) async fn report_mcp_degraded(
+        &self,
+        lease: &HarnessLease,
+        degraded: &[McpRuntimeFailure],
+    ) -> Result<(), HarnessError> {
+        let ts = events::now_timestamp();
+        let events = degraded
+            .iter()
+            .map(|failure| {
+                new_event(events::session_mcp_error(
+                    &failure.error_type,
+                    &failure.message,
+                    "retrying",
+                    &failure.server_name,
+                    &ts,
+                ))
+            })
+            .collect();
+        self.commit(
+            lease,
+            HarnessCommit {
+                events,
+                ..Default::default()
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     async fn execute_mcp_call(
@@ -127,6 +170,7 @@ impl HarnessRuntime {
         server_name: &str,
         tool_name: &str,
         input: Value,
+        overrides: RuntimeSettingsOverrides,
     ) -> (Value, bool) {
         let Some(runtime) = &self.mcp else {
             return (
@@ -135,10 +179,13 @@ impl HarnessRuntime {
             );
         };
         match runtime
-            .call_tool(session, server_name, tool_name, input)
+            .call_tool(session, server_name, tool_name, input, overrides)
             .await
         {
             Ok(result) => (Value::Array(result.content), result.is_error),
+            Err(failure) if failure.outcome_unknown => {
+                (mcp_text_content(UNKNOWN_TOOL_RESULT), true)
+            }
             Err(failure) => (
                 mcp_text_content(&format!("{}: {}", failure.error_type, failure.message)),
                 true,
@@ -153,8 +200,9 @@ impl HarnessRuntime {
         server_name: &str,
         tool_name: &str,
         input: Value,
+        overrides: RuntimeSettingsOverrides,
     ) -> Result<Option<(Value, bool)>, HarnessError> {
-        let future = self.execute_mcp_call(session, server_name, tool_name, input);
+        let future = self.execute_mcp_call(session, server_name, tool_name, input, overrides);
         match Box::pin(self.run_with_lease(lease, future)).await? {
             FencedOutcome::Completed(result) => Ok(Some(result)),
             FencedOutcome::Interrupted => Ok(None),
@@ -358,7 +406,12 @@ impl HarnessRuntime {
             if let Some(work_id) = &call.work_id {
                 work_to_stop = Some(work_id.clone());
             }
-            let draft = tool_result_event(call, INTERRUPTED_RESULT, true, &ts);
+            let result_text = if call.family == "mcp" && call.state == "dispatched" {
+                UNKNOWN_TOOL_RESULT
+            } else {
+                INTERRUPTED_RESULT
+            };
+            let draft = tool_result_event(call, result_text, true, &ts);
             let id = draft.id.clone();
             evs.push(new_event(draft));
             call_writes.push(completed_call(

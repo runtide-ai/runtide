@@ -61,8 +61,10 @@ fn web_config_defaults_and_overrides_parse() {
 fn web_config_rejects_invalid_limits_and_urls() {
     for (name, value) in [
         (ENV_WEB_TIMEOUT_SECONDS, "0"),
+        (ENV_WEB_TIMEOUT_SECONDS, "301"),
         (ENV_WEB_TIMEOUT_SECONDS, "soon"),
         (ENV_WEB_FETCH_MAX_BYTES, "0"),
+        (ENV_WEB_FETCH_MAX_BYTES, "16777217"),
         (ENV_WEB_FETCH_MAX_BYTES, "-1"),
         (ENV_WEB_FETCH_MAX_REDIRECTS, "11"),
         (ENV_WEB_FETCH_MAX_REDIRECTS, "many"),

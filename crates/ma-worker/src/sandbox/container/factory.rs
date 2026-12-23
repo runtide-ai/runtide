@@ -110,7 +110,7 @@ impl SandboxFactory for ContainerSandboxFactory {
         self.manager.reconcile_startup(worker_id).await
     }
 
-    async fn reap_idle(&self) -> Result<(), SandboxError> {
+    async fn reap_idle(&self) -> Result<Vec<super::super::contract::ReapedSandbox>, SandboxError> {
         self.manager.reap_idle(tokio::time::Instant::now()).await
     }
 

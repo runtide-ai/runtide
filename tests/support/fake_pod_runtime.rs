@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -35,6 +36,8 @@ struct FakePod {
     spec: PodSpec,
     running: bool,
     labels: BTreeMap<String, String>,
+    uid: String,
+    generation: i64,
 }
 
 #[derive(Debug)]
@@ -48,6 +51,7 @@ struct FakeState {
     create_count: usize,
     remove_count: usize,
     specs: Vec<PodSpec>,
+    next_uid: Arc<AtomicU64>,
 }
 
 /// Fake Pod runtime with isolated in-memory state.
@@ -70,6 +74,7 @@ impl FakePodRuntime {
                 create_count: 0,
                 remove_count: 0,
                 specs: Vec::new(),
+                next_uid: Arc::new(AtomicU64::new(1)),
             })),
         }
     }
@@ -109,9 +114,21 @@ impl FakePodRuntime {
             FakePod {
                 spec,
                 running,
-                labels,
+                labels: labels.clone(),
+                uid: format!("seeded-{name}"),
+                generation: 1,
             },
         );
+    }
+
+    /// Replaces the stored Pod with a new UID to simulate out-of-band replacement.
+    pub fn replace_pod_identity(&self, name: &str) {
+        let mut state = self.state.lock().expect("state lock");
+        let counter = state.next_uid.fetch_add(1, Ordering::SeqCst);
+        if let Some(pod) = state.pods.get_mut(name) {
+            pod.uid = format!("replaced-{name}-{counter}");
+            pod.generation += 1;
+        }
     }
 
     /// Pods currently present in the fake cluster.
@@ -189,12 +206,15 @@ impl PodRuntime for FakePodRuntime {
                 "mock pod already exists".to_owned(),
             ));
         }
+        let counter = state.next_uid.fetch_add(1, Ordering::SeqCst);
         state.pods.insert(
             spec.name.clone(),
             FakePod {
                 spec: spec.clone(),
                 running: true,
                 labels: spec.labels.clone(),
+                uid: format!("pod-uid-{}-{counter}", spec.name),
+                generation: 1,
             },
         );
         Ok(())
@@ -204,6 +224,8 @@ impl PodRuntime for FakePodRuntime {
         let state = self.state.lock().expect("state lock");
         Ok(state.pods.get(name).map(|pod| PodInspect {
             running: pod.running,
+            uid: pod.uid.clone(),
+            generation: pod.generation,
             labels: pod.labels.clone(),
         }))
     }

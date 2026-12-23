@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use ma_harness::acp::{
-    AcpPermissionMode, DEFAULT_STDIO_IDLE_TTL_SECONDS, DEFAULT_STDIO_MAX_PROCESSES,
-    DEFAULT_STDIO_MAX_SESSIONS_PER_PROCESS,
+    AcpPermissionMode, DEFAULT_ACP_TURN_TIMEOUT_SECONDS, DEFAULT_STDIO_IDLE_TTL_SECONDS,
+    DEFAULT_STDIO_MAX_PROCESSES, DEFAULT_STDIO_MAX_SESSIONS_PER_PROCESS,
+    MAX_ACP_TURN_TIMEOUT_SECONDS,
 };
 use ma_harness::driver::HarnessCapabilities;
 use secrecy::SecretString;
@@ -126,6 +127,8 @@ pub struct AcpHarnessConfig {
     pub transport: AcpHarnessTransportConfig,
     /// Capabilities advertised by this driver.
     pub capabilities: HarnessCapabilities,
+    /// Independent hard deadline in seconds for ACP setup and prompt phases.
+    pub turn_timeout_seconds: u64,
 }
 
 impl fmt::Debug for AcpHarnessConfig {
@@ -137,6 +140,7 @@ impl fmt::Debug for AcpHarnessConfig {
             .field("description", &self.description)
             .field("transport", &self.transport)
             .field("capabilities", &self.capabilities)
+            .field("turn_timeout_seconds", &self.turn_timeout_seconds)
             .finish()
     }
 }
@@ -152,10 +156,16 @@ struct RawHarness {
     transport: RawTransport,
     #[serde(default)]
     capabilities: RawCapabilities,
+    #[serde(default = "default_turn_timeout_seconds")]
+    turn_timeout_seconds: u64,
 }
 
 const fn default_version() -> i32 {
     1
+}
+
+const fn default_turn_timeout_seconds() -> u64 {
+    DEFAULT_ACP_TURN_TIMEOUT_SECONDS
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,6 +286,16 @@ where
                 entry.id, entry.version
             )));
         }
+        if entry.turn_timeout_seconds == 0 {
+            return Err(invalid(
+                "ACP harness turn_timeout_seconds must be at least 1",
+            ));
+        }
+        if entry.turn_timeout_seconds > MAX_ACP_TURN_TIMEOUT_SECONDS {
+            return Err(invalid(format!(
+                "ACP harness turn_timeout_seconds must be at most {MAX_ACP_TURN_TIMEOUT_SECONDS}"
+            )));
+        }
         let transport = resolve_transport(entry.transport, lookup)?;
         let capabilities = entry.capabilities.into_capabilities()?;
         harnesses.push(AcpHarnessConfig {
@@ -284,6 +304,7 @@ where
             description: entry.description,
             transport,
             capabilities,
+            turn_timeout_seconds: entry.turn_timeout_seconds,
         });
     }
     Ok(harnesses)

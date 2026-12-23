@@ -51,6 +51,14 @@ pub(crate) fn store_error(error: StoreError) -> ApiError {
             ApiError::MemoryPathConflict("memory path conflict".to_owned())
         }
         StoreError::Conflict(message) => ApiError::Conflict(message),
+        StoreError::InvalidCoded { code, message } => ApiError::invalid_for_code(code, message),
+        StoreError::ForbiddenCoded { code, message } => {
+            ApiError::permission_for_code(code, message)
+        }
+        StoreError::ConflictCoded { code, message } => ApiError::conflict_for_code(code, message),
+        StoreError::RateLimitedCoded { code, message } => {
+            ApiError::rate_limit_for_code(code, message)
+        }
         StoreError::PreconditionFailed(message) => ApiError::HeartbeatPreconditionFailed(message),
         StoreError::SessionTokenStale => {
             ApiError::PreconditionFailed("session token is no longer active".to_owned())

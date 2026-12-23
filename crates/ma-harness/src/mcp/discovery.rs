@@ -157,7 +157,7 @@ async fn connect(
     }
     let http = builder
         .build()
-        .map_err(|_| McpError::connection("MCP HTTP client could not be configured"))?;
+        .map_err(|_| McpError::permanent_connection("MCP HTTP client could not be configured"))?;
     let transport = StreamableHttpClientTransport::with_client(http, config);
     let served = before_deadline(
         deadline,
@@ -291,22 +291,25 @@ async fn discover_pages(
 fn compact_len(value: &impl serde::Serialize) -> Result<usize, McpError> {
     serde_json::to_vec(value)
         .map(|bytes| bytes.len())
-        .map_err(|_| McpError::connection("MCP tool discovery could not serialize tool metadata"))
+        .map_err(|_| {
+            McpError::permanent_connection("MCP tool discovery could not serialize tool metadata")
+        })
 }
 
 fn limit_error(limit: &'static str, cap: usize, observed: impl AsRef<str>) -> McpError {
-    McpError::connection(format!("exceeded {limit} ({cap}): {}", observed.as_ref()))
+    McpError::permanent_connection(format!("exceeded {limit} ({cap}): {}", observed.as_ref()))
 }
 
 fn response_cap_error(limits: &McpDiscoveryLimits, response_kind: &str) -> McpError {
     let effective = limits.effective_page_cap();
-    McpError::connection(format!(
+    McpError::permanent_connection(format!(
         "exceeded MA_MCP_MAX_PAGE_RESPONSE_BYTES ({}): {response_kind} exceeded effective page cap of {effective} bytes",
         limits.max_page_response_bytes
     ))
 }
 
 fn timeout_error(timeout: Duration) -> McpError {
+    // Overall discovery deadlines are transient connection failures (ADR 0054).
     let label = if timeout.subsec_nanos() == 0 {
         timeout.as_secs().to_string()
     } else {

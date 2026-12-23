@@ -23,7 +23,7 @@ fn prompt_usage_extension_maps_to_model_usage() {
     assert_eq!(
         result.usage,
         Some(ModelUsage {
-            input_tokens: Some(13080),
+            input_tokens: Some(13023),
             output_tokens: Some(100),
             cache_read_input_tokens: Some(50),
             cache_write_input_tokens: Some(7),
@@ -50,6 +50,26 @@ fn prompt_usage_extension_maps_to_model_usage() {
     }))
     .expect("usage without input/output counts");
     assert!(empty_usage.usage.is_none());
+
+    let all_cached = parse_prompt_response(&json!({
+        "stopReason": "end_turn",
+        "usage": {
+            "inputTokens": 12,
+            "outputTokens": 2,
+            "cachedReadTokens": 5,
+            "cachedWriteTokens": 7
+        }
+    }))
+    .expect("all-cached prompt response");
+    assert_eq!(
+        all_cached.usage,
+        Some(ModelUsage {
+            input_tokens: Some(0),
+            output_tokens: Some(2),
+            cache_read_input_tokens: Some(5),
+            cache_write_input_tokens: Some(7),
+        })
+    );
 }
 
 /// Standard ACP `usage_update` is context-window occupancy: a diagnostic on the assembled

@@ -41,6 +41,8 @@ mod loop_guard;
 #[cfg(feature = "mcp")]
 mod mcp;
 #[cfg(feature = "mcp")]
+mod mcp_classification;
+#[cfg(feature = "mcp")]
 mod mcp_discovery;
 mod mcp_exposure;
 mod mcp_meta;
@@ -53,6 +55,7 @@ mod native_retry;
 mod native_streaming;
 mod outcome;
 mod skills;
+mod thinking;
 mod truncation;
 mod web;
 

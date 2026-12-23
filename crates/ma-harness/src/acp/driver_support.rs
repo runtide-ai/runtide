@@ -61,8 +61,24 @@ pub(super) async fn cleanup_stream(stream: &mut dyn AcpStepStream, reason: &str)
 
 pub(super) fn timeout_failure() -> ProviderFailure {
     ProviderFailure {
-        message: "ACP step timed out".to_owned(),
+        message: "ACP setup timed out".to_owned(),
         retryable: true,
+        retry_after: None,
+        error_type: "model_request_failed_error".to_owned(),
+        context_overflow: false,
+    }
+}
+
+pub(super) fn prompt_outcome_unknown_failure(message: impl Into<String>) -> ProviderFailure {
+    let message = message.into();
+    let message = if message.contains("ACP prompt outcome unknown") {
+        message
+    } else {
+        format!("ACP prompt outcome unknown: {message}")
+    };
+    ProviderFailure {
+        message,
+        retryable: false,
         retry_after: None,
         error_type: "model_request_failed_error".to_owned(),
         context_overflow: false,

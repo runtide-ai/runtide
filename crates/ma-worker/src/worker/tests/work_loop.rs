@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The claim loop: per-slot work dispatch, shutdown cleanup, and the poll-status contract that
+//! The claim loop: single-process work dispatch, shutdown cleanup, and the poll-status contract that
 //! decides whether a worker keeps polling or exits.
 
 use std::path::Path;
@@ -89,7 +89,7 @@ async fn run_until_streaming(
 }
 
 #[tokio::test]
-async fn worker_concurrency_runs_parallel_works_and_shuts_down_cleanly() {
+async fn worker_concurrency_runs_concurrent_execution_units_and_shuts_down_cleanly() {
     let server = MockServer::start(worker_routes(&[
         ("work_1", "session_1", "token_1"),
         ("work_2", "session_2", "token_2"),
@@ -106,7 +106,7 @@ async fn worker_concurrency_runs_parallel_works_and_shuts_down_cleanly() {
     assert_eq!(
         dir_count(&work_root),
         2,
-        "each slot creates its own sandbox"
+        "both attachments create their own sandboxes"
     );
 
     let mut ids: Vec<String> = server
@@ -118,11 +118,17 @@ async fn worker_concurrency_runs_parallel_works_and_shuts_down_cleanly() {
     ids.dedup();
     assert_eq!(
         ids,
-        vec![
-            "worker_concurrency_test-0".to_owned(),
-            "worker_concurrency_test-1".to_owned()
-        ],
-        "each slot must claim under its own identity"
+        vec!["worker_concurrency_test".to_owned()],
+        "one process poll/claim loop uses the process worker identity"
+    );
+    let ack_ids: std::collections::HashSet<String> = server
+        .matching("POST", "*/ack")
+        .iter()
+        .filter_map(|request| request.header("anthropic-worker-id").map(str::to_owned))
+        .collect();
+    assert_eq!(
+        ack_ids,
+        std::collections::HashSet::from(["worker_concurrency_test".to_owned()])
     );
     let streamed: Vec<String> = server
         .matching("GET", "*/events/stream")
@@ -133,7 +139,7 @@ async fn worker_concurrency_runs_parallel_works_and_shuts_down_cleanly() {
     assert_eq!(
         distinct.len(),
         2,
-        "both slots should claim and stream: {streamed:?}"
+        "both attachments should claim and stream: {streamed:?}"
     );
 
     shutdown_tx.send(true).expect("shutdown");
@@ -271,7 +277,7 @@ async fn transient_poll_failures_keep_the_loop_polling() {
 }
 
 #[tokio::test]
-async fn claimed_work_is_acked_with_the_slot_identity_and_keeps_the_session_claim() {
+async fn claimed_work_is_acked_with_the_process_identity_and_keeps_the_session_claim() {
     let server = MockServer::start(worker_routes(&[("work_1", "session_1", "token_1")])).await;
     let work_root = temp_work_root("identity");
     let worker = dev_worker_at(&server.base_url, |config| {

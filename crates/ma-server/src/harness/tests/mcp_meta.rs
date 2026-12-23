@@ -10,7 +10,8 @@ use ma_store::sessions::NewSessionEvent;
 use serde_json::{Value, json};
 
 use crate::harness::mcp_exposure::McpThreadExposure;
-use crate::harness::model::tool_calls::{ToolCallState, collect_tool_calls_in};
+use crate::harness::model::mcp_retry_gate::McpRetryGate;
+use crate::harness::model::tool_calls::{ToolCallState, collect_tool_calls_with_gate};
 
 const TS: &str = "2026-01-01T00:00:00.000Z";
 
@@ -68,6 +69,7 @@ fn exposure(active: &[&str]) -> McpThreadExposure {
             active_tools: json!(active_tools),
             baseline_fingerprint: "fp-test".to_owned(),
         },
+        degraded: false,
     }
 }
 
@@ -101,7 +103,16 @@ fn run_calls_with_invalid(
     invalid: &HashMap<String, String>,
 ) -> (Vec<NewSessionEvent>, ToolCallState) {
     let mut evs = Vec::new();
-    let state = collect_tool_calls_in(catalog, &json!({}), invalid, exposure, calls, &mut evs, TS);
+    let state = collect_tool_calls_with_gate(
+        catalog,
+        &json!({}),
+        invalid,
+        exposure,
+        &McpRetryGate::default(),
+        calls,
+        &mut evs,
+        TS,
+    );
     (evs, state)
 }
 
@@ -401,6 +412,7 @@ fn meta_tools_fail_closed_without_exposure_or_deferred_plan() {
             active_tools: json!([]),
             baseline_fingerprint: "fp-eager".to_owned(),
         },
+        degraded: false,
     };
     let mut catalog = deferred_catalog(0);
     catalog.apply_mcp_exposure(&eager_exposure.plan);
@@ -420,6 +432,31 @@ fn meta_tools_fail_closed_without_exposure_or_deferred_plan() {
     assert!(result_text(&evs[1]).contains("not available for this thread"));
     assert!(state.mcp_tool_state.is_none());
     assert_no_pending_actions(&state);
+}
+
+#[test]
+fn degraded_exposure_select_updates_memory_without_persisting_state() {
+    let (catalog, mut exposure) = setup(&["docs_search"], 0);
+    exposure.degraded = true;
+    let calls = [call_output(
+        "raw-1",
+        "select_mcp_tools",
+        json!({"names": ["docs_fetch"]}),
+    )];
+    let (evs, state) = run_calls(&catalog, Some(&exposure), &calls);
+    assert_eq!(evs.len(), 2);
+    assert_eq!(evs[0].payload["name"], "select_mcp_tools");
+    assert_eq!(evs[0].payload["evaluated_permission"], "allow");
+    assert_eq!(evs[1].payload["is_error"], false);
+    assert!(state.mcp_tool_state.is_none());
+    assert_no_pending_actions(&state);
+    let result = result_json(&evs[1]);
+    assert!(
+        result["active_tools"]
+            .as_array()
+            .is_some_and(|tools| tools.contains(&json!("docs_fetch"))),
+        "{result}"
+    );
 }
 
 #[test]
@@ -523,6 +560,7 @@ fn compaction_cleared_exposure_starts_select_from_empty_active_set() {
             active_tools: json!([]),
             ..exposure.state.clone()
         },
+        degraded: false,
     };
     catalog.apply_mcp_exposure(&cleared_plan);
     assert!(!catalog.is_mcp_exposed("docs_search"));

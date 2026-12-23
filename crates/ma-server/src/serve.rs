@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use ma_harness::registry::HarnessRegistry;
-use ma_provider::{ProviderConfig, ProviderRouter};
+use ma_provider::ProviderRouter;
 use ma_server::config::Config;
 use ma_server::harness::registry_loader;
 use ma_server::observability::{ObservabilitySettings, init as init_observability};
@@ -102,14 +102,7 @@ pub(crate) async fn serve(config_path: Option<String>) -> anyhow::Result<()> {
         .await
         .context("connect background Postgres role")?;
     let registry = registry_loader::load(&config).map_err(anyhow::Error::msg)?;
-    let resolver = Arc::new(ProviderRouter::new(ProviderConfig::new(
-        Some(config.model_provider.clone()),
-        config
-            .anthropic_api_key
-            .as_ref()
-            .map(|key| key.expose_secret().to_owned()),
-        Some(config.anthropic_base_url.clone()),
-    )));
+    let resolver = Arc::new(ProviderRouter::new(config.provider_config()));
     let mut state = build_state(&config, store.clone())?;
     state.harnesses = Arc::clone(&registry);
     let oidc = build_oidc_verifier(&config)?;
@@ -544,14 +537,7 @@ pub(crate) fn build_state(config: &Config, store: Store) -> anyhow::Result<AppSt
         other => bail!("unsupported blob backend {other:?}"),
     };
     let session_fanout = Arc::new(SessionEventFanout::new(store.clone()));
-    let models = Arc::new(ma_provider::ModelsClient::new(ProviderConfig::new(
-        Some(config.model_provider.clone()),
-        config
-            .anthropic_api_key
-            .as_ref()
-            .map(|key| key.expose_secret().to_owned()),
-        Some(config.anthropic_base_url.clone()),
-    )));
+    let models = Arc::new(ma_provider::ModelsClient::new(config.provider_config()));
     Ok(AppState {
         store,
         blob,
@@ -571,6 +557,9 @@ pub(crate) fn build_state(config: &Config, store: Store) -> anyhow::Result<AppSt
             Duration::from_secs(config.harness_model_timeout_seconds.max(1)),
         ),
         harnesses: Arc::new(HarnessRegistry::new()),
+        runtime_settings_defaults: ma_server::runtime_settings::RuntimeSettings::from_config(
+            config,
+        ),
     })
 }
 

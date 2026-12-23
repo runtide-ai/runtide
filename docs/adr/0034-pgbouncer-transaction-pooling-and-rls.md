@@ -3,7 +3,7 @@
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0016](0016-tenancy-identity-and-isolation.md), [ADR 0020](0020-performance-fanout-notifications-and-previews.md)
-- **Amended by**: none
+- **Amended by**: [ADR 0060](0060-workspace-membership-and-workspace-lifecycle.md) (global identity functions and retired OIDC JIT helper; `workspaces` table remains without FORCE RLS in this phase)
 
 ## Context
 

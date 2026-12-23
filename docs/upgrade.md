@@ -53,7 +53,44 @@ Migrations are append-only and have no automatic down migrations.
    pre-install/pre-upgrade hook Job run it with `MA_DATABASE_MIGRATE_URL` before Deployments roll
    (`scripts/upgrade-runtide.sh` enables it by default). Do not rely on `MA_AUTO_MIGRATE` in
    production; `MA_DATABASE_MIGRATE_URL` must be a privileged schema-owner/BYPASSRLS role while
-   `MA_DATABASE_URL` stays the non-owner/non-BYPASSRLS application role.
+   `MA_DATABASE_URL` stays the non-owner/non-BYPASSRLS application role. Migrations `0054`,
+   `0055`, and `0056` follow the same `0014` topology: their global identity/membership functions
+   and forced-RLS identity reconciliation require that privileged schema-owner/BYPASSRLS migration
+   role and fail loudly under a non-bypass role. Migration `0056` re-backfills mapped
+   `kind='user'` principals created by the retired OIDC JIT helper after 0054 into global users,
+   identities, and memberships, then drops and revokes
+   `runtide_oidc_principal(text,text,text,text,text)`. Complete the migration step before rolling
+   the new server image and do not run old server binaries after 0056: mixed-version OIDC JIT
+   operation is unsupported, and `scripts/validate-production-deployment.sh` fails if the legacy
+   helper still exists. Deploy the migration and server cutover together with the matching client
+   that supports the Workspace selector contract. The migration keeps existing Workspace API keys,
+   environment keys, session tokens, roles, audit rows, and resource ownership.
+
+   If an old server ran after migration `0054` and before `0056`, mixed-version OIDC activity can
+   leave legacy rows that make `0056` fail loudly and roll back instead of reconciling
+   automatically. Stop all old server binaries first, keep a backup, and use the workspace, user,
+   and principal ids in the migration error to repair the rows before re-running
+   `ma-server migrate`:
+   - `active human principal ... conflicts with existing membership principal`: the retired OIDC
+     JIT helper created a new active principal for a user whose membership still references an
+     older principal (often one disabled by the old binary). If the new active principal is the
+     intended member, repoint the membership and clear any removal timestamp before re-running
+     the migration: `UPDATE workspace_memberships SET principal_id = '<active_principal_id>',
+     removed_at = NULL WHERE workspace_id = '<workspace_id>' AND user_id = '<user_id>';`. If the
+     new JIT principal is unwanted, instead disable it
+     (`UPDATE principals SET disabled_at = now() WHERE id = '<jit_principal_id>';`) and keep the
+     user's membership as a historical removal
+     (`UPDATE workspace_memberships SET removed_at = COALESCE(removed_at, now()) WHERE workspace_id = '<workspace_id>' AND user_id = '<user_id>';`)
+     so the disabled historical principal invariant holds.
+   - `active human principal ... has a removed membership`: the old binary re-enabled a principal
+     whose membership had already been removed. Either restore the membership by clearing
+     `removed_at` on the matching `workspace_memberships` row, or keep the removal and disable the
+     re-enabled (or newly created JIT) principal with `UPDATE principals SET disabled_at = now()
+     WHERE id = '<principal_id>';`. After disabling, verify no other active human principal exists
+     for the same Workspace and user.
+   Re-run `ma-server migrate` only after old binaries are stopped and the rows satisfy these
+   invariants; `0056` still verifies them and rolls back the whole transaction on any remaining
+   mismatch.
 2. If the release notes mention legacy `NOT VALID` constraints, run:
    ```sh
    ma-server validate-constraints
@@ -174,6 +211,21 @@ migration, restore the pre-upgrade database/blob backup and previous image toget
 
 ## Configuration and key-material changes
 
+- **OIDC human authentication and Workspace membership.** OIDC bearer login resolves a global
+  user and identity mapping only; first login does not create a Workspace, principal, membership,
+  or viewer. Human Workspace-selected requests use the non-authorizing
+  `x-runtide-workspace-id` selector (overriding the verified workspace claim default) and require
+  active membership; missing selection returns `400 workspace_selection_required`,
+  unknown/non-member/removed/disabled selection returns `403 workspace_not_accessible`, and
+  `anthropic-workspace-id` is an assertion only (`403 workspace_not_accessible` on mismatch for
+  OIDC; workspace API keys retain `404 not_found_error`). Configured OIDC issuers are normalized
+  with ASCII-space trimming and trailing-`/` removal. Archived Workspaces reject human OIDC and
+  Workspace API key data/admin requests with `403 workspace_archived` after membership/credential
+  checks, while active human members keep read-only workspace-list/context access; environment-key
+  and session-token in-flight behavior is unchanged and no archive endpoint is exposed in this
+  release. Coordinate migration `0056` and the server rollout; mixed-version servers are unsupported.
+  Do not deploy this OIDC cutover independently ahead of the matching client that supports the
+  Workspace selector contract; release them together.
 - **Security hardening configuration.** Production startup rejects non-https values for
   `MA_SERVER_BASE_URL` (or the `MA_BASE_URL` fallback), `MA_OIDC_ISSUER`, `MA_OIDC_JWKS_URI`,
   `MA_VAULT_ADDR`, `MA_S3_ENDPOINT`, and `MA_OTEL_EXPORTER_OTLP_ENDPOINT`, and requires

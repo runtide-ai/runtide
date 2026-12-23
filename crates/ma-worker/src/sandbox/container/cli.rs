@@ -162,7 +162,16 @@ impl CliBackend {
                 }
             }
         }
-        Ok(Some(ContainerInspect { running, labels }))
+        let id = object
+            .pointer("/Id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        Ok(Some(ContainerInspect {
+            running,
+            id,
+            labels,
+        }))
     }
 
     async fn list_managed(&self) -> Result<Vec<ObservedContainer>, RuntimeError> {

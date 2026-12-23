@@ -11,6 +11,8 @@
 
 use super::*;
 
+const UNKNOWN_TOOL_RESULT: &str = "Tool outcome unknown: operation may have committed; another attempt requires explicit authorization.";
+
 /// How the scripted MCP server answers `tools/call`.
 #[derive(Debug, Clone)]
 enum CallBehavior {
@@ -373,7 +375,7 @@ async fn upstream_is_error_is_persisted_as_an_error_result_and_the_turn_continue
 }
 
 #[tokio::test]
-async fn jsonrpc_error_frame_becomes_a_typed_tool_error_without_the_endpoint() {
+async fn jsonrpc_error_frame_becomes_an_outcome_unknown_tool_error_without_the_endpoint() {
     let tools = json!([tool("echo")]);
     let (addr, state, mcp_task) = ScriptedMcp::start(
         "docs",
@@ -403,9 +405,9 @@ async fn jsonrpc_error_frame_becomes_a_typed_tool_error_without_the_endpoint() {
 
     let listing = events(&server, &session_id).await;
     let text = first_result_text(&listing);
-    assert!(
-        text.contains("mcp_connection_failed_error"),
-        "a protocol failure must carry its typed error name: {text}"
+    assert_eq!(
+        text, UNKNOWN_TOOL_RESULT,
+        "a protocol failure after dispatch must report an unknown outcome: {text}"
     );
     assert!(
         !text.contains(&addr.to_string()) && !text.contains("127.0.0.1") && !text.contains("/mcp"),
@@ -429,7 +431,7 @@ async fn jsonrpc_error_frame_becomes_a_typed_tool_error_without_the_endpoint() {
 }
 
 #[tokio::test]
-async fn non_json_success_body_is_reported_as_a_connection_failure() {
+async fn non_json_success_body_becomes_an_unknown_outcome_result() {
     let tools = json!([tool("echo")]);
     let (addr, state, mcp_task) = ScriptedMcp::start("docs", tools, CallBehavior::NotJson).await;
     let server = setup().await;
@@ -451,9 +453,9 @@ async fn non_json_success_body_is_reported_as_a_connection_failure() {
 
     let listing = events(&server, &session_id).await;
     let text = first_result_text(&listing);
-    assert!(
-        text.contains("mcp_connection_failed_error"),
-        "a body that is not JSON must fail as a connection error: {text}"
+    assert_eq!(
+        text, UNKNOWN_TOOL_RESULT,
+        "a non-JSON body after dispatch must report an unknown outcome: {text}"
     );
     assert!(
         !text.contains("upstream gateway blew up"),
@@ -471,11 +473,11 @@ async fn non_json_success_body_is_reported_as_a_connection_failure() {
     server.stop().await;
 }
 
-/// Server-side `isError` is only one failure channel: an HTTP 5xx must surface as
-/// the connection error type, never as an authentication failure, and must not
-/// echo the upstream body or endpoint into the audit record.
+/// Server-side `isError` is only one failure channel: an HTTP 5xx after dispatch
+/// must surface as the outcome-unknown result, never as an authentication failure,
+/// and must not echo the upstream body or endpoint into the audit record.
 #[tokio::test]
-async fn server_side_http_failure_is_a_connection_error_not_an_authentication_error() {
+async fn server_side_http_failure_is_outcome_unknown_not_an_authentication_error() {
     let (addr, state, mcp_task) =
         ScriptedMcp::start("docs", json!([tool("echo")]), CallBehavior::Status(503)).await;
     let server = setup().await;
@@ -497,9 +499,9 @@ async fn server_side_http_failure_is_a_connection_error_not_an_authentication_er
 
     let listing = events(&server, &session_id).await;
     let text = first_result_text(&listing);
-    assert!(
-        text.contains("mcp_connection_failed_error"),
-        "a server-side outage is a connection failure: {text}"
+    assert_eq!(
+        text, UNKNOWN_TOOL_RESULT,
+        "a server-side outage after dispatch must report an unknown outcome: {text}"
     );
     assert!(
         !text.contains("authenticat"),
@@ -523,6 +525,8 @@ async fn server_side_http_failure_is_a_connection_error_not_an_authentication_er
 
 #[path = "tool_content.rs"]
 mod content;
+#[path = "outcome_unknown_retry.rs"]
+mod outcome_unknown_retry;
 
 #[tokio::test]
 async fn child_mcp_ask_routes_from_primary_stream_without_session_thread_id() {

@@ -9,8 +9,11 @@ mod interrupt_hub;
 mod mcp_cache;
 mod mcp_exposure;
 mod mcp_meta;
+mod mcp_retry_gate;
 mod mcp_runtime;
 mod recovery_confirmations;
+mod runtime_settings;
+mod thinking;
 mod web_runtime;
 
 use super::HarnessError;
@@ -62,6 +65,36 @@ fn add_usage_accumulates_compaction_and_turn_usage() {
         final_usage["cache_creation"]["ephemeral_5m_input_tokens"],
         57
     );
+}
+
+#[test]
+fn model_usage_and_ledger_count_cache_tokens_once() {
+    use ma_store::usage::{ModelRates, TokenUsage, compute_cost_micros};
+
+    let usage = ma_harness::model::ModelUsage {
+        input_tokens: Some(10),
+        output_tokens: Some(3),
+        cache_read_input_tokens: Some(5),
+        cache_write_input_tokens: Some(7),
+    };
+    let value = super::support::model_usage(Some(&usage));
+    assert_eq!(value["input_tokens"], 10);
+    assert_eq!(value["output_tokens"], 3);
+    assert_eq!(value["cache_read_input_tokens"], 5);
+    assert_eq!(value["cache_creation_input_tokens"], 7);
+
+    let token_usage = TokenUsage::from_json(&value);
+    assert_eq!(token_usage.input_tokens, 10);
+    assert_eq!(token_usage.cache_read_input_tokens, 5);
+    assert_eq!(token_usage.cache_creation_input_tokens, 7);
+    assert_eq!(token_usage.total(), 25);
+    let rates = ModelRates {
+        input_micros_per_million: 1_000_000,
+        output_micros_per_million: 2_000_000,
+        cache_read_micros_per_million: 100_000,
+        cache_creation_micros_per_million: 1_250_000,
+    };
+    assert_eq!(compute_cost_micros(token_usage, Some(rates)), 25);
 }
 
 #[tokio::test]

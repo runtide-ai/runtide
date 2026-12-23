@@ -474,14 +474,17 @@ async fn judge_retry_exhaustion_merges_usage_and_records_ledger() {
             ScriptedReply::Text("not json".to_owned()),
             ScriptedReply::Text("not json".to_owned()),
             ScriptedReply::Text("not json".to_owned()),
-            ScriptedReply::Text("not json".to_owned()),
         ],
         None,
     );
     let runtime = scripted_runtime(&store, &route);
     assert!(runtime.run_once(Some(&workspace_id)).await.expect("run"));
     let requests = route.requests();
-    assert_eq!(requests.len(), 5, "one agent call plus four judge attempts");
+    assert_eq!(
+        requests.len(),
+        4,
+        "one agent call plus three judge attempts"
+    );
 
     let listing = events(&router, &admin_key, &session_id).await;
     let ends = events_of_type(&listing, "span.outcome_evaluation_end");
@@ -495,8 +498,8 @@ async fn judge_retry_exhaustion_merges_usage_and_records_ledger() {
     assert_eq!(
         ends[0]["usage"],
         json!({
-            "input_tokens": 40,
-            "output_tokens": 20,
+            "input_tokens": 30,
+            "output_tokens": 15,
             "cache_creation_input_tokens": 0,
             "cache_read_input_tokens": 0,
         })
@@ -507,8 +510,8 @@ async fn judge_retry_exhaustion_merges_usage_and_records_ledger() {
         .await
         .expect("usage report");
     assert_eq!(report.totals.requests, 2);
-    assert_eq!(report.totals.input_tokens, 50);
-    assert_eq!(report.totals.output_tokens, 25);
+    assert_eq!(report.totals.input_tokens, 40);
+    assert_eq!(report.totals.output_tokens, 20);
     let session = get_session(&router, &admin_key, &session_id).await;
     assert_eq!(session["usage"]["input_tokens"], 10);
     assert_eq!(session["usage"]["output_tokens"], 5);

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Timeout and cleanup contracts for ACP transports and the bridge driver: bounded stream
-//! cancellation, one-shot stdio `open` deadlines, and a single per-attempt deadline shared by
-//! opening and streaming.
+//! cancellation, one-shot stdio `open` deadlines, and independent setup and prompt deadlines.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
@@ -199,7 +198,8 @@ async fn timeout_cleanup_kills_child_that_stops_reading_stdin() {
         "stdio timeout test driver",
         AcpTransportConfig::Stdio(python_stdio_config(NO_STDIN_MOCK, env, true)),
         AcpBridgeConfig::default_capabilities(),
-    );
+    )
+    .with_turn_timeout(Duration::from_secs(2));
     let driver = AcpBridgeDriver::new(config).expect("build stdio driver");
     let host = MockHost::new();
     let input = step_input(vec![user_event()], Duration::from_secs(2));
@@ -210,6 +210,19 @@ async fn timeout_cleanup_kills_child_that_stops_reading_stdin() {
     let DriverStepOutcome::Failed(failed) = outcome else {
         panic!("expected timeout failure");
     };
+    assert!(
+        !failed.failure.retryable,
+        "a dispatched prompt timeout is terminal: {}",
+        failed.failure.message
+    );
+    assert!(
+        failed
+            .failure
+            .message
+            .contains("ACP prompt outcome unknown"),
+        "{}",
+        failed.failure.message
+    );
     assert!(
         failed.failure.message.contains("timed out"),
         "{}",
@@ -271,7 +284,14 @@ async fn stdio_open_bounds_prompt_write_against_child_that_stops_reading() {
         Ok(_stream) => panic!("a blocked prompt write must time out"),
         Err(error) => error,
     };
-    assert!(error.retryable, "open timeout is retryable: {error}");
+    assert!(
+        !error.retryable,
+        "a prompt write timeout must be terminal: {error}"
+    );
+    assert!(
+        error.message.contains("ACP prompt outcome unknown"),
+        "unexpected error: {error}"
+    );
     assert!(
         error.message.contains("timed out"),
         "unexpected error: {error}"
@@ -357,25 +377,38 @@ fn delayed_transport(
 }
 
 #[tokio::test]
-async fn open_and_stream_share_one_attempt_deadline() {
+async fn prompt_phase_uses_its_own_turn_timeout_after_setup() {
     let (transport, canceled, closed) = delayed_transport(Duration::from_millis(500), Vec::new());
     let driver = AcpBridgeDriver::with_transport(
-        transport_probe_config("acp-shared-deadline", "shared deadline test"),
+        transport_probe_config("acp-prompt-deadline", "prompt deadline test")
+            .with_turn_timeout(Duration::from_millis(600)),
         transport,
     );
     let host = MockHost::new();
     let input = step_input(vec![user_event()], Duration::from_millis(600));
     let outcome = tokio::time::timeout(
-        Duration::from_millis(900),
+        Duration::from_millis(1_600),
         driver.execute_step(&host, &input),
     )
     .await
-    .expect("open and streaming must share one attempt deadline")
+    .expect("setup and prompt phases each get their own turn timeout")
     .expect("step");
     let DriverStepOutcome::Failed(failed) = outcome else {
         panic!("expected timeout failure, got {outcome:?}");
     };
-    assert!(failed.failure.retryable);
+    assert!(
+        !failed.failure.retryable,
+        "a prompt timeout must be terminal: {}",
+        failed.failure.message
+    );
+    assert!(
+        failed
+            .failure
+            .message
+            .contains("ACP prompt outcome unknown"),
+        "{}",
+        failed.failure.message
+    );
     assert!(
         failed.failure.message.contains("timed out"),
         "{}",
@@ -390,7 +423,8 @@ async fn open_and_stream_share_one_attempt_deadline() {
 async fn open_phase_exhausting_deadline_times_out_without_streaming() {
     let (transport, canceled, closed) = delayed_transport(Duration::from_millis(800), Vec::new());
     let driver = AcpBridgeDriver::with_transport(
-        transport_probe_config("acp-open-deadline", "open deadline test"),
+        transport_probe_config("acp-open-deadline", "open deadline test")
+            .with_turn_timeout(Duration::from_millis(300)),
         transport,
     );
     let host = MockHost::new();
@@ -400,11 +434,16 @@ async fn open_phase_exhausting_deadline_times_out_without_streaming() {
         driver.execute_step(&host, &input),
     )
     .await
-    .expect("an open that exceeds the step deadline must time out")
+    .expect("an open that exceeds the setup deadline must time out")
     .expect("step");
     let DriverStepOutcome::Failed(failed) = outcome else {
         panic!("expected timeout failure, got {outcome:?}");
     };
+    assert!(
+        failed.failure.retryable,
+        "a setup timeout stays retryable: {}",
+        failed.failure.message
+    );
     assert!(
         failed.failure.message.contains("timed out"),
         "{}",
@@ -416,20 +455,21 @@ async fn open_phase_exhausting_deadline_times_out_without_streaming() {
 }
 
 #[tokio::test]
-async fn attempt_completes_when_open_and_stream_fit_shared_deadline() {
+async fn attempt_completes_when_open_and_stream_fit_turn_timeout() {
     let events = vec![AcpStepEvent::Finished(AcpPromptResult::finish_only(
         FinishDetails::new(FinishReason::Stop),
     ))];
     let (transport, canceled, closed) = delayed_transport(Duration::from_millis(120), events);
     let driver = AcpBridgeDriver::with_transport(
-        transport_probe_config("acp-shared-deadline-ok", "shared deadline success test"),
+        transport_probe_config("acp-turn-timeout-ok", "turn timeout success test")
+            .with_turn_timeout(Duration::from_millis(400)),
         transport,
     );
     let host = MockHost::new();
-    let input = step_input(vec![user_event()], Duration::from_millis(400));
+    let input = step_input(vec![user_event()], Duration::from_millis(1));
     let outcome = tokio::time::timeout(Duration::from_secs(1), driver.execute_step(&host, &input))
         .await
-        .expect("attempt within the shared deadline completes")
+        .expect("attempt within the independent turn timeout completes")
         .expect("step");
     assert!(matches!(outcome, DriverStepOutcome::Completed(_)));
     assert_eq!(canceled.load(Ordering::SeqCst), 0);

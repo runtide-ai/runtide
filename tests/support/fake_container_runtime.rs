@@ -92,6 +92,11 @@ impl FakeContainerRuntime {
         std::fs::write(self.state.join(format!("{name}.meta")), b"managed\n").expect("seed meta");
         std::fs::write(self.state.join(format!("{name}.state")), b"running").expect("seed state");
         std::fs::write(self.state.join(format!("{name}.workdir")), workdir).expect("seed workdir");
+        std::fs::write(
+            self.state.join(format!("{name}.id")),
+            format!("seeded-{name}\n"),
+        )
+        .expect("seed id");
         let mut content = String::new();
         for (key, value) in labels {
             content.push_str(key);
@@ -378,6 +383,7 @@ case "$cmd" in
       exit 1
     fi
     printf '%s\n' "$hostworkdir" > "$STATE/$name.workdir"
+    printf '%s-%s\n' "$name" "$$" > "$STATE/$name.id"
     printf 'created\n' > "$STATE/$name.meta"
     exit 0
     ;;
@@ -401,7 +407,8 @@ case "$cmd" in
     fi
     running=false
     if [ -f "$STATE/$name.state" ]; then running=true; fi
-    printf '{"State":{"Running":%s},"Config":{"Labels":{' "$running"
+    id=$(cat "$STATE/$name.id" 2>/dev/null || printf '%s' "$name")
+    printf '{"Id":"%s","State":{"Running":%s},"Config":{"Labels":{' "$id" "$running"
     first=1
     if [ -f "$STATE/$name.labels" ]; then
       while IFS= read -r line; do
@@ -434,7 +441,7 @@ case "$cmd" in
       done < "$STATE/$name.exec"
     fi
     rm -f "$STATE/$name.meta" "$STATE/$name.state" "$STATE/$name.workdir" \
-      "$STATE/$name.labels" "$STATE/$name.exec"
+      "$STATE/$name.labels" "$STATE/$name.exec" "$STATE/$name.id"
     exit 0
     ;;
   exec)

@@ -8,11 +8,11 @@
     clippy::panic,
     clippy::unwrap_used
 )]
-
+#[path = "work_queue_credentials/admin_work.rs"]
+mod admin_work;
 mod common;
 #[path = "work_queue_credentials/stopping_timeout.rs"]
 mod stopping_timeout;
-
 use std::time::Duration;
 
 use base64::Engine;
@@ -716,7 +716,7 @@ async fn admin_keys_and_auth_boundaries() {
     let new_name = format!("renamed-{}", new_id(IdPrefix::Workspace));
     let (status, workspace) = send(
         &router,
-        "POST",
+        "PATCH",
         "/v1/runtide/admin/workspaces",
         Auth::ApiKey(&admin_key),
         Some(json!({"name": new_name})),
@@ -1912,7 +1912,7 @@ async fn idempotent_replay_respects_route_and_scope_authorization() {
     let rename_body = json!({"name": format!("renamed-{}", new_id(IdPrefix::Workspace))});
     let (status, renamed) = send(
         &router,
-        "POST",
+        "PATCH",
         "/v1/runtide/admin/workspaces",
         Auth::ApiKey(&admin_key),
         Some(rename_body.clone()),
@@ -1922,7 +1922,7 @@ async fn idempotent_replay_respects_route_and_scope_authorization() {
     assert_eq!(status, StatusCode::OK, "{renamed}");
     let (status, denied) = send(
         &router,
-        "POST",
+        "PATCH",
         "/v1/runtide/admin/workspaces",
         Auth::ApiKey(&write_key),
         Some(rename_body),

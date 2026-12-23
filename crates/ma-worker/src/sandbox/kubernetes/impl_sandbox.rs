@@ -8,8 +8,11 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::watch;
 
-use super::super::contract::{Sandbox, SandboxCapabilities, SandboxError, ToolExecution};
+use super::super::contract::{
+    Sandbox, SandboxBindingState, SandboxCapabilities, SandboxError, ToolExecution,
+};
 use super::super::local::LocalSandbox;
+use super::super::session::SessionContainerLabels;
 use super::KubernetesPodSandbox;
 use super::mounts::remove_directory_if_exists;
 
@@ -50,6 +53,52 @@ impl Sandbox for KubernetesPodSandbox {
 
     fn workdir(&self) -> &Path {
         self.local.workdir()
+    }
+
+    fn instance_identity(&self) -> Option<String> {
+        self.pod_identity
+            .lock()
+            .ok()
+            .and_then(|identity| identity.clone())
+    }
+
+    async fn verify_binding(&self) -> Result<SandboxBindingState, SandboxError> {
+        let workspace = self.local.verify_binding().await?;
+        if !matches!(workspace, SandboxBindingState::Ready { .. }) {
+            return Ok(workspace);
+        }
+        let binding = {
+            let name = self.pod_name();
+            let identity = self
+                .pod_identity
+                .lock()
+                .ok()
+                .and_then(|identity| identity.clone());
+            name.zip(identity)
+        };
+        let Some((name, expected)) = binding else {
+            return Ok(SandboxBindingState::Ready {
+                identity: self.local.instance_identity().unwrap_or_default(),
+            });
+        };
+        match self.manager.inspect_binding(&name).await? {
+            None => Ok(SandboxBindingState::Missing),
+            Some(info)
+                if info.running
+                    && SessionContainerLabels::from_labels(&info.labels)
+                        .ok()
+                        .as_ref()
+                        == Some(&self.labels) =>
+            {
+                let actual = format!("{}:{}", info.uid, info.generation);
+                if actual == expected {
+                    Ok(SandboxBindingState::Ready { identity: actual })
+                } else {
+                    Ok(SandboxBindingState::Replaced { expected, actual })
+                }
+            }
+            Some(_) => Ok(SandboxBindingState::Missing),
+        }
     }
 
     fn capabilities(&self) -> SandboxCapabilities {

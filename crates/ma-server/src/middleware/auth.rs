@@ -17,7 +17,7 @@ use time::OffsetDateTime;
 use crate::error::store_error;
 use crate::state::AppState;
 
-use super::oidc::{OidcVerifier, authenticate_oidc};
+use super::{human_auth::authenticate_oidc, oidc::OidcVerifier};
 
 const ADMIN_PREFIX: &str = "/v1/runtide/admin";
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 255;
@@ -66,10 +66,8 @@ pub(super) fn parse_idempotency_key(headers: &HeaderMap) -> Result<Option<String
 
 fn admin_route_permission(segments: &[&str]) -> Permission {
     match segments.get(2..) {
-        Some(["audit_log", ..]) | Some(["workspaces", _, "audit_log", ..]) => Permission::AuditRead,
-        Some(["principals", ..])
-        | Some(["service_accounts", ..])
-        | Some(["workspaces", _, "principals", ..]) => Permission::PrincipalManage,
+        Some(["audit_log", ..]) => Permission::AuditRead,
+        Some(["principals", ..]) => Permission::PrincipalManage,
         _ => Permission::WorkspaceAdmin,
     }
 }
@@ -239,12 +237,12 @@ pub(super) fn validate_headers(headers: &HeaderMap, path: &str) -> Result<(), Ap
     Ok(())
 }
 
-struct PresentedKey {
-    value: String,
-    from_bearer: bool,
+pub(super) struct PresentedKey {
+    pub(super) value: String,
+    pub(super) from_bearer: bool,
 }
 
-fn presented_key(headers: &HeaderMap) -> Option<PresentedKey> {
+pub(super) fn presented_key(headers: &HeaderMap) -> Option<PresentedKey> {
     if let Some(value) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
         let trimmed = value.trim();
         if !trimmed.is_empty() {
@@ -276,7 +274,7 @@ fn verify_workspace_header(headers: &HeaderMap, workspace_id: &str) -> Result<()
     Ok(())
 }
 
-async fn authenticate_workspace_key(
+pub(super) async fn authenticate_workspace_key(
     state: &AppState,
     headers: &HeaderMap,
     presented: &str,
@@ -301,7 +299,7 @@ enum WorkAccess {
     EnvServiceOrSession,
 }
 
-fn api_segments(path: &str) -> Vec<&str> {
+pub(super) fn api_segments(path: &str) -> Vec<&str> {
     let mut segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     if segments.first() == Some(&"v1") {
         segments.remove(0);
@@ -345,7 +343,6 @@ pub(super) fn is_secret_issuance_path(path: &str, method: &str) -> bool {
     matches!(
         segments.as_slice(),
         ["runtide", "admin", "api_keys"]
-            | ["runtide", "admin", "workspaces", _, "api-keys"]
             | ["runtide", "admin", "environments", _, "keys"]
             | ["runtide", "admin", "principals", _, "api_keys"]
             | ["runtide", "session-resources", _, "git-credential"]
@@ -560,7 +557,7 @@ pub(super) async fn authenticate(
     authenticate_workspace_key(state, headers, value).await
 }
 
-fn is_jwt_candidate(value: &str) -> bool {
+pub(super) fn is_jwt_candidate(value: &str) -> bool {
     value.split('.').count() == 3
 }
 

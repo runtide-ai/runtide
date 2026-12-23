@@ -6,8 +6,8 @@
 # The script checks the production profile settings (Vault Transit KMS, S3 blobs,
 # container sandbox, https worker URL, required database URLs), database role
 # properties (non-owner/non-BYPASSRLS application role, separate privileged
-# background and migration roles, forced RLS, auth-helper grants), migration
-# state and checksums, HTTP /healthz and /readyz, and (in k8s mode) replica,
+# background and migration roles, forced RLS, auth/identity helper grants, retired OIDC JIT
+# absence), migration state/checksums, issuer normalization, HTTP checks, and (k8s) replica,
 # probe, PDB, rollout strategy, grace-period, and endpoint readiness.
 #
 # Usage:
@@ -1117,14 +1117,28 @@ check_database() {
     fi
   fi
 
-  if ! output="$(psql_query_url "$app_url" "SELECT has_function_privilege(current_user, 'runtide_authenticate_api_key(bytea)', 'EXECUTE'), has_function_privilege(current_user, 'runtide_authenticate_environment_key(bytea)', 'EXECUTE'), has_function_privilege(current_user, 'runtide_authenticate_session_token(bytea)', 'EXECUTE'), has_function_privilege(current_user, 'runtide_oidc_principal(text,text,text,text,text)', 'EXECUTE');" 2>/dev/null)"; then
-    record_fail "database" "auth helper functions are missing or not grantable to the application role"
+  # Five pre-context auth/identity helpers must be executable by the
+  # application role after the legacy OIDC JIT helper is dropped.
+  if ! output="$(psql_query_url "$app_url" "SELECT has_function_privilege(current_user, 'runtide_authenticate_api_key(bytea)', 'EXECUTE'), has_function_privilege(current_user, 'runtide_authenticate_environment_key(bytea)', 'EXECUTE'), has_function_privilege(current_user, 'runtide_authenticate_session_token(bytea)', 'EXECUTE'), has_function_privilege(current_user, 'runtide_identity_resolve(text,text,text)', 'EXECUTE'), has_function_privilege(current_user, 'runtide_workspace_member_list()', 'EXECUTE');" 2>/dev/null)"; then
+    record_fail "database" "auth/identity helper functions are missing or not grantable to the application role"
   else
     output="$(trim "$output")"
-    if [ "$output" = "t|t|t|t" ]; then
-      record_pass "database" "application role can execute pre-context auth helpers"
+    if [ "$output" = "t|t|t|t|t" ]; then
+      record_pass "database" "application role can execute pre-context auth and identity helpers"
     else
-      record_fail "database" "application role lacks EXECUTE on one or more auth helpers (got $output)"
+      record_fail "database" "application role lacks EXECUTE on one or more auth/identity helpers (got $output)"
+    fi
+  fi
+
+  # Migration 0056 must have dropped and revoked the legacy OIDC JIT helper.
+  if ! output="$(psql_query_url "$app_url" "SELECT to_regprocedure('runtide_oidc_principal(text,text,text,text,text)') IS NULL;" 2>/dev/null)"; then
+    record_fail "database" "could not inspect retired OIDC JIT helper"
+  else
+    output="$(trim "$output")"
+    if [ "$output" = "t" ]; then
+      record_pass "database" "legacy OIDC JIT helper is absent"
+    else
+      record_fail "database" "legacy OIDC JIT helper runtide_oidc_principal still exists"
     fi
   fi
 
@@ -1226,6 +1240,30 @@ PY
     record_pass "database" "$detail"
   else
     record_fail "database" "${detail:-migration verification failed}"
+  fi
+
+  local oidc_issuer normalized_issuer identity_issuers mismatched issuer
+  oidc_issuer="$(printf '%s' "$(cfg_get MA_OIDC_ISSUER)" | sed -e 's/^ *//' -e 's/ *$//')"
+  if [ -n "$oidc_issuer" ]; then
+    if ! identity_issuers="$(psql_query_url "$inspect_url" "SELECT DISTINCT issuer FROM user_identities ORDER BY issuer;" 2>/dev/null)"; then
+      record_skip "database" "OIDC issuer preflight skipped (user_identities not present)"
+    else
+      normalized_issuer="$oidc_issuer"
+      while [ "${normalized_issuer%/}" != "$normalized_issuer" ]; do
+        normalized_issuer="${normalized_issuer%/}"
+      done
+      mismatched=""
+      while IFS= read -r issuer; do
+        if [ -n "$issuer" ] && [ "$issuer" != "$normalized_issuer" ]; then
+          mismatched="${mismatched:+$mismatched, }$issuer"
+        fi
+      done <<<"$identity_issuers"
+      if [ -n "$mismatched" ]; then
+        record_fail "database" "OIDC issuer preflight mismatch: migrated identities use $mismatched but MA_OIDC_ISSUER normalizes to $normalized_issuer"
+      else
+        record_pass "database" "configured OIDC issuer matches migrated user identities"
+      fi
+    fi
   fi
 }
 

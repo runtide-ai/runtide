@@ -241,7 +241,7 @@ pub(crate) async fn list(
 }
 
 /// Resolves the replay cursor for a stream request.
-fn stream_after_seq(
+pub(super) fn stream_after_seq(
     last_event_id: Option<&str>,
     query: &[(String, String)],
 ) -> Result<Option<i64>, ApiFailure> {
@@ -259,7 +259,12 @@ fn stream_after_seq(
             },
             "beta" => {}
             "event_deltas[]" => {
-                if !matches!(value.as_str(), "agent.message" | "agent.thinking") {
+                if !matches!(
+                    value.as_str(),
+                    "agent.message"
+                        | "agent.thinking"
+                        | ma_harness::events::RUNTIDE_THINKING_EVENT_TYPE
+                ) {
                     return Err(ApiFailure(ApiError::InvalidRequest(format!(
                         "unsupported event_deltas value {value:?}"
                     ))));

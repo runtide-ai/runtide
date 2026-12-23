@@ -51,7 +51,7 @@ pub enum Command {
     EnvKey(EnvKeyCli),
     /// Read or rename workspaces through the admin API
     Workspace(WorkspaceCli),
-    /// Alias admin API commands as `admin <api-key|env-key|workspace>`
+    /// Alias canonical admin API commands as `admin <api-key|env-key|workspace>`
     Admin {
         /// Admin API command to run
         #[command(subcommand)]
@@ -136,7 +136,7 @@ impl BootstrapCli {
 pub struct ApiKeyCli {
     /// Action to perform: `create` or `revoke`
     pub action: Option<String>,
-    /// Target a workspace-scoped admin endpoint
+    /// Assert the authenticated workspace ID before issuing or revoking keys
     #[arg(long, value_name = "id", overrides_with = "workspace_id")]
     pub workspace_id: Option<String>,
     /// Key to revoke
@@ -167,7 +167,7 @@ pub struct EnvKeyCli {
     /// Environment to manage keys for
     #[arg(long, value_name = "id", overrides_with = "environment_id")]
     pub environment_id: Option<String>,
-    /// Workspace whose access is checked before the environment call
+    /// Assert the authenticated workspace ID before managing environment keys
     #[arg(long, value_name = "id", overrides_with = "workspace_id")]
     pub workspace_id: Option<String>,
     /// Key to revoke
@@ -186,7 +186,7 @@ pub struct EnvKeyCli {
 pub struct WorkspaceCli {
     /// Action to perform: `get` or `update-name`
     pub action: Option<String>,
-    /// Workspace to read or rename
+    /// Assert the authenticated workspace ID before reading or renaming
     #[arg(long, value_name = "id", overrides_with = "workspace_id")]
     pub workspace_id: Option<String>,
     /// New workspace name for `update-name`

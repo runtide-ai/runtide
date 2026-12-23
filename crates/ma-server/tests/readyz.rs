@@ -37,6 +37,7 @@ fn app_state(store: ma_store::Store) -> AppState {
         oidc_issuer: None,
         oauth_runtime: ma_server::mcp_oauth::OAuthRuntimeConfig::default(),
         harnesses: Arc::new(ma_harness::registry::HarnessRegistry::new()),
+        runtime_settings_defaults: ma_server::runtime_settings::RuntimeSettings::default(),
     }
 }
 

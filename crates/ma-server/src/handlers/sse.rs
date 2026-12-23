@@ -133,6 +133,9 @@ impl PreviewFilter {
                     return false;
                 }
                 match self.event_types.get(id) {
+                    // Official `agent.thinking` previews are start-only; content
+                    // deltas belong only to the opt-in `runtide.thinking` extension.
+                    Some(event_type) if event_type == "agent.thinking" => false,
                     Some(event_type) => self.requested.contains(event_type),
                     None => false,
                 }

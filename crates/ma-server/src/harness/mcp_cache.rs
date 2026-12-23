@@ -7,7 +7,7 @@ use std::fmt;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ma_harness::mcp::McpDiscoveredTool;
+use ma_harness::mcp::{McpDiscoveredTool, McpDiscoveryLimits};
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -59,6 +59,7 @@ pub struct DiscoveryCacheKey {
     workspace_id: String,
     canonical_url: String,
     credential: DiscoveryCredentialIdentity,
+    limits_fingerprint: String,
 }
 
 impl DiscoveryCacheKey {
@@ -84,7 +85,27 @@ impl DiscoveryCacheKey {
             workspace_id: workspace_id.into(),
             canonical_url: canonical_url.into(),
             credential,
+            limits_fingerprint: String::new(),
         }
+    }
+
+    /// Binds the cache entry to the effective discovery limits so changing
+    /// workspace overrides never reuses a catalog accepted under other limits.
+    #[must_use]
+    pub fn with_discovery_limits(mut self, limits: &McpDiscoveryLimits) -> Self {
+        self.limits_fingerprint = format!(
+            "{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            limits.timeout.as_nanos(),
+            limits.max_list_pages,
+            limits.max_tools,
+            limits.max_cursor_bytes,
+            limits.max_tool_name_bytes,
+            limits.max_tool_schema_bytes,
+            limits.max_catalog_bytes,
+            limits.max_page_response_bytes,
+            limits.max_description_chars,
+        );
+        self
     }
 
     fn workspace_server(&self) -> (&str, &str) {

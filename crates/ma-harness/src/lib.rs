@@ -25,13 +25,17 @@ pub mod mcp;
 pub mod mcp_types;
 pub mod media;
 pub mod model;
+mod model_usage;
 pub mod native;
 pub mod outcome;
 pub mod policy;
 pub mod provider;
 pub mod registry;
 pub mod retry;
+pub mod thinking;
 pub mod truncation;
+
+pub use thinking::{ThinkingContentBlock, ThinkingContentPolicy};
 
 use serde_json::Value;
 use thiserror::Error;

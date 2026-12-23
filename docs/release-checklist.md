@@ -17,8 +17,9 @@ The implemented API surface covers 113 pinned operations across 14 resource grou
 `dreams`, `tunnels`, `user_profiles`, and `complete`); only `v1/messages` (8 operations) remains
 out of scope. Production hardening includes forced PostgreSQL
 RLS with request workspace context and a separate background role; workspace-scoped OIDC/JWT
-authentication, RBAC principals/service accounts, audit-log queries, and owner-credential
-safeguards; retention/tombstone sweeps; transactional outbox processing; structured JSON/text logs
+authentication with global users, workspace memberships, invitations, and current context; RBAC
+principals/service accounts, audit-log queries, and owner-credential/owner-role safeguards;
+retention/tombstone sweeps; transactional outbox processing; structured JSON/text logs
 with redaction; Prometheus metrics and OTLP request spans; per-workspace limits/quotas and token
 usage/cost accounting; backup-set, verification, restore, restore-drill (JSON report/RPO/RTO), WAL
 archive/basebackup/PITR staging scripts and `deploy/backup/` templates; a multi-stage `Dockerfile`;
@@ -62,6 +63,64 @@ upstream drift workflow monitors live upstream SDK and OpenAPI versions relative
 The Helm chart defaults wire the production profile values cleanly; operators should still verify
 their target cluster's CNI NetworkPolicy enforcement, node runtime socket posture, and secrets
 backend using the checklist above ([`helm.md`](helm.md)).
+
+## Identity / workspace membership rollout gate
+
+Complete and retain the following evidence before rolling identity/workspace membership into a
+production environment. These checks are required for the release, not optional pre-flight items.
+
+- **Migration order and legacy JIT retirement.** Apply migrations `0054`, `0055`, and `0056` in
+  order with the privileged schema-owner/BYPASSRLS `MA_DATABASE_MIGRATE_URL` role, and verify
+  `_sqlx_migrations` contains the full repository set with matching checksums. After `0056`,
+  confirm `runtide_oidc_principal(text,text,text,text,text)` does not exist and the application
+  role cannot call it or any earlier OIDC JIT provisioning path. The script's database checks
+  (including legacy-JIT-absent and migration-0056 checks) must pass; it fails and records the error
+  when the legacy helper or an unexpected schema is present. The migration-0056 check is covered by
+  the full migration count, order, success, and SHA-384 checksum comparison. `--skip-database`
+  skips the database checks required by this gate (`--static` is an alias for `--skip-database
+  --skip-http`), so it is not acceptable as rollout evidence.
+- **No mixed-version OIDC JIT deployment.** Old server binaries that call the legacy OIDC JIT
+  helper are unsupported against the new membership schema, and old OIDC JIT provisioning mixed
+  with new membership enforcement is unsupported. Stop old servers, complete the migration Job
+  before rolling the new server image, and release the matching client that supports the
+  Workspace selector contract in the same batch as the server cutover; do not deploy the server
+  change independently ahead of that client. If an old server ran between `0054` and `0056` and
+  left conflicting rows, use the migration error ids and `docs/upgrade.md` repair procedure before
+  re-running `ma-server migrate`.
+- **Privilege and RLS verification.** Verify global `users` and `user_identities` have no direct
+  DML grant for the application or background roles; access is only through the narrow
+  security-definer helpers (`runtide_authenticate_api_key(bytea)`,
+  `runtide_authenticate_environment_key(bytea)`,
+  `runtide_authenticate_session_token(bytea)`, `runtide_identity_resolve(text,text,text)`,
+  `runtide_workspace_member_list()`, `runtide_workspace_membership_list(text)`, and
+  `runtide_invitation_lookup(bytea)`). Confirm the legacy `runtide_oidc_principal` function is
+  absent with no EXECUTE grant. Confirm `workspace_memberships` and `workspace_invitations` have
+  enabled and forced RLS with application-role DML grants, the application role is non-owner and
+  non-BYPASSRLS, and the migration/background roles remain distinct and privileged.
+- **Real PostgreSQL test evidence.** Run the identity/workspace database suites against real
+  PostgreSQL (not mocks or skipped suites): migration/fresh-schema and `0054`-`0056` backfill and
+  reconciliation, global-table privilege/RLS/security-definer checks, concurrent invitation
+  accept/removal/role/archive behavior, invitation and member flows, and owner-role/credential
+  guards. Use the commands and matrix in [`testing.md`](testing.md); suites must fail rather than
+  skip when `MA_DATABASE_URL` is missing.
+- **Backup, restore, and rollback evidence.** Take a backup covering PostgreSQL, blobs, and the
+  key material needed to unwrap workspace DEKs before applying the cutover, and retain restore or
+  restore-drill evidence for the same release commit (`docs/backup-restore.md`). Record whether the
+  migration is compatible with application rollback; `0056` drops the legacy function, so rollback
+  to an old server that calls it is unsupported and requires full database/blob restore with the
+  previous image.
+- **Real OIDC end-to-end acceptance.** Against the deployed server with a real OIDC issuer and the
+  matching Workspace-selector client, verify: first login creates a global user only and creates
+  no workspace, principal, membership, or viewer; Workspace list/create and switching using the
+  non-authorizing `x-runtide-workspace-id` selector and claim/assertion checks work; invitation
+  creation, lookup, and acceptance work; a member can be removed; non-members, removed members,
+  and unknown Workspace selections are denied with `workspace_not_accessible`; missing selection
+  returns `workspace_selection_required`; and human owner role/removal changes are rejected with
+  `owner_role_immutable`. Retain the report without secrets or private identifiers.
+- **Explicitly deferred.** This release does not deliver a Workspace archive endpoint (only the
+  archived-Workspace access gate), Organization management, SAML/SCIM, or owner transfer. Archived
+  Workspace worker scheduling is not full archive lifecycle management. Do not represent these as
+  delivered in release notes or operator evidence.
 
 ## Pull request gates
 

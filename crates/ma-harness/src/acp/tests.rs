@@ -10,6 +10,8 @@ mod http_transport;
 mod model_observability;
 #[path = "tests/pool.rs"]
 mod pool;
+#[path = "tests/prompt_outcome.rs"]
+mod prompt_outcome;
 #[path = "tests/retry_backoff.rs"]
 mod retry_backoff;
 #[path = "tests/standard.rs"]
@@ -296,12 +298,19 @@ fn standard_session_updates_permissions_and_unknown_reverse_methods() {
     assert!(
         previews
             .iter()
-            .any(|preview| preview.event == "event_delta")
+            .all(|preview| preview.event != "event_delta"),
+        "official agent.thinking previews are start-only: {previews:?}"
     );
     assert!(
         previews
             .iter()
             .any(|preview| preview.data["event"]["type"] == "agent.thinking")
+    );
+    assert!(
+        previews.iter().all(|preview| {
+            preview.data["event"]["type"] != crate::events::RUNTIDE_THINKING_EVENT_TYPE
+        }),
+        "extension previews are disabled by default: {previews:?}"
     );
 
     let message = json!({
@@ -387,6 +396,133 @@ fn standard_session_updates_permissions_and_unknown_reverse_methods() {
     assert_eq!(id, RequestId::Number(8));
     assert_eq!(error.code, -32601);
     let _ = PermissionOptionKind::RejectOnce;
+}
+
+#[test]
+fn acp_thought_previews_are_start_only_and_extension_is_opt_in() {
+    use crate::events::RUNTIDE_THINKING_EVENT_TYPE;
+    use crate::thinking::ThinkingContentPolicy;
+
+    let thought = |text: &str| {
+        parse_session_notification(
+            &json!({
+                "sessionId": "sesn_1",
+                "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": text}
+                }
+            }),
+            "sesn_1",
+        )
+        .expect("thought update")
+        .expect("known update")
+    };
+
+    let mut disabled = AcpStreamMapper::new();
+    let previews = disabled
+        .apply_standard_update(thought("first"))
+        .expect("apply");
+    assert_eq!(previews.len(), 1, "{previews:?}");
+    assert_eq!(previews[0].event, "event_start");
+    assert_eq!(previews[0].data["event"]["type"], "agent.thinking");
+
+    // ACP has no final-text override update: readable thought text accumulates
+    // from chunks, and blocks complete only with a prompt finish.
+    let mut unfinished = AcpStreamMapper::new().with_thinking_policy(ThinkingContentPolicy {
+        enabled: true,
+        max_bytes: 1024,
+    });
+    unfinished
+        .apply_standard_update(thought("incomplete"))
+        .expect("apply");
+    assert!(matches!(
+        unfinished.finish(),
+        Err(AcpProtocolError::MissingFinish)
+    ));
+
+    let mut mapper = AcpStreamMapper::new().with_thinking_policy(ThinkingContentPolicy {
+        enabled: true,
+        max_bytes: 5,
+    });
+    let first = mapper
+        .apply_standard_update(thought("ab"))
+        .expect("apply first");
+    let official_id = first
+        .iter()
+        .find(|preview| preview.data["event"]["type"] == "agent.thinking")
+        .and_then(|preview| preview.data["event"]["id"].as_str())
+        .expect("official thinking id")
+        .to_owned();
+    let extension_id = first
+        .iter()
+        .find(|preview| preview.data["event"]["type"] == RUNTIDE_THINKING_EVENT_TYPE)
+        .and_then(|preview| preview.data["event"]["id"].as_str())
+        .expect("extension thinking id")
+        .to_owned();
+    assert_ne!(official_id, extension_id);
+    let first_delta = first
+        .iter()
+        .find(|preview| preview.event == "event_delta")
+        .expect("extension delta");
+    assert_eq!(first_delta.data["event_id"], extension_id);
+    assert_eq!(
+        first_delta.data["delta"]["content"],
+        json!({"type": "thinking", "text": "ab"})
+    );
+    assert!(
+        first
+            .iter()
+            .all(|preview| preview.data["event_id"] != official_id),
+        "official agent.thinking never carries content deltas: {first:?}"
+    );
+
+    let second = mapper
+        .apply_standard_update(thought("cdef"))
+        .expect("apply second");
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert_eq!(second[0].event, "event_delta");
+    assert_eq!(second[0].data["event_id"], extension_id);
+    assert_eq!(second[0].data["delta"]["content"]["text"], "cde");
+    let third = mapper
+        .apply_standard_update(thought("g"))
+        .expect("apply third");
+    assert!(
+        third.is_empty(),
+        "extension preview deltas stop at the byte limit: {third:?}"
+    );
+
+    let message = parse_session_notification(
+        &json!({
+            "sessionId": "sesn_1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "answer"}
+            }
+        }),
+        "sesn_1",
+    )
+    .expect("message update")
+    .expect("known update");
+    let message_previews = mapper
+        .apply_standard_update(message)
+        .expect("apply message");
+    assert!(
+        message_previews.iter().any(|preview| {
+            preview.event == "event_delta" && preview.data["delta"]["content"]["type"] == "text"
+        }),
+        "{message_previews:?}"
+    );
+    mapper.apply_finish(
+        parse_prompt_response(&json!({"stopReason": "end_turn"}))
+            .expect("finish")
+            .finish,
+    );
+    let assembled = mapper.finish().expect("assembled");
+    assert!(assembled.output.has_reasoning);
+    assert_eq!(assembled.thinking_blocks.len(), 1);
+    assert_eq!(assembled.thinking_blocks[0].event_id, extension_id);
+    assert_eq!(assembled.thinking_blocks[0].text, "abcde");
+    assert!(assembled.thinking_blocks[0].truncated);
 }
 
 #[test]

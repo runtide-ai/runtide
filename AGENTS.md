@@ -134,6 +134,14 @@ make run-server   # run ma-server (requires MA_DATABASE_URL)
       extract it into a shared module instead of duplicating it. Add new integration tests to
       existing suites rather than adding new top-level `crates/*/tests/*.rs` binaries.
 
+16. **Development-phase compatibility rule.** During active development, new commits default to
+    **no backward compatibility for previous code or implementations**: replace obsolete code
+    directly instead of adding shims, aliases, dual runtimes, rollout flags, deprecated fallbacks,
+    or legacy adapters, unless the user explicitly requests compatibility. Delete obsolete code
+    and update every caller, test, and owning document in the same change. Rule 2's Anthropic
+    compatibility contract is a current external wire contract, not an exception for preserving
+    legacy internal code.
+
 ## Testing standards
 
 - Unit tests live next to the code (`#[cfg(test)] mod tests`); integration tests live under

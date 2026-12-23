@@ -73,6 +73,7 @@ pub(super) fn build_rows(config: &Config, loaded: &LoadedConfig) -> Vec<SettingR
     push_database_rows(&mut rows, config, loaded);
     push_kms_blob_rows(&mut rows, config, loaded);
     push_provider_rows(&mut rows, config, loaded);
+    push_harness_rows(&mut rows, config, loaded);
     push_observability_rows(&mut rows, config, loaded);
     rows
 }
@@ -213,6 +214,12 @@ fn push_provider_rows(rows: &mut Vec<SettingRow>, config: &Config, loaded: &Load
         "model_provider",
         config.model_provider.clone(),
     );
+    push_plain(
+        rows,
+        loaded,
+        "model_providers_json",
+        format!("{:?}", config.model_providers),
+    );
     push_secret(
         rows,
         loaded,
@@ -224,30 +231,6 @@ fn push_provider_rows(rows: &mut Vec<SettingRow>, config: &Config, loaded: &Load
         loaded,
         "anthropic_base_url",
         config.anthropic_base_url.clone(),
-    );
-    push_plain(
-        rows,
-        loaded,
-        "harness_lease_ttl_seconds",
-        config.harness_lease_ttl_seconds.to_string(),
-    );
-    push_plain(
-        rows,
-        loaded,
-        "harness_max_model_attempts",
-        config.harness_max_model_attempts.to_string(),
-    );
-    push_plain(
-        rows,
-        loaded,
-        "harness_model_timeout_seconds",
-        config.harness_model_timeout_seconds.to_string(),
-    );
-    push_plain(
-        rows,
-        loaded,
-        "harness_concurrency",
-        config.harness_concurrency.to_string(),
     );
     let hosts = if config.mcp_allowed_hosts.is_empty() {
         UNSET.to_owned()
@@ -343,6 +326,45 @@ fn push_provider_rows(rows: &mut Vec<SettingRow>, config: &Config, loaded: &Load
         optional_secret(&config.web.search_api_key),
     );
     push_multiagent_rows(rows, config, loaded);
+}
+
+fn push_harness_rows(rows: &mut Vec<SettingRow>, config: &Config, loaded: &LoadedConfig) {
+    push_plain(
+        rows,
+        loaded,
+        "harness_lease_ttl_seconds",
+        config.harness_lease_ttl_seconds.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "harness_max_model_attempts",
+        config.harness_max_model_attempts.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "harness_model_timeout_seconds",
+        config.harness_model_timeout_seconds.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "harness_concurrency",
+        config.harness_concurrency.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "thinking_content_enabled",
+        config.thinking_content_enabled.to_string(),
+    );
+    push_plain(
+        rows,
+        loaded,
+        "thinking_content_max_bytes",
+        config.thinking_content_max_bytes.to_string(),
+    );
 }
 
 fn push_mcp_discovery_rows(rows: &mut Vec<SettingRow>, config: &Config, loaded: &LoadedConfig) {

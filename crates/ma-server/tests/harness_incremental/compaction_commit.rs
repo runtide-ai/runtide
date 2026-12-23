@@ -111,6 +111,7 @@ impl HarnessDriver for CompactingDriver {
             attempt,
             output,
             thinking_event_id: None,
+            thinking_blocks: Vec::new(),
             message_event_id: None,
             invalid_tool_inputs: HashMap::new(),
         })))
