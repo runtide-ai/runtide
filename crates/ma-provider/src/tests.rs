@@ -411,3 +411,65 @@ async fn provider_does_not_forward_api_key_across_redirects() {
     redirect_server.abort();
     target_server.abort();
 }
+
+#[test]
+fn protocol_profile_and_disabled_router_edges_are_validated() {
+    assert_eq!(ProviderProtocol::Anthropic.as_str(), "anthropic");
+    assert_eq!(
+        ProviderProtocol::OpenAiCompatible.as_str(),
+        "openai-compatible"
+    );
+    assert_eq!(
+        ProviderProtocol::Anthropic.default_base_url(),
+        DEFAULT_ANTHROPIC_BASE_URL
+    );
+    assert_eq!(
+        ProviderProtocol::OpenAiCompatible.default_base_url(),
+        DEFAULT_OPENAI_COMPATIBLE_BASE_URL
+    );
+    assert!(validate_provider_base_url("   ").is_err());
+    let profile = ModelProviderProfile {
+        id: "gateway".to_owned(),
+        protocol: ProviderProtocol::Anthropic,
+        base_url: "https://gateway.example.test".to_owned(),
+        api_key: None,
+        list_models: false,
+        models: vec!["claude-sonnet".to_owned()],
+        catalog: Some(CatalogConfig {
+            protocol: ProviderProtocol::OpenAiCompatible,
+            base_url: "https://catalog.example.test/v1".to_owned(),
+            api_key: None,
+            list_models: true,
+            path: Some("/models".to_owned()),
+        }),
+    };
+    profile.validate().expect("valid catalog and models");
+    let mut invalid_model = profile.clone();
+    invalid_model.models = vec!["bad\u{7}model".to_owned()];
+    assert!(
+        invalid_model
+            .validate()
+            .expect_err("control char")
+            .contains("control characters")
+    );
+    let mut empty = profile;
+    empty.models.clear();
+    empty.list_models = false;
+    empty.catalog = None;
+    assert!(
+        empty
+            .validate()
+            .expect_err("explicit model required")
+            .contains("at least one explicit model")
+    );
+    let router = ProviderRouter::new(ProviderConfig::from_profiles(
+        "disabled".to_owned(),
+        Vec::new(),
+    ));
+    let error = router
+        .resolve(&json!("claude-sonnet-4-6"))
+        .err()
+        .expect("disabled provider");
+    assert!(!error.retryable);
+    assert!(error.message.contains("only anthropic is supported"));
+}

@@ -18,6 +18,9 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
+#[path = "tests/coverage.rs"]
+mod coverage;
+
 #[derive(Debug, Clone)]
 struct Recorded {
     path: String,

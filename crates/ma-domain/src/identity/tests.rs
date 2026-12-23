@@ -397,3 +397,12 @@ fn oidc_and_api_key_roles_are_taken_from_the_principal_record() {
         "the role's own scope set must map back to the same role",
     );
 }
+
+#[test]
+fn auth_source_and_error_code_expose_wire_strings() {
+    assert_eq!(AuthSource::WorkspaceApiKey.as_str(), "workspace_api_key");
+    assert_eq!(
+        ErrorCode::WorkspaceArchived.to_string(),
+        "workspace_archived"
+    );
+}
