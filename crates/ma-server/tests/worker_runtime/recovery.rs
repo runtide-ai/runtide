@@ -120,7 +120,7 @@ async fn crashed_worker_lease_recovery_preserves_old_sandbox_and_completes_unkno
     let new_dir = test_support::wait::wait_for_value(Duration::from_secs(6), || async {
         workdirs(&shared_root)
             .into_iter()
-            .find(|dir| *dir != old_dir && dir.join("crash-started").exists())
+            .find(|dir| *dir != old_dir && dir.join(".tmp").join(".runtide-hydrated").exists())
     })
     .await;
     let new_dir = match new_dir {
@@ -131,6 +131,14 @@ async fn crashed_worker_lease_recovery_preserves_old_sandbox_and_completes_unkno
         ),
     };
     assert_ne!(new_dir, old_dir);
+    assert!(
+        !new_dir.join("crash-started").exists(),
+        "a reclaimed work item must not re-execute an unsettled tool call"
+    );
+    assert!(
+        !new_dir.join("crashed-marker.txt").exists(),
+        "a fresh reclaimed sandbox must not inherit the crashed sandbox marker"
+    );
     let reclaimed = server
         .store
         .get_environment_work(&server.workspace_id, &env_id, &work_id)

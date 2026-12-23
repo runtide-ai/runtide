@@ -628,8 +628,8 @@ async fn judge_retry_exhaustion_yields_needs_revision_when_iterations_remain() {
     assert_eq!(
         ends[0]["usage"],
         json!({
-            "input_tokens": 40,
-            "output_tokens": 20,
+            "input_tokens": 30,
+            "output_tokens": 15,
             "cache_creation_input_tokens": 0,
             "cache_read_input_tokens": 0,
         })
