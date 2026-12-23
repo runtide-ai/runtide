@@ -4,22 +4,32 @@
 //! extraction, UTF-8 truncation, canonical event shape, context/compaction
 //! exclusion, and native/local-runner preview and commit behavior.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+#[cfg(feature = "local-runner")]
+use std::collections::VecDeque;
+#[cfg(feature = "local-runner")]
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "local-runner")]
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "local-runner")]
 use async_trait::async_trait;
-use serde_json::{Value, json};
+#[cfg(feature = "local-runner")]
+use serde_json::Value;
+use serde_json::json;
 
 use super::event;
 use crate::StoredEvent;
 use crate::context::derive_model_context;
 use crate::events::RUNTIDE_THINKING_EVENT_TYPE;
+use crate::model::{AssistantContentPart, ReasoningPart};
+#[cfg(feature = "local-runner")]
 use crate::model::{
-    AssistantContentPart, FinishDetails, FinishEvent, FinishReason, ModelEventStream,
-    ModelStreamEvent, ModelUsage, ReasoningDeltaEvent, ReasoningEndEvent, ReasoningPart,
-    ReasoningStartEvent, TextDeltaEvent, TextEndEvent, TextStartEvent,
+    FinishDetails, FinishEvent, FinishReason, ModelEventStream, ModelStreamEvent, ModelUsage,
+    ReasoningDeltaEvent, ReasoningEndEvent, ReasoningStartEvent, TextDeltaEvent, TextEndEvent,
+    TextStartEvent,
 };
+#[cfg(feature = "local-runner")]
 use crate::provider::{ModelProviderRoute, ModelRequest, ProviderFailure};
 use crate::thinking::{
     ThinkingContentBlock, ThinkingContentPolicy, extract_thinking_blocks, truncate_utf8_bytes,
@@ -226,17 +236,20 @@ fn context_and_compaction_exclude_runtide_thinking_events() {
     assert!(transcript.contains("answer"), "{transcript}");
 }
 
+#[cfg(feature = "local-runner")]
 enum Step {
     Events(Vec<ModelStreamEvent>),
     FinishAfter(Vec<ModelStreamEvent>),
     Fail(ProviderFailure),
 }
 
+#[cfg(feature = "local-runner")]
 struct QueueRoute {
     steps: Mutex<VecDeque<Step>>,
     calls: AtomicUsize,
 }
 
+#[cfg(feature = "local-runner")]
 impl QueueRoute {
     fn new(steps: Vec<Step>) -> Arc<Self> {
         Arc::new(Self {
@@ -250,6 +263,7 @@ impl QueueRoute {
     }
 }
 
+#[cfg(feature = "local-runner")]
 #[async_trait]
 impl ModelProviderRoute for QueueRoute {
     fn provider_id(&self) -> &str {
@@ -296,6 +310,7 @@ impl ModelProviderRoute for QueueRoute {
     }
 }
 
+#[cfg(feature = "local-runner")]
 fn finish_event() -> ModelStreamEvent {
     ModelStreamEvent::Finish(FinishEvent {
         finish: FinishDetails::new(FinishReason::Stop),
@@ -309,6 +324,7 @@ fn finish_event() -> ModelStreamEvent {
     })
 }
 
+#[cfg(feature = "local-runner")]
 fn reasoning_block(id: &str, chunks: &[&str], native: Option<Value>) -> Vec<ModelStreamEvent> {
     let mut events = vec![ModelStreamEvent::ReasoningStart(ReasoningStartEvent {
         id: id.to_owned(),
@@ -329,6 +345,7 @@ fn reasoning_block(id: &str, chunks: &[&str], native: Option<Value>) -> Vec<Mode
     events
 }
 
+#[cfg(feature = "local-runner")]
 fn reasoning_with_final(id: &str, chunks: &[&str], final_text: &str) -> Vec<ModelStreamEvent> {
     let mut events = reasoning_block(id, chunks, None);
     if let Some(ModelStreamEvent::ReasoningEnd(end)) = events.last_mut() {
@@ -337,6 +354,7 @@ fn reasoning_with_final(id: &str, chunks: &[&str], final_text: &str) -> Vec<Mode
     events
 }
 
+#[cfg(feature = "local-runner")]
 fn text_block(id: &str, text: &str) -> Vec<ModelStreamEvent> {
     vec![
         ModelStreamEvent::TextStart(TextStartEvent {
@@ -356,6 +374,7 @@ fn text_block(id: &str, text: &str) -> Vec<ModelStreamEvent> {
     ]
 }
 
+#[cfg(feature = "local-runner")]
 fn frames(
     receiver: &mut tokio::sync::broadcast::Receiver<crate::local_runner::PreviewFrame>,
 ) -> Vec<(String, Value)> {
@@ -390,6 +409,7 @@ fn extension_preview(frames: &[(String, Value)]) -> (Vec<&str>, Vec<(&str, &str)
     (starts, deltas)
 }
 
+#[cfg(feature = "local-runner")]
 fn only_event<'a>(events: &'a [StoredEvent], event_type: &str) -> Vec<&'a StoredEvent> {
     events
         .iter()
@@ -397,6 +417,7 @@ fn only_event<'a>(events: &'a [StoredEvent], event_type: &str) -> Vec<&'a Stored
         .collect()
 }
 
+#[cfg(feature = "local-runner")]
 fn event_position(events: &[StoredEvent], event_type: &str) -> usize {
     events
         .iter()
@@ -404,6 +425,7 @@ fn event_position(events: &[StoredEvent], event_type: &str) -> usize {
         .unwrap_or_else(|| panic!("no {event_type} event: {events:?}"))
 }
 
+#[cfg(feature = "local-runner")]
 fn snapshot() -> Value {
     json!({"system": "be helpful", "tools": []})
 }
