@@ -408,7 +408,7 @@ async fn zed_acp_http_and_stdio_multi_round_preserve_history() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(session_json["usage"]["input_tokens"], 20);
+    assert_eq!(session_json["usage"]["input_tokens"], 12);
     assert_eq!(session_json["usage"]["output_tokens"], 4);
     assert_eq!(session_json["usage"]["cache_read_input_tokens"], 2);
     assert_eq!(
@@ -472,7 +472,7 @@ async fn zed_acp_http_and_stdio_multi_round_preserve_history() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(session_json["usage"]["input_tokens"], 20);
+    assert_eq!(session_json["usage"]["input_tokens"], 12);
     assert_eq!(session_json["usage"]["output_tokens"], 4);
     assert_eq!(session_json["usage"]["cache_read_input_tokens"], 2);
     assert_eq!(

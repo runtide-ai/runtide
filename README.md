@@ -40,8 +40,6 @@ agent = client.beta.agents.create(
 )
 ```
 
-Companion web UI & console: [**`runtide-ai/runtide-web`**](https://github.com/runtide-ai/runtide-web) (Next.js 16 chat and management console built directly on `@anthropic-ai/sdk`).
-
 ---
 
 ## Architecture
@@ -49,7 +47,7 @@ Companion web UI & console: [**`runtide-ai/runtide-web`**](https://github.com/ru
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg" />
-  <img alt="Runtide architecture: Official Anthropic SDKs and Runtide Web/CLI talk to the stateless Rust ma-server control plane (REST & SSE API, pluggable native@1 and Zed ACP v1 harness runtime, server-side MCP with Vault credential injection), backed by PostgreSQL with forced RLS, S3/local blob storage, and Vault Transit KMS, executing tools in external ma-worker sandboxes and calling model providers." src="docs/assets/architecture-light.svg" width="100%" />
+  <img alt="Runtide architecture: Official Anthropic SDKs and CLI tools talk to the stateless Rust ma-server control plane (REST & SSE API, pluggable native@1 and Zed ACP v1 harness runtime, server-side MCP with Vault credential injection), backed by PostgreSQL with forced RLS, S3/local blob storage, and Vault Transit KMS, executing tools in external ma-worker sandboxes and calling model providers." src="docs/assets/architecture-light.svg" width="100%" />
 </picture>
 
 ---
@@ -59,10 +57,14 @@ Companion web UI & console: [**`runtide-ai/runtide-web`**](https://github.com/ru
 | Area | Implemented capabilities |
 | --- | --- |
 | **Wire & SDK contract** | 113 pinned OpenAPI operations across 14 resource groups (`agents`, `complete`, `deployment_runs`, `deployments`, `dreams`, `environments`, `files`, `memory_stores`, `models`, `sessions`, `skills`, `tunnels`, `user_profiles`, `vaults`; only `v1/messages` is out of scope). CI-verified against official Tier 1 (TS, Python, Go, Java) and Tier 2 (C#, Ruby, PHP) SDKs plus official `EnvironmentWorker` & `ant` CLI smokes. |
-| **Multi-tenancy & security** | Forced PostgreSQL Row-Level Security (RLS) with request workspace scoping, composite tenant foreign keys, PgBouncer transaction pooling, Vault Transit KMS envelope encryption with multi-version DEK rotation, workspace-scoped OIDC/JWT & RBAC principals, audit logs, and zero `unsafe` / `panic` production Rust lints. |
+| **Multi-tenancy & security** | Forced PostgreSQL Row-Level Security (RLS) with request workspace scoping, composite tenant foreign keys, PgBouncer transaction pooling, Vault Transit KMS envelope encryption with multi-version DEK rotation, global OIDC users with workspace memberships, invitations, and current-context endpoints, non-authorizing `x-runtide-workspace-id` selector/claim/assertion semantics, owner-role guards, narrow security-definer identity helpers with retired OIDC JIT provisioning, RBAC principals/service accounts, audit logs, and zero `unsafe` / `panic` production Rust lints. |
 | **Dual-track harness** | Built-in durable `native@1` server loop (append-only context compaction checkpoints, prompt caching, loop guard, HITL `always_ask`, custom tools, retries, lease fencing) — also embeddable standalone via [`ma-harness`](crates/ma-harness/README.md) (`--no-default-features --features local-runner`) — plus a multiplexed standard **Zed ACP v1** stdio/HTTP process pool for external harnesses (Codex, Claude Code, OpenCode, and others). |
 | **Isolated execution** | Official Environment Work queue (`queued` → `starting` → `active` → `stopping` → `stopped`) with claim-bound session tokens, resource hydration (files, skills, memory write-back with CAS, GitHub clone/checkout), persistent session containers via Docker API (`bollard`) with a credential-injecting egress proxy, and a Kubernetes Pod sandbox provider. Local subprocess sandbox is development-only and refused in `production`. |
 | **Operations** | `make quickstart`, `ma-server doctor`, declarative `runtide.toml`, Prometheus `/metrics`, OTLP traces, per-workspace rate limits/quotas/token budgets/cost reports, retention & tombstone sweeps, backup/PITR/restore-drill tooling (`deploy/backup/`), and a hardened Helm chart (`charts/runtide/` with HPA, PDB, NetworkPolicy, ServiceMonitor/PodMonitor, and pre-upgrade migration hook). |
+
+Workspace archiving is enforced as an access gate for human OIDC and workspace API key
+requests; this release does not expose an archive endpoint or full archived-workspace scheduling.
+Organization management, SAML/SCIM, and owner transfer are not implemented.
 
 ---
 
@@ -92,9 +94,7 @@ python3 examples/starter-kits/python/hello_session.py
 ```
 
 Runnable TypeScript, Python HITL approval, and Zed ACP templates live in
-[`examples/starter-kits/`](examples/starter-kits/README.md). To attach
-[`runtide-web`](https://github.com/runtide-ai/runtide-web) to the Compose stack, see the optional
-`--profile web` setup in [`docker-compose.yml`](docker-compose.yml).
+[`examples/starter-kits/`](examples/starter-kits/README.md).
 
 ### Manual local development
 

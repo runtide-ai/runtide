@@ -376,6 +376,7 @@ impl HarnessRuntime {
         evs: &mut Vec<NewSessionEvent>,
         state: &mut ToolCallState,
         ts: &str,
+        quota: MultiagentQuota,
     ) -> Result<(Vec<ChildThreadSpawn>, Vec<NewSessionEvent>), HarnessError> {
         if state.allow_delegations.is_empty() {
             return Ok((Vec::new(), Vec::new()));
@@ -395,7 +396,7 @@ impl HarnessRuntime {
                 &pending.input,
                 &mut active,
                 &mut total,
-                self.multiagent_quota,
+                quota,
                 ts,
             ) {
                 Ok(planned) => {

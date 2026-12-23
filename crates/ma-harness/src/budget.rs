@@ -32,7 +32,8 @@ pub const DOCUMENT_TOKEN_ESTIMATE: u64 = 2_000;
 /// Provider-reported prompt size and the projected prefix accounted by that usage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UsageAnchor {
-    /// Provider-reported `input_tokens + output_tokens` of the newest anchored request.
+    /// Inclusive prompt size (non-cached + cache read + cache creation) plus
+    /// output tokens of the newest anchored request.
     pub tokens: u64,
     /// Number of leading projected messages accounted by `tokens` (including the
     /// anchored assistant output counted inside `output_tokens`).
@@ -42,7 +43,8 @@ pub struct UsageAnchor {
 /// Location of the newest trustworthy usage anchor in the committed event stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageAnchorSource {
-    /// Provider-reported `input_tokens + output_tokens`.
+    /// Inclusive prompt size (non-cached + cache read + cache creation) plus
+    /// output tokens.
     pub tokens: u64,
     /// Event index of the matching `span.model_request_start`.
     pub start_event_index: usize,
@@ -126,9 +128,9 @@ fn latest_usage_anchor_filtered(
     None
 }
 
-// `model_usage.input_tokens` is the inclusive prompt total persisted from
-// `ModelUsage.input_tokens`; opencode-ai normalizes `non_cached + cache_read + cache_write`
-// into `Usage.input_tokens`, so adding the cache breakdown here would double count.
+// `model_usage.input_tokens` is non-cached input; cache read/write tokens are separate.
+// Context-window estimation uses the inclusive prompt total (all input components), so
+// cached and uncached input are each counted once.
 fn usage_tokens(data: &Value) -> Option<u64> {
     if data
         .get("is_error")
@@ -140,10 +142,31 @@ fn usage_tokens(data: &Value) -> Option<u64> {
     let usage = data.get("model_usage")?;
     let input = usage.get("input_tokens")?.as_u64()?;
     let output = usage.get("output_tokens")?.as_u64()?;
-    if input == 0 {
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let prompt = input
+        .checked_add(cache_read)?
+        .checked_add(cache_creation_tokens(usage))?;
+    if prompt == 0 {
         return None;
     }
-    input.checked_add(output)
+    prompt.checked_add(output)
+}
+
+fn cache_creation_tokens(usage: &Value) -> u64 {
+    if let Some(tokens) = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+    {
+        return tokens;
+    }
+    let Some(nested) = usage.get("cache_creation") else {
+        return 0;
+    };
+    let field = |name: &str| nested.get(name).and_then(Value::as_u64).unwrap_or(0);
+    field("ephemeral_5m_input_tokens").saturating_add(field("ephemeral_1h_input_tokens"))
 }
 
 /// Returns the context window for known model families, or `None` for unknown models.

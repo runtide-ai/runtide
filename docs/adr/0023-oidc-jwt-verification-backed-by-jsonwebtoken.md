@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0003](0003-tenancy-and-auth.md), [ADR 0008](0008-auth-context-and-workspace-selection.md), [ADR 0016](0016-tenancy-identity-and-isolation.md)
+- **Amended by**: [ADR 0060](0060-workspace-membership-and-workspace-lifecycle.md) (ASCII issuer normalization and user-level/context scope without a workspace claim)
 
 ## Context
 

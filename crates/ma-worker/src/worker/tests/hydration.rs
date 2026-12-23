@@ -6,6 +6,8 @@
 //! to fail the claim with a typed error and must never leave a half-written file or a partial
 //! skill tree behind.
 
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 
 use crate::client::WorkerError;
@@ -35,7 +37,7 @@ async fn hydrate(
     label: &str,
     session: Value,
     extra: Vec<Route>,
-) -> (MockServer, Result<String, WorkerError>, LocalSandbox) {
+) -> (MockServer, Result<String, WorkerError>, Arc<LocalSandbox>) {
     let mut routes = vec![
         route(
             "GET",
@@ -49,11 +51,12 @@ async fn hydrate(
         ),
     ];
     routes.extend(extra);
+    routes.extend(claim_lifecycle_routes());
     routes.push(stream_route(vec![Reply::Stream(vec![terminated(1)])]));
     let server = MockServer::start(routes).await;
     let worker = dev_worker(|_| {});
-    let sandbox = local_sandbox(label).await;
-    let outcome = match drive_claimed_session(&worker, &server, &sandbox).await {
+    let sandbox = Arc::new(local_sandbox(label).await);
+    let outcome = match drive_claimed_session(&worker, &server, sandbox.clone()).await {
         Ok(end) => Ok(outcome(&end).to_owned()),
         Err(error) => Err(error),
     };
@@ -192,12 +195,14 @@ async fn unknown_resource_type_is_skipped_without_failing_the_session() {
     .await;
     assert_eq!(outcome.expect("session ran"), "terminated");
     // Nothing outside the session lifecycle is contacted for an unknown resource kind.
+    let paths: Vec<String> = server
+        .requests()
+        .iter()
+        .map(|request| request.path.clone())
+        .filter(|path| path.starts_with("/v1/sessions/"))
+        .collect();
     assert_eq!(
-        server
-            .requests()
-            .iter()
-            .map(|request| request.path.clone())
-            .collect::<Vec<_>>(),
+        paths,
         vec![
             "/v1/sessions/session_1".to_owned(),
             "/v1/sessions/session_1/events".to_owned(),
@@ -372,15 +377,16 @@ async fn final_memory_sync_timeout_surfaces_as_a_memory_sync_error() {
         ),
     ];
     routes.extend(extra);
+    routes.extend(claim_lifecycle_routes());
     routes.push(stream_route(vec![Reply::Stream(vec![terminated(1)])]));
     let server = MockServer::start(routes).await;
     let worker = dev_worker(|_| {});
-    let sandbox = local_sandbox("final-sync").await;
+    let sandbox = Arc::new(local_sandbox("final-sync").await);
     sandbox
         .write_file("mnt/memory/notes/new.md", b"written by the agent")
         .await
         .expect("stage local memory");
-    let error = match drive_claimed_session(&worker, &server, &sandbox).await {
+    let error = match drive_claimed_session(&worker, &server, sandbox.clone()).await {
         Ok(end) => panic!("a hanging sync must time out, got {}", outcome(&end)),
         Err(error) => error,
     };

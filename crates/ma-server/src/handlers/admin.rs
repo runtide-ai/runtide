@@ -9,7 +9,7 @@ use ma_api::format_timestamp;
 use ma_api::ids::{IdPrefix, new_id};
 use ma_api::work::{CreateApiKeyRequest, CreateEnvironmentKeyRequest, UpdateWorkspaceRequest};
 use ma_domain::identity::{Permission, Role};
-use ma_domain::{AuthContext, Scope};
+use ma_domain::{AuthContext, ErrorCode, Scope};
 use ma_store::principal::{NewPrincipal, PrincipalRecord, PrincipalRoleRecord};
 use ma_store::usage::{UsageTotals, WorkspaceLimits, WorkspaceLimitsUpdate};
 use serde::Deserialize;
@@ -17,7 +17,9 @@ use serde_json::{Value, json};
 
 use crate::error::{ApiFailure, ApiResult};
 use crate::extract::{ApiJson, ApiRawQuery};
-use crate::handlers::{actor, parse_timestamp_param, require_admin, require_permission};
+use crate::handlers::{
+    actor, actor_authority, parse_timestamp_param, require_admin, require_permission,
+};
 use crate::render;
 use crate::state::AppState;
 
@@ -29,29 +31,6 @@ fn parse_optional_json<T: serde::de::DeserializeOwned + Default>(
     }
     serde_json::from_slice(bytes)
         .map_err(|error| ApiFailure(ApiError::InvalidRequest(error.to_string())))
-}
-
-fn require_workspace(context: &AuthContext, workspace_id: &str) -> ApiResult<()> {
-    require_admin(context)?;
-    require_workspace_match(context, workspace_id)
-}
-
-fn require_workspace_match(context: &AuthContext, workspace_id: &str) -> ApiResult<()> {
-    if context.workspace_id.as_str() != workspace_id {
-        return Err(ApiFailure(ApiError::NotFound(
-            "workspace not found".to_owned(),
-        )));
-    }
-    Ok(())
-}
-
-fn require_workspace_permission(
-    context: &AuthContext,
-    workspace_id: &str,
-    permission: Permission,
-) -> ApiResult<()> {
-    require_permission(context, permission)?;
-    require_workspace_match(context, workspace_id)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -117,13 +96,21 @@ fn principal_role_json(row: &PrincipalRoleRecord) -> Value {
 async fn create_principal_for(
     state: &AppState,
     context: &AuthContext,
-    workspace_id: &str,
     body: &axum::body::Bytes,
-    forced_kind: Option<&str>,
 ) -> ApiResult<Json<Value>> {
     require_permission(context, Permission::PrincipalManage)?;
-    require_workspace_match(context, workspace_id)?;
     let request: CreatePrincipalRequest = parse_optional_json(body)?;
+    let kind = request
+        .kind
+        .as_deref()
+        .unwrap_or("service_account")
+        .to_owned();
+    if kind == "user" {
+        return Err(ApiFailure(ApiError::invalid_for_code(
+            ErrorCode::HumanPrincipalViaInvitationRequired.as_str(),
+            "human principals must be created through workspace creation or invitation acceptance",
+        )));
+    }
     let mut identity_provider = request.identity_provider.as_deref();
     if let Some(provider) = request
         .identity_provider
@@ -148,16 +135,6 @@ async fn create_principal_for(
         }
     }
     let display_name = request.display_name.unwrap_or_default();
-    let kind = match (forced_kind, request.kind.as_deref()) {
-        (Some(expected), Some(actual)) if actual != expected => {
-            return Err(ApiFailure(ApiError::InvalidRequest(format!(
-                "service_accounts endpoint requires kind {expected:?}"
-            ))));
-        }
-        (Some(expected), _) => expected.to_owned(),
-        (None, Some(kind)) => kind.to_owned(),
-        (None, None) => "service_account".to_owned(),
-    };
     let role = match request.role.as_deref() {
         Some(raw) => Some(parse_role(raw)?),
         None => None,
@@ -169,7 +146,7 @@ async fn create_principal_for(
     let row = state
         .store
         .create_principal(
-            workspace_id,
+            context.workspace_id.as_str(),
             &principal_id,
             NewPrincipal {
                 kind: &kind,
@@ -178,36 +155,10 @@ async fn create_principal_for(
                 external_subject: request.external_subject.as_deref(),
                 role,
             },
-            &actor(context),
+            &actor_authority(context),
         )
         .await?;
     Ok(Json(principal_json(&row)))
-}
-
-/// `GET /v1/runtide/admin/workspaces/{workspace_id}`
-pub(crate) async fn get_workspace(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    Path(workspace_id): Path<String>,
-) -> ApiResult<Json<Value>> {
-    require_workspace(&context, &workspace_id)?;
-    let row = state.store.get_workspace(&workspace_id).await?;
-    Ok(Json(render::workspace(&row)))
-}
-
-/// `POST /v1/runtide/admin/workspaces/{workspace_id}`
-pub(crate) async fn update_workspace(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    Path(workspace_id): Path<String>,
-    ApiJson(request): ApiJson<UpdateWorkspaceRequest>,
-) -> ApiResult<Json<Value>> {
-    require_workspace(&context, &workspace_id)?;
-    let row = state
-        .store
-        .update_workspace_name(&workspace_id, &request.name, &actor(&context))
-        .await?;
-    Ok(Json(render::workspace(&row)))
 }
 
 fn resolve_scopes(scopes: Option<Vec<String>>, admin: bool) -> ApiResult<Vec<Scope>> {
@@ -270,7 +221,7 @@ pub(crate) async fn create_current_api_key(
             context.workspace_id.as_str(),
             &new_id(IdPrefix::ApiKey),
             &scopes,
-            &actor(&context),
+            &actor_authority(&context),
         )
         .await?;
     Ok(Json(issued_api_key_json(
@@ -311,7 +262,7 @@ pub(crate) async fn get_current_workspace(
     Ok(Json(render::workspace(&row)))
 }
 
-/// `POST /v1/runtide/admin/workspaces`
+/// `PATCH /v1/runtide/admin/workspaces`
 pub(crate) async fn update_current_workspace(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -327,59 +278,6 @@ pub(crate) async fn update_current_workspace(
         )
         .await?;
     Ok(Json(render::workspace(&row)))
-}
-
-/// `GET /v1/runtide/admin/workspaces/{workspace_id}/api-keys`
-pub(crate) async fn list_api_keys(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    Path(workspace_id): Path<String>,
-) -> ApiResult<Json<Value>> {
-    require_workspace(&context, &workspace_id)?;
-    let rows = state.store.list_api_keys(&workspace_id).await?;
-    Ok(Json(serde_json::json!({
-        "data": rows.iter().map(api_key_json).collect::<Vec<_>>(),
-    })))
-}
-
-/// `POST /v1/runtide/admin/workspaces/{workspace_id}/api-keys`
-pub(crate) async fn create_api_key(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    Path(workspace_id): Path<String>,
-    ApiJson(request): ApiJson<CreateApiKeyRequest>,
-) -> ApiResult<Json<Value>> {
-    require_workspace(&context, &workspace_id)?;
-    let scopes = resolve_scopes(request.scopes, request.admin.unwrap_or(false))?;
-    let issued = state
-        .store
-        .create_api_key(
-            &workspace_id,
-            &new_id(IdPrefix::ApiKey),
-            &scopes,
-            &actor(&context),
-        )
-        .await?;
-    Ok(Json(issued_api_key_json(&workspace_id, &issued)))
-}
-
-/// `DELETE /v1/runtide/admin/workspaces/{workspace_id}/api-keys/{key_id}`
-pub(crate) async fn revoke_api_key(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    Path((workspace_id, key_id)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
-    require_workspace(&context, &workspace_id)?;
-    let row = state
-        .store
-        .revoke_api_key(
-            &workspace_id,
-            &key_id,
-            &actor(&context),
-            context.allows(Permission::AssignOwner),
-        )
-        .await?;
-    Ok(Json(api_key_json(&row)))
 }
 
 /// `GET /v1/runtide/admin/environments/{environment_id}/keys`
@@ -464,27 +362,48 @@ fn api_key_json(row: &ma_store::identity::ApiKeyRow) -> Value {
     value
 }
 
-async fn list_principals_for(
-    state: &AppState,
-    context: &AuthContext,
-    workspace_id: &str,
-    kind: Option<&str>,
-) -> ApiResult<Json<Value>> {
-    require_workspace_permission(context, workspace_id, Permission::PrincipalManage)?;
-    let rows = state.store.list_principals(workspace_id, kind).await?;
-    Ok(Json(json!({
-        "data": rows.iter().map(principal_json).collect::<Vec<_>>(),
-    })))
+fn parse_principal_kind_query(query: &[(String, String)]) -> ApiResult<Option<String>> {
+    let mut kind = None;
+    for (key, value) in query {
+        match key.as_str() {
+            "kind" => {
+                if kind.is_some() {
+                    return Err(ApiFailure(ApiError::InvalidRequest(
+                        "duplicate query parameter \"kind\"".to_owned(),
+                    )));
+                }
+                if !matches!(value.as_str(), "user" | "service_account" | "system") {
+                    return Err(ApiFailure(ApiError::InvalidRequest(
+                        "kind must be one of user, service_account, or system".to_owned(),
+                    )));
+                }
+                kind = Some(value.clone());
+            }
+            other => {
+                return Err(ApiFailure(ApiError::InvalidRequest(format!(
+                    "unknown query parameter {other:?}"
+                ))));
+            }
+        }
+    }
+    Ok(kind)
 }
 
-/// `GET /v1/runtide/admin/principals`
+/// `GET /v1/runtide/admin/principals?kind=<user|service_account|system>`
 pub(crate) async fn list_principals(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
+    ApiRawQuery(query): ApiRawQuery,
 ) -> ApiResult<Json<Value>> {
     require_permission(&context, Permission::PrincipalManage)?;
-    let workspace_id = context.workspace_id.as_str();
-    list_principals_for(&state, &context, workspace_id, None).await
+    let kind = parse_principal_kind_query(&query)?;
+    let rows = state
+        .store
+        .list_principals(context.workspace_id.as_str(), kind.as_deref())
+        .await?;
+    Ok(Json(json!({
+        "data": rows.iter().map(principal_json).collect::<Vec<_>>(),
+    })))
 }
 
 /// `POST /v1/runtide/admin/principals`
@@ -493,38 +412,10 @@ pub(crate) async fn create_principal(
     Extension(context): Extension<AuthContext>,
     body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
-    let workspace_id = context.workspace_id.clone();
-    create_principal_for(&state, &context, workspace_id.as_str(), &body, None).await
+    create_principal_for(&state, &context, &body).await
 }
 
-/// `GET /v1/runtide/admin/service_accounts`
-pub(crate) async fn list_service_accounts(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-) -> ApiResult<Json<Value>> {
-    require_permission(&context, Permission::PrincipalManage)?;
-    let workspace_id = context.workspace_id.as_str();
-    list_principals_for(&state, &context, workspace_id, Some("service_account")).await
-}
-
-/// `POST /v1/runtide/admin/service_accounts`
-pub(crate) async fn create_service_account(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    body: axum::body::Bytes,
-) -> ApiResult<Json<Value>> {
-    let workspace_id = context.workspace_id.clone();
-    create_principal_for(
-        &state,
-        &context,
-        workspace_id.as_str(),
-        &body,
-        Some("service_account"),
-    )
-    .await
-}
-
-/// `POST /v1/runtide/admin/principals/{principal_id}/disable`
+/// `DELETE /v1/runtide/admin/principals/{principal_id}` (irreversible disable)
 pub(crate) async fn disable_principal(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -534,12 +425,7 @@ pub(crate) async fn disable_principal(
     let workspace_id = context.workspace_id.as_str();
     let row = state
         .store
-        .disable_principal(
-            workspace_id,
-            &principal_id,
-            &actor(&context),
-            context.allows(Permission::AssignOwner),
-        )
+        .disable_principal(workspace_id, &principal_id, &actor_authority(&context))
         .await?;
     Ok(Json(principal_json(&row)))
 }
@@ -578,7 +464,7 @@ pub(crate) async fn grant_principal_role(
             context.workspace_id.as_str(),
             &principal_id,
             role,
-            &actor(&context),
+            &actor_authority(&context),
         )
         .await?;
     Ok(Json(principal_role_json(&row)))
@@ -601,7 +487,7 @@ pub(crate) async fn revoke_principal_role(
             context.workspace_id.as_str(),
             &principal_id,
             role,
-            &actor(&context),
+            &actor_authority(&context),
         )
         .await?;
     Ok(Json(principal_role_json(&row)))
@@ -624,106 +510,13 @@ pub(crate) async fn create_principal_api_key(
             &principal_id,
             &new_id(IdPrefix::ApiKey),
             &scopes,
-            &actor(&context),
-            context.allows(Permission::AssignOwner),
+            &actor_authority(&context),
         )
         .await?;
     Ok(Json(issued_api_key_json(
         context.workspace_id.as_str(),
         &issued,
     )))
-}
-
-/// `GET /v1/runtide/admin/workspaces/{workspace_id}/principals`
-pub(crate) async fn list_workspace_principals(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    Path(workspace_id): Path<String>,
-) -> ApiResult<Json<Value>> {
-    list_principals_for(&state, &context, &workspace_id, None).await
-}
-
-/// `POST /v1/runtide/admin/workspaces/{workspace_id}/principals`
-pub(crate) async fn create_workspace_principal(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    Path(workspace_id): Path<String>,
-    body: axum::body::Bytes,
-) -> ApiResult<Json<Value>> {
-    require_permission(&context, Permission::PrincipalManage)?;
-    create_principal_for(&state, &context, &workspace_id, &body, None).await
-}
-
-/// `POST /v1/runtide/admin/workspaces/{workspace_id}/principals/{principal_id}/disable`
-pub(crate) async fn disable_workspace_principal(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    Path((workspace_id, principal_id)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
-    require_workspace_permission(&context, &workspace_id, Permission::PrincipalManage)?;
-    let row = state
-        .store
-        .disable_principal(
-            &workspace_id,
-            &principal_id,
-            &actor(&context),
-            context.allows(Permission::AssignOwner),
-        )
-        .await?;
-    Ok(Json(principal_json(&row)))
-}
-
-/// `GET /v1/runtide/admin/workspaces/{workspace_id}/principals/{principal_id}/roles`
-pub(crate) async fn list_workspace_principal_roles(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    Path((workspace_id, principal_id)): Path<(String, String)>,
-) -> ApiResult<Json<Value>> {
-    require_workspace_permission(&context, &workspace_id, Permission::PrincipalManage)?;
-    let rows = state
-        .store
-        .list_principal_roles(&workspace_id, &principal_id)
-        .await?;
-    Ok(Json(json!({
-        "data": rows.iter().map(principal_role_json).collect::<Vec<_>>(),
-    })))
-}
-
-/// `POST /v1/runtide/admin/workspaces/{workspace_id}/principals/{principal_id}/roles`
-pub(crate) async fn grant_workspace_principal_role(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    Path((workspace_id, principal_id)): Path<(String, String)>,
-    ApiJson(request): ApiJson<GrantRoleRequest>,
-) -> ApiResult<Json<Value>> {
-    require_workspace_permission(&context, &workspace_id, Permission::RoleManage)?;
-    let role = parse_role(&request.role)?;
-    if role == Role::Owner {
-        require_permission(&context, Permission::AssignOwner)?;
-    }
-    let row = state
-        .store
-        .grant_principal_role(&workspace_id, &principal_id, role, &actor(&context))
-        .await?;
-    Ok(Json(principal_role_json(&row)))
-}
-
-/// `DELETE /v1/runtide/admin/workspaces/{workspace_id}/principals/{principal_id}/roles/{role}`
-pub(crate) async fn revoke_workspace_principal_role(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    Path((workspace_id, principal_id, role)): Path<(String, String, String)>,
-) -> ApiResult<Json<Value>> {
-    require_workspace_permission(&context, &workspace_id, Permission::RoleManage)?;
-    let role = parse_role(&role)?;
-    if role == Role::Owner {
-        require_permission(&context, Permission::AssignOwner)?;
-    }
-    let row = state
-        .store
-        .revoke_principal_role(&workspace_id, &principal_id, role, &actor(&context))
-        .await?;
-    Ok(Json(principal_role_json(&row)))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -784,7 +577,7 @@ pub(crate) async fn get_current_limits(
     read_limits(&state, context.workspace_id.as_str()).await
 }
 
-/// `PUT|PATCH /v1/runtide/admin/limits`
+/// `PUT /v1/runtide/admin/limits` (full-row replacement; omitted fields clear to null)
 pub(crate) async fn update_current_limits(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
@@ -798,27 +591,6 @@ pub(crate) async fn update_current_limits(
         &actor(&context),
     )
     .await
-}
-
-/// `GET /v1/runtide/admin/workspaces/{workspace_id}/limits`
-pub(crate) async fn get_workspace_limits(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    Path(workspace_id): Path<String>,
-) -> ApiResult<Json<Value>> {
-    require_workspace(&context, &workspace_id)?;
-    read_limits(&state, &workspace_id).await
-}
-
-/// `PUT|PATCH /v1/runtide/admin/workspaces/{workspace_id}/limits`
-pub(crate) async fn update_workspace_limits(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    Path(workspace_id): Path<String>,
-    body: axum::body::Bytes,
-) -> ApiResult<Json<Value>> {
-    require_workspace(&context, &workspace_id)?;
-    write_limits(&state, &workspace_id, &body, &actor(&context)).await
 }
 
 fn totals_fields(totals: &UsageTotals) -> serde_json::Map<String, Value> {
@@ -850,8 +622,22 @@ pub(crate) async fn get_usage_report(
     let mut to = None;
     for (key, value) in &query {
         match key.as_str() {
-            "from" | "start" => from = Some(parse_timestamp_param(value)?),
-            "to" | "end" => to = Some(parse_timestamp_param(value)?),
+            "from" => {
+                if from.is_some() {
+                    return Err(ApiFailure(ApiError::InvalidRequest(
+                        "duplicate query parameter \"from\"".to_owned(),
+                    )));
+                }
+                from = Some(parse_timestamp_param(value)?);
+            }
+            "to" => {
+                if to.is_some() {
+                    return Err(ApiFailure(ApiError::InvalidRequest(
+                        "duplicate query parameter \"to\"".to_owned(),
+                    )));
+                }
+                to = Some(parse_timestamp_param(value)?);
+            }
             other => {
                 return Err(ApiFailure(ApiError::InvalidRequest(format!(
                     "unknown query parameter {other:?}"

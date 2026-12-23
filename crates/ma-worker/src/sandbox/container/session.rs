@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Session container lifecycle manager: admission quotas, reuse, orphan reconciliation,
-//! idle reclamation, and bounded cleanup across concurrent worker slots.
+//! idle reclamation, and bounded cleanup across concurrent attachments.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -31,16 +31,25 @@ const SESSION_CREATE_TIMEOUT: Duration = Duration::from_secs(120);
 struct ManagedContainer {
     name: String,
     labels: SessionContainerLabels,
+    session_id: String,
+    identity: String,
     last_used: Instant,
     active_execs: usize,
     cleanup: Option<ProvisionCleanup>,
 }
 
 impl ManagedContainer {
-    fn new(name: String, labels: SessionContainerLabels) -> Self {
+    fn new(
+        name: String,
+        labels: SessionContainerLabels,
+        session_id: String,
+        identity: String,
+    ) -> Self {
         Self {
             name,
             labels,
+            session_id,
+            identity,
             last_used: Instant::now(),
             active_execs: 0,
             cleanup: None,
@@ -104,16 +113,19 @@ impl SessionContainerManager {
     }
 
     /// Ensures a live container exists for `labels`, adopting or creating as needed.
+    ///
+    /// Returns the container name and its captured provider instance identity.
     pub(super) async fn ensure_container(
         &self,
         labels: &SessionContainerLabels,
         proposed_name: &str,
+        session_id: &str,
         spec: Option<ContainerSpec>,
         provisioner: Option<&dyn ContainerProvisioner>,
-    ) -> Result<String, SandboxError> {
+    ) -> Result<(String, String), SandboxError> {
         let key = key_for(labels);
-        if let Some(name) = self.reuse_tracked_container(&key, labels).await? {
-            return Ok(name);
+        if let Some(binding) = self.reuse_tracked_container(&key, labels).await? {
+            return Ok(binding);
         }
         let availability = self.runtime.probe().await;
         if !availability.is_available() {
@@ -121,13 +133,18 @@ impl SessionContainerManager {
                 "container runtime unavailable; refusing to admit a session container".to_owned(),
             ));
         }
-        if let Some(name) =
-            self.reserve_session_slot(&key, labels, proposed_name, availability, provisioner)?
-        {
-            return Ok(name);
+        if let Some(binding) = self.reserve_session_slot(
+            &key,
+            labels,
+            proposed_name,
+            session_id,
+            availability,
+            provisioner,
+        )? {
+            return Ok(binding);
         }
         if let Some(adopted) = self
-            .reconcile_and_adopt_container(&key, labels, proposed_name)
+            .reconcile_and_adopt_container(&key, labels, proposed_name, session_id)
             .await?
         {
             return Ok(adopted);
@@ -140,18 +157,26 @@ impl SessionContainerManager {
         &self,
         key: &ClaimKey,
         labels: &SessionContainerLabels,
-    ) -> Result<Option<String>, SandboxError> {
+    ) -> Result<Option<(String, String)>, SandboxError> {
         let existing = {
             let state = self.lock_state();
-            state.containers.get(key).map(|entry| entry.name.clone())
+            state
+                .containers
+                .get(key)
+                .map(|entry| (entry.name.clone(), entry.identity.clone()))
         };
-        let Some(name) = existing else {
+        let Some((name, expected)) = existing else {
             return Ok(None);
         };
+        if expected.is_empty() {
+            return Ok(None);
+        }
         match self.runtime.inspect(&name).await {
-            Ok(Some(info)) if info.running && labels_equal(&info.labels, labels) => {
+            Ok(Some(info))
+                if info.running && labels_equal(&info.labels, labels) && info.id == expected =>
+            {
                 self.touch(key);
-                Ok(Some(name))
+                Ok(Some((name, expected)))
             }
             Ok(Some(_)) | Ok(None) => {
                 self.remove_stale_entry(key).await;
@@ -168,9 +193,10 @@ impl SessionContainerManager {
         key: &ClaimKey,
         labels: &SessionContainerLabels,
         proposed_name: &str,
+        session_id: &str,
         availability: super::super::runtime::ContainerRuntimeAvailability,
         provisioner: Option<&dyn ContainerProvisioner>,
-    ) -> Result<Option<String>, SandboxError> {
+    ) -> Result<Option<(String, String)>, SandboxError> {
         let gateway = if self.egress_required && provisioner.is_some() {
             EgressGatewayState::Available
         } else {
@@ -178,7 +204,7 @@ impl SessionContainerManager {
         };
         let mut state = self.lock_state();
         if let Some(entry) = state.containers.get(key) {
-            return Ok(Some(entry.name.clone()));
+            return Ok(Some((entry.name.clone(), entry.identity.clone())));
         }
         let active = state.containers.len();
         match admit_session_container(
@@ -191,7 +217,12 @@ impl SessionContainerManager {
             SessionContainerAdmission::Admit => {
                 state.containers.insert(
                     key.clone(),
-                    ManagedContainer::new(proposed_name.to_owned(), labels.clone()),
+                    ManagedContainer::new(
+                        proposed_name.to_owned(),
+                        labels.clone(),
+                        session_id.to_owned(),
+                        String::new(),
+                    ),
                 );
                 Ok(None)
             }
@@ -206,7 +237,8 @@ impl SessionContainerManager {
         key: &ClaimKey,
         labels: &SessionContainerLabels,
         proposed_name: &str,
-    ) -> Result<Option<String>, SandboxError> {
+        session_id: &str,
+    ) -> Result<Option<(String, String)>, SandboxError> {
         let observed = match self.runtime.list_managed().await {
             Ok(observed) => observed,
             Err(error) => {
@@ -253,12 +285,15 @@ impl SessionContainerManager {
             }
             match self.runtime.inspect(&name).await {
                 Ok(Some(info)) if info.running && labels_equal(&info.labels, labels) => {
+                    let identity = info.id;
                     let mut state = self.lock_state();
                     if let Some(entry) = state.containers.get_mut(key) {
                         entry.name = name.clone();
+                        entry.session_id = session_id.to_owned();
+                        entry.identity = identity.clone();
                         entry.last_used = Instant::now();
                     }
-                    return Ok(Some(name));
+                    return Ok(Some((name, identity)));
                 }
                 Ok(Some(_)) => {
                     let _ = self.force_remove(&name).await;
@@ -282,7 +317,7 @@ impl SessionContainerManager {
         proposed_name: &str,
         spec: Option<ContainerSpec>,
         provisioner: Option<&dyn ContainerProvisioner>,
-    ) -> Result<String, SandboxError> {
+    ) -> Result<(String, String), SandboxError> {
         let provision = match (spec, provisioner) {
             (Some(spec), None) => ContainerProvision::plain(spec),
             (None, Some(provisioner)) => {
@@ -316,16 +351,44 @@ impl SessionContainerManager {
             tokio::time::timeout(SESSION_CREATE_TIMEOUT, self.runtime.create_and_start(&spec))
                 .await;
         match created {
-            Ok(Ok(())) => {
-                {
-                    let mut state = self.lock_state();
-                    if let Some(entry) = state.containers.get_mut(key) {
-                        entry.cleanup = Some(cleanup);
+            Ok(Ok(())) => match self.runtime.inspect(&spec.name).await {
+                Ok(Some(info)) if info.running && labels_equal(&info.labels, labels) => {
+                    let identity = info.id;
+                    if identity.is_empty() {
+                        self.rollback_reservation(key, proposed_name);
+                        let _ = self.force_remove(&spec.name).await;
+                        cleanup_provision(self.runtime.as_ref(), cleanup).await;
+                        return Err(SandboxError::Rejected(
+                            "session container identity unavailable after create".to_owned(),
+                        ));
                     }
+                    {
+                        let mut state = self.lock_state();
+                        if let Some(entry) = state.containers.get_mut(key) {
+                            entry.cleanup = Some(cleanup);
+                            entry.identity = identity.clone();
+                        }
+                    }
+                    self.touch(key);
+                    Ok((spec.name, identity))
                 }
-                self.touch(key);
-                Ok(spec.name)
-            }
+                Ok(_) => {
+                    self.rollback_reservation(key, proposed_name);
+                    let _ = self.force_remove(&spec.name).await;
+                    cleanup_provision(self.runtime.as_ref(), cleanup).await;
+                    Err(SandboxError::Rejected(
+                        "created session container could not be verified".to_owned(),
+                    ))
+                }
+                Err(error) => {
+                    self.rollback_reservation(key, proposed_name);
+                    let _ = self.force_remove(&spec.name).await;
+                    cleanup_provision(self.runtime.as_ref(), cleanup).await;
+                    Err(SandboxError::Rejected(format!(
+                        "created session container inspect failed: {error}"
+                    )))
+                }
+            },
             Ok(Err(error)) => {
                 self.rollback_reservation(key, proposed_name);
                 let _ = self.force_remove(&spec.name).await;

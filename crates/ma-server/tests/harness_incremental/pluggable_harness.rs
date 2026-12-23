@@ -11,15 +11,15 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use ma_api::ids::{IdPrefix, new_id};
 use ma_harness::driver::{
-    AttemptStartOutcome, DriverAttemptStart, DriverError, DriverStepInput, DriverStepOutcome,
-    DriverStepOutput, HarnessCapabilities, HarnessDescriptor, HarnessDriver, HarnessHost,
-    HarnessLane,
+    AttemptStartOutcome, DriverAttemptRef, DriverAttemptStart, DriverError, DriverStepInput,
+    DriverStepOutcome, DriverStepOutput, HarnessCapabilities, HarnessDescriptor, HarnessDriver,
+    HarnessHost, HarnessLane,
 };
 use ma_harness::model::{
     AssistantContentPart, AssistantMessage, FinishDetails, FinishReason, ModelUsage as Usage,
     TextPart, ToolCallPart,
 };
-use ma_harness::provider::extract_model_output;
+use ma_harness::provider::{ModelOutput, extract_model_output};
 use ma_harness::registry::HarnessRegistry;
 use ma_server::harness::HarnessRuntime;
 use serde_json::json;
@@ -28,6 +28,17 @@ use super::common::{self, Auth, SetupOptions};
 use super::{
     ScriptedResolver, ScriptedRoute, create_agent, create_environment, create_session, events, send,
 };
+
+fn completed_step(attempt: DriverAttemptRef, output: ModelOutput) -> DriverStepOutcome {
+    DriverStepOutcome::Completed(Box::new(DriverStepOutput {
+        attempt,
+        output,
+        thinking_event_id: None,
+        thinking_blocks: Vec::new(),
+        message_event_id: None,
+        invalid_tool_inputs: HashMap::new(),
+    }))
+}
 
 struct EchoPluggableDriver {
     allow_confirmation: bool,
@@ -89,13 +100,7 @@ impl HarnessDriver for EchoPluggableDriver {
             }),
             FinishDetails::new(FinishReason::Stop),
         );
-        Ok(DriverStepOutcome::Completed(Box::new(DriverStepOutput {
-            attempt,
-            output,
-            thinking_event_id: None,
-            message_event_id: None,
-            invalid_tool_inputs: HashMap::new(),
-        })))
+        Ok(completed_step(attempt, output))
     }
 }
 
@@ -163,13 +168,7 @@ impl HarnessDriver for ToolCallingDriver {
             }),
             FinishDetails::new(FinishReason::ToolCalls),
         );
-        Ok(DriverStepOutcome::Completed(Box::new(DriverStepOutput {
-            attempt,
-            output,
-            thinking_event_id: None,
-            message_event_id: None,
-            invalid_tool_inputs: HashMap::new(),
-        })))
+        Ok(completed_step(attempt, output))
     }
 }
 

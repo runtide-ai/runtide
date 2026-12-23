@@ -322,19 +322,30 @@ Contract rules:
   and do not forward effort/speed.
 - Persists reasoning encrypted/native metadata only in `harness_model_attempts.provider_state`.
 - Emits `agent.thinking` as the official progress event without exposing private reasoning
-  content.
+  content. When the extension is effectively enabled (deployment default
+  `MA_THINKING_CONTENT_ENABLED` or the workspace runtime-settings override from
+  `GET/PATCH /v1/runtide/runtime-settings`), readable normalized reasoning text is also emitted as
+  opt-in `runtide.thinking` canonical events and previews under the per-attempt effective
+  `thinking_content_max_bytes` policy snapshot (deployment default `MA_THINKING_CONTENT_MAX_BYTES`
+  or workspace runtime-settings override).
 - Maps `opencode-ai` errors into `ProviderFailure` and the harness retry policy bounds
   `retry_after`; it never retries authentication, invalid request, or other non-retryable errors.
 
 ### Provider routing and future APIs
 
 - Provider routing follows the OpenAI Agents SDK `MultiProvider` prefix convention:
-  `provider/model` (for example `anthropic/claude-...`, later `openai/...`). A bare model id uses
+  `provider/model` where the prefix matches a configured profile id (for example
+  `anthropic/claude-...` or a configured Anthropic-compatible profile id). A bare model id uses
   `MA_MODEL_PROVIDER` (default `anthropic`). `ma-provider`'s `ProviderRouter` implements
   `ModelRouteResolver`; the router lives in `ma-provider`, not in the harness state machine.
-- The initial build compiles and registers only the `anthropic` provider. Future APIs are added
-  inside `ma-provider` by enabling the corresponding `opencode-ai` provider feature (OpenAI,
-  Google, OpenAI-compatible, Bedrock, Vertex, etc.) or registering a custom provider definition;
+- `MA_MODEL_PROVIDERS_JSON` (ADR 0057, including its catalog discovery amendment) configures
+  multiple Anthropic-compatible and OpenAI-compatible profiles for model catalog discovery, with an
+  optional `catalog` block decoupling discovery protocol/base/key from the inference profile.
+  Anthropic-protocol profiles route inference using their configured base URL and key;
+  OpenAI-compatible profiles are catalog-only and fail inference with a non-retryable configuration
+  failure explaining that protocol inference is not enabled. Future OpenAI-native inference is
+  planned through the OpenAI Responses API inside `ma-provider` (Chat Completions-only gateways
+  are a separate compatibility profile); Gemini/Bedrock/Vertex native APIs are not implemented, and
   no public event-schema or harness state-machine change is required.
 - The resolved provider id and wire model are recorded in `harness_model_attempts` for every
   attempt. A missing or invalid provider configuration produces a non-retryable `session.error`
@@ -455,12 +466,20 @@ canonical events in accordance with the official schema:
 
 Live preview frames are SSE-only and match the official preview schema:
 
-- `event_start` carries `event: {id, type}` for the buffered `agent.message` or `agent.thinking`
-  event it previews.
+- `event_start` carries `event: {id, type}` for the buffered `agent.message`, `agent.thinking`, or
+  opt-in `runtide.thinking` event it previews.
 - `agent.message` previews send `event_delta` frames with `delta.type = "content_delta"` and a
   `delta.content` text fragment.
 - `agent.thinking` previews are start-only; no `event_delta` frames follow. The provider's reasoning
-  text stays in provider state and is never exposed on the wire.
+  text stays in provider state and is never exposed on the wire by default.
+- With the extension effectively enabled (deployment default or workspace override, ADR 0059),
+  readable normalized reasoning text is also
+  previewed per readable block under `runtide.thinking` (`event_start` plus incremental `event_delta`
+  frames with `delta.content.type = "thinking"` bounded by the effective
+  `thinking_content_max_bytes` setting) and
+  committed once per completed block on a successful model step; failed, retried, or interrupted
+  attempts emit only ephemeral previews. Official `agent.thinking` previews remain start-only in
+  every case.
 
 Previews are never inserted into `session_events` and cannot be resumed as history. When the
 canonical buffered event commits with the previewed event id, it carries the complete content and
@@ -498,11 +517,14 @@ Rules:
 - A model response is persisted as canonical events in one transaction, bracketed by
   `span.model_request_start` and `span.model_request_end`. All canonical output events belonging
   to one model response are grouped by that span pair; `span.model_request_end` carries usage and
-  error state.
+  error state. `model_usage.input_tokens` is non-cached input with cache read/write reported
+  separately; context-window usage anchors sum all input components as the inclusive prompt total.
 - `agent.message` is persisted for complete visible text content; partial stream text is never
   persisted. `agent.thinking` is persisted as a progress event when a thinking block completes,
-  not as reasoning content. Each tool call becomes an `agent.tool_use` or `agent.custom_tool_use`
-  event.
+  not as reasoning content; when the opt-in extension is enabled, one server-generated
+  `runtide.thinking` event per completed readable block is committed after it and before
+  `agent.message`/tool-use events, without entering model context, compaction, retry state, or
+  budget accounting. Each tool call becomes an `agent.tool_use` or `agent.custom_tool_use` event.
 - `session.status_running` is emitted on transition into a running turn; `session.status_idle`
   is emitted only when the turn is settled or waiting for client action. Redundant adjacent status
   events are not emitted except for the official `requires_action` remainder re-emission.
@@ -582,6 +604,22 @@ Rules:
   `mcp_connection_failed_error` mapping, and reports the server name, limit name, and observed
   value or cap. Discovery runs from the harness step path on cache misses; exposure is eager or
   deferred according to the frozen per-thread baseline.
+- Discovery failures are classified explicitly as transient or permanent (ADR 0054). A transient
+  failure (connection, transport, DNS resolution timeout/failure, initialize failure, overall
+  discovery timeout, and other non-authentication network failures) degrades only that server:
+  `McpRuntime::discover` returns tools from the other servers plus the degraded failures, the
+  harness commits one non-terminal `session.error` per degraded server
+  (`mcp_connection_failed_error`, `retry_status: {"type": "retrying"}`, `mcp_server_name`) without
+  changing session/thread status, run state, lease, or child runs, and the current step continues
+  with the successful servers' tools. The next step/turn re-runs discovery and restores tools when
+  the server recovers. Permanent, authentication, credential, URL/SSRF, configuration, and limit
+  failures still fail the whole pass and use the terminal `fail_mcp_terminal` path; when both
+  classes occur in one pass, terminal wins. Failed discovery remains uncached.
+- Degraded discovery never persists a new `harness_mcp_tool_state` baseline. A matching existing
+  baseline for the thread fingerprint continues to apply and is filtered against the available
+  catalog; with no matching baseline the step applies no deferred exposure plan and uses the
+  available eager tools, so the next complete discovery can compute and freeze the baseline
+  normally.
 - `ma-server` caches successful sanitized discovery results per workspace, canonical server URL,
   credential binding (`vault_id`/`credential_id`), and SHA-256 token fingerprint; servers without
   a credential use an explicit anonymous identity. Cache hits skip `tools/list`; failed discovery
@@ -631,6 +669,45 @@ Rules:
   meta-tools; exposure mode is deployment policy rather than snapshot data, so admission does not
   reject snapshots solely because the driver lacks the capability.
 
+### MCP outcome-unknown results and retry authorization (ADR 0056)
+
+- MCP call failures are classified at the dispatch boundary through typed errors, never by matching
+  error text. URL, argument, credential, and initialization failures happen before `tools/call` and
+  keep their ordinary error result (`{error_type}: {message}`); authentication failures (`401`/`403`)
+  keep their existing classification and refresh behavior. Service, transport, protocol, and
+  timeout failures after `tools/call` is dispatched, and interrupts or recovery of dispatched MCP
+  calls without a canonical result, are outcome-unknown.
+- An outcome-unknown MCP call is recorded as `agent.mcp_tool_result` with `is_error: true` and a
+  single text block exactly equal to `Tool outcome unknown: operation may have committed; another
+  attempt requires explicit authorization.`. Interrupt settlement keeps the interrupted error text
+  for other tool families and for non-dispatched MCP calls (such as `pending_confirmation`).
+- Before planning a model tool batch, the harness derives an authorization gate from the executing
+  thread's canonical events (same thread filter as context projection, so events without a thread
+  id apply to all threads). Each `agent.mcp_tool_use` maps its event id to
+  `(mcp_server_name, raw tool name, canonical input)`; `agent.mcp_tool_result` resolves
+  `mcp_tool_use_id` to that key. A result containing the exact outcome-unknown text block (or
+  exact string) marks the key unknown; a known result clears the gate only when its tool-use event
+  was evaluated as `allow`, or as `ask` with a matching `user.tool_confirmation` decision in the
+  thread. Synthetic `deny` results (policy denial, deferred or inactive tool, invalid input) and an
+  interrupted parked `ask` without a user decision leave the gate armed because the server tool
+  never ran. The latest result determines the state, so a known result clears the gate and a later
+  unknown result re-arms it, and a different `tool_use_id` with the same input remains gated.
+- Input canonicalization sorts JSON object keys recursively while preserving array order, so
+  equivalent object key order matches and array order differences do not. Matching requires the
+  same server name, raw tool name, and canonical input.
+- When catalog permission is `Allow` but the key is gated, the call is evaluated as `Ask`
+  (`agent.mcp_tool_use` with `evaluated_permission: "ask"`) and enters the existing
+  `pending_confirmation` / `blocking_ids` / `requires_action` path. Calls already evaluated as
+  `Ask` or denied and all other tool families are unchanged. Confirmation `allow` runs the existing
+  snapshot/binding/permission revalidation and executes once; `deny` records the normal denial
+  result. Either known or explicit user-denied result from an `ask`/`allow` call clears the gate,
+  while a confirmed execution that is again outcome-unknown keeps it armed. A second identical
+  allowed MCP call in one model output is also escalated to `ask`.
+- No canonical event type or field, public wire field, tool-call state, database schema, or
+  migration is added. Because the exact outcome-unknown constant is the only signal available
+  without a new event field, an upstream MCP text result exactly equal to that constant is
+  conservatively treated as an unknown outcome; tests pin the constant and the gate logic.
+
 ## 8. Command semantics
 
 ### Input admission
@@ -664,6 +741,10 @@ Rules:
   config (`always_allow` or `always_ask`).
 - `always_ask` emits the tool-use event with the official `evaluated_permission` value and parks
   the call in `WaitingForConfirmation`.
+- An `always_allow` MCP call whose latest result for the same `(mcp_server_name, raw tool name,
+  canonical input)` in the thread's canonical history is the outcome-unknown result is evaluated as
+  `ask` and uses the existing confirmation path (ADR 0056). A later known or denied result clears
+  the gate; an outcome-unknown result from a confirmed retry re-arms it.
 - `user.tool_confirmation` `allow` revalidates the call against the current agent snapshot before
   executing: worker-dispatched builtin calls verify the snapshot digest bound when confirmation was
   requested, the canonical tool-use event binding, family, and current permission, and fail closed
@@ -678,6 +759,15 @@ Rules:
   post-`allow` catalog re-derivation is therefore a defensive consistency check rather than a live
   reaction to external snapshot updates; if the snapshot does differ, the confirmed call fails
   closed with an error tool result and never reaches the executor.
+- Before the first driver step, the embedded local runner settles persisted tool calls without a
+  canonical result: `AgentRunner::run`/`resume` append an `is_error: true` outcome-unknown result in
+  the matching family (`agent.tool_result`, `user.custom_tool_result`, or `agent.mcp_tool_result`)
+  for each `agent.tool_use`, `agent.custom_tool_use`, or `agent.mcp_tool_use` event that lacks one.
+  Because the local runner has no persisted tool-start marker, this uses conservative outcome-unknown
+  wording: the call may have committed and requires explicit authorization before another attempt.
+  Orphaned tools are never re-executed automatically, settlement is idempotent, fully paired logs
+  are unchanged, and `HarnessError::MissingToolResult` remains the fail-closed sentinel for any call
+  still missing a result after settlement.
 - Custom tools emit `agent.custom_tool_use` and wait for `user.custom_tool_result`; the harness
   materializes the canonical `agent.tool_result` event.
 - Built-in `web_fetch` and `web_search` calls use family `web` in `harness_tool_calls`, are
@@ -773,8 +863,10 @@ Rules:
   the revision model turn.
 - The judge uses the primary thread's agent snapshot model through the existing resolver, a
   claims-are-not-proof/untrusted-tool-data prompt, strict `satisfied`/`needs_revision` JSON
-  validation, up to three retries with merged usage, and failure mapping: exhausted retries →
-  `needs_revision`; construction/route failure → `failed`; interrupt → `interrupted`.
+  validation, up to the workspace's effective `harness_max_model_attempts` attempts (default 3)
+  with the effective `harness_model_timeout_seconds` per attempt and merged usage, and failure
+  mapping: exhausted retries → `needs_revision`; construction/route failure → `failed`; interrupt →
+  `interrupted`.
 - Evidence is built from the primary-visible canonical projection (including cross-posted child
   tool/thread events with thread ids) without using truncated model-context text: event whitelist,
   recursive secret redaction (secret/token/password/authorization/authentication/credential/cookie/
@@ -815,10 +907,11 @@ Rules:
   loop's existing 250 ms tick performs at most one database check, with a 5-second bounded
   fallback query when notifications are healthy and direct checks when they are not.
 - While a turn is running, interrupt aborts the in-flight provider stream or tool wait, closes
-  every unresolved tool call with a canonical `agent.tool_result` (`is_error: true`, text
-  `interrupted: the execution was lost before this tool finished; it was not re-run automatically`),
-  and emits `session.status_idle` with `stop_reason = {"type": "end_turn"}`. Completed results are
-  preserved.
+  every unresolved tool call with a canonical error result (`is_error: true`), and emits
+  `session.status_idle` with `stop_reason = {"type": "end_turn"}`. A dispatched MCP call receives
+  the outcome-unknown result text (ADR 0056); every other unresolved call receives
+  `interrupted: the execution was lost before this tool finished; it was not re-run automatically`.
+  Completed results are preserved.
 - An interrupt against an idle `requires_action` session or thread wakes the parked run and
   settles it: canonical results already present are preserved, every unresolved open call is
   closed with the standard interrupted error result, dispatched work is stopped, and the session
@@ -845,7 +938,9 @@ Rules:
   (the complete delay never exceeds that cap). Retry sleeps are clamped to the remaining step
   budget and an insufficient remaining budget ends the step as `exhausted` without sleeping; a
   context-overflow recovery retry consumes one model attempt toward the per-step budget. Default
-  maximum model attempts per step is `3` (`MA_HARNESS_MAX_MODEL_ATTEMPTS`).
+  maximum model attempts per step is `3` (`MA_HARNESS_MAX_MODEL_ATTEMPTS`); workspaces may
+  override it (1-10) through runtime settings, and the outcome judge uses the same effective
+  attempt budget.
 - Retryable failure emits `session.error` with the error type and `retry_status: retrying`, plus
   `session.status_rescheduled` while the retry is scheduled. The attempt row and span end event
   record the failed attempt; completed earlier steps remain durable.
@@ -853,6 +948,14 @@ Rules:
   `session.status_idle` with `stop_reason = {"type": "retries_exhausted"}`.
 - Terminal provider/configuration failure emits `session.error` with `retry_status: terminal` and
   transitions the session to `session.status_terminated`.
+- Transient MCP discovery failures emit `session.error` with `mcp_connection_failed_error`,
+  `retry_status: retrying`, and `mcp_server_name`, but do not reschedule or change session/thread
+  status; the current step proceeds with the remaining servers and the next discovery retries the
+  degraded server (ADR 0054).
+- MCP call failures after `tools/call` is dispatched (timeout, transport, service, or protocol
+  errors) are recorded as outcome-unknown error `agent.mcp_tool_result` events; pre-dispatch URL,
+  argument, credential, and initialization failures and authentication failures keep their typed
+  error results and existing session error behavior (ADR 0056).
 - The outer driver-step watchdog timeout closes any started model attempt as `aborted` with an
   error `span.model_request_end` before emitting the terminal `session.error` and settling the
   session as terminated (or a child thread as idle `retries_exhausted`).
@@ -948,8 +1051,8 @@ On acquiring a harness run lease, before any new model request:
    `waiting_worker`; if the work item is stopped/stopping or the claim was lost, close the call
    with an `agent.tool_result` error:
    `Tool outcome unknown: operation may have committed; another attempt requires explicit authorization.`
-   A server-executed `web` call left `dispatched` without a worker work id is closed the same way;
-   never auto-rerun an uncertain tool call.
+   Server-executed `mcp` and `web` calls left `dispatched` without a worker work id are closed the
+   same way; never auto-rerun an uncertain tool call.
 5. **Pending client action**: custom tool calls and confirmations remain parked in
    `requires_action` with the remaining event IDs.
 6. **Open subagent delegation**: for a `waiting_thread` call, resolve durable child state:
@@ -991,6 +1094,9 @@ outcome end event ids plus canonical event dedupe make replayed outcome recovery
   existing worker claim fencing behavior is preserved.
 - Configuration additions (server-side only; added to `.env.example` when implemented):
   - `MA_MODEL_PROVIDER` (default `anthropic`)
+  - `MA_MODEL_PROVIDERS_JSON` (JSON array of provider profiles, including optional catalog
+    discovery blocks; see `docs/architecture.md` and `.env.example`; when unset the legacy
+    Anthropic variables below build one `anthropic` profile)
   - `MA_ANTHROPIC_API_KEY` (optional at startup; missing credentials fail model requests cleanly;
     `ANTHROPIC_API_KEY` is a fallback when the `MA_` variable is unset)
   - `MA_ANTHROPIC_BASE_URL` (default `https://api.anthropic.com`; `ANTHROPIC_BASE_URL` is a

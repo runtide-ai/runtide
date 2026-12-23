@@ -14,7 +14,8 @@
 a model and never writes `agent.*` events. It:
 
 1. polls one environment for work with the environment service key;
-2. decodes the poll-only `secret` and obtains the claim-bound `sessions_token`;
+2. decodes the poll-only `secret` and obtains the claim-bound `sessions_token` (plus the
+   optional internal `claim_generation` hint; ADR 0055);
 3. acknowledges the work item, starts heartbeating, and keeps the lease alive;
 4. retrieves the claimed session and hydrates attached files, declared custom skills (the
    deduplicated union of coordinator and resolved multiagent roster skills for multiagent
@@ -66,12 +67,26 @@ types. Its library splits into:
   workers must use distinct identities; a stable identity reused after restart lets startup
   orphan reconciliation remove that worker's stale labeled containers.
 
-A worker process hosts `MA_WORKER_CONCURRENCY` independent claim/run slots (default `1`); each
-slot claims its own work item with a slot-distinct worker id, creates and cleans up its own
-sandbox, and polls again after its session work ends. A session work item spans the session
-lifetime, not a single model turn: `session.status_idle` (`end_turn`) does not end the worker; a
-later turn on the same session reuses the already-claimed work item. An idle session keeps
-occupying its slot until the session is archived, terminated, or its work is otherwise stopped.
+A worker process hosts one shared attachment manager, one global FIFO execution-permit scheduler,
+and one poll/claim loop; claim, acknowledgement, and heartbeat all use the process `worker_id`.
+`MA_WORKER_CONCURRENCY` (default `1`) sizes the execution permit pool, not the number of live
+Sessions: a permit is held only while an execution unit is using the sandbox runtime (initial
+sandbox admission and hydration, re-admission/rehydration, replay/tool batches, result posting,
+and the unit's memory sync). Model waits, HITL waits, open SSE streams, and attachments waiting
+behind a permit hold no permit and park without pinning execution capacity.
+
+`MA_WORKER_MAX_ATTACHMENTS` bounds live attachments (including reservations for in-flight claims,
+attachments waiting for initial admission, parked attachments, and attachments in cleanup). It
+defaults to `max(8, MA_WORKER_CONCURRENCY)` and is clamped to a finite configured provider session
+container/Pod cap with a startup warning when unset; an explicit value below concurrency or above
+the provider cap fails startup, as does an unset default whose clamp would fall below concurrency.
+One poll/claim loop reserves only an attachment-capacity slot before polling and never holds an
+execution permit; accepted claims bind the reservation and enter `initial_admission_waiting`
+before acknowledgement. A session work item spans the session lifetime, not a single model turn:
+`session.status_idle` (`end_turn` or `requires_action`) parks the attachment while keeping its
+claim, sandbox handle, SSE cursor, and heartbeat. Phase 1 has no logical idle eviction: parked
+attachments remain counted against `MA_WORKER_MAX_ATTACHMENTS` until archive, termination,
+deletion, lease loss, worker stop, or shutdown cleanup.
 
 ## 3. Event and tool semantics
 
@@ -81,7 +96,11 @@ occupying its slot until the session is archived, terminated, or its work is oth
 - Before streaming, the worker fetches the current session event tip. Replay applies historical
   events to the tool state without executing; once the tip is reached, remaining open calls are
   executed in event order. A reconnect resumes from the last successfully applied sequence and
-  never re-executes a settled historical call.
+  never re-executes a settled historical call. When the poll secret advertises claim generation
+  greater than 1 (a reclaimed work item), calls left unsettled in replayed history are suppressed
+  rather than executed: they belong to an earlier claim generation and are closed by server
+  recovery with the outcome-unknown result, while events after the replay tip still execute
+  normally. Generation 1 and hint-less secrets keep the existing replay behavior (ADR 0055).
 - `evaluated_permission = "ask"` calls wait for a matching `user.tool_confirmation` with
   `result = "allow"`; a deny never executes and is settled by the server. Auto-allowed calls execute
   immediately. Scheduling is per thread: an unconfirmed `ask` call blocks only later calls carrying
@@ -93,8 +112,14 @@ occupying its slot until the session is archived, terminated, or its work is oth
   server also routes omitted fields by tool-call id for unmodified official workers. Tool output
   is normalized (empty output becomes `(no output)`, oversized output is truncated) and bounded by
   `max_output_bytes`; permanent 4xx rejections terminate the work rather than retrying forever.
+  Once stop is requested, a completed tool result is not discarded: the worker sends one bounded
+  best-effort flush under the same deterministic event id (an in-flight POST gets a bounded grace
+  period, and stop before or during retry backoff sends one bounded attempt); success, timeout, or
+  a stale-claim rejection both leave the stopped claim non-fatal. Stop-cancelled memory write-back
+  never rewrites the genuine tool output into a memory error (ADR 0055).
 - A stale token (`401`/`403`/`404`/`412`) aborts the session work and cleans up the sandbox; the
-  worker never retries with a stale claim.
+  worker never retries with a stale claim (a bounded stop-time result flush treats it as a
+  best-effort warning instead of a fatal result).
 
 ## 4. Sandbox providers
 
@@ -182,7 +207,16 @@ per claimed work item, reused across `bash` tool calls:
   worker shutdown force-remove containers within the bounded cleanup timeout; containers left by a
   crashed worker are reconciled by labels before new work is claimed when the same stable worker
   identity (`MA_WORKER_ID`) runs again on the host runtime (other worker identities are foreign and
-  untouched), and runtime-unavailable probes fail closed.
+  untouched), and runtime-unavailable probes fail closed. Session containers and Pods carry a
+  provider instance identity (Docker container ID, Kubernetes Pod UID plus generation, or local
+  workdir identity) captured at admission. Idle reclamation reports
+  `(work_id, claim_generation, session_id, instance_identity)` to the worker attachment manager;
+  only an exact live-attachment match marks that binding missing. Before each execution unit the
+  worker verifies provider presence/identity and hydration markers; a missing, replaced, or
+  partially hydrated sandbox triggers full re-admission and idempotent rehydration (resources,
+  memory stores, skills, read-only mounts) under the same claim. Out-of-band deletion is detected
+  the same way, while a sandbox failure during an already executing tool is returned as the normal
+  tool failure/result error and is not automatically replayed.
 
 When the runtime is `docker` (default) and a local Docker daemon socket is reachable, commands run
 through the Docker HTTP API via `bollard`; otherwise the configured runtime CLI performs
@@ -242,7 +276,14 @@ before tool execution:
   `git push`/`fetch` is not supported.
 
 Hydration failures abort the work with a logged error and cleanup; the worker does not execute tools
-against a partially hydrated workspace silently.
+against a partially hydrated workspace silently. Successful hydration writes a marker file
+(`.tmp/.runtide-hydrated`); re-admission removes the prior mount targets and skills tree and
+reconciles the desired session state without duplicating read-only mounts. Cleanup failures enter a
+visible `CleanupFailed` state that retains attachment capacity until provider absence is confirmed
+and retries with bounded exponential backoff; provider `NotFound`/already-absent cleanup is an
+idempotent success. While the claim is still active and not server-stopped, heartbeat continues
+during cleanup and failed force-stop requests retry with bounded backoff until the stop is
+accepted or the lease stops being authoritative.
 
 ## 6. Tests
 

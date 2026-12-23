@@ -13,6 +13,9 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+mod work_secret;
+use work_secret::decode_work_secret;
+
 /// Worker client errors.
 #[derive(Debug, Error)]
 pub enum WorkerError {
@@ -85,6 +88,11 @@ pub struct WorkItem {
     pub session_id: String,
     /// Claim-bound session token.
     pub session_token: SecretString,
+    /// Claim generation advertised by the internal poll-secret hint when present.
+    ///
+    /// `None` when the control plane is an official upstream implementation or any
+    /// older Runtide control plane that does not include the hint.
+    pub claim_generation: Option<i64>,
 }
 
 impl std::fmt::Debug for WorkItem {
@@ -93,6 +101,7 @@ impl std::fmt::Debug for WorkItem {
             .field("id", &self.id)
             .field("session_id", &self.session_id)
             .field("session_token", &"<redacted>")
+            .field("claim_generation", &self.claim_generation)
             .finish()
     }
 }
@@ -261,21 +270,12 @@ impl WorkerClient {
             .get("secret")
             .and_then(Value::as_str)
             .ok_or_else(|| WorkerError::InvalidSecret("secret is missing".to_owned()))?;
-        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(secret)
-            .map_err(|error| WorkerError::InvalidSecret(error.to_string()))?;
-        let parsed: Value = serde_json::from_slice(&decoded)
-            .map_err(|error| WorkerError::InvalidSecret(error.to_string()))?;
-        let session_token = parsed
-            .get("sessions_token")
-            .and_then(Value::as_str)
-            .filter(|token| !token.is_empty())
-            .ok_or_else(|| WorkerError::InvalidSecret("sessions_token is missing".to_owned()))?
-            .to_owned();
+        let decoded = decode_work_secret(secret)?;
         Ok(Some(WorkItem {
             id,
             session_id,
-            session_token: session_token.into(),
+            session_token: decoded.session_token.into(),
+            claim_generation: decoded.claim_generation,
         }))
     }
 

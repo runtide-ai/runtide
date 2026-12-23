@@ -18,6 +18,10 @@ use super::auth::{
 };
 use super::oidc::{rsa_modulus_supported, validate_claims};
 
+mod human_auth;
+mod rbac;
+mod route_contract;
+
 fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
     let mut map = HeaderMap::new();
     for (name, value) in pairs {
@@ -206,7 +210,7 @@ fn cursor_round_trips_and_rejects_garbage() {
 }
 
 #[test]
-fn oidc_claims_validate_issuer_audience_expiry_nbf_and_roles() {
+fn oidc_claims_validate_issuer_audience_expiry_nbf_and_normalization() {
     let config = OidcConfig {
         issuer: "https://issuer.test".to_owned(),
         audience: "runtide".to_owned(),
@@ -230,21 +234,19 @@ fn oidc_claims_validate_issuer_audience_expiry_nbf_and_roles() {
     assert_eq!(claims.issuer, "https://issuer.test");
     assert_eq!(claims.subject, "subject-1");
     assert_eq!(claims.workspace_id.as_deref(), Some("ws_1"));
-    assert_eq!(claims.roles, vec![Role::Developer, Role::Admin]);
-    assert_eq!(claims.default_role(), Role::Admin);
     assert_eq!(claims.display_name.as_deref(), Some("Test User"));
 
-    let string_roles = serde_json::json!({
-        "iss": "https://issuer.test",
+    let normalized = serde_json::json!({
+        "iss": "  https://issuer.test///  ",
         "aud": "runtide",
-        "sub": "subject-2",
-        "roles": "viewer developer",
+        "sub": " subject-2 ",
+        "workspace_id": "ws_2",
         "exp": now + 60,
     });
-    let claims = validate_claims(&config, &string_roles).expect("string roles");
-    assert_eq!(claims.workspace_id, None);
-    assert_eq!(claims.roles, vec![Role::Viewer, Role::Developer]);
-    assert_eq!(claims.default_role(), Role::Developer);
+    let claims = validate_claims(&config, &normalized).expect("normalized claims");
+    assert_eq!(claims.issuer, "https://issuer.test");
+    assert_eq!(claims.subject, "subject-2");
+    assert_eq!(claims.workspace_id.as_deref(), Some("ws_2"));
 
     for (case, payload) in [
         (
@@ -292,6 +294,40 @@ fn test_oidc_config() -> OidcConfig {
         roles_claim: "roles".to_owned(),
         subject_claim: "sub".to_owned(),
     }
+}
+
+#[test]
+fn oidc_verifier_normalizes_issuer_at_construction_and_classifies_invalid_config() {
+    let verifier = OidcVerifier::new(OidcConfig {
+        issuer: "  https://issuer.test///  ".to_owned(),
+        audience: "runtide".to_owned(),
+        jwks_uri: "https://issuer.test/jwks".to_owned(),
+        workspace_claim: "workspace_id".to_owned(),
+        roles_claim: "roles".to_owned(),
+        subject_claim: "sub".to_owned(),
+    })
+    .expect("verifier");
+    assert_eq!(verifier.config().issuer, "https://issuer.test");
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let payload = serde_json::json!({
+        "iss": " https://issuer.test// ",
+        "aud": "runtide",
+        "sub": "subject-1",
+        "exp": now + 60,
+    });
+    let claims = validate_claims(verifier.config(), &payload).expect("normalized claims");
+    assert_eq!(claims.issuer, "https://issuer.test");
+
+    let error = OidcVerifier::new(OidcConfig {
+        issuer: "https://issuer.test\u{1f}".to_owned(),
+        audience: "runtide".to_owned(),
+        jwks_uri: "https://issuer.test/jwks".to_owned(),
+        workspace_claim: "workspace_id".to_owned(),
+        roles_claim: "roles".to_owned(),
+        subject_claim: "sub".to_owned(),
+    })
+    .expect_err("invalid configured issuer");
+    assert!(matches!(error, OidcError::Config(_)), "{error:?}");
 }
 
 #[test]
@@ -513,6 +549,9 @@ fn tunnel_tokens_and_enrollment_urls_are_secret_issuance_paths() {
         "/v1/tunnels/tnl_1/reveal_token",
         "/v1/tunnels/tnl_1/rotate_token",
         "/v1/user_profiles/uprof_1/enrollment_url",
+        "/v1/runtide/admin/api_keys",
+        "/v1/runtide/admin/environments/env_1/keys",
+        "/v1/runtide/admin/principals/prin_1/api_keys",
     ] {
         assert!(is_secret_issuance_path(path, "POST"), "{path}");
         assert!(!is_secret_issuance_path(path, "GET"), "{path}");
@@ -736,57 +775,4 @@ fn preauth_limiter_evicts_without_clearing_throttled_clients() {
     // losing boundedness.
     let later = now + std::time::Duration::from_secs(65);
     assert!(limiter.check_at("attacker", later).is_ok());
-}
-
-#[test]
-fn authorize_rbac_maps_workspace_prefixed_admin_routes() {
-    use ma_domain::{Binding, Principal, Scope, WorkspaceId};
-
-    let admin = AuthContext {
-        workspace_id: WorkspaceId::new("ws_0123456789abcdef0123456789abcdef"),
-        principal: Principal::ApiKey {
-            id: "key_admin".to_owned(),
-            principal_id: Some("prin_admin".to_owned()),
-            role: Role::Admin,
-        },
-        scopes: vec![
-            Scope::WorkspaceRead,
-            Scope::WorkspaceWrite,
-            Scope::WorkspaceAdmin,
-        ],
-        binding: Binding::Workspace,
-    };
-    assert!(authorize_rbac(&admin, "GET", "/v1/runtide/admin/workspaces/ws_1/audit_log").is_ok());
-    assert!(
-        authorize_rbac(
-            &admin,
-            "POST",
-            "/v1/runtide/admin/workspaces/ws_1/principals"
-        )
-        .is_ok()
-    );
-    let dev_with_admin_scope = AuthContext {
-        principal: Principal::ApiKey {
-            id: "key_dev".to_owned(),
-            principal_id: Some("prin_dev".to_owned()),
-            role: Role::Developer,
-        },
-        ..admin
-    };
-    assert!(
-        authorize_rbac(
-            &dev_with_admin_scope,
-            "GET",
-            "/v1/runtide/admin/workspaces/ws_1/audit_log"
-        )
-        .is_err()
-    );
-    assert!(
-        authorize_rbac(
-            &dev_with_admin_scope,
-            "POST",
-            "/v1/runtide/admin/workspaces/ws_1/principals"
-        )
-        .is_err()
-    );
 }

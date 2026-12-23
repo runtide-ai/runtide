@@ -31,7 +31,7 @@ fn role_round_trips_and_orders() {
     assert!(Role::Admin > Role::Developer);
     assert!(Role::Developer > Role::Viewer);
     assert_eq!(
-        Role::highest([&Role::Viewer, &Role::Admin, &Role::Developer]),
+        Role::highest(["viewer", "admin", "developer"]),
         Some(Role::Admin)
     );
 }

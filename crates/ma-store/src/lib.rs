@@ -4,13 +4,14 @@
 //!
 //! The pool is configured once at startup; query modules live next to this
 //! file and receive `&Store` so transaction scope is explicit at each call site.
-//! A separate lock pool serves idempotency advisory locks so they never starve
-//! handler connections.
+//! A separate lock pool serves idempotency advisory locks so they never starve handler connections.
 
 #![cfg_attr(test, allow(clippy::expect_used, clippy::panic, clippy::unwrap_used))]
 
 pub mod agents;
+mod api_key_writes;
 pub mod audit;
+pub mod authority;
 pub mod blob;
 pub mod dek;
 pub mod deployments;
@@ -20,18 +21,25 @@ pub mod files;
 pub mod harness;
 pub mod idempotency;
 pub mod identity;
+pub mod identity_global;
+pub mod invitation;
+mod invitation_lifecycle;
 pub mod kms;
+pub mod membership;
 pub mod memory;
+mod mutation_guard;
 mod notifications;
 pub mod outbox;
 mod pagination;
 mod previews;
 pub mod principal;
+mod principal_writes;
 pub mod retention;
 pub mod rls;
 mod schema;
 pub mod sessions;
 pub mod skills;
+mod store_error;
 pub mod tunnels;
 pub mod usage;
 pub mod user_profiles;
@@ -50,6 +58,7 @@ pub use dek::{
 pub use notifications::SessionEventNotice;
 pub use previews::{SessionPreview, SessionPreviewFrame, SessionPreviewSubscription};
 pub use rls::ScopedConn;
+pub use store_error::StoreError;
 
 use std::fmt;
 use std::future::Future;
@@ -57,14 +66,12 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ma_domain::ErrorCode;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
-use thiserror::Error;
 use time::OffsetDateTime;
 
-use crate::blob::BlobError;
 use crate::dek::DekCache;
-use crate::kms::CryptoError;
 use crate::notifications::NotificationHub;
 
 /// Default main connection pool size.
@@ -73,68 +80,6 @@ pub const DEFAULT_MAX_CONNECTIONS: u32 = 10;
 pub const DEFAULT_LOCK_CONNECTIONS: u32 = 4;
 /// Default time to wait for a connection from either pool, in milliseconds.
 pub const DEFAULT_ACQUIRE_TIMEOUT_MS: u64 = 5_000;
-
-/// Errors returned by the persistence layer.
-#[derive(Debug, Error)]
-pub enum StoreError {
-    /// The configured database URL could not be parsed.
-    #[error("invalid database URL: {0}")]
-    Config(String),
-    /// A database operation failed.
-    #[error("database error: {0}")]
-    Database(#[from] sqlx::Error),
-    /// A migration failed to apply.
-    #[error("migration error: {0}")]
-    Migrate(#[from] sqlx::migrate::MigrateError),
-    /// The resource does not exist in the workspace.
-    #[error("not found")]
-    NotFound,
-    /// The caller is not allowed to perform this privileged operation.
-    #[error("{0}")]
-    Forbidden(String),
-    /// A configured workspace quota or limit rejects the operation.
-    #[error("{0}")]
-    RateLimited(String),
-    /// The request conflicts with current state.
-    #[error("{0}")]
-    Conflict(String),
-    /// The request failed an optimistic precondition.
-    #[error("{0}")]
-    PreconditionFailed(String),
-    /// A memory path conflicts with an existing memory path.
-    #[error("memory path conflict")]
-    MemoryPathConflict,
-    /// A memory write failed its content hash precondition.
-    #[error("memory precondition failed")]
-    MemoryPreconditionFailed,
-    /// A session token no longer matches a live claim generation.
-    #[error("session token is no longer active")]
-    SessionTokenStale,
-    /// A harness owner no longer holds the active run lease.
-    #[error("harness lease is no longer active")]
-    HarnessLeaseLost,
-    /// The request is invalid for current state.
-    #[error("{0}")]
-    Invalid(String),
-    /// Cryptographic operation failed.
-    #[error("crypto error: {0}")]
-    Crypto(String),
-    /// Blob store operation failed.
-    #[error("blob error: {0}")]
-    Blob(String),
-}
-
-impl From<CryptoError> for StoreError {
-    fn from(error: CryptoError) -> Self {
-        Self::Crypto(error.to_string())
-    }
-}
-
-impl From<BlobError> for StoreError {
-    fn from(error: BlobError) -> Self {
-        Self::Blob(error.to_string())
-    }
-}
 
 /// Connection pool topology mode for PostgreSQL (`MA_DATABASE_POOL_MODE`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -482,6 +427,19 @@ fn pool_stats(pool: &PgPool) -> PoolStats {
 pub(crate) fn map_unique_conflict(error: sqlx::Error, message: &str) -> StoreError {
     if is_database_code(&error, "23505") {
         StoreError::Conflict(message.to_owned())
+    } else {
+        StoreError::Database(error)
+    }
+}
+
+/// Maps a unique-constraint violation to a coded conflict error.
+pub(crate) fn map_unique_conflict_code(
+    error: sqlx::Error,
+    code: ErrorCode,
+    message: &str,
+) -> StoreError {
+    if is_database_code(&error, "23505") {
+        StoreError::conflict(code, message)
     } else {
         StoreError::Database(error)
     }

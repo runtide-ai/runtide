@@ -10,7 +10,11 @@
     clippy::unwrap_used
 )]
 
+#[path = "identity_rbac/canonical_admin.rs"]
+mod canonical_admin;
 mod common;
+#[path = "identity_rbac/workspace_m2.rs"]
+mod workspace_m2;
 
 #[path = "../../../tests/support/mod.rs"]
 mod support;
@@ -20,7 +24,10 @@ use std::sync::Arc;
 use axum::Router;
 use axum::http::StatusCode;
 use base64::Engine;
-use common::{Auth, SetupOptions, TestContext, TestServer};
+use common::{
+    Auth, SetupOptions, TestContext, TestServer, count_human_principals, create_human_member,
+    global_user_exists,
+};
 use ma_api::format_timestamp;
 use ma_domain::Scope;
 use ma_server::config::OidcConfig;
@@ -86,7 +93,6 @@ async fn admin_principals_roles_and_api_keys_enforce_rbac() {
             .starts_with("prin_")
     );
     assert_eq!(bootstrap_principal["roles"], json!(["owner"]));
-
     let (status, rejected_mapping) = send(
         router,
         "POST",
@@ -110,7 +116,7 @@ async fn admin_principals_roles_and_api_keys_enforce_rbac() {
         "/v1/runtide/admin/principals",
         Auth::ApiKey(admin_key),
         Some(json!({
-            "kind": "user",
+            "kind": "service_account",
             "display_name": "Alice Example",
             "role": "developer"
         })),
@@ -120,14 +126,13 @@ async fn admin_principals_roles_and_api_keys_enforce_rbac() {
     assert_eq!(status, StatusCode::OK, "{alice}");
     let alice_id = alice["id"].as_str().expect("alice id").to_owned();
     assert!(alice_id.starts_with("prin_"));
-    assert_eq!(alice["kind"], "user");
+    assert_eq!(alice["kind"], "service_account");
     assert_eq!(alice["roles"], json!(["developer"]));
     assert_eq!(alice["workspace_id"], workspace_id.as_str());
-
     let (status, ci) = send(
         router,
         "POST",
-        "/v1/runtide/admin/service_accounts",
+        "/v1/runtide/admin/principals",
         Auth::ApiKey(admin_key),
         Some(json!({"display_name": "CI Bot", "role": "viewer"})),
         &[],
@@ -322,8 +327,8 @@ async fn admin_principals_roles_and_api_keys_enforce_rbac() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
     let (status, denied) = send(
         router,
-        "POST",
-        &format!("/v1/runtide/admin/principals/{bootstrap_id}/disable"),
+        "DELETE",
+        &format!("/v1/runtide/admin/principals/{bootstrap_id}"),
         Auth::ApiKey(&admin_scope_secret),
         None,
         &[],
@@ -333,8 +338,8 @@ async fn admin_principals_roles_and_api_keys_enforce_rbac() {
     // Even an owner cannot disable the last remaining owner.
     let (status, conflict) = send(
         router,
-        "POST",
-        &format!("/v1/runtide/admin/principals/{bootstrap_id}/disable"),
+        "DELETE",
+        &format!("/v1/runtide/admin/principals/{bootstrap_id}"),
         Auth::ApiKey(admin_key),
         None,
         &[],
@@ -409,8 +414,8 @@ async fn admin_principals_roles_and_api_keys_enforce_rbac() {
     // Disabling a principal invalidates its API keys through the auth lookup.
     let (status, disabled) = send(
         router,
-        "POST",
-        &format!("/v1/runtide/admin/principals/{alice_id}/disable"),
+        "DELETE",
+        &format!("/v1/runtide/admin/principals/{alice_id}"),
         Auth::ApiKey(admin_key),
         None,
         &[],
@@ -536,7 +541,7 @@ async fn admin_cannot_revoke_owner_keys_and_last_owner_credential_is_preserved()
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
 
-    let (status, denied) = send(
+    let (status, _) = send(
         router,
         "DELETE",
         &format!("/v1/runtide/admin/workspaces/{workspace_id}/api-keys/{owner_key_id}"),
@@ -545,7 +550,7 @@ async fn admin_cannot_revoke_owner_keys_and_last_owner_credential_is_preserved()
         &[],
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     let (status, conflict) = send(
         router,
@@ -870,7 +875,6 @@ async fn migration_0014_enables_forced_rls_on_workspace_tables() {
         "runtide_authenticate_api_key(bytea)",
         "runtide_authenticate_environment_key(bytea)",
         "runtide_authenticate_session_token(bytea)",
-        "runtide_oidc_principal(text,text,text,text,text)",
     ] {
         let exists: bool = sqlx::query_scalar("SELECT to_regprocedure($1) IS NOT NULL")
             .bind(function)
@@ -891,6 +895,13 @@ async fn migration_0014_enables_forced_rls_on_workspace_tables() {
         .expect("function acl lookup");
         assert!(!public_execute, "PUBLIC must not execute {function}");
     }
+    let legacy_jit: bool = sqlx::query_scalar(
+        "SELECT to_regprocedure('runtide_oidc_principal(text,text,text,text,text)') IS NOT NULL",
+    )
+    .fetch_one(store.pool())
+    .await
+    .expect("legacy jit lookup");
+    assert!(!legacy_jit, "legacy OIDC JIT helper must be dropped");
 }
 
 #[tokio::test]
@@ -1331,7 +1342,7 @@ async fn start_jwks_server(
 }
 
 #[tokio::test]
-async fn oidc_bearer_auth_provisions_principals_and_verifies_claims() {
+async fn oidc_bearer_auth_uses_membership_roles_and_verifies_claims() {
     let context = TestContext::connect(SetupOptions::new(true, 4 * 1024 * 1024)).await;
     let workspace_id = context.workspace_id.clone();
     let admin_key = context.admin_key.clone();
@@ -1348,6 +1359,7 @@ async fn oidc_bearer_auth_provisions_principals_and_verifies_claims() {
     })
     .expect("oidc verifier");
     let router = build_router_with_oidc(context.state(), Arc::new(verifier));
+    let store = &context.store;
     let now = OffsetDateTime::now_utc().unix_timestamp();
 
     let base_claims = |subject: &str, roles: Value| {
@@ -1367,8 +1379,9 @@ async fn oidc_bearer_auth_provisions_principals_and_verifies_claims() {
         &base_claims("dev-subject", json!(["developer"])),
         Some("p6-key"),
     );
-    // A new OIDC principal is provisioned read-only; token role claims do not
-    // grant internal workspace roles.
+    // First OIDC login resolves only a global user: no Workspace principal,
+    // membership, or viewer is created, so a workspace-selected route rejects
+    // the non-member with the coded error.
     let (status, body) = send(
         &router,
         "POST",
@@ -1379,7 +1392,25 @@ async fn oidc_bearer_auth_provisions_principals_and_verifies_claims() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-
+    assert_eq!(
+        body["error"]["details"]["error_code"],
+        "workspace_not_accessible"
+    );
+    let derived_user = ma_store::identity_global::derive_user_id(&issuer, "dev-subject");
+    assert!(
+        global_user_exists(store, &derived_user).await,
+        "first login must create the global user"
+    );
+    assert!(count_human_principals(store, &issuer, "dev-subject").await == 0);
+    create_human_member(
+        store,
+        &workspace_id,
+        &issuer,
+        "dev-subject",
+        "OIDC P6",
+        "viewer",
+    )
+    .await;
     let (status, principals) = send(
         &router,
         "GET",
@@ -1395,14 +1426,13 @@ async fn oidc_bearer_auth_provisions_principals_and_verifies_claims() {
         .expect("principals")
         .iter()
         .find(|principal| principal["external_subject"] == "dev-subject")
-        .expect("provisioned OIDC principal");
+        .expect("member OIDC principal");
     let principal_id = provisioned["id"]
         .as_str()
         .expect("oidc principal id")
         .to_owned();
     assert_eq!(provisioned["kind"], "user");
     assert_eq!(provisioned["identity_provider"], issuer);
-    assert_eq!(provisioned["display_name"], "OIDC Playground");
     assert_eq!(provisioned["roles"], json!(["viewer"]));
 
     let (status, _) = send(
@@ -1416,8 +1446,8 @@ async fn oidc_bearer_auth_provisions_principals_and_verifies_claims() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // An admin must grant write capabilities; internal roles then dominate
-    // later token role claims.
+    // An owner authority grants write capabilities; membership roles then
+    // dominate later token role claims.
     let (status, granted) = send(
         &router,
         "POST",
@@ -1473,9 +1503,18 @@ async fn oidc_bearer_auth_provisions_principals_and_verifies_claims() {
     .await;
     assert_eq!(status, StatusCode::OK, "{created}");
 
-    // New viewer subjects are read-only until an admin grants a role.
+    // A viewer membership is read-only; token role claims never escalate it.
+    create_human_member(
+        store,
+        &workspace_id,
+        &issuer,
+        "viewer-subject",
+        "Viewer",
+        "viewer",
+    )
+    .await;
     let viewer_token = sign_oidc_token(
-        &base_claims("viewer-subject", json!(["viewer"])),
+        &base_claims("viewer-subject", json!(["owner"])),
         Some("p6-key"),
     );
     let (status, _) = send(
@@ -1499,15 +1538,15 @@ async fn oidc_bearer_auth_provisions_principals_and_verifies_claims() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    // Workspace selection requires the signed workspace claim; the header
-    // cannot substitute for it.
+    // Missing selection is a coded 400; anthropic-workspace-id is an
+    // assertion only and never creates a selection.
     let mut no_workspace_claims = base_claims("header-subject", json!(["viewer"]));
     no_workspace_claims
         .as_object_mut()
         .expect("object")
         .remove("workspace_id");
     let header_token = sign_oidc_token(&no_workspace_claims, Some("p6-key"));
-    let (status, _) = send(
+    let (status, body) = send(
         &router,
         "GET",
         "/v1/agents",
@@ -1516,8 +1555,12 @@ async fn oidc_bearer_auth_provisions_principals_and_verifies_claims() {
         &[("anthropic-workspace-id", workspace_id.as_str())],
     )
     .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (status, _) = send(
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"]["details"]["error_code"],
+        "workspace_selection_required"
+    );
+    let (status, body) = send(
         &router,
         "GET",
         "/v1/agents",
@@ -1526,7 +1569,11 @@ async fn oidc_bearer_auth_provisions_principals_and_verifies_claims() {
         &[("anthropic-workspace-id", "ws_other")],
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["error"]["details"]["error_code"],
+        "workspace_not_accessible"
+    );
 
     // Invalid signatures and claims are rejected.
     let expired_claims = json!({
@@ -1637,115 +1684,66 @@ async fn oidc_bearer_auth_provisions_principals_and_verifies_claims() {
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // Admin-created OIDC mappings must match the configured issuer and stay
-    // unique within the workspace.
-    let (status, mapped) = send(
-        &router,
-        "POST",
-        "/v1/runtide/admin/principals",
-        Auth::ApiKey(&admin_key),
-        Some(json!({
+    // Human principals cannot be created through the low-level principal API;
+    // all inputs are rejected with the stable coded error.
+    for body in [
+        json!({
             "kind": "user",
             "display_name": "Admin Mapped User",
             "role": "viewer",
             "identity_provider": issuer,
             "external_subject": "admin-mapped-subject"
-        })),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{mapped}");
-    // A single trailing-slash difference between the configured issuer and the
-    // admin-supplied provider is accepted; the stored value is canonicalized to
-    // the configured issuer so OIDC login lookup matches.
-    let slash_issuer = format!("{issuer}/");
-    let (status, trailing_slash) = send(
-        &router,
-        "POST",
-        "/v1/runtide/admin/principals",
-        Auth::ApiKey(&admin_key),
-        Some(json!({
-            "kind": "user",
-            "display_name": "Trailing Slash Mapped User",
-            "role": "viewer",
-            "identity_provider": slash_issuer,
-            "external_subject": "trailing-slash-subject"
-        })),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{trailing_slash}");
-    assert_eq!(trailing_slash["identity_provider"], issuer);
-    let (status, double_slash) = send(
-        &router,
-        "POST",
-        "/v1/runtide/admin/principals",
-        Auth::ApiKey(&admin_key),
-        Some(json!({
-            "kind": "user",
-            "display_name": "Double Slash Issuer",
-            "role": "viewer",
-            "identity_provider": format!("{issuer}//"),
-            "external_subject": "double-slash-subject"
-        })),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{double_slash}");
-    let (status, duplicate) = send(
-        &router,
-        "POST",
-        "/v1/runtide/admin/principals",
-        Auth::ApiKey(&admin_key),
-        Some(json!({
+        }),
+        json!({
             "kind": "user",
             "display_name": "Duplicate Mapping",
             "role": "viewer",
             "identity_provider": issuer,
             "external_subject": "admin-mapped-subject"
-        })),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
-    let (status, wrong_issuer) = send(
-        &router,
-        "POST",
-        "/v1/runtide/admin/principals",
-        Auth::ApiKey(&admin_key),
-        Some(json!({
-            "kind": "user",
-            "display_name": "Wrong Issuer",
-            "role": "viewer",
-            "identity_provider": "https://other-issuer.test",
-            "external_subject": "other-subject"
-        })),
-        &[],
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong_issuer}");
+        }),
+    ] {
+        let (status, rejected) = send(
+            &router,
+            "POST",
+            "/v1/runtide/admin/principals",
+            Auth::ApiKey(&admin_key),
+            Some(body),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+        assert_eq!(
+            rejected["error"]["details"]["error_code"], "human_principal_via_invitation_required",
+            "{rejected}"
+        );
+    }
 
-    // Disabling the mapped principal denies future OIDC tokens.
-    let (status, _) = send(
+    // Mapped human principals cannot be disabled through the low-level route;
+    // they remain active until member removal.
+    let (status, disabled) = send(
         &router,
-        "POST",
-        &format!("/v1/runtide/admin/principals/{principal_id}/disable"),
+        "DELETE",
+        &format!("/v1/runtide/admin/principals/{principal_id}"),
         Auth::ApiKey(&admin_key),
         None,
         &[],
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::CONFLICT, "{disabled}");
+    assert_eq!(
+        disabled["error"]["details"]["error_code"], "use_member_removal",
+        "{disabled}"
+    );
     let (status, _) = send(
         &router,
         "GET",
-        "/v1/agents",
+        "/v1/runtide/admin/audit_log",
         Auth::Bearer(&downgraded_claim_token),
         None,
         &[],
     )
     .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(status, StatusCode::OK);
 
     jwks_task.abort();
     let _ = jwks_task.await;
@@ -1777,68 +1775,63 @@ async fn oidc_subject_mappings_are_workspace_scoped() {
         .await
         .expect("bootstrap workspace C");
 
-    // A mapping created by an admin in workspace B must not block login for
-    // the same IdP subject in workspace C.
-    let squatted = store
-        .create_principal(
-            &workspace_b,
-            &unique("prin"),
-            ma_store::principal::NewPrincipal {
-                kind: "user",
-                display_name: "Mapped In B",
-                identity_provider: Some(&issuer),
-                external_subject: Some("victim-subject"),
-                role: Some(ma_domain::identity::Role::Viewer),
-            },
-            "test",
-        )
-        .await
-        .expect("create mapping in B");
-    let resolved_b = store
-        .provision_oidc_principal(&workspace_b, &issuer, "victim-subject", "B")
-        .await
-        .expect("resolve B")
-        .expect("mapping in B");
-    assert_eq!(resolved_b.principal_id, squatted.id);
-    assert_eq!(resolved_b.role, ma_domain::identity::Role::Viewer);
+    // The same global identity can hold independent memberships in two
+    // workspaces with distinct workspace principals.
+    let principal_b = create_human_member(
+        &store,
+        &workspace_b,
+        &issuer,
+        "victim-subject",
+        "Mapped In B",
+        "viewer",
+    )
+    .await;
+    let principal_c = create_human_member(
+        &store,
+        &workspace_c,
+        &issuer,
+        "victim-subject",
+        "Mapped In C",
+        "viewer",
+    )
+    .await;
+    assert_ne!(principal_c, principal_b);
+    let user_id = ma_store::identity_global::derive_user_id(&issuer, "victim-subject");
+    let linked_principals: Vec<String> = sqlx::query_scalar(
+        "SELECT principal_id FROM workspace_memberships \
+         WHERE user_id = $1 AND workspace_id IN ($2, $3) ORDER BY workspace_id",
+    )
+    .bind(&user_id)
+    .bind(&workspace_b)
+    .bind(&workspace_c)
+    .fetch_all(server.store.pool())
+    .await
+    .expect("memberships");
+    assert_eq!(linked_principals.len(), 2, "{linked_principals:?}");
+    assert!(linked_principals.contains(&principal_b));
+    assert!(linked_principals.contains(&principal_c));
 
-    let resolved_c = store
-        .provision_oidc_principal(&workspace_c, &issuer, "victim-subject", "C")
-        .await
-        .expect("resolve C")
-        .expect("workspace C must provision its own principal");
-    assert_ne!(resolved_c.principal_id, squatted.id);
-    assert_eq!(resolved_c.role, ma_domain::identity::Role::Viewer);
-    let resolved_c_again = store
-        .provision_oidc_principal(&workspace_c, &issuer, "victim-subject", "C")
-        .await
-        .expect("resolve C again")
-        .expect("same mapping");
-    assert_eq!(resolved_c_again.principal_id, resolved_c.principal_id);
-
-    // Duplicate mappings remain rejected within the same workspace.
-    let duplicate = store
-        .create_principal(
-            &workspace_c,
-            &unique("prin"),
-            ma_store::principal::NewPrincipal {
-                kind: "user",
-                display_name: "Duplicate In C",
-                identity_provider: Some(&issuer),
-                external_subject: Some("victim-subject"),
-                role: Some(ma_domain::identity::Role::Viewer),
-            },
-            "test",
-        )
-        .await;
+    // Active duplicate mappings remain rejected within the same workspace.
+    let duplicate = sqlx::query(
+        "INSERT INTO principals \
+         (id, organization_id, workspace_id, kind, display_name, \
+          identity_provider, external_subject) \
+         VALUES ($1, 'org_default', $2, 'user', 'Duplicate In C', $3, 'victim-subject')",
+    )
+    .bind(unique("prin"))
+    .bind(&workspace_c)
+    .bind(&issuer)
+    .execute(server.store.pool())
+    .await;
     assert!(
-        matches!(duplicate, Err(ma_store::StoreError::Conflict(_))),
+        matches!(&duplicate, Err(sqlx::Error::Database(error))
+            if error.code().as_deref() == Some("23505")),
         "same-workspace duplicate must conflict: {duplicate:?}"
     );
 }
 
 #[tokio::test]
-async fn oidc_cannot_access_work_routes_and_disabled_owner_role_can_be_revoked() {
+async fn oidc_cannot_access_work_routes_and_human_owner_is_immutable() {
     let context = TestContext::connect(SetupOptions::new(true, 4 * 1024 * 1024)).await;
     let store = &context.store;
     let workspace_id = context.workspace_id.clone();
@@ -1870,24 +1863,11 @@ async fn oidc_cannot_access_work_routes_and_disabled_owner_role_can_be_revoked()
     assert_eq!(status, StatusCode::OK, "{env}");
     let env_id = env["id"].as_str().expect("env id").to_owned();
 
-    // Provision an OIDC owner principal and verify it is still blocked from
-    // worker-only environment work endpoints.
-    let oidc_principal_id = unique("prin");
-    store
-        .create_principal(
-            &workspace_id,
-            &oidc_principal_id,
-            ma_store::principal::NewPrincipal {
-                kind: "user",
-                display_name: "OIDC Owner",
-                identity_provider: Some(&issuer),
-                external_subject: Some("oidc-owner-sub"),
-                role: Some(ma_domain::identity::Role::Owner),
-            },
-            "test",
-        )
-        .await
-        .expect("create oidc owner");
+    // Provision an OIDC owner principal with an active human owner peer and
+    // verify it is still blocked from worker-only environment work endpoints.
+    let oidc_principal_id =
+        canonical_admin::create_oidc_owner_with_active_human_peer(store, &workspace_id, &issuer)
+            .await;
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let oidc_token = sign_oidc_token(
         &json!({
@@ -1928,22 +1908,42 @@ async fn oidc_cannot_access_work_routes_and_disabled_owner_role_can_be_revoked()
         );
     }
 
-    // Disabling the second owner leaves only one enabled owner; revoking the
-    // owner role from that already-disabled principal must still succeed.
-    store
-        .disable_principal(&workspace_id, &oidc_principal_id, "test", true)
-        .await
-        .expect("disable second owner");
+    // Mapped human principals are disabled/removed only through member removal,
+    // and human owner role changes are immutable at the store boundary.
+    let authority = ma_store::authority::ActorAuthority::new(
+        workspace_id.clone(),
+        Some("test-actor".to_owned()),
+        ma_domain::identity::Role::Owner,
+        ma_domain::identity::Role::Owner.scopes(),
+        ma_store::authority::CredentialSource::WorkspaceApiKey,
+    );
+    let disabled = store
+        .disable_principal(&workspace_id, &oidc_principal_id, &authority)
+        .await;
+    assert!(
+        matches!(
+            disabled,
+            Err(ma_store::StoreError::ConflictCoded { code, .. })
+                if code == "use_member_removal"
+        ),
+        "{disabled:?}"
+    );
     let revoked = store
         .revoke_principal_role(
             &workspace_id,
             &oidc_principal_id,
             ma_domain::identity::Role::Owner,
-            "test",
+            &authority,
         )
-        .await
-        .expect("revoking owner role from disabled principal must succeed");
-    assert_eq!(revoked.role, "owner");
+        .await;
+    assert!(
+        matches!(
+            revoked,
+            Err(ma_store::StoreError::ConflictCoded { code, .. })
+                if code == "owner_role_immutable"
+        ),
+        "{revoked:?}"
+    );
 
     jwks_task.abort();
 }

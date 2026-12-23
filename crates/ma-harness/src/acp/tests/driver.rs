@@ -67,6 +67,8 @@ pub(super) struct MockHost {
     pub(super) previews: Mutex<Vec<(String, Value)>>,
 }
 
+mod thinking;
+
 impl MockHost {
     pub(super) fn new() -> Self {
         Self {
@@ -732,7 +734,8 @@ async fn open_stream_bounds_timeout_interrupt_and_lease_loss() {
     let config = http_config(
         "https://example.com/acp".to_owned(),
         AcpPermissionMode::Deny,
-    );
+    )
+    .with_turn_timeout(Duration::from_millis(50));
     let driver = AcpBridgeDriver::with_transport(config.clone(), Arc::new(NeverOpenTransport));
 
     let host = MockHost::new();
@@ -741,6 +744,7 @@ async fn open_stream_bounds_timeout_interrupt_and_lease_loss() {
     let DriverStepOutcome::Failed(failed) = outcome else {
         panic!("expected timeout failure");
     };
+    assert!(failed.failure.retryable);
     assert!(failed.failure.message.contains("timed out"));
 
     let interrupt_host = MockHost {

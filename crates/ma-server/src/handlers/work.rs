@@ -4,20 +4,21 @@
 
 use std::time::{Duration, Instant};
 
-use axum::Json;
 use axum::extract::{Extension, Path, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
+use axum::routing::get as routing_get;
+use axum::{Json, Router};
 use ma_api::ApiError;
 use ma_api::format_timestamp;
 use ma_api::work::{WorkStopRequest, WorkUpdateRequest};
 use ma_domain::{AuthContext, Scope};
-use ma_store::work::SessionFence;
+use ma_store::work::{SessionFence, WorkQueueStats};
 use serde_json::{Value, json};
 
 use crate::error::{ApiFailure, ApiResult};
 use crate::extract::{ApiJson, ApiRawQuery};
-use crate::handlers::{list_body_nullable_next, split_page};
+use crate::handlers::{list_body_nullable_next, require_admin, split_page};
 use crate::middleware::decode_cursor;
 use crate::render as render_projection;
 use crate::state::AppState;
@@ -59,16 +60,9 @@ fn require_work_control(context: &AuthContext) -> ApiResult<()> {
     }
 }
 
-/// `GET /v1/environments/{environment_id}/work`
-pub(crate) async fn list(
-    State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
-    Path(environment_id): Path<String>,
-    ApiRawQuery(query): ApiRawQuery,
-) -> ApiResult<Json<Value>> {
-    require_work_read(&context)?;
+fn parse_work_list_query(query: &[(String, String)]) -> ApiResult<(i64, Option<String>)> {
     let mut limit = 20i64;
-    let mut page: Option<String> = None;
+    let mut page: Option<&str> = None;
     for (key, value) in query {
         match key.as_str() {
             "limit" => {
@@ -91,12 +85,21 @@ pub(crate) async fn list(
             }
         }
     }
-    let after = decode_cursor(page.as_deref())?;
+    Ok((limit, decode_cursor(page)?))
+}
+
+async fn list_work_page(
+    state: &AppState,
+    context: &AuthContext,
+    environment_id: &str,
+    query: &[(String, String)],
+) -> ApiResult<Value> {
+    let (limit, after) = parse_work_list_query(query)?;
     let rows = state
         .store
         .list_environment_work(
             context.workspace_id.as_str(),
-            &environment_id,
+            environment_id,
             after.as_deref(),
             limit + 1,
         )
@@ -106,7 +109,73 @@ pub(crate) async fn list(
         .iter()
         .map(|row| render_projection::work(row, None))
         .collect();
-    Ok(Json(list_body_nullable_next(data, next_page)))
+    Ok(list_body_nullable_next(data, next_page))
+}
+
+fn work_stats_body(stats: &WorkQueueStats) -> Value {
+    let workers_polling = if stats.workers_total == 0 {
+        Value::Null
+    } else {
+        Value::from(stats.workers_active)
+    };
+    json!({
+        "type": "work_queue_stats",
+        "depth": stats.depth,
+        "pending": stats.pending,
+        "oldest_queued_at": stats.oldest_queued_at.map(format_timestamp),
+        "workers_polling": workers_polling,
+    })
+}
+
+/// `GET /v1/environments/{environment_id}/work`
+pub(crate) async fn list(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(environment_id): Path<String>,
+    ApiRawQuery(query): ApiRawQuery,
+) -> ApiResult<Json<Value>> {
+    require_work_read(&context)?;
+    let body = list_work_page(&state, &context, &environment_id, &query).await?;
+    Ok(Json(body))
+}
+
+/// `GET /v1/runtide/admin/environments/{environment_id}/work`
+pub(crate) async fn admin_list(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(environment_id): Path<String>,
+    ApiRawQuery(query): ApiRawQuery,
+) -> ApiResult<Json<Value>> {
+    require_admin(&context)?;
+    let body = list_work_page(&state, &context, &environment_id, &query).await?;
+    Ok(Json(body))
+}
+
+/// `GET /v1/runtide/admin/environments/{environment_id}/work/stats`
+pub(crate) async fn admin_stats(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+    Path(environment_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    require_admin(&context)?;
+    let stats = state
+        .store
+        .environment_work_stats(context.workspace_id.as_str(), &environment_id)
+        .await?;
+    Ok(Json(work_stats_body(&stats)))
+}
+
+/// Registers the read-only admin work-queue routes.
+pub(crate) fn admin_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/runtide/admin/environments/{environment_id}/work",
+            routing_get(admin_list),
+        )
+        .route(
+            "/runtide/admin/environments/{environment_id}/work/stats",
+            routing_get(admin_stats),
+        )
 }
 
 /// `GET /v1/environments/{environment_id}/work/stats`
@@ -120,18 +189,7 @@ pub(crate) async fn stats(
         .store
         .environment_work_stats(context.workspace_id.as_str(), &environment_id)
         .await?;
-    let workers_polling = if stats.workers_total == 0 {
-        Value::Null
-    } else {
-        Value::from(stats.workers_active)
-    };
-    Ok(Json(json!({
-        "type": "work_queue_stats",
-        "depth": stats.depth,
-        "pending": stats.pending,
-        "oldest_queued_at": stats.oldest_queued_at.map(format_timestamp),
-        "workers_polling": workers_polling,
-    })))
+    Ok(Json(work_stats_body(&stats)))
 }
 
 async fn wait_for_environment_notification(

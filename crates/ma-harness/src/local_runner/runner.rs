@@ -217,6 +217,7 @@ impl AgentRunner {
         agent_snapshot: Value,
         thread_id: &str,
     ) -> Result<RunOutcome, RunnerError> {
+        super::recovery::settle_orphan_tool_uses(&self.host, thread_id);
         let catalog = HarnessCapabilities::native_v1()
             .authoritative_tool_catalog(&agent_snapshot, &self.discovered_mcp)?;
         for _turn in 0..self.max_turns {
@@ -310,6 +311,7 @@ impl AgentRunner {
             }
             drafts.push(draft);
         }
+        super::thinking::append_drafts(&mut drafts, &step, &self.host, &ts);
         if !step.output.texts.is_empty() {
             let mut draft = events::agent_message(&step.output.texts, &ts);
             if let Some(id) = &step.message_event_id {
@@ -487,7 +489,7 @@ fn result_draft(
     }
 }
 
-fn apply_event_id(draft: &mut EventDraft, id: &str) {
+pub(super) fn apply_event_id(draft: &mut EventDraft, id: &str) {
     draft.id = id.to_owned();
     if let Some(payload) = draft.payload.as_object_mut() {
         payload.insert("id".to_owned(), Value::String(id.to_owned()));

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Worker lifecycle integration with session containers: startup reconciliation before polling,
-//! claim identity, lease-loss cleanup, idle reclamation, shutdown, and concurrent slots.
+//! claim identity, lease-loss cleanup, idle reclamation, shutdown, and concurrent attachments.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -10,7 +10,6 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use crate::client::WorkerClient;
 use crate::client::tests::mock_server::{MockServer, Reply, Route, WAIT_TIMEOUT, route};
 use crate::config::{DeploymentProfile, WorkerConfig};
 use crate::sandbox::SessionLifecyclePolicy;
@@ -149,13 +148,14 @@ async fn claimed_work_sandboxes_carry_claim_identity_and_release_on_completion()
     config.worker_id = "worker-claim".to_owned();
     let (factory, created, cleaned) = fake_factory(production_capabilities());
     let worker = Worker::with_sandbox_factory(config, factory.clone()).expect("worker");
-    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-
-    let client_one = WorkerClient::new(&server_one.base_url).expect("client");
-    worker
-        .run_work(&client_one, &work_item(), &shutdown_rx, "worker-claim")
-        .await
-        .expect("first work");
+    let result = super::harness::drive_with_factory(
+        &worker,
+        &server_one,
+        work_item(),
+        factory.clone() as Arc<dyn crate::sandbox::SandboxFactory>,
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
     {
         let claims = factory.claims.lock().expect("claims");
         assert_eq!(claims.len(), 1);
@@ -169,11 +169,14 @@ async fn claimed_work_sandboxes_carry_claim_identity_and_release_on_completion()
     assert_eq!(created.load(Ordering::SeqCst), 1);
 
     let server_two = MockServer::start(terminated_routes()).await;
-    let client_two = WorkerClient::new(&server_two.base_url).expect("client");
-    worker
-        .run_work(&client_two, &work_item(), &shutdown_rx, "worker-claim")
-        .await
-        .expect("second work");
+    let result = super::harness::drive_with_factory(
+        &worker,
+        &server_two,
+        work_item(),
+        factory.clone() as Arc<dyn crate::sandbox::SandboxFactory>,
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
     {
         let claims = factory.claims.lock().expect("claims");
         assert_eq!(claims.len(), 2);
@@ -212,19 +215,24 @@ async fn lease_loss_releases_claim_container_and_force_stops_work() {
     config.worker_id = "worker-lease".to_owned();
     let (factory, created, cleaned) = fake_factory(production_capabilities());
     let worker = Worker::with_sandbox_factory(config, factory.clone()).expect("worker");
-    let client = WorkerClient::new(&server.base_url).expect("client");
-    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-    worker
-        .run_work(&client, &work_item(), &shutdown_rx, "worker-lease")
-        .await
-        .expect("lease loss is a clean stop");
-    assert_eq!(created.load(Ordering::SeqCst), 1);
-    assert!(cleaned.load(Ordering::SeqCst));
-    assert_eq!(factory.cleanup_calls.load(Ordering::SeqCst), 1);
+    let result = super::harness::drive_with_factory(
+        &worker,
+        &server,
+        work_item(),
+        factory.clone() as Arc<dyn crate::sandbox::SandboxFactory>,
+    )
+    .await;
+    assert!(
+        matches!(result, Ok(super::super::attachment::SessionEnd::Stopped)),
+        "{result:?}"
+    );
+    assert_eq!(created.load(Ordering::SeqCst), 0);
+    assert!(!cleaned.load(Ordering::SeqCst));
+    assert_eq!(factory.cleanup_calls.load(Ordering::SeqCst), 0);
     assert_eq!(
         factory.container_cleanup_calls.load(Ordering::SeqCst),
-        1,
-        "lease loss must release the persistent container"
+        0,
+        "a refused initial lease never admits a sandbox container"
     );
     assert_eq!(server.count("POST", "*/work/work_1/stop"), 1);
     assert_eq!(
@@ -254,11 +262,20 @@ async fn worker_reaps_idle_containers_and_shuts_down_factory() {
         let worker = worker.clone();
         tokio::spawn(async move { worker.run(shutdown_rx).await })
     };
+    factory.queue_reaper_report(crate::sandbox::ReapedSandbox {
+        work_id: "work_absent".to_owned(),
+        claim_generation: 1,
+        session_id: "session_absent".to_owned(),
+        instance_identity: "identity".to_owned(),
+    });
+    let metrics = worker.metrics();
     let reaped = wait_until(Duration::from_secs(5), || async {
-        factory.reaped.load(Ordering::SeqCst) > 0
+        factory.reaped.load(Ordering::SeqCst) > 0 && metrics.reaper_reports() > 0
     })
     .await;
     assert!(reaped, "idle reaper task did not run");
+    assert_eq!(metrics.reaper_matched(), 0);
+    assert_eq!(metrics.reaper_ignored(), 1);
     shutdown_tx.send(true).expect("shutdown");
     let result = tokio::time::timeout(WAIT_TIMEOUT, task)
         .await
@@ -315,7 +332,7 @@ fn concurrent_routes() -> Vec<Route> {
 }
 
 #[tokio::test]
-async fn concurrent_slots_use_distinct_claim_generations_and_clean_up_all_containers() {
+async fn concurrent_attachments_use_distinct_claim_generations_and_clean_up_all_containers() {
     let server = MockServer::start(concurrent_routes()).await;
     let mut config = lifecycle_config(&server.base_url, "concurrent-lifecycle");
     config.worker_id = "worker-conc".to_owned();

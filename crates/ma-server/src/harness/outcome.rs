@@ -16,7 +16,7 @@ use ma_store::sessions::projection::{is_primary_visible, project_event_payload};
 use super::history::stored_event;
 use super::subagent::ThreadContext;
 use super::support::new_event;
-use super::{HarnessError, HarnessRuntime};
+use super::{HarnessError, HarnessRuntime, StepRuntimeSettings};
 
 mod commit;
 mod judge;
@@ -43,6 +43,7 @@ impl HarnessRuntime {
         ctx: &ThreadContext,
         mut commit: HarnessCommit,
         ts: &str,
+        runtime_settings: StepRuntimeSettings,
     ) -> Result<bool, HarnessError> {
         let state_events = self.load_outcome_state_events(lease).await?;
         let Some(active) = find_active_outcome(&state_events, &ctx.primary_thread_id) else {
@@ -133,10 +134,19 @@ impl HarnessRuntime {
             ..Default::default()
         };
         self.commit(lease, commit).await?;
-        self.run_outcome_judge(lease, ctx, &active, &start_id, iteration, max_iterations)
-            .await
+        self.run_outcome_judge(
+            lease,
+            ctx,
+            &active,
+            &start_id,
+            iteration,
+            max_iterations,
+            runtime_settings,
+        )
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_outcome_judge(
         &self,
         lease: &HarnessLease,
@@ -145,6 +155,7 @@ impl HarnessRuntime {
         start_id: &str,
         iteration: i64,
         max_iterations: i64,
+        runtime_settings: StepRuntimeSettings,
     ) -> Result<bool, HarnessError> {
         let rows = self
             .store
@@ -178,8 +189,16 @@ impl HarnessRuntime {
                 return Ok(false);
             }
         };
-        let report =
-            evaluate_judge(self, lease, ctx, &active.description, &rubric, &evidence).await?;
+        let report = evaluate_judge(
+            self,
+            lease,
+            ctx,
+            &active.description,
+            &rubric,
+            &evidence,
+            runtime_settings,
+        )
+        .await?;
         self.finish_judged_outcome(
             active,
             start_id,

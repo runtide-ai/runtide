@@ -8,12 +8,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
-use crate::client::{WorkItem, WorkerClient, WorkerError};
-use crate::resources::HydratedResources;
 use crate::sandbox::{Sandbox, ToolExecution};
 
-use super::sse::ToolDrive;
-use super::{Worker, wait_for_true};
+use super::wait_for_true;
 
 #[derive(Debug, Clone)]
 pub(super) struct ToolUseCall {
@@ -128,64 +125,36 @@ impl SessionToolState {
         }
         None
     }
-}
 
-impl Worker {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn drive_tools(
-        &self,
-        client: &WorkerClient,
-        work: &WorkItem,
-        sandbox: &dyn Sandbox,
-        state: &mut SessionToolState,
-        hydrated: &mut HydratedResources,
-        stop_rx: &mut watch::Receiver<bool>,
-        stop_tx: &watch::Sender<bool>,
-    ) -> Result<ToolDrive, WorkerError> {
-        loop {
-            if *stop_rx.borrow() {
-                return Ok(ToolDrive::Continue);
+    /// Marks every currently known unsettled call as started without executing it.
+    ///
+    /// A worker that reclaims a work item replays the canonical log from the previous claim
+    /// generation; calls left open there are settled as outcome-unknown by server recovery and
+    /// must never be re-executed by the new claim.
+    pub(super) fn suppress_unsettled(&mut self) {
+        for id in &self.order {
+            if !self.settled.contains(id) {
+                self.started.insert(id.clone());
             }
-            let Some(call) = state.next_eligible() else {
-                return Ok(ToolDrive::Continue);
-            };
-            state.started.insert(call.id.clone());
-            let execution = match hydrated.check_tool(&call.name, &call.input) {
-                Err(message) => ToolExecution::error(message),
-                Ok(()) => {
-                    let Some(execution) =
-                        execute_tool_cancellable(sandbox, &call.name, &call.input, stop_rx).await
-                    else {
-                        return Ok(ToolDrive::Continue);
-                    };
-                    match hydrated
-                        .sync_memory(client, work, sandbox, Some(&*stop_rx), false)
-                        .await
-                    {
-                        Ok(()) => execution,
-                        Err(message) => ToolExecution {
-                            content: if execution.content.is_empty() {
-                                format!("Memory sync failed: {message}")
-                            } else {
-                                format!("{}\nMemory sync failed: {message}", execution.content)
-                            },
-                            is_error: true,
-                        },
-                    }
-                }
-            };
-            if *stop_rx.borrow() {
-                return Ok(ToolDrive::Continue);
-            }
-            if matches!(
-                self.post_result_with_retry(client, work, &call, &execution, stop_rx, stop_tx)
-                    .await?,
-                ToolDrive::Fatal
-            ) {
-                return Ok(ToolDrive::Fatal);
-            }
-            state.settled.insert(call.id);
         }
+    }
+
+    /// Returns whether any tool call is currently executable.
+    pub(super) fn has_eligible(&self) -> bool {
+        self.next_eligible().is_some()
+    }
+
+    /// Snapshots all currently executable tool calls and marks them started.
+    ///
+    /// Calls arriving while the execution unit is running remain unstarted and are scheduled in
+    /// a later tail-requeued unit.
+    pub(super) fn snapshot_eligible(&mut self) -> Vec<ToolUseCall> {
+        let mut calls = Vec::new();
+        while let Some(call) = self.next_eligible() {
+            self.started.insert(call.id.clone());
+            calls.push(call);
+        }
+        calls
     }
 }
 
@@ -195,10 +164,39 @@ pub(super) async fn execute_tool_cancellable(
     input: &Value,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Option<ToolExecution> {
+    if *stop_rx.borrow() {
+        return None;
+    }
     let mut stop_wait = stop_rx.clone();
     tokio::select! {
-        () = wait_for_true(&mut stop_wait) => None,
+        biased;
         execution = sandbox.execute(tool, input, stop_rx) => Some(execution),
+        () = wait_for_true(&mut stop_wait) => None,
+    }
+}
+
+/// Keeps a real tool execution result when stop cancels memory write-back.
+///
+/// While the work item is active, a memory sync failure is reported to the model alongside the
+/// tool output. Once stop has been requested the worker must not rewrite the genuine result into
+/// a memory error: the result is flushed best-effort and memory is reconciled by lifecycle
+/// cleanup instead.
+pub(super) fn preserve_execution_after_stop(
+    execution: ToolExecution,
+    sync: Result<(), String>,
+    stopped: bool,
+) -> ToolExecution {
+    match sync {
+        Ok(()) => execution,
+        Err(_) if stopped => execution,
+        Err(message) => ToolExecution {
+            content: if execution.content.is_empty() {
+                format!("Memory sync failed: {message}")
+            } else {
+                format!("{}\nMemory sync failed: {message}", execution.content)
+            },
+            is_error: true,
+        },
     }
 }
 

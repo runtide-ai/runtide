@@ -13,7 +13,10 @@ pub use agent_client_protocol_schema::v1::{
     ContentBlock, PermissionOptionKind, RequestPermissionRequest, RequestPermissionResponse,
     SessionId, SessionUpdate, StopReason, TextContent,
 };
-pub use driver::{AcpBridgeConfig, AcpBridgeDriver};
+pub use driver::{
+    AcpBridgeConfig, AcpBridgeDriver, DEFAULT_ACP_TURN_TIMEOUT_SECONDS,
+    MAX_ACP_TURN_TIMEOUT_SECONDS,
+};
 pub use mapper::{
     AcpAssembledOutput, AcpContextUsage, AcpPreview, AcpStreamMapper, AcpToolCallObservation,
 };

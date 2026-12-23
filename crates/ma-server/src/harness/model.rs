@@ -2,9 +2,11 @@
 
 use std::collections::HashMap;
 
+use ma_harness::StoredEvent;
 use ma_harness::events;
 use ma_harness::policy::ToolCatalog;
 use ma_harness::provider::ModelOutput;
+use ma_harness::thinking::ThinkingContentBlock;
 use ma_store::harness::{
     ChildThreadSpawn, HarnessCommit, HarnessLease, HarnessMcpToolStateWrite, HarnessRunUpdate,
     HarnessToolCallWrite,
@@ -16,12 +18,14 @@ use self::tool_calls::{PendingWebCall, ToolCallState, collect_tool_calls};
 use super::mcp_exposure::McpThreadExposure;
 use super::subagent::{ThreadContext, child_completion_events};
 use super::support::{completed_call, model_usage, new_event, requires_action_reason};
-use super::{ENVIRONMENT_UNAVAILABLE, HarnessError, HarnessRuntime};
+use super::{ENVIRONMENT_UNAVAILABLE, HarnessError, HarnessRuntime, StepRuntimeSettings};
 
 mod commit;
 pub(super) use self::commit::ModelOutputCommit;
-use self::commit::{completed_attempt, output_events};
+use self::commit::completed_attempt;
+pub(super) use self::commit::output_events;
 
+pub(super) mod mcp_retry_gate;
 pub(super) mod tool_calls;
 
 impl HarnessRuntime {
@@ -37,9 +41,12 @@ impl HarnessRuntime {
         manifest: &Value,
         output: ModelOutput,
         thinking_event_id: Option<String>,
+        thinking_blocks: Vec<ThinkingContentBlock>,
         message_event_id: Option<String>,
         invalid_tool_inputs: &HashMap<String, String>,
         mcp_exposure: Option<&McpThreadExposure>,
+        runtime_settings: StepRuntimeSettings,
+        history_events: &[StoredEvent],
     ) -> Result<bool, HarnessError> {
         let commit = ModelOutputCommit {
             lease,
@@ -52,9 +59,12 @@ impl HarnessRuntime {
             manifest,
             output,
             thinking_event_id,
+            thinking_blocks,
             message_event_id,
             invalid_tool_inputs,
             mcp_exposure,
+            runtime_settings,
+            history_events,
         };
         Box::pin(self.commit_output(&commit)).await
     }
@@ -64,6 +74,8 @@ impl HarnessRuntime {
         let mut evs = output_events(
             &commit.output,
             commit.thinking_event_id.as_deref(),
+            &commit.thinking_blocks,
+            commit.runtime_settings.thinking_content,
             commit.message_event_id.as_deref(),
             &ts,
         );
@@ -71,7 +83,14 @@ impl HarnessRuntime {
         self.dispatch_allowed_builtin_calls(commit, &mut evs, &mut state, &ts)
             .await?;
         let (spawns, spawn_evs) = self
-            .plan_delegation_calls(commit.lease, commit.ctx, &mut evs, &mut state, &ts)
+            .plan_delegation_calls(
+                commit.lease,
+                commit.ctx,
+                &mut evs,
+                &mut state,
+                &ts,
+                commit.runtime_settings.multiagent_quota,
+            )
             .await?;
         let has_dispatched_builtin = state
             .writes
@@ -177,7 +196,7 @@ impl HarnessRuntime {
                 events: evs,
                 usage_delta: Some(usage_delta),
                 spawns,
-                spawn_quota: has_spawns.then_some(self.multiagent_quota),
+                spawn_quota: has_spawns.then_some(commit.runtime_settings.multiagent_quota),
                 recompute_session_aggregate: commit.ctx.is_multiagent && has_spawns,
                 run: HarnessRunUpdate {
                     state: Some("running".to_owned()),
@@ -200,9 +219,13 @@ impl HarnessRuntime {
         calls: Vec<PendingWebCall>,
     ) -> Result<bool, HarnessError> {
         for call in calls {
-            let outcome =
-                Box::pin(self.execute_web_call_fenced(commit.lease, &call.name, call.input))
-                    .await?;
+            let outcome = Box::pin(self.execute_web_call_fenced(
+                commit.lease,
+                &call.name,
+                call.input,
+                commit.runtime_settings.overrides,
+            ))
+            .await?;
             let Some(execution) = outcome else {
                 self.cancel_after_interrupt(commit.lease, commit.ctx)
                     .await?;
@@ -241,6 +264,7 @@ impl HarnessRuntime {
                 &call.server_name,
                 &call.tool_name,
                 call.input,
+                commit.runtime_settings.overrides,
             ))
             .await?;
             let Some((content, is_error)) = outcome else {
@@ -375,7 +399,7 @@ impl HarnessRuntime {
         let mut hcommit = HarnessCommit {
             usage_delta: Some(usage_delta),
             spawns,
-            spawn_quota: has_spawns.then_some(self.multiagent_quota),
+            spawn_quota: has_spawns.then_some(commit.runtime_settings.multiagent_quota),
             recompute_session_aggregate: commit.ctx.is_multiagent && has_spawns,
             attempts: vec![attempt],
             tool_calls: call_writes.clone(),
@@ -413,7 +437,13 @@ impl HarnessRuntime {
         {
             hcommit.events = evs;
             return self
-                .drive_primary_outcome_turn(commit.lease, commit.ctx, hcommit, ts)
+                .drive_primary_outcome_turn(
+                    commit.lease,
+                    commit.ctx,
+                    hcommit,
+                    ts,
+                    commit.runtime_settings,
+                )
                 .await;
         } else {
             let reason = events::stop_reason("end_turn");

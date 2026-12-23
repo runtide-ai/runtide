@@ -20,6 +20,30 @@ An ADR records a decision that others will build on. Write one before implementi
   implementation state of the accepted body without rewriting the decision or context.
 - Every PR that changes one of the areas above links its ADR in the PR template.
 
+## Convergence and closure
+
+An ADR must converge to a reviewable, implementable decision. Do not let review feedback turn one
+decision into an unbounded control-plane design.
+
+- Keep the ADR bounded to one problem and one coherent decision. State explicit invariants,
+  non-goals, deferred mechanisms, and acceptance criteria in the document.
+- Prefer a small number of mechanisms that close the stated invariants over adding a new state
+  machine, table, flag, protocol field, or compatibility path for every edge case. If a finding
+  requires a new mechanism outside the original problem, either split it into a later ADR/design or
+  explicitly defer it with rationale.
+- Before adding scope, check whether an existing invariant, lock order, ownership rule, or
+  safety proof already closes the finding. Fix the wording or missing invariant first; add a
+  mechanism only when the gap is real and necessary.
+- Review responses must classify each finding as accepted, deferred, or rejected with a concrete
+  reason. Do not silently absorb open-ended follow-ups into the current ADR.
+- A phase or decision is ready to accept only when there is no unresolved blocking contradiction,
+  its scope is frozen, and its remaining items are implementation details or explicitly deferred
+  work. Use a separate ADR or design document when a later phase needs new control-plane or
+  compatibility mechanisms.
+- Keep ADRs decision-focused: move implementation-level fixtures, module layouts, and step-by-step
+  transaction recipes to a linked design document where they can evolve without reopening the
+  decision.
+
 ## Template
 
 ```md

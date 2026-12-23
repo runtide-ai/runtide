@@ -3,6 +3,7 @@
 //! Outbound URL resolution, DNS pinning, and bounded body reads for web tools.
 
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use ma_domain::net::is_global_ip;
 use ma_tls::ensure_crypto_provider;
@@ -18,7 +19,11 @@ pub(super) struct ResolvedTarget {
 }
 
 impl WebRuntime {
-    pub(super) async fn resolve_target(&self, url: &Url) -> Result<ResolvedTarget, WebToolError> {
+    pub(super) async fn resolve_target(
+        &self,
+        url: &Url,
+        timeout: Duration,
+    ) -> Result<ResolvedTarget, WebToolError> {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(WebToolError::new(
                 WebToolErrorCode::UrlNotAllowed,
@@ -41,23 +46,21 @@ impl WebRuntime {
         let addrs = if let Ok(ip) = host.parse::<IpAddr>() {
             vec![SocketAddr::new(ip, port)]
         } else {
-            let resolved = tokio::time::timeout(
-                self.timeout(),
-                tokio::net::lookup_host((host.as_str(), port)),
-            )
-            .await
-            .map_err(|_| {
-                WebToolError::new(
-                    WebToolErrorCode::UrlNotAccessible,
-                    "host resolution timed out",
-                )
-            })?
-            .map_err(|_| {
-                WebToolError::new(
-                    WebToolErrorCode::UrlNotAccessible,
-                    "host could not be resolved",
-                )
-            })?;
+            let resolved =
+                tokio::time::timeout(timeout, tokio::net::lookup_host((host.as_str(), port)))
+                    .await
+                    .map_err(|_| {
+                        WebToolError::new(
+                            WebToolErrorCode::UrlNotAccessible,
+                            "host resolution timed out",
+                        )
+                    })?
+                    .map_err(|_| {
+                        WebToolError::new(
+                            WebToolErrorCode::UrlNotAccessible,
+                            "host could not be resolved",
+                        )
+                    })?;
             let addrs: Vec<SocketAddr> = resolved.collect();
             if addrs.is_empty() {
                 return Err(WebToolError::new(
@@ -91,13 +94,14 @@ impl WebRuntime {
     pub(super) fn build_client(
         &self,
         target: &ResolvedTarget,
+        timeout: Duration,
     ) -> Result<reqwest::Client, WebToolError> {
         ensure_crypto_provider();
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .pool_max_idle_per_host(0)
-            .timeout(self.timeout())
-            .connect_timeout(self.timeout());
+            .timeout(timeout)
+            .connect_timeout(timeout);
         if let Some(host) = &target.override_host {
             builder = builder.resolve_to_addrs(host, &target.addrs);
         }

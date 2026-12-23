@@ -14,6 +14,45 @@ use tokio::sync::watch;
 use super::session::SessionClaim;
 
 pub(crate) const MAX_TOOL_TIMEOUT_MS: u64 = 600_000;
+/// Marker written by the worker after a complete initial or re-admission hydration pass.
+pub(crate) const HYDRATION_MARKER_PATH: &str = ".tmp/.runtide-hydrated";
+
+/// Provider-specific verification result for one claim-bound sandbox handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SandboxBindingState {
+    /// The expected provider instance exists and required hydration markers are present.
+    Ready {
+        /// Provider instance identity observed for the binding.
+        identity: String,
+    },
+    /// No provider instance exists for the claim; full re-admission and rehydration is required.
+    Missing,
+    /// A provider instance exists but does not match the captured binding identity.
+    Replaced {
+        /// Identity captured at admission/re-admission.
+        expected: String,
+        /// Identity observed now.
+        actual: String,
+    },
+    /// The sandbox exists but its required hydration state is incomplete.
+    Incomplete,
+}
+
+/// One idle sandbox reclaimed by a provider idle reaper.
+///
+/// Reports are matched by the worker against the live attachment's work id, claim generation,
+/// session id, and captured provider instance identity; unmatched reports are ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReapedSandbox {
+    /// Claimed work item id.
+    pub work_id: String,
+    /// Claim generation that owned the reclaimed sandbox.
+    pub claim_generation: u64,
+    /// Bound session id.
+    pub session_id: String,
+    /// Provider-specific instance identity of the reclaimed sandbox.
+    pub instance_identity: String,
+}
 
 /// Result of one sandbox tool execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +216,16 @@ impl SandboxCapabilities {
 pub trait Sandbox: Send + Sync {
     /// Writes a file relative to the sandbox root, creating parent directories.
     async fn write_file(&self, path: &str, bytes: &[u8]) -> Result<(), SandboxError>;
+    /// Provider-specific instance identity captured for this claim binding, when one exists.
+    fn instance_identity(&self) -> Option<String> {
+        None
+    }
+    /// Verifies the provider instance identity/presence and hydration marker before execution.
+    async fn verify_binding(&self) -> Result<SandboxBindingState, SandboxError> {
+        Ok(SandboxBindingState::Ready {
+            identity: self.instance_identity().unwrap_or_default(),
+        })
+    }
     /// Executes one built-in tool.
     async fn execute(
         &self,
@@ -302,9 +351,9 @@ pub trait SandboxFactory: Send + Sync {
         Ok(())
     }
 
-    /// Reclaims idle managed containers owned by this worker.
-    async fn reap_idle(&self) -> Result<(), SandboxError> {
-        Ok(())
+    /// Reclaims idle managed containers owned by this worker and reports what was removed.
+    async fn reap_idle(&self) -> Result<Vec<ReapedSandbox>, SandboxError> {
+        Ok(Vec::new())
     }
 
     /// Removes all containers still owned by this worker within the cleanup timeout.

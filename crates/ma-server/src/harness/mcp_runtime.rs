@@ -14,16 +14,27 @@ use ma_store::sessions::SessionRow;
 use ma_store::vaults::ResolvedMcpCredential;
 
 use crate::config::McpExposureConfig;
+use crate::runtime_settings::RuntimeSettingsOverrides;
 use serde_json::Value;
 use time::OffsetDateTime;
 
 pub(crate) use super::mcp_cache::canonical_credential_url;
-use super::mcp_cache::{DiscoveryCache, DiscoveryCacheConfig, DiscoveryCacheKey};
+use super::mcp_cache::{DiscoveryCache, DiscoveryCacheConfig};
 
+mod policy;
 mod support;
 use self::support::McpAuth;
 pub(crate) use self::support::McpRuntimeFailure;
 use crate::mcp_oauth::{DEFAULT_OAUTH_TIMEOUT, McpOAuthService, RefreshOutcome};
+
+/// Per-server discovery result with transient failures isolated per server.
+#[derive(Debug)]
+pub(crate) struct McpDiscoveryBatch {
+    /// Tools discovered from servers that succeeded.
+    pub tools: BTreeMap<String, Vec<McpDiscoveredTool>>,
+    /// Transient failures that degraded only their own server.
+    pub degraded: Vec<McpRuntimeFailure>,
+}
 
 /// Runtime adapter holding the store/KMS and deployment MCP policy.
 #[derive(Clone)]
@@ -119,16 +130,6 @@ impl McpRuntime {
     #[must_use]
     pub fn discovery_cache_config(&self) -> DiscoveryCacheConfig {
         self.discovery_cache.config()
-    }
-
-    fn cache_key(session: &SessionRow, auth: &McpAuth, canonical_url: &str) -> DiscoveryCacheKey {
-        DiscoveryCacheKey::new(
-            session.workspace_id.as_str(),
-            canonical_url,
-            auth.vault_id.as_deref(),
-            auth.credential_id.as_deref(),
-            auth.token.as_deref(),
-        )
     }
 
     fn invalidate_discovery_cache(&self, workspace_id: &str, url: &str) {
@@ -239,6 +240,7 @@ impl McpRuntime {
         session: &SessionRow,
         server_name: &str,
         url: &str,
+        overrides: RuntimeSettingsOverrides,
     ) -> Result<McpAuth, McpRuntimeFailure> {
         let Some(credential) = self.matched_credential(session, server_name, url).await? else {
             return Ok(McpAuth::anonymous());
@@ -249,7 +251,7 @@ impl McpRuntime {
                 expires_at <= OffsetDateTime::now_utc() + time::Duration::seconds(60)
             });
         if due {
-            self.refresh_for_runtime(session, server_name, &mut auth)
+            self.refresh_for_runtime(session, server_name, &mut auth, overrides)
                 .await?;
         }
         Ok(auth)
@@ -260,12 +262,15 @@ impl McpRuntime {
         session: &SessionRow,
         server_name: &str,
         auth: &mut McpAuth,
+        overrides: RuntimeSettingsOverrides,
     ) -> Result<bool, McpRuntimeFailure> {
         let (Some(vault_id), Some(credential_id)) = (&auth.vault_id, &auth.credential_id) else {
             return Ok(false);
         };
         let outcome = self
             .oauth
+            .clone()
+            .with_timeout(self.effective_call_timeout(overrides))
             .refresh_credential(
                 session.workspace_id.as_str(),
                 vault_id,
@@ -297,11 +302,11 @@ impl McpRuntime {
                 server_name,
                 "MCP credential refresh was rejected",
             )),
-            RefreshOutcome::ConnectError { .. } => Err(McpRuntimeFailure::connection(
+            RefreshOutcome::ConnectError { .. } => Err(McpRuntimeFailure::transient_connection(
                 server_name,
                 "MCP credential refresh failed",
             )),
-            RefreshOutcome::Conflict => Err(McpRuntimeFailure::connection(
+            RefreshOutcome::Conflict => Err(McpRuntimeFailure::transient_connection(
                 server_name,
                 "MCP credential refresh conflicted",
             )),
@@ -313,84 +318,116 @@ impl McpRuntime {
     }
 
     /// Discovers tools for every active MCP toolset in the session snapshot.
+    ///
+    /// Transient connection failures degrade only the affected server; the
+    /// caller reports them and continues. Permanent, authentication, and limit
+    /// failures remain terminal for the whole discovery pass (ADR 0054).
     pub(crate) async fn discover(
         &self,
         session: &SessionRow,
-    ) -> Result<BTreeMap<String, Vec<McpDiscoveredTool>>, McpRuntimeFailure> {
+        overrides: RuntimeSettingsOverrides,
+    ) -> Result<McpDiscoveryBatch, McpRuntimeFailure> {
         let servers = Self::servers(session);
         let active = Self::active_servers(session);
-        let workspace_id = session.workspace_id.as_str();
-        let mut discovered = BTreeMap::new();
+        let mut batch = McpDiscoveryBatch {
+            tools: BTreeMap::new(),
+            degraded: Vec::new(),
+        };
         for server_name in active {
             let url = servers.get(&server_name).cloned().ok_or_else(|| {
                 McpRuntimeFailure::connection(&server_name, "MCP server URL is missing")
             })?;
-            mcp::validate_mcp_url(&url, self.production, &self.allowed_hosts)
-                .map_err(|error| McpRuntimeFailure::from_discovery_mcp(&server_name, error))?;
-            let mut auth = match self.prepare_auth(session, &server_name, &url).await {
-                Ok(auth) => auth,
-                Err(failure) => {
-                    self.invalidate_discovery_cache(workspace_id, &url);
-                    return Err(failure);
-                }
-            };
-            if auth.refreshed {
-                self.invalidate_discovery_cache(workspace_id, &url);
-            }
-            let canonical_url = canonical_credential_url(&url).ok_or_else(|| {
-                McpRuntimeFailure::connection(&server_name, "MCP server URL is invalid")
-            })?;
-            let limits = self
-                .exposure_config
-                .effective_discovery_limits(self.discovery_limits, &canonical_url);
-            let cache_ttl = self
-                .exposure_config
-                .effective_cache_ttl(self.discovery_cache.config().ttl, &canonical_url);
-            let mut key = Self::cache_key(session, &auth, &canonical_url);
-            if !cache_ttl.is_zero()
-                && let Some(tools) = self.discovery_cache.get(&key, Instant::now())
-            {
-                discovered.insert(server_name, tools);
-                continue;
-            }
-            let mut retried = false;
-            let tools = loop {
-                match mcp::list_tools_with_limits(
-                    &url,
-                    auth.token.as_deref(),
-                    self.production,
-                    &self.allowed_hosts,
-                    &limits,
-                )
+            match self
+                .discover_server(session, &server_name, &url, overrides)
                 .await
-                {
-                    Ok(tools) => break tools,
-                    Err(error) => {
-                        if error.kind == McpErrorKind::Authentication {
-                            self.invalidate_discovery_cache(workspace_id, &url);
-                        }
-                        if !retried
-                            && error.kind == McpErrorKind::Authentication
-                            && error.is_connect_phase()
+            {
+                Ok(tools) => {
+                    batch.tools.insert(server_name, tools);
+                }
+                Err(failure) if failure.transient => batch.degraded.push(failure),
+                Err(failure) => return Err(failure),
+            }
+        }
+        Ok(batch)
+    }
+
+    async fn discover_server(
+        &self,
+        session: &SessionRow,
+        server_name: &str,
+        url: &str,
+        overrides: RuntimeSettingsOverrides,
+    ) -> Result<Vec<McpDiscoveredTool>, McpRuntimeFailure> {
+        let workspace_id = session.workspace_id.as_str();
+        mcp::validate_mcp_url(url, self.production, &self.allowed_hosts)
+            .map_err(|error| McpRuntimeFailure::from_discovery_mcp(server_name, error))?;
+        let mut auth = match self
+            .prepare_auth(session, server_name, url, overrides)
+            .await
+        {
+            Ok(auth) => auth,
+            Err(failure) => {
+                self.invalidate_discovery_cache(workspace_id, url);
+                return Err(failure);
+            }
+        };
+        if auth.refreshed {
+            self.invalidate_discovery_cache(workspace_id, url);
+        }
+        let canonical_url = canonical_credential_url(url).ok_or_else(|| {
+            McpRuntimeFailure::connection(server_name, "MCP server URL is invalid")
+        })?;
+        let exposure_config = self.effective_exposure_config(overrides);
+        let limits = exposure_config
+            .effective_discovery_limits(self.effective_discovery_limits(overrides), &canonical_url);
+        let cache_ttl =
+            exposure_config.effective_cache_ttl(self.discovery_cache.config().ttl, &canonical_url);
+        let mut key = Self::cache_key(session, &auth, &canonical_url, &limits);
+        if !cache_ttl.is_zero()
+            && let Some(tools) = self.discovery_cache.get(&key, Instant::now())
+        {
+            return Ok(tools);
+        }
+        let mut retried = false;
+        let tools = loop {
+            match mcp::list_tools_with_limits(
+                url,
+                auth.token.as_deref(),
+                self.production,
+                &self.allowed_hosts,
+                &limits,
+            )
+            .await
+            {
+                Ok(tools) => break tools,
+                Err(error) => {
+                    if error.kind == McpErrorKind::Authentication {
+                        self.invalidate_discovery_cache(workspace_id, url);
+                    }
+                    if !retried
+                        && error.kind == McpErrorKind::Authentication
+                        && error.is_connect_phase()
+                    {
+                        retried = true;
+                        match self
+                            .refresh_for_runtime(session, server_name, &mut auth, overrides)
+                            .await
                         {
-                            retried = true;
-                            if self
-                                .refresh_for_runtime(session, &server_name, &mut auth)
-                                .await?
-                            {
-                                key = Self::cache_key(session, &auth, &canonical_url);
+                            Ok(true) => {
+                                key = Self::cache_key(session, &auth, &canonical_url, &limits);
                                 continue;
                             }
+                            Ok(false) => {}
+                            Err(failure) => return Err(failure),
                         }
-                        return Err(McpRuntimeFailure::from_discovery_mcp(&server_name, error));
                     }
+                    return Err(McpRuntimeFailure::from_discovery_mcp(server_name, error));
                 }
-            };
-            self.discovery_cache
-                .insert_with_ttl(key, tools.clone(), cache_ttl, Instant::now());
-            discovered.insert(server_name, tools);
-        }
-        Ok(discovered)
+            }
+        };
+        self.discovery_cache
+            .insert_with_ttl(key, tools.clone(), cache_ttl, Instant::now());
+        Ok(tools)
     }
 
     /// Executes one discovered MCP tool call.
@@ -400,10 +437,14 @@ impl McpRuntime {
         server_name: &str,
         tool_name: &str,
         input: Value,
+        overrides: RuntimeSettingsOverrides,
     ) -> Result<McpCallResult, McpRuntimeFailure> {
         let url = self.resolve_server_url(session, server_name)?;
         let workspace_id = session.workspace_id.as_str();
-        let mut auth = match self.prepare_auth(session, server_name, &url).await {
+        let mut auth = match self
+            .prepare_auth(session, server_name, &url, overrides)
+            .await
+        {
             Ok(auth) => auth,
             Err(failure) => {
                 self.invalidate_discovery_cache(workspace_id, &url);
@@ -413,6 +454,7 @@ impl McpRuntime {
         if auth.refreshed {
             self.invalidate_discovery_cache(workspace_id, &url);
         }
+        let call_timeout = self.effective_call_timeout(overrides);
         let mut retried = false;
         loop {
             match mcp::call_tool(
@@ -420,7 +462,7 @@ impl McpRuntime {
                 auth.token.as_deref(),
                 tool_name,
                 input.clone(),
-                self.timeout,
+                call_timeout,
                 self.production,
                 &self.allowed_hosts,
             )
@@ -437,7 +479,7 @@ impl McpRuntime {
                     {
                         retried = true;
                         if self
-                            .refresh_for_runtime(session, server_name, &mut auth)
+                            .refresh_for_runtime(session, server_name, &mut auth, overrides)
                             .await?
                         {
                             continue;

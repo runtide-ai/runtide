@@ -32,12 +32,15 @@ use self::auth::{
 };
 
 mod auth;
+pub(crate) mod human_auth;
+mod identity_lane;
 mod oidc;
 mod rate_limit;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use self::auth::{authorize_rbac, decode_cursor, encode_page_cursor};
+pub(crate) use self::identity_lane::ContextAuth;
 pub use self::oidc::{OidcClaims, OidcError, OidcVerifier};
 pub use self::rate_limit::PreAuthLimiter;
 
@@ -215,6 +218,12 @@ async fn api_pipeline_inner(
     if let Err(error) = validate_headers(&parts.headers, parts.uri.path()) {
         return error_response(&error);
     }
+    if let Some(lane) = identity_lane::lane_for(parts.method.as_str(), parts.uri.path()) {
+        let Some(permit) = state.auth_limiter.try_accept() else {
+            return rate_limited_response(1);
+        };
+        return identity_lane::run(state, parts, body, oidc, next, lane, permit).await;
+    }
     let auth = {
         let Some(_permit) = state.auth_limiter.try_accept() else {
             return rate_limited_response(1);
@@ -232,6 +241,12 @@ async fn api_pipeline_inner(
             Err(error) => return error_response(&error),
         }
     };
+    if matches!(auth.principal, ma_domain::Principal::ApiKey { .. })
+        && let Err(error) =
+            human_auth::ensure_workspace_not_archived(&state, auth.workspace_id.as_str()).await
+    {
+        return error_response(&error);
+    }
     let workspace_id = auth.workspace_id.as_str().to_owned();
     ma_store::rls::with_workspace_context(
         workspace_id,
@@ -266,6 +281,13 @@ async fn authenticated_pipeline(
             return response;
         }
         Err(error) => return error_response(&store_error(error)),
+    }
+    if let Err(error) = identity_lane::reject_unsupported_idempotency(
+        &parts.headers,
+        parts.method.as_str(),
+        parts.uri.path(),
+    ) {
+        return error_response(&error);
     }
     let bytes = match to_bytes(body, state.max_body_bytes).await {
         Ok(bytes) => bytes,

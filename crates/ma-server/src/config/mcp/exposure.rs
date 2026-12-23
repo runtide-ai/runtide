@@ -11,12 +11,14 @@ use serde_json::{Map, Value, json};
 
 use crate::harness::mcp_cache::canonical_credential_url;
 
-use super::super::env::{optional, parse_positive};
+use super::super::env::optional;
+use super::super::limits::parse_bounded_positive;
 use super::super::schema::{SettingSpec, plain};
 use super::super::{
     ConfigError, DEFAULT_MCP_LOAD_MODE, DEFAULT_MCP_MAX_EAGER_CATALOG_BYTES,
     DEFAULT_MCP_MAX_EAGER_TOOLS, ENV_MCP_LOAD_MODE, ENV_MCP_MAX_EAGER_CATALOG_BYTES,
-    ENV_MCP_MAX_EAGER_TOOLS, ENV_MCP_SERVER_POLICIES_JSON,
+    ENV_MCP_MAX_EAGER_TOOLS, ENV_MCP_SERVER_POLICIES_JSON, MAX_MCP_MAX_EAGER_CATALOG_BYTES,
+    MAX_MCP_MAX_EAGER_TOOLS,
 };
 
 /// Deployment MCP server exposure mode.
@@ -201,15 +203,17 @@ where
             reason,
         })?,
     };
-    let max_eager_tools = parse_positive::<usize>(
+    let max_eager_tools = parse_bounded_positive::<usize>(
         ENV_MCP_MAX_EAGER_TOOLS,
         optional(lookup, ENV_MCP_MAX_EAGER_TOOLS),
         DEFAULT_MCP_MAX_EAGER_TOOLS,
+        MAX_MCP_MAX_EAGER_TOOLS,
     )?;
-    let max_eager_catalog_bytes = parse_positive::<usize>(
+    let max_eager_catalog_bytes = parse_bounded_positive::<usize>(
         ENV_MCP_MAX_EAGER_CATALOG_BYTES,
         optional(lookup, ENV_MCP_MAX_EAGER_CATALOG_BYTES),
         DEFAULT_MCP_MAX_EAGER_CATALOG_BYTES,
+        MAX_MCP_MAX_EAGER_CATALOG_BYTES,
     )?;
     let server_policies = parse_server_policies(optional(lookup, ENV_MCP_SERVER_POLICIES_JSON))?;
     Ok(McpExposureConfig {
@@ -334,12 +338,12 @@ pub(crate) const EXPOSURE_SETTINGS: &[SettingSpec] = &[
     plain(
         "mcp_max_eager_tools",
         ENV_MCP_MAX_EAGER_TOOLS,
-        "Auto-group eager MCP tool-count threshold.",
+        "Auto-group eager MCP tool-count threshold (range 1-1024).",
     ),
     plain(
         "mcp_max_eager_catalog_bytes",
         ENV_MCP_MAX_EAGER_CATALOG_BYTES,
-        "Auto-group eager MCP catalog-byte threshold.",
+        "Auto-group eager MCP catalog-byte threshold (range 1-16777216).",
     ),
     plain(
         "mcp_server_policies_json",

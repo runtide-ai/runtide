@@ -8,7 +8,9 @@ use tokio::sync::watch;
 
 use super::tools::MAX_FILE_READ_BYTES;
 use super::*;
+use crate::sandbox::{HYDRATION_MARKER_PATH, SandboxBindingState};
 
+mod binding;
 mod shell;
 #[path = "../../../../tests/support/wait.rs"]
 pub(super) mod wait;

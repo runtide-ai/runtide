@@ -51,7 +51,9 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::watch;
 
-use super::contract::{Sandbox, SandboxCapabilities, SandboxError, ToolExecution};
+use super::contract::{
+    Sandbox, SandboxBindingState, SandboxCapabilities, SandboxError, ToolExecution,
+};
 use super::egress::{CredentialBinding, EgressCredentialStore, EgressProxyIdentity};
 use super::local::LocalSandbox;
 use super::proxy_process::SessionProxyHandle;
@@ -134,9 +136,11 @@ pub struct ContainerSandbox {
     shell: super::shell::PersistentShell,
     runtime_user: String,
     labels: SessionContainerLabels,
+    session_id: String,
     manager: Arc<SessionContainerManager>,
     lifecycle_lock: tokio::sync::Mutex<()>,
     container_name: Mutex<Option<String>>,
+    instance_identity: Mutex<Option<String>>,
     read_only_mounts: Mutex<Vec<(PathBuf, String)>>,
     mirror_root: PathBuf,
     egress_identity: Option<EgressProxyIdentity>,
@@ -194,9 +198,11 @@ impl ContainerSandbox {
             options,
             runtime_user,
             labels,
+            session_id: session_id.to_owned(),
             manager,
             lifecycle_lock: tokio::sync::Mutex::new(()),
             container_name: Mutex::new(None),
+            instance_identity: Mutex::new(None),
             read_only_mounts: Mutex::new(Vec::new()),
             mirror_root,
             egress_identity,
@@ -232,6 +238,9 @@ impl ContainerSandbox {
         {
             *slot = None;
         }
+        if let Ok(mut identity) = self.instance_identity.lock() {
+            identity.take();
+        }
     }
 
     fn container_read_only_mounts(&self) -> Result<Vec<(PathBuf, String)>, String> {
@@ -260,6 +269,9 @@ impl ContainerSandbox {
             .await;
         if result.is_ok() {
             self.set_container_name(None);
+            if let Ok(mut identity) = self.instance_identity.lock() {
+                identity.take();
+            }
             self.shutdown_egress_proxy().await;
         }
         result
@@ -268,9 +280,15 @@ impl ContainerSandbox {
     async fn ensure_session_container(&self) -> Result<String, SandboxError> {
         let _lifecycle = self.lifecycle_lock.lock().await;
         let proposed_name = format!("ma-worker-{}", uuid::Uuid::now_v7().simple());
-        let name = if self.options.egress.is_proxied() {
+        let binding = if self.options.egress.is_proxied() {
             self.manager
-                .ensure_container(&self.labels, &proposed_name, None, Some(self))
+                .ensure_container(
+                    &self.labels,
+                    &proposed_name,
+                    &self.session_id,
+                    None,
+                    Some(self),
+                )
                 .await?
         } else {
             let mounts = self
@@ -286,10 +304,20 @@ impl ContainerSandbox {
             )
             .map_err(SandboxError::Rejected)?;
             self.manager
-                .ensure_container(&self.labels, &proposed_name, Some(spec), None)
+                .ensure_container(
+                    &self.labels,
+                    &proposed_name,
+                    &self.session_id,
+                    Some(spec),
+                    None,
+                )
                 .await?
         };
+        let (name, identity) = binding;
         self.set_container_name(Some(name.clone()));
+        if let Ok(mut slot) = self.instance_identity.lock() {
+            *slot = Some(identity);
+        }
         Ok(name)
     }
 }
@@ -332,6 +360,54 @@ impl Sandbox for ContainerSandbox {
 
     fn workdir(&self) -> &Path {
         self.local.workdir()
+    }
+
+    fn instance_identity(&self) -> Option<String> {
+        self.instance_identity
+            .lock()
+            .ok()
+            .and_then(|identity| identity.clone())
+    }
+
+    async fn verify_binding(&self) -> Result<SandboxBindingState, SandboxError> {
+        let workspace = self.local.verify_binding().await?;
+        if !matches!(workspace, SandboxBindingState::Ready { .. }) {
+            return Ok(workspace);
+        }
+        let binding = {
+            let name = self.container_name();
+            let identity = self
+                .instance_identity
+                .lock()
+                .ok()
+                .and_then(|identity| identity.clone());
+            name.zip(identity)
+        };
+        let Some((name, expected)) = binding else {
+            return Ok(SandboxBindingState::Ready {
+                identity: self.local.instance_identity().unwrap_or_default(),
+            });
+        };
+        match self.manager.inspect_binding(&name).await? {
+            None => Ok(SandboxBindingState::Missing),
+            Some(info)
+                if info.running
+                    && SessionContainerLabels::from_labels(&info.labels)
+                        .ok()
+                        .as_ref()
+                        == Some(&self.labels) =>
+            {
+                if info.id == expected {
+                    Ok(SandboxBindingState::Ready { identity: expected })
+                } else {
+                    Ok(SandboxBindingState::Replaced {
+                        expected,
+                        actual: info.id,
+                    })
+                }
+            }
+            Some(_) => Ok(SandboxBindingState::Missing),
+        }
     }
 
     fn egress_proxy_enabled(&self) -> bool {

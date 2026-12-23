@@ -3,6 +3,8 @@
 //! Classifies model tool calls into built-in, custom, MCP, and web families.
 
 use ma_harness::events;
+use std::collections::HashSet;
+
 use ma_harness::policy::{
     EvaluatedPermission, McpToolBinding, ToolCatalog, is_delegation_tool_name,
     is_mcp_meta_tool_name, is_web_tool_name,
@@ -12,7 +14,10 @@ use ma_store::harness::{HarnessMcpToolStateWrite, HarnessToolCallWrite};
 use ma_store::sessions::NewSessionEvent;
 use serde_json::Value;
 
+mod mcp_call;
+
 use super::ModelOutputCommit;
+use super::mcp_retry_gate::{McpCallKey, McpRetryGate};
 use crate::harness::mcp_exposure::McpThreadExposure;
 use crate::harness::support::{completed_call, mcp_text_content, new_event, snapshot_sha256};
 
@@ -63,6 +68,8 @@ struct ToolCallCollector<'a> {
     thread_snapshot: &'a Value,
     invalid_tool_inputs: &'a std::collections::HashMap<String, String>,
     mcp_exposure: Option<&'a McpThreadExposure>,
+    mcp_retry_gate: &'a McpRetryGate,
+    allowed_mcp_keys: HashSet<McpCallKey>,
     meta_active: Vec<String>,
     ts: &'a str,
     state: ToolCallState,
@@ -206,88 +213,6 @@ impl ToolCallCollector<'_> {
         }
     }
 
-    fn record_deferred_mcp_call(
-        &mut self,
-        tool_call: &ToolCallOutput,
-        binding: &McpToolBinding,
-        evs: &mut Vec<NewSessionEvent>,
-    ) {
-        let draft = events::agent_mcp_tool_use(
-            &binding.tool_name,
-            &binding.server_name,
-            &tool_call.input,
-            Some("deny"),
-            self.ts,
-        );
-        let id = draft.id.clone();
-        evs.push(new_event(draft));
-        let error = deferred_mcp_not_active_message(&tool_call.name);
-        let result = events::agent_mcp_tool_result(&id, &mcp_text_content(&error), true, self.ts);
-        let result_id = result.id.clone();
-        evs.push(new_event(result));
-        self.state
-            .writes
-            .push(completed_call(&id, "mcp", &tool_call.name, result_id));
-    }
-
-    fn record_mcp_call(
-        &mut self,
-        tool_call: &ToolCallOutput,
-        binding: &McpToolBinding,
-        evs: &mut Vec<NewSessionEvent>,
-    ) {
-        let permission = self.context.permission(&tool_call.name);
-        let draft = events::agent_mcp_tool_use(
-            &binding.tool_name,
-            &binding.server_name,
-            &tool_call.input,
-            Some(permission.as_str()),
-            self.ts,
-        );
-        let id = draft.id.clone();
-        match permission {
-            EvaluatedPermission::Ask => {
-                evs.push(new_event(draft));
-                self.state.writes.push(open_call(
-                    &id,
-                    "mcp",
-                    &tool_call.name,
-                    "pending_confirmation",
-                    Some(snapshot_sha256(self.thread_snapshot)),
-                ));
-                self.state.blocking_ids.push(id);
-                self.state.has_pending_confirmation = true;
-            }
-            EvaluatedPermission::Deny => {
-                evs.push(new_event(draft));
-                let result = events::agent_mcp_tool_result(
-                    &id,
-                    &mcp_text_content(&tool_not_enabled(&tool_call.name)),
-                    true,
-                    self.ts,
-                );
-                let result_id = result.id.clone();
-                evs.push(new_event(result));
-                self.state
-                    .writes
-                    .push(completed_call(&id, "mcp", &tool_call.name, result_id));
-            }
-            EvaluatedPermission::Allow => {
-                evs.push(new_event(draft));
-                self.state
-                    .writes
-                    .push(open_call(&id, "mcp", &tool_call.name, "dispatched", None));
-                self.state.allow_mcp.push(PendingMcpCall {
-                    id,
-                    composed_name: tool_call.name.clone(),
-                    server_name: binding.server_name.clone(),
-                    tool_name: binding.tool_name.clone(),
-                    input: tool_call.input.clone(),
-                });
-            }
-        }
-    }
-
     fn record_custom_call(&mut self, tool_call: &ToolCallOutput, evs: &mut Vec<NewSessionEvent>) {
         let draft = events::agent_custom_tool_use(&tool_call.name, &tool_call.input, self.ts);
         let id = draft.id.clone();
@@ -405,22 +330,26 @@ pub(super) fn collect_tool_calls(
     evs: &mut Vec<NewSessionEvent>,
     ts: &str,
 ) -> ToolCallState {
-    collect_tool_calls_in(
+    let gate = McpRetryGate::from_events(commit.history_events, &commit.ctx.thread.id);
+    collect_tool_calls_with_gate(
         commit.tools,
         &commit.ctx.thread.agent_snapshot,
         commit.invalid_tool_inputs,
         commit.mcp_exposure,
+        &gate,
         &commit.output.tool_calls,
         evs,
         ts,
     )
 }
 
-pub(in crate::harness) fn collect_tool_calls_in(
+#[allow(clippy::too_many_arguments)]
+pub(in crate::harness) fn collect_tool_calls_with_gate(
     context: &ToolCatalog,
     thread_snapshot: &Value,
     invalid_tool_inputs: &std::collections::HashMap<String, String>,
     mcp_exposure: Option<&McpThreadExposure>,
+    mcp_retry_gate: &McpRetryGate,
     tool_calls: &[ToolCallOutput],
     evs: &mut Vec<NewSessionEvent>,
     ts: &str,
@@ -430,6 +359,8 @@ pub(in crate::harness) fn collect_tool_calls_in(
         thread_snapshot,
         invalid_tool_inputs,
         mcp_exposure,
+        mcp_retry_gate,
+        allowed_mcp_keys: HashSet::new(),
         meta_active: mcp_exposure
             .map(|exposure| exposure.plan.active_tools.clone())
             .unwrap_or_default(),

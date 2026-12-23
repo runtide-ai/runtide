@@ -58,10 +58,10 @@ Implement the official self-hosted work protocol in `ma-server`:
   environment's `/work/**` routes; issuance, rotation, and revocation through
   `/v1/runtide/admin/environments/{environment_id}/keys` (WorkspaceAdmin key) with a CLI wrapper,
   and audit records.
-- Admin extension routes for `/v1/runtide/admin/api_keys` (create/revoke) and
-  `/v1/runtide/admin/workspaces` (read/update the authenticated workspace), plus the
-  `RequireEnvironmentKey` and `RequireSessionToken` extractors (ADR 0010), with admin-key
-  authentication and audit records.
+- Canonical Admin extension routes (see [`admin-api.md`](admin-api.md)) for
+  `/v1/runtide/admin/api_keys` (create/revoke) and `/v1/runtide/admin/workspaces`
+  (read/PATCH-rename the authenticated workspace), plus the `RequireEnvironmentKey` and
+  `RequireSessionToken` extractors (ADR 0010), with admin-key authentication and audit records.
 - Claim-bound `sessions_token` capability: scoped to the claimed session's events, declared skills,
   attached files, attached memory stores, and its own work heartbeat/stop. Reclaim rotates the token
   and rejects stale writes with `412 Precondition Failed`.
@@ -215,10 +215,15 @@ capacity and degradation behavior for the target active-session count.
 
 ## Extended API surface (implemented)
 
-Contract for deployments and models: [ADR 0029](adr/0029-deployments-and-models-api.md).
+Contract for deployments and models: [ADR 0029](adr/0029-deployments-and-models-api.md), amended by
+[ADR 0057](adr/0057-multi-provider-model-catalog.md) (including its catalog discovery amendment).
 
-- `models` read-only list/get as a proxy to the configured Anthropic-compatible provider
-  (`GET /v1/models`, `GET /v1/models/{model_id}`, `?beta=true`).
+- `models` read-only list/get over configured Anthropic-compatible and OpenAI-compatible provider
+  profiles (`GET /v1/models`, `GET /v1/models/{model_id}`, `?beta=true`, optional `?provider=<id>`),
+  with optional `catalog` blocks decoupled from inference, native Anthropic passthrough, normalized
+  OpenAI-compatible catalog discovery, explicit model fallbacks, local pagination, and a bounded
+  5-minute per-provider cache with ETag/last-good retention plus a short unsupported-listing
+  negative-cache marker.
 - `deployments` + `deployment_runs`: create/list/get/update/archive/pause/unpause/run and run
   list/get, with strict pinned-schema validation, encrypted deployment GitHub resource tokens,
   synchronous manual runs that launch sessions, `sessions.deployment_id` linkage/filtering, and a

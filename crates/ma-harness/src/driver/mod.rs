@@ -12,15 +12,17 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::mcp_types::McpDiscoveredTool;
-use crate::model::ModelUsage;
 use crate::policy::{
     EvaluatedPermission, PermissionPolicy, ToolCatalog, active_mcp_server_names,
     is_delegation_tool_name, is_mcp_meta_tool_name,
 };
 use crate::provider::{ModelOutput, ModelProviderRoute, ProviderFailure};
+use crate::thinking::{ThinkingContentBlock, ThinkingContentPolicy};
 
+mod compaction;
 mod multiagent;
 mod step_input;
+pub use self::compaction::{CompactionTrigger, DriverCompaction};
 use self::multiagent::{snapshot_has_multiagent, validate_resolved_multiagent_snapshot};
 pub use self::step_input::DriverStepInput;
 
@@ -328,6 +330,8 @@ pub struct DriverStepOutput {
     pub output: ModelOutput,
     /// Pre-allocated `agent.thinking` preview event id, if emitted.
     pub thinking_event_id: Option<String>,
+    /// Completed readable reasoning blocks for optional `runtide.thinking` commits.
+    pub thinking_blocks: Vec<ThinkingContentBlock>,
     /// Pre-allocated `agent.message` preview event id, if emitted.
     pub message_event_id: Option<String>,
     /// Malformed tool call argument errors keyed by raw provider tool call id.
@@ -372,47 +376,6 @@ pub enum DriverError {
     Host(String),
 }
 
-/// Why context compaction was triggered for a step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompactionTrigger {
-    /// Pre-step output budgeting crossed the compaction threshold.
-    Threshold,
-    /// The provider rejected the request with a context-overflow failure.
-    ContextOverflow,
-}
-
-impl CompactionTrigger {
-    /// Stable wire/checkpoint identifier.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Threshold => "threshold",
-            Self::ContextOverflow => "context_overflow",
-        }
-    }
-}
-
-/// Completed context compaction checkpoint handed to [`HarnessHost::commit_compaction`].
-#[derive(Debug, Clone)]
-pub struct DriverCompaction {
-    /// Structured Markdown summary replacing earlier context in future projections.
-    pub summary: String,
-    /// Sequence of the last canonical event covered by `summary`.
-    pub boundary_seq: i64,
-    /// Id of the last covered event, when available.
-    pub boundary_event_id: Option<String>,
-    /// Estimated prompt tokens before compaction.
-    pub tokens_before: u64,
-    /// Reason compaction ran.
-    pub trigger: CompactionTrigger,
-    /// Provider id for the compaction model call.
-    pub provider_id: String,
-    /// Wire model id for the compaction model call.
-    pub wire_model: String,
-    /// Token usage reported by the compaction model call.
-    pub usage: ModelUsage,
-}
-
 /// Controlled control-plane ports passed to a [`HarnessDriver`].
 ///
 /// Drivers never receive direct database handles, KMS keys, Vault secrets, or HTTP contexts.
@@ -440,6 +403,14 @@ pub trait HarnessHost: Send + Sync {
 
     /// Recommended interval between periodic lease renewals during long steps.
     fn lease_renew_interval(&self) -> Duration;
+
+    /// Returns the immutable thinking-content policy snapshot for the next attempt.
+    ///
+    /// Hosts capture the deployment configuration at the attempt boundary; the
+    /// default keeps the optional ADR 0059 extension disabled.
+    fn thinking_content_policy(&self) -> ThinkingContentPolicy {
+        ThinkingContentPolicy::disabled()
+    }
 
     /// Optional context window override for a resolved model route.
     ///

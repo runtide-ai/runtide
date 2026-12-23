@@ -2,7 +2,9 @@
 //! CLI configuration tests.
 
 use super::*;
+use crate::logging::WorkerJsonEventFormatter;
 use secrecy::ExposeSecret;
+use serde_json::Value;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use tracing_subscriber::fmt::MakeWriter;
@@ -131,6 +133,8 @@ fn cli_flags_populate_worker_config() {
         "worker-9",
         "--concurrency",
         "4",
+        "--max-attachments",
+        "7",
         "--work-root",
         "/tmp/ma-work",
         "--poll-block-ms",
@@ -180,6 +184,7 @@ fn cli_flags_populate_worker_config() {
     );
     assert_eq!(config.worker_id, "worker-9");
     assert_eq!(config.concurrency, 4);
+    assert_eq!(config.max_attachments, Some(7));
     assert_eq!(config.work_root, PathBuf::from("/tmp/ma-work"));
     assert_eq!(config.poll_block_ms, 500);
     assert_eq!(config.reclaim_older_than_ms, -1);
@@ -219,6 +224,8 @@ fn minimal_flags_keep_worker_config_defaults() {
     let config = build_config(cli, Some("ma_env_env".to_owned())).expect("config builds");
     assert_eq!(config.environment_key.expose_secret(), "ma_env_minimal");
     assert_eq!(config.concurrency, 1);
+    assert_eq!(config.max_attachments, None);
+    assert_eq!(config.effective_max_attachments().expect("default cap"), 8);
     assert_eq!(config.poll_block_ms, 900);
     assert_eq!(config.reclaim_older_than_ms, 5_000);
     assert_eq!(config.heartbeat_ttl_seconds, 30);
@@ -321,6 +328,7 @@ fn help_lists_every_flag_and_env_variable() {
             "--environment-key-file",
             "--worker-id",
             "--concurrency",
+            "--max-attachments",
             "--work-root",
             "--poll-block-ms",
             "--reclaim-older-than-ms",
@@ -342,6 +350,7 @@ fn help_lists_every_flag_and_env_variable() {
             "--sandbox-container-egress",
             "MA_WORKER_ENVIRONMENT_KEY",
             "MA_WORKER_CONCURRENCY",
+            "MA_WORKER_MAX_ATTACHMENTS",
             "MA_DEPLOYMENT_PROFILE",
             "MA_SANDBOX_PROVIDER",
             "MA_SANDBOX_CONTAINER_IMAGE",
@@ -354,6 +363,34 @@ fn help_lists_every_flag_and_env_variable() {
             assert!(help.contains(expected), "help output missing {expected}");
         }
     }
+}
+
+#[test]
+fn max_attachments_flag_is_validated_against_concurrency_and_provider_cap() {
+    let cli = cli_from(&[
+        "--base-url",
+        "http://127.0.0.1:8080",
+        "--environment-id",
+        "env_1",
+        "--environment-key",
+        "ma_env_max",
+        "--deployment-profile",
+        "development",
+        "--concurrency",
+        "4",
+        "--max-attachments",
+        "2",
+    ])
+    .expect("flags parse");
+    let config = build_config(cli, Some("ma_env_max".to_owned())).expect("config builds");
+    assert_eq!(config.max_attachments, Some(2));
+    let error = config
+        .validate()
+        .expect_err("explicit cap below concurrency must fail startup");
+    assert!(
+        error.to_string().contains("MA_WORKER_MAX_ATTACHMENTS"),
+        "{error}"
+    );
 }
 
 #[test]

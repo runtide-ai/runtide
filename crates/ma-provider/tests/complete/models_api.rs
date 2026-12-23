@@ -89,37 +89,52 @@ async fn classifies_upstream_statuses_consistently_across_models_endpoints() {
 }
 
 #[tokio::test]
-async fn distinguishes_a_missing_model_from_an_unsupported_listing_route() {
-    let not_found = || {
-        MockResponse::provider_error(
-            axum::http::StatusCode::NOT_FOUND,
-            "not_found_error",
-            "no such model for account acct_secret_123",
-        )
-    };
-    let mock = MockProvider::start(vec![not_found(), not_found()]).await;
-    let client = models_client_at(&mock.base_url());
+async fn missing_model_get_does_not_mark_provider_catalog_unsupported() {
+    for status in [
+        axum::http::StatusCode::NOT_FOUND,
+        axum::http::StatusCode::METHOD_NOT_ALLOWED,
+        axum::http::StatusCode::NOT_IMPLEMENTED,
+    ] {
+        let mock = MockProvider::start(vec![
+            MockResponse::provider_error(
+                status,
+                "not_found_error",
+                "no such model for account acct_secret_123",
+            ),
+            MockResponse::json(axum::http::StatusCode::OK, list_body()),
+            MockResponse::json(
+                axum::http::StatusCode::OK,
+                json!({"id": "claude-sonnet-4-6"}),
+            ),
+        ])
+        .await;
+        let client = models_client_at(&mock.base_url());
 
-    let missing = client
-        .get_model("claude-removed", false)
-        .await
-        .expect_err("single-resource route reports the missing model");
-    assert_eq!(missing, ModelsError::NotFound("model not found".to_owned()));
-    let listing = client
-        .list_models(&ModelListQuery::default())
-        .await
-        .expect_err("list route reports an unsupported listing API");
-    assert_eq!(
-        listing,
-        ModelsError::NotFound("model provider does not support listing models".to_owned())
-    );
+        let missing = client
+            .get_model("claude-removed", false)
+            .await
+            .expect_err("single-resource route reports the missing model");
+        assert_eq!(missing, ModelsError::NotFound("model not found".to_owned()));
+        assert!(!missing.to_string().contains("acct_secret_123"));
 
-    let requests = mock.requests();
-    assert_eq!(requests[0].path, "/v1/models/claude-removed");
-    assert_eq!(requests[1].path, "/v1/models");
-    for message in [missing.to_string(), listing.to_string()] {
-        assert!(!message.contains("acct_secret_123"), "{message}");
-        assert_no_leaks(&message, &mock);
+        let listing = client
+            .list_models(&ModelListQuery::default())
+            .await
+            .expect("a missing model must not poison the catalog listing");
+        assert_eq!(listing["data"][0]["id"], "claude-sonnet-4-6");
+        let found = client
+            .get_model("claude-sonnet-4-6", false)
+            .await
+            .expect("later get still probes upstream");
+        assert_eq!(found["id"], "claude-sonnet-4-6");
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3, "{status}");
+        assert_eq!(requests[0].path, "/v1/models/claude-removed");
+        assert_eq!(requests[1].path, "/v1/models");
+        assert_eq!(requests[2].path, "/v1/models/claude-sonnet-4-6");
+        assert_no_leaks(&missing.to_string(), &mock);
+        assert_no_leaks(&listing.to_string(), &mock);
     }
 }
 

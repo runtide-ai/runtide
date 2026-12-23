@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tracing::{debug, warn};
 
-use super::super::super::contract::SandboxError;
+use super::super::super::contract::{ReapedSandbox, SandboxError};
 use super::super::super::session::{ObservedContainer, plan_orphan_cleanup};
 use super::super::provision::{ProvisionCleanup, cleanup_provision};
 use super::{ClaimKey, Instant, RuntimeError, SessionContainerManager};
@@ -34,7 +34,7 @@ impl SessionContainerManager {
     }
 
     /// Reclaims containers that have been idle longer than the configured timeout.
-    pub(crate) async fn reap_idle(&self, now: Instant) -> Result<(), SandboxError> {
+    pub(crate) async fn reap_idle(&self, now: Instant) -> Result<Vec<ReapedSandbox>, SandboxError> {
         let timeout = self.lifecycle.idle_timeout;
         let due: Vec<(ClaimKey, String)> = {
             let state = self.lock_state();
@@ -48,6 +48,7 @@ impl SessionContainerManager {
                 .map(|(key, entry)| (key.clone(), entry.name.clone()))
                 .collect()
         };
+        let mut reports = Vec::new();
         for (key, name) in due {
             let entry = {
                 let mut state = self.lock_state();
@@ -68,6 +69,12 @@ impl SessionContainerManager {
             match self.force_remove(&name).await {
                 Ok(()) => {
                     debug!(container = %name, "reclaimed idle session container");
+                    reports.push(ReapedSandbox {
+                        work_id: entry.labels.work_id().to_owned(),
+                        claim_generation: entry.labels.claim_generation(),
+                        session_id: entry.session_id.clone(),
+                        instance_identity: entry.identity.clone(),
+                    });
                     if let Some(cleanup) = entry.cleanup.take() {
                         cleanup_provision(self.runtime.as_ref(), cleanup).await;
                     }
@@ -85,7 +92,7 @@ impl SessionContainerManager {
                 }
             }
         }
-        Ok(())
+        Ok(reports)
     }
 
     /// Startup orphan reconciliation before claiming new work.
@@ -208,5 +215,16 @@ impl SessionContainerManager {
         if let Some(error) = last_error {
             warn!(container = %name, error = %error, "failed to remove stale session container");
         }
+    }
+
+    /// Inspects one tracked container for worker binding verification.
+    pub(crate) async fn inspect_binding(
+        &self,
+        name: &str,
+    ) -> Result<Option<super::super::backend::ContainerInspect>, SandboxError> {
+        self.runtime
+            .inspect(name)
+            .await
+            .map_err(|error| SandboxError::Rejected(format!("container inspect failed: {error}")))
     }
 }

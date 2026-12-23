@@ -17,9 +17,7 @@ use crate::state::AppState;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ModelPriceRequest {
-    provider_id: String,
-    model: String,
+struct ModelPriceBody {
     #[serde(default)]
     input_micros_per_million: i64,
     #[serde(default)]
@@ -73,22 +71,23 @@ pub(crate) async fn get_model_price(
     Ok(Json(model_price_json(&row)))
 }
 
-/// `POST|PUT /v1/runtide/admin/model_prices`
+/// `PUT /v1/runtide/admin/model_prices/{provider_id}/{model}` (item upsert)
 pub(crate) async fn upsert_model_price(
     State(state): State<AppState>,
     Extension(context): Extension<AuthContext>,
+    Path((provider_id, model)): Path<(String, String)>,
     body: axum::body::Bytes,
 ) -> ApiResult<Json<Value>> {
     require_admin(&context)?;
-    let request: ModelPriceRequest = serde_json::from_slice(&body)
+    let request: ModelPriceBody = serde_json::from_slice(&body)
         .map_err(|error| ApiFailure(ApiError::InvalidRequest(error.to_string())))?;
     let row = state
         .store
         .upsert_model_price(
             context.workspace_id.as_str(),
             &ModelPriceUpsert {
-                provider_id: request.provider_id,
-                model: request.model,
+                provider_id,
+                model,
                 input_micros_per_million: request.input_micros_per_million,
                 output_micros_per_million: request.output_micros_per_million,
                 cache_read_micros_per_million: request.cache_read_micros_per_million,

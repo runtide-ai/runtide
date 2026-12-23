@@ -17,7 +17,7 @@ use super::io::{
 };
 use super::{
     AbortOnDrop, AcpOpenRequest, AcpStepEvent, AcpStepStream, AcpTransport, AcpTransportError,
-    StdioAcpConfig,
+    StdioAcpConfig, prompt_outcome_unknown,
 };
 use crate::acp::protocol::{JsonRpcFrame, JsonRpcRequest, RequestId};
 use crate::acp::standard::{
@@ -109,18 +109,6 @@ async fn spawn_child(config: &StdioAcpConfig) -> Result<SpawnedChild, AcpTranspo
     })
 }
 
-async fn setup_prompt_turn(
-    spawned: &mut SpawnedChild,
-    config: &StdioAcpConfig,
-    request: AcpOpenRequest,
-) -> Result<(SessionId, RequestId), AcpTransportError> {
-    let (session_id, prompt_id) = setup_session(spawned, config, &request).await?;
-    let prompt_frame = build_prompt_request(prompt_id.clone(), &session_id, request.replay_prompt)
-        .map_err(AcpTransportError::from_protocol)?;
-    write_line(&mut spawned.stdin, &prompt_frame).await?;
-    Ok((session_id, prompt_id))
-}
-
 fn open_timeout_error() -> AcpTransportError {
     AcpTransportError::retryable("ACP stdio transport open timed out")
 }
@@ -197,13 +185,28 @@ impl AcpTransport for StdioAcpTransport {
         timeout: Duration,
     ) -> Result<Box<dyn AcpStepStream>, AcpTransportError> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let mut stream = self.open_session(request, timeout).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Err(error) = stream.start_prompt(remaining).await {
+            let _ = stream.close().await;
+            return Err(error);
+        }
+        Ok(stream)
+    }
+
+    async fn open_session(
+        &self,
+        request: AcpOpenRequest,
+        timeout: Duration,
+    ) -> Result<Box<dyn AcpStepStream>, AcpTransportError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut spawned = match tokio::time::timeout_at(deadline, spawn_child(&self.config)).await {
             Ok(result) => result?,
             Err(_) => return Err(open_timeout_error()),
         };
         let opened = tokio::time::timeout_at(
             deadline,
-            setup_prompt_turn(&mut spawned, &self.config, request),
+            setup_session(&mut spawned, &self.config, &request),
         )
         .await;
         let (session_id, prompt_id) = match opened {
@@ -217,12 +220,22 @@ impl AcpTransport for StdioAcpTransport {
                 return Err(open_timeout_error());
             }
         };
+        let prompt_frame =
+            match build_prompt_request(prompt_id.clone(), &session_id, request.replay_prompt) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    spawned.shutdown().await;
+                    return Err(AcpTransportError::from_protocol(error));
+                }
+            };
         Ok(Box::new(StdioAcpStream {
             child: spawned.child,
             stdin: Some(spawned.stdin),
             stdout: spawned.stdout,
             session_id,
             prompt_id,
+            prompt_frame: Some(prompt_frame),
+            prompt_started: false,
             permission_mode: self.config.permission_mode,
             stderr: spawned.stderr,
             stderr_task: spawned.stderr_task,
@@ -289,6 +302,8 @@ struct StdioAcpStream {
     stdout: BufReader<ChildStdout>,
     session_id: SessionId,
     prompt_id: RequestId,
+    prompt_frame: Option<JsonRpcFrame>,
+    prompt_started: bool,
     permission_mode: AcpPermissionMode,
     stderr: Arc<Mutex<String>>,
     stderr_task: AbortOnDrop,
@@ -363,6 +378,30 @@ impl AcpStepStream for StdioAcpStream {
                     )));
                 }
             }
+        }
+    }
+
+    async fn start_prompt(&mut self, timeout: Duration) -> Result<(), AcpTransportError> {
+        if self.prompt_started {
+            return Err(AcpTransportError::terminal(
+                "ACP stdio prompt was already started",
+            ));
+        }
+        let Some(prompt_frame) = self.prompt_frame.take() else {
+            return Err(AcpTransportError::terminal(
+                "ACP stdio prompt frame is missing",
+            ));
+        };
+        self.prompt_started = true;
+        let Some(stdin) = self.stdin.as_mut() else {
+            return Err(prompt_outcome_unknown(
+                "ACP subprocess stdin is closed before prompt dispatch",
+            ));
+        };
+        match tokio::time::timeout(timeout, write_line(stdin, &prompt_frame)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(prompt_outcome_unknown(error.message)),
+            Err(_) => Err(prompt_outcome_unknown("ACP stdio prompt write timed out")),
         }
     }
 

@@ -24,6 +24,7 @@ use super::super::{
     ConfirmedMcpCall, ConfirmedWebCall, HarnessError, HarnessRuntime, UNKNOWN_TOOL_RESULT,
 };
 use super::RecoveryAction;
+use crate::runtime_settings::RuntimeSettingsOverrides;
 
 #[derive(Default)]
 pub(in crate::harness) struct OpenCallSettlement {
@@ -265,13 +266,20 @@ impl HarnessRuntime {
             },
         )
         .await?;
+        let overrides = self.load_runtime_overrides(&lease.workspace_id).await?;
         for confirmed in confirmed_web {
-            if !self.execute_confirmed_web(lease, ctx, confirmed).await? {
+            if !self
+                .execute_confirmed_web(lease, ctx, confirmed, overrides)
+                .await?
+            {
                 return Ok(RecoveryAction::Done);
             }
         }
         for confirmed in confirmed_mcp {
-            if !self.execute_confirmed_mcp(lease, ctx, confirmed).await? {
+            if !self
+                .execute_confirmed_mcp(lease, ctx, confirmed, overrides)
+                .await?
+            {
                 return Ok(RecoveryAction::Done);
             }
         }
@@ -300,9 +308,15 @@ impl HarnessRuntime {
         lease: &HarnessLease,
         ctx: &ThreadContext,
         confirmed: ConfirmedWebCall,
+        overrides: RuntimeSettingsOverrides,
     ) -> Result<bool, HarnessError> {
-        let outcome =
-            Box::pin(self.execute_web_call_fenced(lease, &confirmed.name, confirmed.input)).await?;
+        let outcome = Box::pin(self.execute_web_call_fenced(
+            lease,
+            &confirmed.name,
+            confirmed.input,
+            overrides,
+        ))
+        .await?;
         let Some(execution) = outcome else {
             self.cancel_after_interrupt(lease, ctx).await?;
             return Ok(false);
@@ -336,6 +350,7 @@ impl HarnessRuntime {
         lease: &HarnessLease,
         ctx: &ThreadContext,
         confirmed: ConfirmedMcpCall,
+        overrides: RuntimeSettingsOverrides,
     ) -> Result<bool, HarnessError> {
         let effective = ctx.effective_session_for_thread();
         let outcome = Box::pin(self.execute_mcp_call_fenced(
@@ -344,6 +359,7 @@ impl HarnessRuntime {
             &confirmed.server_name,
             &confirmed.tool_name,
             confirmed.input,
+            overrides,
         ))
         .await?;
         let Some((content, is_error)) = outcome else {

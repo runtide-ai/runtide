@@ -146,6 +146,8 @@ pub(super) fn project_span(
                 )));
                 calls.push((inner.id.clone(), name.to_owned()));
             }
+            // Extension thinking content is display/audit data only and never model context.
+            crate::events::RUNTIDE_THINKING_EVENT_TYPE => {}
             "agent.mcp_tool_use" => {
                 let Some(name) = data_str(&inner.data, "name") else {
                     continue;

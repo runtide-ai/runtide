@@ -58,21 +58,25 @@ pub(crate) fn build_provider_client() -> Result<Client, String> {
         .map_err(|error| error.message().to_owned())
 }
 
-pub(crate) fn validate_anthropic_base_url(raw: &str) -> Result<String, String> {
+/// Validates a provider base URL against outbound URL policy.
+///
+/// Credentials, query strings, and fragments are rejected; `https` is required except for
+/// loopback `http` development endpoints.
+pub fn validate_provider_base_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("anthropic base URL must not be empty".to_owned());
+        return Err("provider base URL must not be empty".to_owned());
     }
     let parsed =
-        Url::parse(trimmed).map_err(|_| "anthropic base URL is not a valid URL".to_owned())?;
+        Url::parse(trimmed).map_err(|_| "provider base URL is not a valid URL".to_owned())?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("anthropic base URL must not contain credentials".to_owned());
+        return Err("provider base URL must not contain credentials".to_owned());
     }
     if parsed.query().is_some() {
-        return Err("anthropic base URL must not contain a query string".to_owned());
+        return Err("provider base URL must not contain a query string".to_owned());
     }
     if parsed.fragment().is_some() {
-        return Err("anthropic base URL must not contain a fragment".to_owned());
+        return Err("provider base URL must not contain a fragment".to_owned());
     }
     let loopback = matches!(
         parsed.host(),
@@ -87,13 +91,13 @@ pub(crate) fn validate_anthropic_base_url(raw: &str) -> Result<String, String> {
     match parsed.scheme() {
         "https" => {
             if parsed.host().is_none() {
-                return Err("anthropic base URL must include a host".to_owned());
+                return Err("provider base URL must include a host".to_owned());
             }
             Ok(trimmed.to_owned())
         }
         "http" if loopback => Ok(trimmed.to_owned()),
-        "http" => Err("anthropic base URL must use https".to_owned()),
-        _ => Err("anthropic base URL must use http or https".to_owned()),
+        "http" => Err("provider base URL must use https".to_owned()),
+        _ => Err("provider base URL must use http or https".to_owned()),
     }
 }
 

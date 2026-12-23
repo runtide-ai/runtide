@@ -35,6 +35,7 @@ pub(super) async fn run_attempt(
     route: &dyn ModelProviderRoute,
     system: &str,
     user: &str,
+    model_timeout: Duration,
 ) -> Result<AttemptOutcome, HarnessError> {
     let request = ModelRequest {
         system: system.to_owned(),
@@ -53,7 +54,7 @@ pub(super) async fn run_attempt(
             )));
         }
     };
-    let timeout = tokio::time::sleep(runtime.model_timeout);
+    let timeout = tokio::time::sleep(model_timeout);
     tokio::pin!(timeout);
     let mut interrupt_tick = tokio::time::interval(JUDGE_INTERRUPT_POLL);
     interrupt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

@@ -9,6 +9,7 @@ mod egress;
 mod fd;
 mod kubernetes;
 mod local;
+mod local_io;
 mod local_shell;
 #[path = "egress/proxy_process.rs"]
 pub(crate) mod proxy_process;
@@ -30,10 +31,11 @@ pub(crate) use container::{
     validate_container_cpus, validate_container_disk_mb, validate_container_image,
     validate_container_memory_mb, validate_container_pids_limit, validate_container_runtime,
 };
+pub(crate) use contract::HYDRATION_MARKER_PATH;
 pub(crate) use contract::MAX_TOOL_TIMEOUT_MS;
 pub use contract::{
-    LocalSandboxFactory, LocalSandboxOptions, Sandbox, SandboxCapabilities, SandboxError,
-    SandboxFactory, SandboxIsolation, ToolExecution,
+    LocalSandboxFactory, LocalSandboxOptions, ReapedSandbox, Sandbox, SandboxBindingState,
+    SandboxCapabilities, SandboxError, SandboxFactory, SandboxIsolation, ToolExecution,
 };
 pub use egress::{
     CredentialBinding, DEFAULT_HTTPS_PORT, EgressAllowEntry, EgressConfig, EgressConfigError,

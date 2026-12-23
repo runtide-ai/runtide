@@ -314,6 +314,7 @@ async fn discovery_allows_64_pages_and_rejects_page_65_before_requesting_it() {
         .await
         .expect_err("65th page must fail");
     assert_eq!(error.kind, mcp::McpErrorKind::Connection);
+    assert!(!error.is_discovery_transient(), "{error}");
     assert!(
         error.message.contains("MA_MCP_MAX_LIST_PAGES (64)"),
         "{error}"
@@ -448,6 +449,7 @@ async fn discovery_enforces_page_response_cap_before_parsing() {
         .await
         .expect_err("raw page above effective cap must fail");
     assert_eq!(error.kind, mcp::McpErrorKind::Connection);
+    assert!(!error.is_discovery_transient(), "{error}");
     assert!(
         error
             .message
@@ -497,9 +499,63 @@ async fn discovery_deadline_covers_connection_and_pages() {
         .await
         .expect_err("held page must time out");
     assert_eq!(error.kind, mcp::McpErrorKind::Connection);
+    assert!(error.is_discovery_transient(), "{error}");
     assert!(
         error.message.contains("MA_MCP_DISCOVERY_TIMEOUT_SECONDS"),
         "{error}"
     );
     assert!(error.message.contains("timed out"), "{error}");
+}
+
+#[tokio::test]
+async fn discovery_failure_classification_separates_transient_and_permanent() {
+    let policy = mcp::list_tools_with_limits(
+        "ssh://example.com/mcp",
+        None,
+        false,
+        &[],
+        &McpDiscoveryLimits::default(),
+    )
+    .await
+    .expect_err("unsupported scheme is rejected");
+    assert_eq!(policy.kind, mcp::McpErrorKind::Connection);
+    assert!(!policy.is_discovery_transient(), "{policy}");
+
+    let private = mcp::list_tools_with_limits(
+        "https://169.254.169.254/mcp",
+        None,
+        true,
+        &[],
+        &McpDiscoveryLimits::default(),
+    )
+    .await
+    .expect_err("non-global production target is rejected");
+    assert!(!private.is_discovery_transient(), "{private}");
+
+    let limit_tools = (0..=2048)
+        .map(|index| simple_tool(&format!("t{index}")))
+        .collect::<Vec<_>>();
+    let server = MockDiscovery::start(vec![PageSpec::new(limit_tools, None)]).await;
+    let limit_error = discover(&server, McpDiscoveryLimits::default())
+        .await
+        .expect_err("over-limit catalog is permanent");
+    assert!(!limit_error.is_discovery_transient(), "{limit_error}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+    let refused = mcp::list_tools_with_limits(
+        &format!("http://{addr}/mcp"),
+        None,
+        false,
+        &[],
+        &McpDiscoveryLimits {
+            timeout: Duration::from_secs(2),
+            ..McpDiscoveryLimits::default()
+        },
+    )
+    .await
+    .expect_err("refused connection is transient");
+    assert_eq!(refused.kind, mcp::McpErrorKind::Connection);
+    assert!(refused.is_discovery_transient(), "{refused}");
 }

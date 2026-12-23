@@ -61,6 +61,10 @@ pub(crate) enum Reply {
     Disconnect,
     /// Accept the connection and never answer, so callers observe a transport timeout.
     Hang,
+    /// Wait on the gate, then write SSE frames and keep the connection open.
+    GatedKeepOpen(Arc<Notify>, Vec<Vec<u8>>),
+    /// Wait before serving the inner reply, so tests can observe an in-flight request.
+    Delayed(Duration, Box<Reply>),
 }
 
 impl Reply {
@@ -321,27 +325,43 @@ async fn serve_connection(
             body: String::from_utf8_lossy(&body).to_string(),
         });
     state.notifications.notify_waiters();
-    match reply {
-        Reply::Disconnect => {}
-        Reply::Hang => std::future::pending::<()>().await,
-        Reply::Json(status, value) => {
-            write_response(&mut socket, status, "application/json", &value.to_string()).await?;
-        }
-        Reply::Body(status, bytes) => {
-            write_body(
-                &mut socket,
-                status,
-                "application/octet-stream",
-                &bytes,
-                true,
-            )
-            .await?;
-        }
-        Reply::Stream(frames) => {
-            write_stream(&mut socket, &frames, false).await?;
-        }
-        Reply::KeepOpen(frames) => {
-            write_stream(&mut socket, &frames, true).await?;
+    let mut reply = reply;
+    loop {
+        match reply {
+            Reply::Delayed(delay, inner) => {
+                let _ = tokio::time::timeout(delay, std::future::pending::<()>()).await;
+                reply = *inner;
+            }
+            Reply::Disconnect => break,
+            Reply::Hang => std::future::pending::<()>().await,
+            Reply::GatedKeepOpen(gate, frames) => {
+                gate.notified().await;
+                write_stream(&mut socket, &frames, true).await?;
+                break;
+            }
+            Reply::Json(status, value) => {
+                write_response(&mut socket, status, "application/json", &value.to_string()).await?;
+                break;
+            }
+            Reply::Body(status, bytes) => {
+                write_body(
+                    &mut socket,
+                    status,
+                    "application/octet-stream",
+                    &bytes,
+                    true,
+                )
+                .await?;
+                break;
+            }
+            Reply::Stream(frames) => {
+                write_stream(&mut socket, &frames, false).await?;
+                break;
+            }
+            Reply::KeepOpen(frames) => {
+                write_stream(&mut socket, &frames, true).await?;
+                break;
+            }
         }
     }
     let _ = socket.flush().await;

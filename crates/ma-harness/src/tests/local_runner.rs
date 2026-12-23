@@ -25,6 +25,8 @@ use crate::model::{
 use crate::provider::{ModelProviderRoute, ModelRequest, ProviderFailure, ToolCallOutput};
 
 mod confirmations;
+#[path = "local_runner/orphan_tools.rs"]
+mod orphan_tools;
 
 const THREAD: &str = "thread_local";
 
@@ -53,6 +55,7 @@ fn text(body: &str) -> Reply {
 struct ScriptedRoute {
     replies: Mutex<VecDeque<Reply>>,
     calls: AtomicUsize,
+    requests: Mutex<Vec<Arc<ModelRequest>>>,
 }
 
 impl ScriptedRoute {
@@ -60,11 +63,16 @@ impl ScriptedRoute {
         Arc::new(Self {
             replies: Mutex::new(replies.into()),
             calls: AtomicUsize::new(0),
+            requests: Mutex::new(Vec::new()),
         })
     }
 
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+
+    fn requests(&self) -> Vec<Arc<ModelRequest>> {
+        self.requests.lock().expect("requests lock").clone()
     }
 }
 
@@ -94,9 +102,10 @@ impl ModelProviderRoute for ScriptedRoute {
 
     async fn stream(
         &self,
-        _request: Arc<ModelRequest>,
+        request: Arc<ModelRequest>,
     ) -> Result<ModelEventStream, ProviderFailure> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.requests.lock().expect("requests lock").push(request);
         let reply = self
             .replies
             .lock()

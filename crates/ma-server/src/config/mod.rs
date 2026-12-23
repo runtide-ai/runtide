@@ -50,12 +50,15 @@ const ENV_CLI_API_KEY: &str = "MA_API_KEY";
 const ENV_ANTHROPIC_BASE_URL: &str = "ANTHROPIC_BASE_URL";
 const ENV_ANTHROPIC_API_KEY: &str = "ANTHROPIC_API_KEY";
 const ENV_MODEL_PROVIDER: &str = "MA_MODEL_PROVIDER";
+const ENV_MODEL_PROVIDERS_JSON: &str = "MA_MODEL_PROVIDERS_JSON";
 const ENV_MA_ANTHROPIC_API_KEY: &str = "MA_ANTHROPIC_API_KEY";
 const ENV_MA_ANTHROPIC_BASE_URL: &str = "MA_ANTHROPIC_BASE_URL";
 const ENV_HARNESS_LEASE_TTL_SECONDS: &str = "MA_HARNESS_LEASE_TTL_SECONDS";
 const ENV_HARNESS_MAX_MODEL_ATTEMPTS: &str = "MA_HARNESS_MAX_MODEL_ATTEMPTS";
 const ENV_HARNESS_MODEL_TIMEOUT_SECONDS: &str = "MA_HARNESS_MODEL_TIMEOUT_SECONDS";
 const ENV_HARNESS_CONCURRENCY: &str = "MA_HARNESS_CONCURRENCY";
+const ENV_THINKING_CONTENT_ENABLED: &str = "MA_THINKING_CONTENT_ENABLED";
+const ENV_THINKING_CONTENT_MAX_BYTES: &str = "MA_THINKING_CONTENT_MAX_BYTES";
 const ENV_MCP_ALLOWED_HOSTS: &str = "MA_MCP_ALLOWED_HOSTS";
 const ENV_MCP_DISCOVERY_TIMEOUT_SECONDS: &str = "MA_MCP_DISCOVERY_TIMEOUT_SECONDS";
 const ENV_MCP_MAX_LIST_PAGES: &str = "MA_MCP_MAX_LIST_PAGES";
@@ -70,8 +73,8 @@ const ENV_MCP_LIST_CACHE_TTL_SECONDS: &str = "MA_MCP_LIST_CACHE_TTL_SECONDS";
 const ENV_MCP_LIST_CACHE_MAX_BYTES: &str = "MA_MCP_LIST_CACHE_MAX_BYTES";
 const ENV_MCP_LIST_CACHE_MAX_ENTRIES: &str = "MA_MCP_LIST_CACHE_MAX_ENTRIES";
 const DEFAULT_MCP_LOAD_MODE: &str = "auto";
-const DEFAULT_MCP_MAX_EAGER_TOOLS: usize = 24;
-const DEFAULT_MCP_MAX_EAGER_CATALOG_BYTES: usize = 32_768;
+pub(crate) const DEFAULT_MCP_MAX_EAGER_TOOLS: usize = 24;
+pub(crate) const DEFAULT_MCP_MAX_EAGER_CATALOG_BYTES: usize = 32_768;
 const ENV_MCP_LOAD_MODE: &str = "MA_MCP_LOAD_MODE";
 const ENV_MCP_MAX_EAGER_TOOLS: &str = "MA_MCP_MAX_EAGER_TOOLS";
 const ENV_MCP_MAX_EAGER_CATALOG_BYTES: &str = "MA_MCP_MAX_EAGER_CATALOG_BYTES";
@@ -105,9 +108,11 @@ const DEFAULT_MODEL_PROVIDER: &str = "anthropic";
 const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 const DEFAULT_HARNESS_LEASE_TTL_SECONDS: i64 = 30;
 const MIN_HARNESS_LEASE_TTL_SECONDS: i64 = 3;
-const DEFAULT_HARNESS_MAX_MODEL_ATTEMPTS: u32 = 3;
-const DEFAULT_HARNESS_MODEL_TIMEOUT_SECONDS: u64 = 300;
+pub(crate) const DEFAULT_HARNESS_MAX_MODEL_ATTEMPTS: u32 = 3;
+pub(crate) const DEFAULT_HARNESS_MODEL_TIMEOUT_SECONDS: u64 = 300;
 const DEFAULT_HARNESS_CONCURRENCY: u32 = 4;
+pub(crate) const DEFAULT_THINKING_CONTENT_MAX_BYTES: usize =
+    ma_harness::ThinkingContentPolicy::DEFAULT_MAX_BYTES;
 const DEFAULT_RETENTION_INTERVAL_SECONDS: u64 = 300;
 const DEFAULT_OIDC_WORKSPACE_CLAIM: &str = "workspace_id";
 const DEFAULT_OIDC_ROLES_CLAIM: &str = "roles";
@@ -116,14 +121,11 @@ const DEFAULT_OTEL_SERVICE_NAME: &str = "ma-server";
 const DEFAULT_OTEL_SAMPLE_RATE: f64 = 1.0;
 const DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE: u32 = 600;
 const DEFAULT_AUTH_MAX_CONCURRENT: u32 = 128;
-const DEFAULT_WEB_TIMEOUT_SECONDS: u64 = 30;
-const DEFAULT_WEB_FETCH_MAX_BYTES: usize = 1024 * 1024;
-const DEFAULT_WEB_FETCH_MAX_REDIRECTS: usize = 3;
-const MAX_WEB_FETCH_MAX_REDIRECTS: usize = 10;
-const DEFAULT_MULTIAGENT_MAX_CONCURRENT_THREADS: u32 = 8;
-const MAX_MULTIAGENT_MAX_CONCURRENT_THREADS: u32 = 25;
-const DEFAULT_MULTIAGENT_MAX_THREADS_PER_SESSION: u32 = 64;
-const MAX_MULTIAGENT_MAX_THREADS_PER_SESSION: u32 = 1000;
+pub(crate) const DEFAULT_WEB_TIMEOUT_SECONDS: u64 = 30;
+pub(crate) const DEFAULT_WEB_FETCH_MAX_BYTES: usize = 1024 * 1024;
+pub(crate) const DEFAULT_WEB_FETCH_MAX_REDIRECTS: usize = 3;
+pub(crate) const DEFAULT_MULTIAGENT_MAX_CONCURRENT_THREADS: u32 = 8;
+pub(crate) const DEFAULT_MULTIAGENT_MAX_THREADS_PER_SESSION: u32 = 64;
 const DEFAULT_MCP_DISCOVERY_TIMEOUT_SECONDS: u64 =
     ma_harness::mcp::DEFAULT_MCP_DISCOVERY_TIMEOUT_SECONDS;
 const DEFAULT_MCP_MAX_LIST_PAGES: usize = ma_harness::mcp::DEFAULT_MCP_MAX_LIST_PAGES;
@@ -174,7 +176,6 @@ impl LogFormat {
         }
     }
 }
-
 /// Errors returned while loading [`Config`].
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ConfigError {
@@ -210,7 +211,8 @@ pub struct OidcConfig {
     pub jwks_uri: String,
     /// Claim name carrying the workspace identifier.
     pub workspace_claim: String,
-    /// Claim name carrying role names used only for initial provisioning.
+    /// Claim name carrying role names; OIDC role claims never grant Workspace
+    /// roles (membership `principal_roles` is authoritative).
     pub roles_claim: String,
     /// Claim name carrying the external subject.
     pub subject_claim: String,
@@ -283,6 +285,10 @@ pub struct Config {
     pub s3_secret_access_key: Option<SecretString>,
     /// Default model provider id.
     pub model_provider: String,
+    /// Effective model provider profiles (ADR 0057).
+    pub model_providers: Vec<ma_provider::ModelProviderProfile>,
+    /// Whether `model_providers` came from explicit `MA_MODEL_PROVIDERS_JSON`.
+    pub model_providers_explicit: bool,
     /// Anthropic API key (server-side only).
     pub anthropic_api_key: Option<SecretString>,
     /// Anthropic Messages base URL.
@@ -297,6 +303,12 @@ pub struct Config {
     pub harness_model_timeout_seconds: u64,
     /// Number of concurrent harness run workers.
     pub harness_concurrency: u32,
+    /// Deployment-default enablement for the opt-in `runtide.thinking` extension (ADR 0059).
+    ///
+    /// Workspaces may override enablement at runtime through the Runtide extension API.
+    pub thinking_content_enabled: bool,
+    /// Maximum UTF-8 bytes per readable thinking block (1024..=1048576).
+    pub thinking_content_max_bytes: usize,
     /// Explicitly allowlisted MCP hostnames in production.
     pub mcp_allowed_hosts: Vec<String>,
     /// Bounded MCP discovery limits (ADR 0053 Phase 1).
@@ -381,6 +393,8 @@ impl fmt::Debug for Config {
                 &redacted(&self.s3_secret_access_key),
             )
             .field("model_provider", &self.model_provider)
+            .field("model_providers", &self.model_providers)
+            .field("model_providers_explicit", &self.model_providers_explicit)
             .field("anthropic_api_key", &redacted(&self.anthropic_api_key))
             .field("anthropic_base_url", &self.anthropic_base_url)
             .field("harness_lease_ttl_seconds", &self.harness_lease_ttl_seconds)
@@ -393,6 +407,11 @@ impl fmt::Debug for Config {
                 &self.harness_model_timeout_seconds,
             )
             .field("harness_concurrency", &self.harness_concurrency)
+            .field("thinking_content_enabled", &self.thinking_content_enabled)
+            .field(
+                "thinking_content_max_bytes",
+                &self.thinking_content_max_bytes,
+            )
             .field("mcp_allowed_hosts", &self.mcp_allowed_hosts)
             .field("mcp_discovery", &self.mcp_discovery)
             .field("mcp_exposure", &self.mcp_exposure)
@@ -439,18 +458,31 @@ impl Config {
             .as_ref()
             .unwrap_or(&self.database_url)
     }
+
+    /// Returns the thinking-content extension policy snapshot for new attempts.
+    #[must_use]
+    pub fn thinking_content_policy(&self) -> ma_harness::ThinkingContentPolicy {
+        ma_harness::ThinkingContentPolicy {
+            enabled: self.thinking_content_enabled,
+            max_bytes: self.thinking_content_max_bytes,
+        }
+    }
 }
 
 mod acp;
 mod check;
 mod env;
 mod file;
+mod limits;
 mod load;
 mod mcp;
 mod multiagent;
+mod oidc;
+mod providers;
 mod schema;
 #[cfg(test)]
 mod tests;
+mod thinking;
 mod validate;
 mod web;
 
@@ -458,6 +490,7 @@ pub use acp::{AcpHarnessConfig, AcpHarnessTransportConfig};
 pub use check::{config_error_remediation, render_config_error, render_config_report};
 pub(crate) use env::validate_public_url;
 pub use env::{admin_cli_defaults, log_format_from_env};
+pub(crate) use limits::*;
 pub use load::{LoadedConfig, ValueSource, log_format_from_env_and_file};
 pub use mcp::{McpDiscoveryConfig, McpExposureConfig, McpLoadMode, McpServerPolicy};
 pub use multiagent::MultiagentConfig;

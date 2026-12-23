@@ -5,21 +5,15 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use axum::http::HeaderMap;
 use base64::Engine;
 use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
-use ma_api::ApiError;
-use ma_domain::identity::Role;
-use ma_domain::{AuthContext, WorkspaceId};
 use ma_tls::ensure_crypto_provider;
 use serde_json::Value;
 use time::OffsetDateTime;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::config::OidcConfig;
-use crate::error::store_error;
-use crate::state::AppState;
 
 const JWKS_CACHE_TTL: Duration = Duration::from_secs(300);
 const JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
@@ -42,24 +36,16 @@ pub enum OidcError {
 /// Verified OIDC claims mapped to internal principal inputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OidcClaims {
-    /// Verified issuer.
+    /// Verified issuer after the shared ASCII normalization.
     pub issuer: String,
-    /// Verified external subject.
+    /// Verified external subject after the shared ASCII normalization.
     pub subject: String,
     /// Optional workspace claim value.
     pub workspace_id: Option<String>,
-    /// Parsed role names from the configured roles claim.
-    pub roles: Vec<Role>,
     /// Optional human-readable display name.
     pub display_name: Option<String>,
-}
-
-impl OidcClaims {
-    /// Highest claimed role, defaulting to viewer for initial provisioning.
-    #[must_use]
-    pub fn default_role(&self) -> Role {
-        self.roles.iter().copied().max().unwrap_or(Role::Viewer)
-    }
+    /// Optional claimed email display metadata.
+    pub email: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -95,9 +81,13 @@ impl fmt::Debug for OidcVerifier {
 }
 
 impl OidcVerifier {
-    /// Creates a verifier for `config`.
-    pub fn new(config: OidcConfig) -> Result<Self, OidcError> {
+    /// Creates a verifier for `config`, normalizing the configured issuer with
+    /// the shared M1 identity normalization. The normalized issuer is cached
+    /// in `config.issuer` and reused for every claim validation.
+    pub fn new(mut config: OidcConfig) -> Result<Self, OidcError> {
         ensure_crypto_provider();
+        config.issuer = ma_store::identity_global::normalize_oidc_issuer(&config.issuer)
+            .map_err(|error| OidcError::Config(error.to_string()))?;
         let parsed = url::Url::parse(&config.jwks_uri)
             .map_err(|error| OidcError::Config(format!("invalid JWKS URI: {error}")))?;
         if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
@@ -329,15 +319,21 @@ fn json_timestamp(value: &Value) -> Option<i64> {
     value.as_f64().filter(|v| v.is_finite()).map(|v| v as i64)
 }
 
+/// Validates payload claims against `config`.
+///
+/// `config.issuer` must already be normalized by [`OidcVerifier::new`] (or the
+/// shared identity normalization helper); only the presented `iss` claim is
+/// normalized here.
 pub(super) fn validate_claims(
     config: &OidcConfig,
     payload: &Value,
 ) -> Result<OidcClaims, OidcError> {
-    let issuer = payload
+    let raw_issuer = payload
         .get("iss")
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
         .ok_or_else(|| OidcError::Token("missing iss claim".to_owned()))?;
+    let issuer = ma_store::identity_global::normalize_oidc_issuer(raw_issuer)
+        .map_err(|_| OidcError::Token("invalid iss claim".to_owned()))?;
     if issuer != config.issuer {
         return Err(OidcError::Token("issuer mismatch".to_owned()));
     }
@@ -366,11 +362,12 @@ pub(super) fn validate_claims(
             return Err(OidcError::Token("token is not yet valid".to_owned()));
         }
     }
-    let subject = payload
+    let raw_subject = payload
         .get(&config.subject_claim)
         .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| OidcError::Token("missing subject claim".to_owned()))?;
+    let subject = ma_store::identity_global::normalize_oidc_subject(raw_subject)
+        .map_err(|_| OidcError::Token("invalid subject claim".to_owned()))?;
     let workspace_id = match payload.get(&config.workspace_claim) {
         None | Some(Value::Null) => None,
         Some(Value::String(value)) if !value.trim().is_empty() => Some(value.trim().to_owned()),
@@ -380,7 +377,6 @@ pub(super) fn validate_claims(
             ));
         }
     };
-    let roles = parse_roles(payload.get(&config.roles_claim));
     let display_name = ["name", "preferred_username", "email"]
         .into_iter()
         .find_map(|key| {
@@ -391,90 +387,17 @@ pub(super) fn validate_claims(
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
         });
-    Ok(OidcClaims {
-        issuer: issuer.to_owned(),
-        subject: subject.trim().to_owned(),
-        workspace_id,
-        roles,
-        display_name,
-    })
-}
-
-fn parse_roles(value: Option<&Value>) -> Vec<Role> {
-    let mut roles = Vec::new();
-    let mut push = |raw: &str| {
-        if let Some(role) = Role::parse(raw)
-            && !roles.contains(&role)
-        {
-            roles.push(role);
-        }
-    };
-    match value {
-        Some(Value::Array(items)) => {
-            for item in items {
-                if let Some(raw) = item.as_str() {
-                    push(raw);
-                }
-            }
-        }
-        Some(Value::String(raw)) => {
-            for part in raw.split([',', ' ', '\t', '\n']) {
-                push(part);
-            }
-        }
-        _ => {}
-    }
-    roles
-}
-
-pub(super) async fn authenticate_oidc(
-    state: &AppState,
-    verifier: &OidcVerifier,
-    headers: &HeaderMap,
-    token: &str,
-) -> Result<AuthContext, ApiError> {
-    let claims = verifier.verify(token).await.map_err(|error| {
-        tracing::debug!(%error, "OIDC bearer token verification failed");
-        ApiError::Authentication("invalid bearer token".to_owned())
-    })?;
-    let header_workspace = headers
-        .get("anthropic-workspace-id")
-        .and_then(|value| value.to_str().ok())
+    let email = payload
+        .get("email")
+        .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|value| !value.is_empty());
-    let workspace_id = match (claims.workspace_id.as_deref(), header_workspace) {
-        (Some(claim), Some(header)) => {
-            if claim != header {
-                return Err(ApiError::NotFound("workspace not found".to_owned()));
-            }
-            claim.to_owned()
-        }
-        (Some(claim), None) => claim.to_owned(),
-        (None, _) => {
-            return Err(ApiError::Authentication(
-                "signed workspace claim is required".to_owned(),
-            ));
-        }
-    };
-    let display_name = claims.display_name.as_deref().unwrap_or(&claims.subject);
-    let principal = state
-        .store
-        .provision_oidc_principal(&workspace_id, &claims.issuer, &claims.subject, display_name)
-        .await
-        .map_err(store_error)?
-        .ok_or_else(|| {
-            ApiError::Permission("principal is not authorized for this workspace".to_owned())
-        })?;
-    let scopes = principal.role.scopes();
-    Ok(AuthContext {
-        workspace_id: WorkspaceId::new(workspace_id),
-        principal: ma_domain::Principal::Oidc {
-            id: principal.principal_id,
-            identity_provider: claims.issuer,
-            external_subject: claims.subject,
-            role: principal.role,
-        },
-        scopes,
-        binding: ma_domain::Binding::Workspace,
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok(OidcClaims {
+        issuer,
+        subject,
+        workspace_id,
+        display_name,
+        email,
     })
 }

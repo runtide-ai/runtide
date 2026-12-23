@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0002](0002-wire-contract-and-conventions.md), [ADR 0004](0004-events-and-state.md), [ADR 0005](0005-storage-secrets-and-migrations.md), [ADR 0013](0013-mcp-and-resource-mounting.md), [ADR 0014](0014-pre-1.0-release-policy.md), [ADR 0016](0016-tenancy-identity-and-isolation.md)
+- **Amended by**: [ADR 0057](0057-multi-provider-model-catalog.md) (Models API supports multiple configured provider profiles with typed protocol adapters, explicit model fallbacks, normalized response shaping, local pagination, and in-process caching; the decision body is unchanged)
 - **Implementation note**: The 92 operations across 10 groups in Consequences is the decision-time count. The current implemented surface is 113 operations across 14 resource groups, with only the 8 `v1/messages` operations unimplemented; [`docs/compatibility.md`](../compatibility.md) is authoritative.
 
 ## Context

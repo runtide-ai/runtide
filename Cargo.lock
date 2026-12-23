@@ -1901,6 +1901,7 @@ dependencies = [
  "rustls",
  "rustls-platform-verifier",
  "secrecy",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

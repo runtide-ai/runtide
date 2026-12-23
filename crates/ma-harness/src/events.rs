@@ -218,6 +218,21 @@ pub fn agent_thinking(timestamp: &str) -> EventDraft {
     )
 }
 
+/// Canonical event type for the optional Runtide thinking-content extension (ADR 0059).
+pub const RUNTIDE_THINKING_EVENT_TYPE: &str = "runtide.thinking";
+
+/// Builds a `runtide.thinking` extension event with its exact payload shape.
+///
+/// Extension events are server-generated only; public event writes reject this type.
+#[must_use]
+pub fn runtide_thinking(text: &str, truncated: bool, timestamp: &str) -> EventDraft {
+    let id = new_id(IdPrefix::Event);
+    let mut map = base_event(RUNTIDE_THINKING_EVENT_TYPE, id, timestamp);
+    map.insert("text".to_owned(), Value::String(text.to_owned()));
+    map.insert("truncated".to_owned(), Value::Bool(truncated));
+    draft(RUNTIDE_THINKING_EVENT_TYPE, map)
+}
+
 /// Builds `agent.tool_use` for a built-in tool.
 #[must_use]
 pub fn agent_tool_use(

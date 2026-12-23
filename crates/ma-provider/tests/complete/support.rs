@@ -87,6 +87,7 @@ pub(super) struct RecordedRequest {
     pub(super) path: String,
     pub(super) query: Option<String>,
     pub(super) api_key: Option<String>,
+    pub(super) authorization: Option<String>,
     pub(super) anthropic_version: Option<String>,
     /// Parsed JSON body, or [`Value::Null`] when the body was absent or not JSON.
     pub(super) body: Value,
@@ -121,6 +122,7 @@ async fn record_and_respond(State(state): State<MockState>, request: Request) ->
             path: uri.path().to_owned(),
             query: uri.query().map(str::to_owned),
             api_key: header("x-api-key"),
+            authorization: header("authorization"),
             anthropic_version: header("anthropic-version"),
             body,
         });
@@ -226,6 +228,17 @@ pub(super) fn models_client_at(base_url: &str) -> ModelsClient {
         None,
         Some(TEST_API_KEY.to_owned()),
         Some(base_url.to_owned()),
+    ))
+}
+
+/// Models API client configured from explicit profiles.
+pub(super) fn models_client_from(
+    default_provider: &str,
+    providers: Vec<ma_provider::ModelProviderProfile>,
+) -> ModelsClient {
+    ModelsClient::new(ProviderConfig::from_profiles(
+        default_provider.to_owned(),
+        providers,
     ))
 }
 

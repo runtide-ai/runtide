@@ -129,6 +129,19 @@ pub enum ApiError {
     /// 529 `overloaded_error`.
     #[error("{0}")]
     Overloaded(String),
+    /// Coded error carrying a stable `details.error_code` alongside the
+    /// existing Anthropic-compatible status and `error.type`.
+    #[error("{message}")]
+    Coded {
+        /// HTTP status code.
+        status: u16,
+        /// Wire error classification.
+        kind: ErrorKind,
+        /// Human-readable message.
+        message: String,
+        /// Stable machine-readable code.
+        code: &'static str,
+    },
 }
 
 impl ApiError {
@@ -149,6 +162,7 @@ impl ApiError {
             Self::Api(_) => 500,
             Self::Unavailable(_) => 503,
             Self::Overloaded(_) => 529,
+            Self::Coded { status, .. } => *status,
         }
     }
 
@@ -168,6 +182,7 @@ impl ApiError {
             Self::RateLimit(_) => ErrorKind::RateLimit,
             Self::Api(_) | Self::Unavailable(_) => ErrorKind::Api,
             Self::Overloaded(_) => ErrorKind::Overloaded,
+            Self::Coded { kind, .. } => *kind,
         }
     }
 
@@ -189,7 +204,44 @@ impl ApiError {
             | Self::Api(message)
             | Self::Unavailable(message)
             | Self::Overloaded(message) => message,
+            Self::Coded { message, .. } => message,
         }
+    }
+
+    /// Attaches a stable `details.error_code` to this error while preserving
+    /// its HTTP status, `error.type`, and message.
+    #[must_use]
+    pub fn with_error_code(self, code: &'static str) -> Self {
+        Self::Coded {
+            status: self.status_code(),
+            kind: self.kind(),
+            message: self.message().to_owned(),
+            code,
+        }
+    }
+
+    /// Builds a coded `invalid_request_error` (HTTP 400).
+    #[must_use]
+    pub fn invalid_for_code(code: &'static str, message: impl Into<String>) -> Self {
+        Self::InvalidRequest(message.into()).with_error_code(code)
+    }
+
+    /// Builds a coded `permission_error` (HTTP 403).
+    #[must_use]
+    pub fn permission_for_code(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Permission(message.into()).with_error_code(code)
+    }
+
+    /// Builds a coded `conflict_error` (HTTP 409).
+    #[must_use]
+    pub fn conflict_for_code(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Conflict(message.into()).with_error_code(code)
+    }
+
+    /// Builds a coded `rate_limit_error` (HTTP 429).
+    #[must_use]
+    pub fn rate_limit_for_code(code: &'static str, message: impl Into<String>) -> Self {
+        Self::RateLimit(message.into()).with_error_code(code)
     }
 
     /// Serializes this error into the envelope returned to clients.
@@ -197,6 +249,9 @@ impl ApiError {
         let details = match self {
             Self::HeartbeatPreconditionFailed(_) => Some(ErrorDetails {
                 error_code: "heartbeat_precondition_failed".to_owned(),
+            }),
+            Self::Coded { code, .. } => Some(ErrorDetails {
+                error_code: (*code).to_owned(),
             }),
             _ => None,
         };

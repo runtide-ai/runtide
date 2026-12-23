@@ -31,6 +31,16 @@ impl Config {
     /// Validates deployment-profile requirements checked at server startup.
     pub fn validate_runtime(&self) -> Result<(), ConfigError> {
         self.validate_acp_harnesses()?;
+        if !(MIN_THINKING_CONTENT_MAX_BYTES..=MAX_THINKING_CONTENT_MAX_BYTES)
+            .contains(&self.thinking_content_max_bytes)
+        {
+            return Err(ConfigError::Invalid {
+                name: ENV_THINKING_CONTENT_MAX_BYTES,
+                reason: format!(
+                    "must be between {MIN_THINKING_CONTENT_MAX_BYTES} and {MAX_THINKING_CONTENT_MAX_BYTES}"
+                ),
+            });
+        }
         let base_url =
             url::Url::parse(&self.server_base_url).map_err(|error| ConfigError::Invalid {
                 name: self.server_base_url_env,

@@ -5,7 +5,7 @@
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use ma_api::ApiError;
 use secrecy::ExposeSecret;
@@ -76,22 +76,13 @@ fn build_router_inner(
             "/agents/{agent_id}/versions",
             get(handlers::agents::list_versions),
         )
-        .route(
-            "/complete",
-            post(handlers::complete::complete),
-        )
+        .route("/complete", post(handlers::complete::complete))
         .route(
             "/dreams",
             post(handlers::dreams::create).get(handlers::dreams::list),
         )
-        .route(
-            "/dreams/{dream_id}",
-            get(handlers::dreams::get),
-        )
-        .route(
-            "/dreams/{dream_id}/cancel",
-            post(handlers::dreams::cancel),
-        )
+        .route("/dreams/{dream_id}", get(handlers::dreams::get))
+        .route("/dreams/{dream_id}/cancel", post(handlers::dreams::cancel))
         .route(
             "/dreams/{dream_id}/archive",
             post(handlers::dreams::archive),
@@ -100,10 +91,7 @@ fn build_router_inner(
             "/tunnels",
             post(handlers::tunnels::create).get(handlers::tunnels::list),
         )
-        .route(
-            "/tunnels/{tunnel_id}",
-            get(handlers::tunnels::get),
-        )
+        .route("/tunnels/{tunnel_id}", get(handlers::tunnels::get))
         .route(
             "/tunnels/{tunnel_id}/archive",
             post(handlers::tunnels::archive),
@@ -164,10 +152,7 @@ fn build_router_inner(
             "/deployments/{deployment_id}/run",
             post(handlers::deployments::run),
         )
-        .route(
-            "/deployment_runs",
-            get(handlers::deployment_runs::list),
-        )
+        .route("/deployment_runs", get(handlers::deployment_runs::list))
         .route(
             "/deployment_runs/{deployment_run_id}",
             get(handlers::deployment_runs::get),
@@ -227,14 +212,8 @@ fn build_router_inner(
             "/memory_stores",
             post(handlers::memory::create_store).get(handlers::memory::list_stores),
         )
-        .route(
-            "/models",
-            get(handlers::models::list),
-        )
-        .route(
-            "/models/{model_id}",
-            get(handlers::models::get),
-        )
+        .route("/models", get(handlers::models::list))
+        .route("/models/{model_id}", get(handlers::models::get))
         .route(
             "/memory_stores/{memory_store_id}",
             get(handlers::memory::get_store)
@@ -376,9 +355,25 @@ fn build_router_inner(
             post(handlers::git_credential::get),
         )
         .route(
+            "/runtide/runtime-settings",
+            get(handlers::runtime_settings::get).patch(handlers::runtime_settings::patch),
+        )
+        .route(
+            "/runtide/workspaces",
+            get(handlers::workspaces::list_workspaces).post(handlers::workspaces::create_workspace),
+        )
+        .route(
+            "/runtide/invitations/lookup",
+            post(handlers::workspaces::lookup_invitation),
+        )
+        .route(
+            "/runtide/invitations/accept",
+            post(handlers::workspaces::accept_invitation),
+        )
+        .route("/runtide/context", get(handlers::context::get_context))
+        .route(
             "/runtide/admin/workspaces",
             get(handlers::admin::get_current_workspace)
-                .post(handlers::admin::update_current_workspace)
                 .patch(handlers::admin::update_current_workspace),
         )
         .route(
@@ -388,23 +383,7 @@ fn build_router_inner(
         )
         .route(
             "/runtide/admin/api_keys/{key_id}",
-            axum::routing::delete(handlers::admin::revoke_current_api_key),
-        )
-        .route(
-            "/runtide/admin/api_keys/{key_id}/revoke",
-            post(handlers::admin::revoke_current_api_key),
-        )
-        .route(
-            "/runtide/admin/workspaces/{workspace_id}",
-            get(handlers::admin::get_workspace).post(handlers::admin::update_workspace),
-        )
-        .route(
-            "/runtide/admin/workspaces/{workspace_id}/api-keys",
-            get(handlers::admin::list_api_keys).post(handlers::admin::create_api_key),
-        )
-        .route(
-            "/runtide/admin/workspaces/{workspace_id}/api-keys/{key_id}",
-            axum::routing::delete(handlers::admin::revoke_api_key),
+            delete(handlers::admin::revoke_current_api_key),
         )
         .route(
             "/runtide/admin/environments/{environment_id}/keys",
@@ -413,36 +392,19 @@ fn build_router_inner(
         )
         .route(
             "/runtide/admin/environments/{environment_id}/keys/{key_id}",
-            axum::routing::delete(handlers::admin::revoke_environment_key),
-        )
-        .route(
-            "/runtide/admin/environments/{environment_id}/keys/{key_id}/revoke",
-            post(handlers::admin::revoke_environment_key),
+            delete(handlers::admin::revoke_environment_key),
         )
         .route(
             "/runtide/admin/audit_log",
             get(handlers::audit::list_current_audit_log),
         )
         .route(
-            "/runtide/admin/workspaces/{workspace_id}/audit_log",
-            get(handlers::audit::list_workspace_audit_log),
-        )
-        .route(
             "/runtide/admin/principals",
             get(handlers::admin::list_principals).post(handlers::admin::create_principal),
         )
         .route(
-            "/runtide/admin/service_accounts",
-            get(handlers::admin::list_service_accounts)
-                .post(handlers::admin::create_service_account),
-        )
-        .route(
-            "/runtide/admin/principals/{principal_id}/disable",
-            post(handlers::admin::disable_principal),
-        )
-        .route(
             "/runtide/admin/principals/{principal_id}",
-            axum::routing::delete(handlers::admin::disable_principal),
+            delete(handlers::admin::disable_principal),
         )
         .route(
             "/runtide/admin/principals/{principal_id}/roles",
@@ -450,67 +412,48 @@ fn build_router_inner(
         )
         .route(
             "/runtide/admin/principals/{principal_id}/roles/{role}",
-            axum::routing::delete(handlers::admin::revoke_principal_role),
-        )
-        .route(
-            "/runtide/admin/principals/{principal_id}/roles/{role}/revoke",
-            post(handlers::admin::revoke_principal_role),
+            delete(handlers::admin::revoke_principal_role),
         )
         .route(
             "/runtide/admin/principals/{principal_id}/api_keys",
             post(handlers::admin::create_principal_api_key),
         )
         .route(
-            "/runtide/admin/workspaces/{workspace_id}/principals",
-            get(handlers::admin::list_workspace_principals)
-                .post(handlers::admin::create_workspace_principal),
+            "/runtide/admin/members",
+            get(handlers::admin_members::list_members),
         )
         .route(
-            "/runtide/admin/workspaces/{workspace_id}/principals/{principal_id}/disable",
-            post(handlers::admin::disable_workspace_principal),
+            "/runtide/admin/members/{principal_id}",
+            delete(handlers::admin_members::remove_member),
         )
         .route(
-            "/runtide/admin/workspaces/{workspace_id}/principals/{principal_id}",
-            axum::routing::delete(handlers::admin::disable_workspace_principal),
+            "/runtide/admin/invitations",
+            get(handlers::admin_members::list_invitations)
+                .post(handlers::admin_members::create_invitation),
         )
         .route(
-            "/runtide/admin/workspaces/{workspace_id}/principals/{principal_id}/roles",
-            get(handlers::admin::list_workspace_principal_roles)
-                .post(handlers::admin::grant_workspace_principal_role),
-        )
-        .route(
-            "/runtide/admin/workspaces/{workspace_id}/principals/{principal_id}/roles/{role}",
-            axum::routing::delete(handlers::admin::revoke_workspace_principal_role),
-        )
-        .route(
-            "/runtide/admin/workspaces/{workspace_id}/principals/{principal_id}/roles/{role}/revoke",
-            post(handlers::admin::revoke_workspace_principal_role),
+            "/runtide/admin/invitations/{invitation_id}",
+            delete(handlers::admin_members::revoke_invitation),
         )
         .route(
             "/runtide/admin/limits",
-            get(handlers::admin::get_current_limits)
-                .put(handlers::admin::update_current_limits)
-                .patch(handlers::admin::update_current_limits),
-        )
-        .route(
-            "/runtide/admin/workspaces/{workspace_id}/limits",
-            get(handlers::admin::get_workspace_limits)
-                .put(handlers::admin::update_workspace_limits)
-                .patch(handlers::admin::update_workspace_limits),
+            get(handlers::admin::get_current_limits).put(handlers::admin::update_current_limits),
         )
         .route(
             "/runtide/admin/model_prices",
-            get(admin_prices::list_model_prices)
-                .post(admin_prices::upsert_model_price)
-                .put(admin_prices::upsert_model_price),
+            get(admin_prices::list_model_prices),
         )
         .route(
             "/runtide/admin/model_prices/{provider_id}/{model}",
-            get(admin_prices::get_model_price).delete(admin_prices::delete_model_price),
+            get(admin_prices::get_model_price)
+                .put(admin_prices::upsert_model_price)
+                .delete(admin_prices::delete_model_price),
         )
-        .route("/runtide/admin/usage", get(handlers::admin::get_usage_report))
-        .route("/runtide/admin/usage/cost", get(handlers::admin::get_usage_report))
-        .merge(handlers::harnesses::routes())
+        .route(
+            "/runtide/admin/usage",
+            get(handlers::admin::get_usage_report),
+        )
+        .merge(handlers::harnesses::routes().merge(handlers::work::admin_routes()))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(max_body_bytes))

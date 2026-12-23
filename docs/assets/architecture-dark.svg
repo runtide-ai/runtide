@@ -45,8 +45,8 @@
 
   <g>
     <rect x="36" y="182" width="224" height="86" rx="12" fill="#0F172A" stroke="#1E293B" stroke-width="1.5"/>
-    <text x="54" y="212" class="font title">Runtide Web &amp; CLI</text>
-    <text x="54" y="236" class="font sub">Next.js Console · ant CLI</text>
+    <text x="54" y="212" class="font title">CLI &amp; Tools</text>
+    <text x="54" y="236" class="font sub">ant CLI · SDK tooling</text>
     <text x="54" y="254" class="font sub">REST &amp; SSE streaming</text>
   </g>
 

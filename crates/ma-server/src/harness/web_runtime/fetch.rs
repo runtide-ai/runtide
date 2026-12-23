@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::outbound::{fetch_request_error, is_supported_content_type, read_body};
-use super::{WebRuntime, WebToolError, WebToolErrorCode};
+use super::{WebExecutionLimits, WebRuntime, WebToolError, WebToolErrorCode};
 
 const MAX_URL_CHARS: usize = 2_048;
 const FETCH_USER_AGENT: &str = "runtide-web-fetch/0.1";
@@ -23,7 +23,11 @@ struct FetchedPage {
 }
 
 impl WebRuntime {
-    pub(super) async fn fetch(&self, input: &Value) -> Result<Vec<Value>, WebToolError> {
+    pub(super) async fn fetch(
+        &self,
+        input: &Value,
+        limits: WebExecutionLimits,
+    ) -> Result<Vec<Value>, WebToolError> {
         let raw = input
             .get("url")
             .and_then(Value::as_str)
@@ -48,7 +52,7 @@ impl WebRuntime {
             )
         })?;
         url.set_fragment(None);
-        let page = tokio::time::timeout(self.timeout(), self.fetch_with_redirects(url))
+        let page = tokio::time::timeout(limits.timeout, self.fetch_with_redirects(url, limits))
             .await
             .map_err(|_| {
                 WebToolError::new(WebToolErrorCode::UrlNotAccessible, "web fetch timed out")
@@ -65,12 +69,16 @@ impl WebRuntime {
         Ok(vec![json!({"type": "text", "text": text})])
     }
 
-    async fn fetch_with_redirects(&self, start: Url) -> Result<FetchedPage, WebToolError> {
+    async fn fetch_with_redirects(
+        &self,
+        start: Url,
+        limits: WebExecutionLimits,
+    ) -> Result<FetchedPage, WebToolError> {
         let mut current = start;
         let mut redirects = 0usize;
         loop {
-            let target = self.resolve_target(&current).await?;
-            let client = self.build_client(&target)?;
+            let target = self.resolve_target(&current, limits.timeout).await?;
+            let client = self.build_client(&target, limits.timeout)?;
             let mut response = client
                 .get(target.url.clone())
                 .header(ACCEPT, FETCH_ACCEPT)
@@ -87,7 +95,7 @@ impl WebRuntime {
                         format!("upstream returned HTTP {}", status.as_u16()),
                     ));
                 };
-                if redirects >= self.config.fetch_max_redirects {
+                if redirects >= limits.fetch_max_redirects {
                     return Err(WebToolError::new(
                         WebToolErrorCode::UrlNotAccessible,
                         "too many redirects",
@@ -133,7 +141,7 @@ impl WebRuntime {
                     format!("unsupported content type {content_type}"),
                 ));
             }
-            let (body, truncated) = read_body(&mut response, self.config.fetch_max_bytes)
+            let (body, truncated) = read_body(&mut response, limits.fetch_max_bytes)
                 .await
                 .map_err(fetch_request_error)?;
             let body = String::from_utf8_lossy(&body).into_owned();

@@ -83,6 +83,7 @@ fn debug_redacts_session_token_and_git_password() {
         id: "work_1".to_owned(),
         session_id: "sesn_1".to_owned(),
         session_token: "st_super_secret_token".into(),
+        claim_generation: None,
     };
     let debug = format!("{work:?}");
     assert!(
@@ -281,6 +282,60 @@ async fn poll_decodes_pinned_upstream_work_payloads() {
             str_field(expected, "session_token"),
             "{name}"
         );
+        assert_eq!(
+            work.claim_generation, None,
+            "{name}: fixtures without the internal hint decode to None"
+        );
+    }
+}
+
+#[tokio::test]
+async fn poll_decodes_optional_claim_generation_hint() {
+    let cases: [(&str, Value, Option<i64>); 5] = [
+        (
+            "positive hint",
+            json!({"sessions_token": "st_x", "claim_generation": 2}),
+            Some(2),
+        ),
+        ("missing hint", json!({"sessions_token": "st_x"}), None),
+        (
+            "non-numeric hint",
+            json!({"sessions_token": "st_x", "claim_generation": "2"}),
+            None,
+        ),
+        (
+            "zero hint",
+            json!({"sessions_token": "st_x", "claim_generation": 0}),
+            None,
+        ),
+        (
+            "negative hint",
+            json!({"sessions_token": "st_x", "claim_generation": -3}),
+            None,
+        ),
+    ];
+    for (name, payload, expected) in cases {
+        let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload.to_string());
+        let server = MockServer::start(vec![route(
+            "GET",
+            "/v1/environments/env_1/work/poll",
+            vec![Reply::json(
+                200,
+                json!({
+                    "id": "work_1",
+                    "data": {"type": "session", "id": "session_1"},
+                    "secret": secret,
+                }),
+            )],
+        )])
+        .await;
+        let client = client_for(&server).await;
+        let work = client
+            .poll_work("env_1", "ma_env_key", "worker-1", 0, 5000)
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"))
+            .unwrap_or_else(|| panic!("{name}: work"));
+        assert_eq!(work.claim_generation, expected, "{name}");
     }
 }
 

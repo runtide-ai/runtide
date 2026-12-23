@@ -12,6 +12,7 @@ use ma_harness::mcp::McpDiscoveryLimits;
 use crate::harness::mcp_cache::DiscoveryCacheConfig;
 
 use super::env::{optional, parse_non_negative, parse_positive};
+use super::limits::parse_bounded_positive;
 use super::{
     ConfigError, DEFAULT_MCP_DISCOVERY_TIMEOUT_SECONDS, DEFAULT_MCP_LIST_CACHE_MAX_BYTES,
     DEFAULT_MCP_LIST_CACHE_MAX_ENTRIES, DEFAULT_MCP_LIST_CACHE_TTL_SECONDS,
@@ -22,7 +23,10 @@ use super::{
     ENV_MCP_LIST_CACHE_MAX_ENTRIES, ENV_MCP_LIST_CACHE_TTL_SECONDS, ENV_MCP_MAX_CATALOG_BYTES,
     ENV_MCP_MAX_CURSOR_BYTES, ENV_MCP_MAX_DESCRIPTION_CHARS, ENV_MCP_MAX_LIST_PAGES,
     ENV_MCP_MAX_PAGE_RESPONSE_BYTES, ENV_MCP_MAX_TOOL_NAME_BYTES, ENV_MCP_MAX_TOOL_SCHEMA_BYTES,
-    ENV_MCP_MAX_TOOLS,
+    ENV_MCP_MAX_TOOLS, MAX_MCP_DISCOVERY_TIMEOUT_SECONDS, MAX_MCP_MAX_CATALOG_BYTES,
+    MAX_MCP_MAX_CURSOR_BYTES, MAX_MCP_MAX_DESCRIPTION_CHARS, MAX_MCP_MAX_LIST_PAGES,
+    MAX_MCP_MAX_PAGE_RESPONSE_BYTES, MAX_MCP_MAX_TOOL_NAME_BYTES, MAX_MCP_MAX_TOOL_SCHEMA_BYTES,
+    MAX_MCP_MAX_TOOLS,
 };
 
 pub(crate) use self::exposure::{EXPOSURE_SETTINGS, exposure_row_values};
@@ -108,45 +112,53 @@ pub(super) fn parse<F>(lookup: &F) -> Result<McpDiscoveryConfig, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let timeout_seconds = parse_positive::<u64>(
+    let timeout_seconds = parse_bounded_positive::<u64>(
         ENV_MCP_DISCOVERY_TIMEOUT_SECONDS,
         optional(lookup, ENV_MCP_DISCOVERY_TIMEOUT_SECONDS),
         DEFAULT_MCP_DISCOVERY_TIMEOUT_SECONDS,
+        MAX_MCP_DISCOVERY_TIMEOUT_SECONDS,
     )?;
-    let max_list_pages = parse_positive::<usize>(
+    let max_list_pages = parse_bounded_positive::<usize>(
         ENV_MCP_MAX_LIST_PAGES,
         optional(lookup, ENV_MCP_MAX_LIST_PAGES),
         DEFAULT_MCP_MAX_LIST_PAGES,
+        MAX_MCP_MAX_LIST_PAGES,
     )?;
-    let max_tools = parse_positive::<usize>(
+    let max_tools = parse_bounded_positive::<usize>(
         ENV_MCP_MAX_TOOLS,
         optional(lookup, ENV_MCP_MAX_TOOLS),
         DEFAULT_MCP_MAX_TOOLS,
+        MAX_MCP_MAX_TOOLS,
     )?;
-    let max_cursor_bytes = parse_positive::<usize>(
+    let max_cursor_bytes = parse_bounded_positive::<usize>(
         ENV_MCP_MAX_CURSOR_BYTES,
         optional(lookup, ENV_MCP_MAX_CURSOR_BYTES),
         DEFAULT_MCP_MAX_CURSOR_BYTES,
+        MAX_MCP_MAX_CURSOR_BYTES,
     )?;
-    let max_tool_name_bytes = parse_positive::<usize>(
+    let max_tool_name_bytes = parse_bounded_positive::<usize>(
         ENV_MCP_MAX_TOOL_NAME_BYTES,
         optional(lookup, ENV_MCP_MAX_TOOL_NAME_BYTES),
         DEFAULT_MCP_MAX_TOOL_NAME_BYTES,
+        MAX_MCP_MAX_TOOL_NAME_BYTES,
     )?;
-    let max_tool_schema_bytes = parse_positive::<usize>(
+    let max_tool_schema_bytes = parse_bounded_positive::<usize>(
         ENV_MCP_MAX_TOOL_SCHEMA_BYTES,
         optional(lookup, ENV_MCP_MAX_TOOL_SCHEMA_BYTES),
         DEFAULT_MCP_MAX_TOOL_SCHEMA_BYTES,
+        MAX_MCP_MAX_TOOL_SCHEMA_BYTES,
     )?;
-    let max_catalog_bytes = parse_positive::<usize>(
+    let max_catalog_bytes = parse_bounded_positive::<usize>(
         ENV_MCP_MAX_CATALOG_BYTES,
         optional(lookup, ENV_MCP_MAX_CATALOG_BYTES),
         DEFAULT_MCP_MAX_CATALOG_BYTES,
+        MAX_MCP_MAX_CATALOG_BYTES,
     )?;
-    let max_page_response_bytes = parse_positive::<usize>(
+    let max_page_response_bytes = parse_bounded_positive::<usize>(
         ENV_MCP_MAX_PAGE_RESPONSE_BYTES,
         optional(lookup, ENV_MCP_MAX_PAGE_RESPONSE_BYTES),
         DEFAULT_MCP_MAX_PAGE_RESPONSE_BYTES,
+        MAX_MCP_MAX_PAGE_RESPONSE_BYTES,
     )?;
     if max_page_response_bytes < max_catalog_bytes {
         return Err(ConfigError::Invalid {
@@ -154,10 +166,11 @@ where
             reason: format!("must be at least MA_MCP_MAX_CATALOG_BYTES ({max_catalog_bytes})"),
         });
     }
-    let max_description_chars = parse_positive::<usize>(
+    let max_description_chars = parse_bounded_positive::<usize>(
         ENV_MCP_MAX_DESCRIPTION_CHARS,
         optional(lookup, ENV_MCP_MAX_DESCRIPTION_CHARS),
         DEFAULT_MCP_MAX_DESCRIPTION_CHARS,
+        MAX_MCP_MAX_DESCRIPTION_CHARS,
     )?;
     let list_cache_ttl_seconds = parse_non_negative::<u64>(
         ENV_MCP_LIST_CACHE_TTL_SECONDS,

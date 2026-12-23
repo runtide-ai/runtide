@@ -40,6 +40,9 @@ mod usage_ledger;
 #[path = "operations/retention_sweep.rs"]
 mod retention_sweep;
 
+#[path = "operations/runtime_settings.rs"]
+mod runtime_settings;
+
 use support::db::{create_temp_database, database_url, drop_temp_database, unique};
 use support::rls;
 

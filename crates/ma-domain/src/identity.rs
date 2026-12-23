@@ -112,10 +112,14 @@ impl Role {
         }
     }
 
-    /// Highest-privilege role among `roles`, if any.
+    /// Highest-privilege role among parseable role names, ignoring unknown
+    /// values.
     #[must_use]
-    pub fn highest<'a>(roles: impl IntoIterator<Item = &'a Role>) -> Option<Self> {
-        roles.into_iter().copied().max()
+    pub fn highest(roles: impl IntoIterator<Item = impl AsRef<str>>) -> Option<Self> {
+        roles
+            .into_iter()
+            .filter_map(|role| Self::parse(role.as_ref()))
+            .max()
     }
 }
 
@@ -221,6 +225,107 @@ impl Scope {
             _ => None,
         }
     }
+}
+
+/// Credential family reported by `GET /v1/runtide/context`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthSource {
+    /// Verified OIDC bearer (direct or BFF-forwarded).
+    Oidc,
+    /// Workspace API key bound to one Workspace.
+    WorkspaceApiKey,
+}
+
+impl AuthSource {
+    /// Stable wire representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Oidc => "oidc",
+            Self::WorkspaceApiKey => "workspace_api_key",
+        }
+    }
+}
+
+/// Stable `details.error_code` values for identity, workspace membership,
+/// invitation, and request-lane errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorCode {
+    /// Human OIDC request has no Workspace selection.
+    WorkspaceSelectionRequired,
+    /// Selected Workspace is unknown, removed, or not a membership.
+    WorkspaceNotAccessible,
+    /// Workspace is archived for the route family.
+    WorkspaceArchived,
+    /// Non-OIDC credential used on a user-level route.
+    HumanIdentityRequired,
+    /// Environment or session credential used on the context route.
+    ContextCredentialRequired,
+    /// `Idempotency-Key` is not supported on this route.
+    IdempotencyNotSupported,
+    /// Workspace name already exists.
+    WorkspaceNameConflict,
+    /// Invitation token is unknown, expired, revoked, used, or ineligible.
+    InvitationUnavailable,
+    /// Low-level human principal creation is not allowed.
+    HumanPrincipalViaInvitationRequired,
+    /// Human members must be removed through member removal.
+    UseMemberRemoval,
+    /// Human owner membership/role is immutable.
+    OwnerRoleImmutable,
+    /// Owner invitation is not allowed once a human owner exists.
+    OwnerInvitationNotAllowed,
+    /// Only an owner bootstrap invitation is allowed while zero human owners exist.
+    OwnerBootstrapRequired,
+    /// Per-user user-level request rate limit exceeded.
+    UserRateLimited,
+}
+
+impl ErrorCode {
+    /// Stable wire value carried in `details.error_code`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkspaceSelectionRequired => "workspace_selection_required",
+            Self::WorkspaceNotAccessible => "workspace_not_accessible",
+            Self::WorkspaceArchived => "workspace_archived",
+            Self::HumanIdentityRequired => "human_identity_required",
+            Self::ContextCredentialRequired => "context_credential_required",
+            Self::IdempotencyNotSupported => "idempotency_not_supported",
+            Self::WorkspaceNameConflict => "workspace_name_conflict",
+            Self::InvitationUnavailable => "invitation_unavailable",
+            Self::HumanPrincipalViaInvitationRequired => "human_principal_via_invitation_required",
+            Self::UseMemberRemoval => "use_member_removal",
+            Self::OwnerRoleImmutable => "owner_role_immutable",
+            Self::OwnerInvitationNotAllowed => "owner_invitation_not_allowed",
+            Self::OwnerBootstrapRequired => "owner_bootstrap_required",
+            Self::UserRateLimited => "user_rate_limited",
+        }
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Verified global user identity for the user-level route lane and OIDC
+/// context requests. It carries no `workspace_id`; Workspace access is always
+/// resolved from credential binding, membership, or an invitation token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserAuthContext {
+    /// Global user id (`usr_...`).
+    pub user_id: String,
+    /// Normalized OIDC issuer.
+    pub issuer: String,
+    /// Normalized OIDC subject.
+    pub subject: String,
+    /// Display name from the stored global user.
+    pub display_name: String,
+    /// Optional verified OIDC email display metadata.
+    pub email: Option<String>,
+    /// Credential source.
+    pub auth_source: AuthSource,
 }
 
 /// Resource scope a credential is bound to.

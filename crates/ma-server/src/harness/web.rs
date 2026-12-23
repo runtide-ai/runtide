@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::web_runtime::{WebCallResult, WebToolError, WebToolErrorCode, error_result};
 use super::{ConfirmedWebCall, FencedOutcome, HarnessError, HarnessRuntime};
+use crate::runtime_settings::RuntimeSettingsOverrides;
 
 impl HarnessRuntime {
     pub(super) async fn execute_web_call_fenced(
@@ -17,10 +18,14 @@ impl HarnessRuntime {
         lease: &HarnessLease,
         name: &str,
         input: Value,
+        overrides: RuntimeSettingsOverrides,
     ) -> Result<Option<WebCallResult>, HarnessError> {
         let future = async {
             match &self.web {
-                Some(runtime) => runtime.execute(name, &input).await,
+                Some(runtime) => {
+                    let limits = runtime.effective_limits(overrides);
+                    runtime.execute_with_limits(name, &input, limits).await
+                }
                 None => error_result(
                     name,
                     WebToolError::new(

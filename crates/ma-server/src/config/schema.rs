@@ -4,6 +4,8 @@
 
 use super::*;
 
+mod provider;
+
 /// One supported configuration-file key and its environment mapping.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SettingSpec {
@@ -206,27 +208,6 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
         description: "Public base URL for absolute server URLs; falls back to MA_BASE_URL.",
     },
     SettingSpec {
-        key: "model_provider",
-        env: ENV_MODEL_PROVIDER,
-        aliases: &[],
-        secret: false,
-        description: "Default model provider id for bare model ids.",
-    },
-    SettingSpec {
-        key: "anthropic_api_key",
-        env: ENV_MA_ANTHROPIC_API_KEY,
-        aliases: &[ENV_ANTHROPIC_API_KEY],
-        secret: true,
-        description: "Server-side Anthropic API key; falls back to ANTHROPIC_API_KEY.",
-    },
-    SettingSpec {
-        key: "anthropic_base_url",
-        env: ENV_MA_ANTHROPIC_BASE_URL,
-        aliases: &[ENV_ANTHROPIC_BASE_URL],
-        secret: false,
-        description: "Anthropic Messages base URL; falls back to ANTHROPIC_BASE_URL.",
-    },
-    SettingSpec {
         key: "harness_lease_ttl_seconds",
         env: ENV_HARNESS_LEASE_TTL_SECONDS,
         aliases: &[],
@@ -238,14 +219,14 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
         env: ENV_HARNESS_MAX_MODEL_ATTEMPTS,
         aliases: &[],
         secret: false,
-        description: "Maximum model attempts per harness step (must be positive).",
+        description: "Maximum model attempts per harness step (range 1-10).",
     },
     SettingSpec {
         key: "harness_model_timeout_seconds",
         env: ENV_HARNESS_MODEL_TIMEOUT_SECONDS,
         aliases: &[],
         secret: false,
-        description: "Per-attempt model timeout in seconds (must be positive).",
+        description: "Per-attempt model timeout in seconds (range 1-3600).",
     },
     SettingSpec {
         key: "harness_concurrency",
@@ -254,6 +235,16 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
         secret: false,
         description: "Number of concurrent harness run workers (must be positive).",
     },
+    plain(
+        "thinking_content_enabled",
+        ENV_THINKING_CONTENT_ENABLED,
+        "Deployment-default enablement for the optional runtide.thinking extension events and previews; workspaces may override through GET/PATCH /v1/runtide/runtime-settings (default false).",
+    ),
+    plain(
+        "thinking_content_max_bytes",
+        ENV_THINKING_CONTENT_MAX_BYTES,
+        "Deployment-default maximum UTF-8 bytes persisted or previewed per readable thinking block (1024-1048576); workspace-overridable through runtime settings.",
+    ),
     SettingSpec {
         key: "mcp_allowed_hosts",
         env: ENV_MCP_ALLOWED_HOSTS,
@@ -264,47 +255,47 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
     plain(
         "mcp_discovery_timeout_seconds",
         ENV_MCP_DISCOVERY_TIMEOUT_SECONDS,
-        "Single overall MCP discovery deadline in seconds (positive).",
+        "Single overall MCP discovery deadline in seconds (range 1-300).",
     ),
     plain(
         "mcp_max_list_pages",
         ENV_MCP_MAX_LIST_PAGES,
-        "Maximum MCP tools/list pages per server (positive).",
+        "Maximum MCP tools/list pages per server (range 1-1024).",
     ),
     plain(
         "mcp_max_tools",
         ENV_MCP_MAX_TOOLS,
-        "Maximum MCP tools accepted per server (positive).",
+        "Maximum MCP tools accepted per server (range 1-65536).",
     ),
     plain(
         "mcp_max_cursor_bytes",
         ENV_MCP_MAX_CURSOR_BYTES,
-        "Maximum MCP nextCursor size in UTF-8 bytes (positive).",
+        "Maximum MCP nextCursor size in UTF-8 bytes (range 1-1048576).",
     ),
     plain(
         "mcp_max_tool_name_bytes",
         ENV_MCP_MAX_TOOL_NAME_BYTES,
-        "Maximum MCP tool name size in UTF-8 bytes (positive).",
+        "Maximum MCP tool name size in UTF-8 bytes (range 1-4096).",
     ),
     plain(
         "mcp_max_tool_schema_bytes",
         ENV_MCP_MAX_TOOL_SCHEMA_BYTES,
-        "Maximum compact MCP tool schema size in bytes (positive).",
+        "Maximum compact MCP tool schema size in bytes (range 1-16777216).",
     ),
     plain(
         "mcp_max_catalog_bytes",
         ENV_MCP_MAX_CATALOG_BYTES,
-        "Maximum accumulated MCP catalog size per server (positive).",
+        "Maximum accumulated MCP catalog size per server (range 1-33554432).",
     ),
     plain(
         "mcp_max_page_response_bytes",
         ENV_MCP_MAX_PAGE_RESPONSE_BYTES,
-        "Maximum raw MCP page response size in bytes (positive, at least mcp_max_catalog_bytes).",
+        "Maximum raw MCP page response size in bytes (range 1-67108864, at least mcp_max_catalog_bytes).",
     ),
     plain(
         "mcp_max_description_chars",
         ENV_MCP_MAX_DESCRIPTION_CHARS,
-        "Maximum sanitized MCP description length in characters (positive).",
+        "Maximum sanitized MCP description length in characters (range 1-65536).",
     ),
     plain(
         "mcp_list_cache_ttl_seconds",
@@ -438,21 +429,21 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
         env: ENV_WEB_TIMEOUT_SECONDS,
         aliases: &[],
         secret: false,
-        description: "Per-operation timeout in seconds for web_fetch and web_search.",
+        description: "Per-operation timeout in seconds for web_fetch and web_search (range 1-300).",
     },
     SettingSpec {
         key: "web_fetch_max_bytes",
         env: ENV_WEB_FETCH_MAX_BYTES,
         aliases: &[],
         secret: false,
-        description: "Maximum response bytes read for one web_fetch request.",
+        description: "Maximum response bytes read for one web_fetch request (range 1-16777216).",
     },
     SettingSpec {
         key: "web_fetch_max_redirects",
         env: ENV_WEB_FETCH_MAX_REDIRECTS,
         aliases: &[],
         secret: false,
-        description: "Maximum redirects followed by one web_fetch request.",
+        description: "Maximum redirects followed by one web_fetch request (range 0-10).",
     },
     SettingSpec {
         key: "web_search_endpoint",
@@ -485,7 +476,10 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
 ];
 
 pub(crate) fn settings() -> impl Iterator<Item = &'static SettingSpec> {
-    SETTINGS.iter().chain(mcp::EXPOSURE_SETTINGS)
+    SETTINGS
+        .iter()
+        .chain(provider::SETTINGS)
+        .chain(mcp::EXPOSURE_SETTINGS)
 }
 
 /// Returns the setting specification for a documented configuration-file key.

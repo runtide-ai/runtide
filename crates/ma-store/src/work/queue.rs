@@ -303,8 +303,13 @@ impl Store {
         let Some(row) = row else {
             return Ok(None);
         };
-        let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::json!({ "sessions_token": token }).to_string());
+        let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::json!({
+                "sessions_token": token,
+                "claim_generation": row.claim_generation,
+            })
+            .to_string(),
+        );
         Ok(Some((row, secret)))
     }
 

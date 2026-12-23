@@ -47,8 +47,9 @@ async fn decodes_optional_fields_and_unknown_extensions() {
         response.message.content
     );
     let usage = response.usage.expect("usage");
-    // The SDK normalizes input tokens to uncached + cache-read + cache-write.
-    assert_eq!(usage.input_tokens, Some(16));
+    // Anthropic reports non-cached input tokens plus cache counts separately;
+    // the adapter keeps that non-cached count in ModelUsage.input_tokens.
+    assert_eq!(usage.input_tokens, Some(4));
     assert_eq!(usage.cache_read_input_tokens, Some(5));
     assert_eq!(usage.cache_write_input_tokens, Some(7));
     assert_eq!(usage.output_tokens, Some(6));

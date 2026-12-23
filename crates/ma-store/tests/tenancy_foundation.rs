@@ -10,8 +10,6 @@
     clippy::unwrap_used
 )]
 
-use std::path::{Path, PathBuf};
-
 use ma_store::Store;
 use ma_store::kms::{CryptoError, Kms, LocalKms, field_aad, open};
 use ma_store::sessions::{AgentSelection, NewSession, SessionResourceInput};
@@ -20,11 +18,13 @@ use serde_json::{Value, json};
 #[path = "../../../tests/support/mod.rs"]
 mod support;
 
-use support::db::{create_temp_database, database_url, drop_temp_database, unique};
+#[path = "tenancy_foundation/identity_workspace.rs"]
+mod identity_workspace;
 
-fn migrations_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations")
-}
+use support::db::{
+    apply_migration, apply_migrations_through, create_temp_database, database_url,
+    drop_temp_database, unique,
+};
 
 #[tokio::test]
 async fn fresh_database_applies_tenancy_foundation_schema_and_defaults() {
@@ -193,31 +193,7 @@ async fn migration_0013_backfills_existing_workspaces_keys_and_api_keys() {
         let store = Store::connect(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
-        let dir = migrations_dir();
-        let mut paths: Vec<(i64, PathBuf)> = std::fs::read_dir(&dir)
-            .map_err(|error| error.to_string())?
-            .filter_map(|entry| entry.ok())
-            .filter_map(|entry| {
-                let path = entry.path();
-                let name = path.file_name()?.to_str()?.to_owned();
-                if !name.ends_with(".sql") {
-                    return None;
-                }
-                let version: i64 = name.split('_').next()?.parse().ok()?;
-                Some((version, path))
-            })
-            .collect();
-        paths.sort_by_key(|(version, _)| *version);
-        for (version, path) in &paths {
-            if *version > 12 {
-                continue;
-            }
-            let sql = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-            sqlx::raw_sql(&sql)
-                .execute(store.pool())
-                .await
-                .map_err(|error| format!("migration {}: {error}", path.display()))?;
-        }
+        apply_migrations_through(&store, 12).await?;
 
         let workspace_id = unique("ws_legacy");
         let key_id = unique("key_legacy");
@@ -266,12 +242,7 @@ async fn migration_0013_backfills_existing_workspaces_keys_and_api_keys() {
         .await
         .map_err(|error| error.to_string())?;
 
-        let migration = std::fs::read_to_string(dir.join("0013_tenancy_foundation.sql"))
-            .map_err(|error| error.to_string())?;
-        sqlx::raw_sql(&migration)
-            .execute(store.pool())
-            .await
-            .map_err(|error| format!("apply 0013: {error}"))?;
+        apply_migration(&store, 13).await?;
 
         let workspace: (String, String, String, String, Value) = sqlx::query_as(
             "SELECT organization_id, home_region, storage_region, storage_mode, \
@@ -303,10 +274,8 @@ async fn migration_0013_backfills_existing_workspaces_keys_and_api_keys() {
         .fetch_one(store.pool())
         .await
         .map_err(|error| error.to_string())?;
-        let expected_principal: String =
-            sqlx::query_scalar("SELECT 'prin_' || md5('workspace:' || $1)")
-                .bind(&workspace_id)
-                .fetch_one(store.pool())
+        let expected_principal =
+            ma_store::identity::canonical_workspace_principal_id(store.pool(), &workspace_id)
                 .await
                 .map_err(|error| error.to_string())?;
         if principal_id != expected_principal {

@@ -6,6 +6,7 @@
 //! named database created and dropped through an administrative connection.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 
 use ma_store::{Store, StoreError};
 
@@ -64,6 +65,60 @@ pub async fn connect_migrated(url: &str) -> Result<Store, StoreError> {
     let store = Store::connect(url).await?;
     store.migrate().await?;
     Ok(store)
+}
+
+/// Returns the repository `migrations/` directory for the compiled test crate.
+pub fn migrations_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../migrations")
+}
+
+/// Returns every migration file sorted by numeric version.
+pub fn migration_paths() -> Vec<(i64, PathBuf)> {
+    let mut paths: Vec<(i64, PathBuf)> = std::fs::read_dir(migrations_dir())
+        .expect("read migrations directory")
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let path = entry.path();
+            let name = path.file_name()?.to_str()?.to_owned();
+            if !name.ends_with(".sql") {
+                return None;
+            }
+            let version: i64 = name.split('_').next()?.parse().ok()?;
+            Some((version, path))
+        })
+        .collect();
+    paths.sort_by_key(|(version, _)| *version);
+    paths
+}
+
+/// Applies raw migration SQL through `max_version` (inclusive) without
+/// recording `_sqlx_migrations` rows, for legacy-upgrade fixtures.
+pub async fn apply_migrations_through(store: &Store, max_version: i64) -> Result<(), String> {
+    for (version, path) in migration_paths() {
+        if version > max_version {
+            continue;
+        }
+        let sql = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+        sqlx::raw_sql(&sql)
+            .execute(store.pool())
+            .await
+            .map_err(|error| format!("migration {}: {error}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Applies one raw migration SQL file by numeric version.
+pub async fn apply_migration(store: &Store, version: i64) -> Result<(), String> {
+    let (_, path) = migration_paths()
+        .into_iter()
+        .find(|(candidate, _)| *candidate == version)
+        .ok_or_else(|| format!("missing migration {version}"))?;
+    let sql = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    sqlx::raw_sql(&sql)
+        .execute(store.pool())
+        .await
+        .map_err(|error| format!("apply migration {version}: {error}"))?;
+    Ok(())
 }
 
 /// Runs `run` against a dedicated temporary database and always drops it.

@@ -52,9 +52,12 @@ Postgres, S3/blob storage, Vault Transit KMS, or an ingress controller.
   chart can mount the socket with `worker.runtimeSocket.enabled=true`.
 - OIDC settings are wired for `ma-server` (`server.oidc.*` -> `MA_OIDC_*`). Leave issuer, audience,
   and JWKS URI empty to keep OIDC disabled; when enabled, all three are required and partial
-  configuration fails server startup. OIDC bearer tokens must carry a signed workspace claim (the
-  `anthropic-workspace-id` header only cross-checks it), and newly provisioned OIDC principals start
-  as read-only viewers until an admin grants roles.
+  configuration fails server startup. The configured issuer is normalized with ASCII-space trimming
+  and trailing-`/` removal. OIDC bearer tokens resolve to a global user; first login creates no
+  Workspace, principal, membership, or viewer. Workspace-selected routes use the non-authorizing
+  `x-runtide-workspace-id` selector or the verified workspace claim default and require active
+  membership; `anthropic-workspace-id` is only an assertion and mismatch returns
+  `403 workspace_not_accessible`. OIDC role claims never grant Workspace roles.
 
 ## Prerequisites
 
@@ -213,6 +216,25 @@ success until its
 rolling the Deployments. Migrations remain append-only; take a backup and validate the release
 first (see [`production-validation.md`](production-validation.md) and [`upgrade.md`](upgrade.md)).
 
+`ma-server migrate` applies pending migrations first and then, only when OIDC is configured,
+compares distinct stored `user_identities.issuer` values with `MA_OIDC_ISSUER` after ASCII-space
+trimming and trailing-`/` normalization. A mismatch fails the Job with
+`OIDC issuer preflight failed`. Because migrations commit before preflight runs, migration 0054
+may already be recorded when the Job fails; do not roll Deployments until the operator aligns
+`MA_OIDC_ISSUER` or remediates the stored identities and re-runs the migrate Job. Migrations
+`0054`, `0055`, and `0056` require the privileged schema-owner/BYPASSRLS migration role and fail
+loudly under a non-bypass role. Migration `0056` reconciles mapped `kind='user'` principals created
+by the retired OIDC JIT helper after 0054 into global users, identities, and memberships, then
+drops `runtide_oidc_principal(text,text,text,text,text)` and all of its execute privileges. The
+migration Job must finish before Deployments roll to the new server image; old server binaries
+that still call the dropped JIT helper are unsupported across this cutover, and
+`scripts/validate-production-deployment.sh` fails if the legacy helper still exists. Release the
+matching client that supports the Workspace selector contract together with this server change
+rather than deploying the cutover independently ahead of it. Archived Workspace gating applies to
+human OIDC and Workspace API key data/admin routes (context and Workspace list
+remain readable for active human members); no archive endpoint or archived worker scheduling is
+exposed in this release.
+
 ## Values reference
 
 `charts/runtide/values.yaml` holds the defaults and per-value comments;
@@ -274,7 +296,7 @@ the required production overrides.
 | `harness.leaseTtlSeconds` | `30` | `MA_HARNESS_LEASE_TTL_SECONDS` |
 | `harness.maxModelAttempts` | `3` | `MA_HARNESS_MAX_MODEL_ATTEMPTS` |
 | `harness.modelTimeoutSeconds` | `300` | `MA_HARNESS_MODEL_TIMEOUT_SECONDS` |
-| `model.provider` | `anthropic` | `MA_MODEL_PROVIDER` |
+| `model.provider` | `anthropic` | `MA_MODEL_PROVIDER`; must name a profile in the effective provider set |
 | `model.anthropicBaseUrl` | `https://api.anthropic.com` | `MA_ANTHROPIC_BASE_URL`; must use https in production and rejects embedded credentials/query/fragment |
 | `mcpAllowedHosts` | `""` | `MA_MCP_ALLOWED_HOSTS` |
 | `web.allowedHosts` | `""` | `MA_WEB_ALLOWED_HOSTS`; hostnames allowed to resolve non-global in production for server-side web tools |
@@ -290,7 +312,7 @@ the required production overrides.
 | `oidc.workspaceClaim` | `workspace_id` | `MA_OIDC_WORKSPACE_CLAIM` |
 | `oidc.rolesClaim` | `roles` | `MA_OIDC_ROLES_CLAIM` |
 | `oidc.subjectClaim` | `sub` | `MA_OIDC_SUBJECT_CLAIM` |
-| `extraEnv` | `[]` | Additional container env entries (only documented variables are supported) |
+| `extraEnv` | `[]` | Additional server container env entries (only documented variables are supported); use it to supply `MA_MODEL_PROVIDERS_JSON` (ADR 0057) and map any `api_key_env` variables (for example `MA_OPENAI_API_KEY`) from the Secret |
 | `resources`, `topologySpreadConstraints`, `nodeSelector`, `tolerations`, `affinity` | see `values.yaml` | Scheduling and limits |
 | `probes.*` | `/healthz`, `/readyz` | Startup/liveness use `/healthz`; readiness uses `/readyz` |
 | `service.type`, `service.port`, `service.annotations`, `service.externalTrafficPolicy` | `ClusterIP`, `8080`, `{}`, `""` | Server Service; set `externalTrafficPolicy: Local` with `NodePort`/`LoadBalancer` to preserve client source IPs; see the L4 caveat in the pre-authentication rate limiting paragraph below |
@@ -332,7 +354,9 @@ constraint validation), `MA_METRICS_TOKEN` (optional bearer token for `/metrics`
 `MA_KMS_MASTER_KEY` (optional for local
 development), `MA_VAULT_TOKEN` (required in production), `MA_S3_ACCESS_KEY_ID` and
 `MA_S3_SECRET_ACCESS_KEY` (required in production), `MA_ANTHROPIC_API_KEY` (optional),
-`MA_WEB_SEARCH_API_KEY` (optional, for server-side `web_search`). Non-secret
+`MA_WEB_SEARCH_API_KEY` (optional, for server-side `web_search`), plus any deployment-defined
+provider `api_key_env` variable referenced from `MA_MODEL_PROVIDERS_JSON` (for example
+`MA_OPENAI_API_KEY`, supplied through `server.extraEnv`). Non-secret
 settings are rendered into the `<fullname>-server` ConfigMap. In the production profile the
 Secret references for `MA_VAULT_TOKEN`, `MA_S3_ACCESS_KEY_ID`, `MA_S3_SECRET_ACCESS_KEY`, and
 `MA_DATABASE_BACKGROUND_URL` are `optional: false`; in the development profile they remain
@@ -342,10 +366,14 @@ retention, maintenance, and recovery workers. The migration revokes `PUBLIC` exe
 security-definer auth helpers and grants `EXECUTE` to the migration owner and to a role named
 `runtide_app` when present; for a differently named application role, grant `EXECUTE` on
 `runtide_authenticate_api_key(bytea)`, `runtide_authenticate_environment_key(bytea)`,
-`runtide_authenticate_session_token(bytea)`, and
-`runtide_oidc_principal(text,text,text,text,text)` explicitly. The application and background roles
-also need table/sequence privileges on the migrated schema (see the role setup example in
-[`production-validation.md`](production-validation.md)).
+`runtide_authenticate_session_token(bytea)`,
+`runtide_identity_resolve(text,text,text)`, `runtide_workspace_member_list()`,
+`runtide_workspace_membership_list(text)`, and `runtide_invitation_lookup(bytea)` explicitly.
+Migrations 0054/0055 also introduce global `users`/`user_identities` tables that have no direct
+application-role or background-role DML grants, and workspace-owned
+`workspace_memberships`/`workspace_invitations` tables that keep the normal DML grant pattern.
+The application and background roles also need table/sequence privileges on the migrated schema
+(see the role setup example in [`production-validation.md`](production-validation.md)).
 
 ### Worker (`worker.*`)
 
@@ -681,6 +709,10 @@ The repository includes operator scripts for the 1.0 acceptance gates:
   `ANTHROPIC_*`, and non-loopback `MA_BASE_URL` values must use `https`.
 - `ANTHROPIC_API_KEY`/`ANTHROPIC_BASE_URL` fallback aliases. The chart sets the preferred
   `MA_ANTHROPIC_API_KEY`/`MA_ANTHROPIC_BASE_URL` variables.
+- Dedicated Helm values for multi-provider profiles. `MA_MODEL_PROVIDERS_JSON` (ADR 0057) is not
+  templated by the chart; supply it and its `api_key_env` secrets through `server.extraEnv`
+  references to the Secret. The legacy `model.provider`/`model.anthropicBaseUrl` values remain
+  wired for single-provider deployments.
 - Multi-region or cross-cluster replication (ADR 0018 defines a single-region first target).
 - Automatic migrations on server startup. Run `ma-server migrate` as a pre-deploy Job or set
   `migrations.enabled=true` for the pre-install/pre-upgrade hook Job (see above).

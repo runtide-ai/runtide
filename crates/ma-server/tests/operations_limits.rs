@@ -16,6 +16,9 @@ mod common;
 #[path = "../../../tests/support/mod.rs"]
 mod support;
 
+#[path = "operations_limits/canonical_admin.rs"]
+mod canonical_admin;
+
 #[path = "operations_limits/helpers.rs"]
 mod helpers;
 
@@ -236,49 +239,27 @@ async fn admin_limits_rate_limit_quota_prices_and_metrics() {
             &[],
         )
         .await;
-        if status != StatusCode::OK || body["workspace_id"] != ws_b.as_str() {
-            return Err(format!("workspace B should be allowed: {status} {body}"));
-        }
-        let (status, body) = send(
-            &router,
-            "GET",
-            &format!("/v1/runtide/admin/workspaces/{ws_a}/limits"),
-            Auth::ApiKey(&key_b),
-            None,
-            &[],
-        )
-        .await;
-        if status != StatusCode::NOT_FOUND || body["error"]["type"] != "not_found_error" {
+        if status != StatusCode::OK
+            || body["workspace_id"] != ws_b.as_str()
+            || body["requests_per_minute"] != Value::Null
+        {
             return Err(format!(
-                "cross-workspace limits must be 404: {status} {body}"
+                "workspace B limits must stay isolated from A: {status} {body}"
             ));
         }
-        let (status, body) = send(
-            &router,
-            "GET",
-            &format!("/v1/runtide/admin/workspaces/{ws_b}/limits"),
-            Auth::ApiKey(&key_b),
-            None,
-            &[],
-        )
-        .await;
-        if status != StatusCode::OK {
-            return Err(format!("own workspace limits failed: {status} {body}"));
-        }
-        // Workspace C admin-less key still gets 403 even against another workspace path.
-        let (status, body) = send(
-            &router,
-            "GET",
-            &format!("/v1/runtide/admin/workspaces/{ws_c}/limits"),
-            Auth::ApiKey(&key_c),
-            None,
-            &[],
-        )
-        .await;
-        if status != StatusCode::FORBIDDEN {
-            return Err(format!(
-                "non-admin workspace limits must be 403: {status} {body}"
-            ));
+        // Removed workspace-path aliases no longer route; the current
+        // workspace is implicit in the canonical API.
+        for path in [
+            format!("/v1/runtide/admin/workspaces/{ws_a}/limits"),
+            format!("/v1/runtide/admin/workspaces/{ws_b}/limits"),
+            format!("/v1/runtide/admin/workspaces/{ws_c}/limits"),
+        ] {
+            let (status, body) = send(&router, "GET", &path, Auth::ApiKey(&key_b), None, &[]).await;
+            if status != StatusCode::NOT_FOUND || body["error"]["type"] != "not_found_error" {
+                return Err(format!(
+                    "removed workspace limits alias must be 404: {path} {status} {body}"
+                ));
+            }
         }
 
         // Session quota: one active session allowed on workspace B.
@@ -373,10 +354,9 @@ async fn admin_limits_rate_limit_quota_prices_and_metrics() {
             ));
         }
 
-        // Per-workspace model price CRUD via admin routes.
+        // Per-workspace model price item upsert via the canonical item path.
+        let item_path = "/v1/runtide/admin/model_prices/mock/mock-model";
         let price_body = json!({
-            "provider_id": "mock",
-            "model": "mock-model",
             "input_micros_per_million": 1_000_000,
             "output_micros_per_million": 2_000_000,
             "cache_read_micros_per_million": 100_000,
@@ -384,8 +364,8 @@ async fn admin_limits_rate_limit_quota_prices_and_metrics() {
         });
         let (status, price) = send(
             &router,
-            "POST",
-            "/v1/runtide/admin/model_prices",
+            "PUT",
+            item_path,
             Auth::ApiKey(&key_b),
             Some(price_body),
             &[],
@@ -393,19 +373,13 @@ async fn admin_limits_rate_limit_quota_prices_and_metrics() {
         .await;
         if status != StatusCode::OK
             || price["provider_id"] != "mock"
+            || price["model"] != "mock-model"
             || price["input_micros_per_million"] != 1_000_000
         {
             return Err(format!("model price upsert failed: {status} {price}"));
         }
-        let (status, empty_error) = send(
-            &router,
-            "POST",
-            "/v1/runtide/admin/model_prices",
-            Auth::ApiKey(&key_b),
-            None,
-            &[],
-        )
-        .await;
+        let (status, empty_error) =
+            send(&router, "PUT", item_path, Auth::ApiKey(&key_b), None, &[]).await;
         if status != StatusCode::BAD_REQUEST
             || empty_error["error"]["type"] != "invalid_request_error"
         {
@@ -453,12 +427,10 @@ async fn admin_limits_rate_limit_quota_prices_and_metrics() {
         }
         let (status, error) = send(
             &router,
-            "POST",
-            "/v1/runtide/admin/model_prices",
+            "PUT",
+            "/v1/runtide/admin/model_prices/mock/bad-model",
             Auth::ApiKey(&key_b),
             Some(json!({
-                "provider_id": "mock",
-                "model": "bad-model",
                 "input_micros_per_million": -1
             })),
             &[],
@@ -590,12 +562,10 @@ async fn harness_usage_ledger_cost_report_and_budget_enforcement() {
 
         let (status, price) = send(
             &router,
-            "POST",
-            "/v1/runtide/admin/model_prices",
+            "PUT",
+            "/v1/runtide/admin/model_prices/mock/mock-model",
             Auth::ApiKey(&key_a),
             Some(json!({
-                "provider_id": "mock",
-                "model": "mock-model",
                 "input_micros_per_million": 1_000_000,
                 "output_micros_per_million": 2_000_000,
                 "cache_read_micros_per_million": 100_000,

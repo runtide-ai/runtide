@@ -7,14 +7,14 @@
 //! different ways and assert the worker reconnects carrying the last applied sequence in
 //! `last-event-id`, then continues without losing or repeating work.
 
-use tokio::sync::watch;
+use std::sync::Arc;
 
-use crate::client::WorkerClient;
-use crate::client::tests::mock_server::{MockServer, Reply, WAIT_TIMEOUT, raw_frame};
+use serde_json::json;
+
+use crate::client::tests::mock_server::{MockServer, Reply, raw_frame};
 use crate::sandbox::ToolExecution;
 
-use super::super::sse::StreamDisposition;
-use super::super::tools::{SessionToolState, tool_result_event_id};
+use super::super::tools::tool_result_event_id;
 use super::fakes::FakeSandbox;
 use super::harness::*;
 
@@ -26,8 +26,8 @@ fn first_half() -> Vec<Vec<u8>> {
 async fn outcome_for(replies: Vec<Reply>) -> (MockServer, String) {
     let server = MockServer::start(session_fixture(replies)).await;
     let worker = dev_worker(|_| {});
-    let sandbox = FakeSandbox::with_execution(".", ToolExecution::ok("hi"));
-    let end = drive_claimed_session(&worker, &server, &sandbox)
+    let sandbox = Arc::new(FakeSandbox::with_execution(".", ToolExecution::ok("hi")));
+    let end = drive_claimed_session(&worker, &server, sandbox.clone())
         .await
         .expect("session driven");
     let name = outcome(&end).to_owned();
@@ -66,8 +66,8 @@ async fn error_frame_reconnects_without_waiting_for_the_socket_to_close() {
     ]))
     .await;
     let worker = dev_worker(|_| {});
-    let sandbox = FakeSandbox::with_execution(".", ToolExecution::ok("hi"));
-    let end = drive_claimed_session(&worker, &server, &sandbox)
+    let sandbox = Arc::new(FakeSandbox::with_execution(".", ToolExecution::ok("hi")));
+    let end = drive_claimed_session(&worker, &server, sandbox.clone())
         .await
         .expect("session driven");
     assert_eq!(outcome(&end), "terminated");
@@ -117,8 +117,8 @@ async fn idle_stream_times_out_and_resumes_from_the_cursor() {
     ]))
     .await;
     let worker = dev_worker(|config| config.stream_idle_timeout_seconds = 1);
-    let sandbox = FakeSandbox::with_execution(".", ToolExecution::ok("hi"));
-    let end = drive_claimed_session(&worker, &server, &sandbox)
+    let sandbox = Arc::new(FakeSandbox::with_execution(".", ToolExecution::ok("hi")));
+    let end = drive_claimed_session(&worker, &server, sandbox.clone())
         .await
         .expect("session driven");
     assert_eq!(outcome(&end), "terminated");
@@ -174,8 +174,8 @@ async fn replayed_history_never_reexecutes_settled_tools() {
     ]);
     let server = MockServer::start(routes).await;
     let worker = dev_worker(|_| {});
-    let sandbox = FakeSandbox::with_execution(".", ToolExecution::ok("ran"));
-    let end = drive_claimed_session(&worker, &server, &sandbox)
+    let sandbox = Arc::new(FakeSandbox::with_execution(".", ToolExecution::ok("ran")));
+    let end = drive_claimed_session(&worker, &server, sandbox.clone())
         .await
         .expect("session driven");
     assert_eq!(outcome(&end), "terminated");
@@ -198,8 +198,8 @@ async fn reannounced_tool_call_after_reconnect_executes_once() {
     ]))
     .await;
     let worker = dev_worker(|_| {});
-    let sandbox = FakeSandbox::with_execution(".", ToolExecution::ok("hi"));
-    let end = drive_claimed_session(&worker, &server, &sandbox)
+    let sandbox = Arc::new(FakeSandbox::with_execution(".", ToolExecution::ok("hi")));
+    let end = drive_claimed_session(&worker, &server, sandbox.clone())
         .await
         .expect("session driven");
     assert_eq!(outcome(&end), "terminated");
@@ -213,60 +213,114 @@ async fn reannounced_tool_call_after_reconnect_executes_once() {
 }
 
 #[tokio::test]
-async fn stopped_work_does_not_reconnect_the_stream() {
-    // A stop signal while the stream is open must end consumption without opening another
-    // connection, even though the control plane is still holding the connection open.
-    let server = MockServer::start(session_fixture(vec![Reply::KeepOpen(vec![
-        status_running(1),
-    ])]))
-    .await;
+async fn reclaimed_claim_suppresses_replayed_unsettled_tool_calls() {
+    let mut routes = session_with_history(1);
+    routes.extend([
+        tool_result_route(),
+        stream_route(vec![Reply::Stream(vec![
+            tool_use(1, "sevt_previous_claim", "echo old"),
+            tool_result_frame(2, "sevt_previous_claim"),
+            tool_use(3, "sevt_live", "echo new"),
+            terminated(4),
+        ])]),
+    ]);
+    let server = MockServer::start(routes).await;
     let worker = dev_worker(|_| {});
-    let client = WorkerClient::new(&server.base_url).expect("client");
-    let work = work_item();
-    let sandbox = std::sync::Arc::new(FakeSandbox::at("."));
-    let response = client
-        .open_event_stream(SESSION_ID, SESSION_TOKEN, 0)
+    let sandbox = Arc::new(FakeSandbox::with_execution(".", ToolExecution::ok("ran")));
+    let work = work_item_with_claim_generation(2);
+    let end = drive_claimed_session_with_work(&worker, &server, sandbox.clone(), &work)
         .await
-        .expect("stream opens");
-    server.await_request("GET", "*/events/stream").await;
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-    let driver = {
-        let worker = worker.clone();
-        let client = client.clone();
-        let work = work.clone();
-        let task_stop_tx = stop_tx.clone();
-        tokio::spawn(async move {
-            let mut state = SessionToolState::default();
-            let mut hydrated = crate::resources::HydratedResources::default();
-            let mut cursor = 0i64;
-            let mut replay_done = true;
-            worker
-                .consume_stream(
-                    &client,
-                    &work,
-                    sandbox.as_ref(),
-                    response,
-                    &mut state,
-                    &mut cursor,
-                    0,
-                    &mut replay_done,
-                    &mut hydrated,
-                    &mut stop_rx,
-                    &task_stop_tx,
-                )
-                .await
-        })
-    };
-    stop_tx.send(true).expect("stop work");
-    let disposition = tokio::time::timeout(WAIT_TIMEOUT, driver)
-        .await
-        .expect("consumer returns")
-        .expect("join")
-        .expect("no transport error");
-    assert!(matches!(disposition, StreamDisposition::Stopped));
+        .expect("session driven");
+    assert_eq!(outcome(&end), "terminated");
     assert_eq!(
-        server.count("GET", "*/events/stream"),
-        1,
-        "a stopped work item must not reconnect"
+        sandbox.executed(),
+        vec!["bash echo new"],
+        "a reclaimed claim must not re-execute open calls from the previous claim"
     );
+    let posted = server.matching("POST", "/v1/sessions/session_1/events");
+    assert_eq!(posted.len(), 1, "{posted:?}");
+    let event = &posted[0].json()["events"][0];
+    assert_eq!(event["tool_use_id"], "sevt_live");
+    assert_eq!(event["id"], tool_result_event_id("sevt_live"));
+}
+
+#[tokio::test]
+async fn first_claim_generation_still_executes_replayed_unsettled_tool_calls() {
+    for generation in [None, Some(1)] {
+        let mut routes = session_with_history(1);
+        routes.extend([
+            tool_result_route(),
+            stream_route(vec![Reply::Stream(vec![
+                tool_use(1, "sevt_history", "echo old"),
+                terminated(2),
+            ])]),
+        ]);
+        let server = MockServer::start(routes).await;
+        let worker = dev_worker(|_| {});
+        let sandbox = Arc::new(FakeSandbox::with_execution(".", ToolExecution::ok("ran")));
+        let mut work = work_item();
+        work.claim_generation = generation;
+        let end = drive_claimed_session_with_work(&worker, &server, sandbox.clone(), &work)
+            .await
+            .expect("session driven");
+        assert_eq!(outcome(&end), "terminated");
+        assert_eq!(
+            sandbox.executed(),
+            vec!["bash echo old"],
+            "generation {generation:?} must keep executing replayed calls"
+        );
+        let posted = server.matching("POST", "/v1/sessions/session_1/events");
+        assert_eq!(posted.len(), 1, "generation {generation:?}: {posted:?}");
+        assert_eq!(posted[0].json()["events"][0]["tool_use_id"], "sevt_history");
+    }
+}
+
+#[tokio::test]
+async fn reconnect_does_not_suppress_live_calls_of_a_reclaimed_claim() {
+    let mut routes = session_with_history(1);
+    routes.extend([
+        tool_result_route(),
+        stream_route(vec![
+            Reply::Stream(vec![
+                status_running(1),
+                frame(
+                    2,
+                    "agent.tool_use",
+                    &json!({
+                        "type": "agent.tool_use",
+                        "id": "sevt_live",
+                        "name": "bash",
+                        "input": {"command": "echo live"},
+                        "evaluated_permission": "ask",
+                    }),
+                ),
+            ]),
+            Reply::Stream(vec![
+                frame(
+                    3,
+                    "user.tool_confirmation",
+                    &json!({
+                        "type": "user.tool_confirmation",
+                        "tool_use_id": "sevt_live",
+                        "result": "allow",
+                    }),
+                ),
+                terminated(4),
+            ]),
+        ]),
+    ]);
+    let server = MockServer::start(routes).await;
+    let worker = dev_worker(|_| {});
+    let sandbox = Arc::new(FakeSandbox::with_execution(".", ToolExecution::ok("ran")));
+    let work = work_item_with_claim_generation(2);
+    let end = drive_claimed_session_with_work(&worker, &server, sandbox.clone(), &work)
+        .await
+        .expect("session driven");
+    assert_eq!(outcome(&end), "terminated");
+    assert_eq!(
+        sandbox.executed(),
+        vec!["bash echo live"],
+        "a reconnect under the same claimed generation must not suppress a live call"
+    );
+    assert_eq!(server.count("POST", "/v1/sessions/session_1/events"), 1);
 }

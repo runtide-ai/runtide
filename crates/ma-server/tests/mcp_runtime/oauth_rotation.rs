@@ -112,7 +112,7 @@ async fn mcp_oauth_transient_refresh_failure_is_connection_error() {
     )
     .await;
     let session_id = create_session(&server, &agent_id, &env_id, vec![vault_id]).await;
-    let route = MockRoute::new(vec![]);
+    let route = MockRoute::new(vec![MockReply::Text("degraded".to_owned())]);
     let runtime = make_runtime(&server.store, &route, "p5-oauth-5xx", 30);
     assert!(
         runtime
@@ -126,6 +126,20 @@ async fn mcp_oauth_transient_refresh_failure_is_connection_error() {
         .find(|event| event["type"] == "session.error")
         .expect("session error");
     assert_eq!(error["error"]["type"], "mcp_connection_failed_error");
+    assert_eq!(error["error"]["mcp_server_name"], "docs");
+    assert_eq!(error["error"]["retry_status"]["type"], "retrying");
+    assert!(
+        !listing
+            .iter()
+            .any(|event| event["type"] == "session.status_terminated"),
+        "transient refresh failure must not terminate the session: {listing:?}"
+    );
+    assert!(
+        listing
+            .iter()
+            .any(|event| event["type"] == "agent.message"
+                && event["content"][0]["text"] == "degraded")
+    );
     assert_eq!(oauth_state.request_count(), 1);
     assert_eq!(mcp_state.total_requests.load(Ordering::SeqCst), 0);
     oauth_task.abort();

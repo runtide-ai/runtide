@@ -13,6 +13,7 @@ use ma_server::startup::{
     ApiKeyCli, BootstrapCli, ConfigCheckCli, DoctorCli, EnvKeyCli, WorkspaceCli,
 };
 use ma_store::Store;
+use ma_store::identity_global::identity_issuer_preflight;
 use ma_tls::ensure_crypto_provider;
 use secrecy::{ExposeSecret, SecretString};
 
@@ -60,6 +61,21 @@ pub(crate) async fn run_migrate(config_path: Option<String>) -> anyhow::Result<(
         .await
         .context("connect to Postgres")?;
     store.migrate().await.context("run database migrations")?;
+    if let Some(oidc) = &config.oidc {
+        let issuers = store
+            .list_user_identity_issuers()
+            .await
+            .context("load migrated OIDC identity issuers")?;
+        let preflight = identity_issuer_preflight(&oidc.issuer, &issuers)
+            .map_err(|error| anyhow::anyhow!("invalid configured OIDC issuer: {error}"))?;
+        if !preflight.mismatched_issuers.is_empty() {
+            bail!(
+                "OIDC issuer preflight failed: migrated user identities use issuer(s) {} but the configured MA_OIDC_ISSUER normalizes to {}; resolve identity issuer mismatches before enabling human membership",
+                preflight.mismatched_issuers.join(", "),
+                preflight.configured_issuer
+            );
+        }
+    }
     Ok(())
 }
 
@@ -172,6 +188,17 @@ struct AdminClient {
     http: reqwest::Client,
 }
 
+fn verify_workspace_id(workspace: &serde_json::Value, expected: &str) -> anyhow::Result<()> {
+    let actual = workspace
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .context("admin workspace response missing id")?;
+    if actual != expected {
+        bail!("--workspace-id {expected:?} does not match the authenticated workspace {actual:?}");
+    }
+    Ok(())
+}
+
 impl AdminClient {
     fn from_flags(base_url: Option<String>, api_key: Option<String>) -> anyhow::Result<Self> {
         ensure_crypto_provider();
@@ -215,6 +242,13 @@ impl AdminClient {
         }
         serde_json::from_str(&text).context("parse admin response")
     }
+
+    async fn assert_workspace(&self, expected: &str) -> anyhow::Result<()> {
+        let workspace = self
+            .request(reqwest::Method::GET, "/v1/runtide/admin/workspaces", None)
+            .await?;
+        verify_workspace_id(&workspace, expected)
+    }
 }
 
 pub(crate) async fn run_api_key(args: ApiKeyCli) -> anyhow::Result<()> {
@@ -232,12 +266,10 @@ pub(crate) async fn run_api_key(args: ApiKeyCli) -> anyhow::Result<()> {
         bail!("api-key expects `create` or `revoke`");
     };
     let client = AdminClient::from_flags(base_url, api_key)?;
-    let api_keys_path = match &workspace_id {
-        Some(workspace_id) => {
-            format!("/v1/runtide/admin/workspaces/{workspace_id}/api-keys")
-        }
-        None => "/v1/runtide/admin/api_keys".to_owned(),
-    };
+    if let Some(workspace_id) = &workspace_id {
+        client.assert_workspace(workspace_id).await?;
+    }
+    let api_keys_path = "/v1/runtide/admin/api_keys";
     let response = match action {
         "create" => {
             let scope_list = if let Some(value) = scopes {
@@ -270,7 +302,7 @@ pub(crate) async fn run_api_key(args: ApiKeyCli) -> anyhow::Result<()> {
             client
                 .request(
                     reqwest::Method::POST,
-                    &api_keys_path,
+                    api_keys_path,
                     Some(serde_json::json!({"scopes": scope_list})),
                 )
                 .await?
@@ -307,13 +339,7 @@ pub(crate) async fn run_env_key(args: EnvKeyCli) -> anyhow::Result<()> {
     let environment_id = environment_id.context("--environment-id is required")?;
     let client = AdminClient::from_flags(base_url, api_key)?;
     if let Some(workspace_id) = &workspace_id {
-        client
-            .request(
-                reqwest::Method::GET,
-                &format!("/v1/runtide/admin/workspaces/{workspace_id}"),
-                None,
-            )
-            .await?;
+        client.assert_workspace(workspace_id).await?;
     }
     let response = match action {
         "create" => {
@@ -354,22 +380,26 @@ pub(crate) async fn run_workspace(args: WorkspaceCli) -> anyhow::Result<()> {
         bail!("workspace expects `get` or `update-name`");
     };
     let client = AdminClient::from_flags(base_url, api_key)?;
-    let workspace_path = match &workspace_id {
-        Some(workspace_id) => format!("/v1/runtide/admin/workspaces/{workspace_id}"),
-        None => "/v1/runtide/admin/workspaces".to_owned(),
-    };
+    let workspace_path = "/v1/runtide/admin/workspaces";
     let response = match action {
         "get" => {
-            client
-                .request(reqwest::Method::GET, &workspace_path, None)
-                .await?
+            let workspace = client
+                .request(reqwest::Method::GET, workspace_path, None)
+                .await?;
+            if let Some(workspace_id) = &workspace_id {
+                verify_workspace_id(&workspace, workspace_id)?;
+            }
+            workspace
         }
         "update-name" => {
+            if let Some(workspace_id) = &workspace_id {
+                client.assert_workspace(workspace_id).await?;
+            }
             let name = name.context("--name is required")?;
             client
                 .request(
-                    reqwest::Method::POST,
-                    &workspace_path,
+                    reqwest::Method::PATCH,
+                    workspace_path,
                     Some(serde_json::json!({"name": name})),
                 )
                 .await?

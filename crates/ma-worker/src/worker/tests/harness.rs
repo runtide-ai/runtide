@@ -2,24 +2,25 @@
 
 //! Shared fixtures for the worker protocol suites.
 //!
-//! Everything here drives the real worker against [`MockServer`], so assertions observe the same
-//! request/response sequence a control plane would see. Mocked replies are isolated-dependency
-//! fixtures; the recorded payload shapes live in `crates/ma-worker/tests/fixtures/work`.
+//! Everything here drives the real worker attachment runtime against [`MockServer`], so
+//! assertions observe the same request/response sequence a control plane would see.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use serde_json::{Value, json};
-use tokio::sync::watch;
 
 pub(super) use crate::client::tests::mock_server::{
     MockServer, Reply, Route, WAIT_TIMEOUT, frame, route,
 };
 use crate::client::{WorkItem, WorkerClient, WorkerError};
 use crate::config::{DeploymentProfile, WorkerConfig};
+use crate::sandbox::{Sandbox, SandboxError, SandboxFactory, SessionClaim};
 pub(super) use crate::worker::Worker;
 
-use super::super::sse::SessionEnd;
+use super::super::attachment::{AttachmentManager, SessionEnd};
 
 /// Session under claim in these fixtures.
 pub(super) const SESSION_ID: &str = "session_1";
@@ -47,20 +48,6 @@ pub(super) fn dev_worker_at(base_url: &str, configure: impl FnOnce(&mut WorkerCo
     })
 }
 
-/// Builds a worker straight from a configuration, bypassing profile validation. Lease-timing
-/// tests use sub-second heartbeat intervals that the production validator rejects.
-pub(super) fn raw_worker(configure: impl FnOnce(&mut WorkerConfig)) -> Worker {
-    let mut config = WorkerConfig::new("http://127.0.0.1:1", "env_1", ENVIRONMENT_KEY);
-    config.deployment_profile = DeploymentProfile::Development;
-    config.work_root = temp_work_root("worker-suite");
-    configure(&mut config);
-    Worker {
-        config,
-        sandbox_factory: std::sync::Arc::new(crate::sandbox::LocalSandboxFactory::default()),
-        claim_generations: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-    }
-}
-
 pub(super) fn temp_work_root(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
         "ma-worker-{label}-{}",
@@ -73,7 +60,15 @@ pub(super) fn work_item() -> WorkItem {
         id: WORK_ID.to_owned(),
         session_id: SESSION_ID.to_owned(),
         session_token: SESSION_TOKEN.into(),
+        claim_generation: None,
     }
+}
+
+/// Work item whose poll secret advertised a reclaimed claim generation.
+pub(super) fn work_item_with_claim_generation(generation: i64) -> WorkItem {
+    let mut work = work_item();
+    work.claim_generation = Some(generation);
+    work
 }
 
 /// Base64url work `secret` wrapper as the control plane issues it.
@@ -92,9 +87,33 @@ pub(super) fn work_payload(work_id: &str, session_id: &str, token: &str) -> Valu
     })
 }
 
+/// Default claim ack, heartbeat, and stop routes.
+pub(super) fn claim_lifecycle_routes() -> Vec<Route> {
+    vec![
+        route(
+            "POST",
+            "*/ack",
+            vec![Reply::json(200, json!({"state": "starting"}))],
+        ),
+        route(
+            "POST",
+            "*/heartbeat",
+            vec![Reply::json(
+                200,
+                json!({"state": "active", "ttl_seconds": 30, "lease_extended": true}),
+            )],
+        ),
+        route(
+            "POST",
+            "*/stop",
+            vec![Reply::json(200, json!({"state": "stopping"}))],
+        ),
+    ]
+}
+
 /// `GET /v1/sessions/{id}` plus the tip-sequence probe, which yields an empty session history.
 pub(super) fn session_routes(session: Value) -> Vec<Route> {
-    vec![
+    let mut routes = vec![
         route(
             "GET",
             "/v1/sessions/session_1",
@@ -105,13 +124,15 @@ pub(super) fn session_routes(session: Value) -> Vec<Route> {
             "/v1/sessions/session_1/events",
             vec![Reply::json(200, json!({"data": []}))],
         ),
-    ]
+    ];
+    routes.extend(claim_lifecycle_routes());
+    routes
 }
 
 /// Tip-sequence probe for a session that already holds `tip_seq` events.
 pub(super) fn session_with_history(tip_seq: i64) -> Vec<Route> {
     let cursor = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tip_seq.to_string());
-    vec![
+    let mut routes = vec![
         route(
             "GET",
             "/v1/sessions/session_1",
@@ -125,7 +146,9 @@ pub(super) fn session_with_history(tip_seq: i64) -> Vec<Route> {
                 json!({"data": [{"type": "session.status_running"}], "next_page": cursor}),
             )],
         ),
-    ]
+    ];
+    routes.extend(claim_lifecycle_routes());
+    routes
 }
 
 /// Route accepting posted `user.tool_result` events.
@@ -153,18 +176,100 @@ pub(super) fn session_fixture(stream_replies: Vec<Reply>) -> Vec<Route> {
     routes
 }
 
-/// Drives one claimed session against `server` to completion.
+/// Sandbox factory that always hands the attachment the supplied sandbox.
+pub(super) struct FixedSandboxFactory {
+    sandbox: Arc<dyn Sandbox>,
+}
+
+impl FixedSandboxFactory {
+    pub(super) fn new(sandbox: Arc<dyn Sandbox>) -> Self {
+        Self { sandbox }
+    }
+}
+
+#[async_trait::async_trait]
+impl SandboxFactory for FixedSandboxFactory {
+    async fn create(&self, _root: PathBuf) -> Result<Arc<dyn Sandbox>, SandboxError> {
+        Ok(Arc::clone(&self.sandbox))
+    }
+
+    async fn create_for_claim(
+        &self,
+        _root: PathBuf,
+        _claim: &SessionClaim,
+    ) -> Result<Arc<dyn Sandbox>, SandboxError> {
+        Ok(Arc::clone(&self.sandbox))
+    }
+}
+
+/// Drives one attachment through the real manager/actor runtime and returns its outcome.
+pub(super) async fn drive_with_factory(
+    worker: &Worker,
+    server: &MockServer,
+    work: WorkItem,
+    factory: Arc<dyn SandboxFactory>,
+) -> Result<SessionEnd, WorkerError> {
+    drive_with_factory_config(worker, server, work, factory, false).await
+}
+
+async fn drive_with_factory_config(
+    worker: &Worker,
+    server: &MockServer,
+    work: WorkItem,
+    factory: Arc<dyn SandboxFactory>,
+    preserve_workdir: bool,
+) -> Result<SessionEnd, WorkerError> {
+    let mut config = worker.config.clone();
+    if preserve_workdir {
+        config.keep_workdirs = true;
+    }
+    let client = WorkerClient::new(&server.base_url).expect("client");
+    let manager = AttachmentManager::new(
+        config,
+        client,
+        factory,
+        Arc::clone(&worker.claim_generations),
+        worker.metrics(),
+        worker.max_attachments,
+    );
+    let reservation = manager.try_begin_poll().expect("poll capacity");
+    let (_id, done) = manager.accept_claim(reservation, work).expect("claim");
+    let outcome = tokio::time::timeout(WAIT_TIMEOUT, done)
+        .await
+        .expect("attachment did not clean up before timeout")
+        .expect("attachment outcome channel");
+    manager.shutdown(Duration::from_millis(500)).await;
+    match outcome.error {
+        Some(error) => Err(error),
+        None => Ok(outcome.end),
+    }
+}
+
+/// Drives one claimed session with the supplied sandbox to completion.
 pub(super) async fn drive_claimed_session(
     worker: &Worker,
     server: &MockServer,
-    sandbox: &dyn crate::sandbox::Sandbox,
+    sandbox: Arc<dyn Sandbox>,
 ) -> Result<SessionEnd, WorkerError> {
-    let client = WorkerClient::new(&server.base_url).expect("client");
     let work = work_item();
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-    worker
-        .run_claimed_session(&client, &work, sandbox, &mut stop_rx, &stop_tx)
-        .await
+    drive_claimed_session_with_work(worker, server, sandbox, &work).await
+}
+
+/// Drives one claimed session carrying `work` (including its optional claim-generation hint).
+pub(super) async fn drive_claimed_session_with_work(
+    worker: &Worker,
+    server: &MockServer,
+    sandbox: Arc<dyn Sandbox>,
+    work: &WorkItem,
+) -> Result<SessionEnd, WorkerError> {
+    drive_with_factory_config(
+        worker,
+        server,
+        work.clone(),
+        Arc::new(FixedSandboxFactory::new(sandbox)),
+        true,
+    )
+    .await
 }
 
 /// Names a session outcome for assertions.

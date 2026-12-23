@@ -29,6 +29,7 @@ use ma_harness::driver::DriverError;
 use ma_harness::mcp::McpDiscoveredTool;
 use ma_harness::provider::ModelRouteResolver;
 use ma_harness::registry::HarnessRegistry;
+use ma_harness::thinking::ThinkingContentPolicy;
 use ma_store::SessionEventNotice;
 use ma_store::Store;
 use ma_store::StoreError;
@@ -36,6 +37,8 @@ use ma_store::blob::BlobStore;
 use ma_store::harness::{HarnessCommit, HarnessLease, MultiagentQuota};
 use ma_store::sessions::SessionEventRow;
 use serde_json::Value;
+
+use crate::runtime_settings::{RuntimeSettingsOverrides, effective_thinking_policy};
 
 use self::mcp_runtime::{McpRuntime, McpRuntimeFailure};
 use self::web_runtime::WebRuntime;
@@ -55,6 +58,20 @@ pub enum HarnessError {
     /// A pluggable harness driver reported an internal host error.
     #[error("harness driver error: {0}")]
     Driver(String),
+    /// Stored workspace runtime settings could not be resolved.
+    #[error("workspace runtime settings error: {0}")]
+    Settings(String),
+}
+
+/// Effective per-workspace runtime settings snapshotted for one harness step
+/// or server-executed tool/multiagent operation.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct StepRuntimeSettings {
+    pub(super) overrides: RuntimeSettingsOverrides,
+    pub(super) thinking_content: ThinkingContentPolicy,
+    pub(super) max_model_attempts: u32,
+    pub(super) model_timeout: Duration,
+    pub(super) multiagent_quota: MultiagentQuota,
 }
 
 impl From<DriverError> for HarnessError {
@@ -77,7 +94,10 @@ pub(super) enum FencedOutcome<T> {
 }
 
 pub(super) enum McpDiscoveryOutcome {
-    Ready(BTreeMap<String, Vec<McpDiscoveredTool>>),
+    Ready {
+        tools: BTreeMap<String, Vec<McpDiscoveredTool>>,
+        degraded: Vec<McpRuntimeFailure>,
+    },
     Interrupted,
     Failed(McpRuntimeFailure),
 }
@@ -110,6 +130,7 @@ pub struct HarnessRuntime {
     lease_ttl_seconds: i64,
     max_model_attempts: u32,
     model_timeout: Duration,
+    thinking_content_default: ThinkingContentPolicy,
     multiagent_quota: MultiagentQuota,
     interrupt_hub: Arc<interrupt_hub::InterruptHub>,
 }
@@ -150,6 +171,7 @@ impl HarnessRuntime {
             lease_ttl_seconds,
             max_model_attempts: max_model_attempts.max(1),
             model_timeout: Duration::from_secs(model_timeout_seconds.max(1)),
+            thinking_content_default: ThinkingContentPolicy::disabled(),
             multiagent_quota: MultiagentQuota {
                 max_concurrent_threads: 8,
                 max_threads_per_session: 64,
@@ -170,6 +192,76 @@ impl HarnessRuntime {
     pub fn with_model_timeout(mut self, timeout: Duration) -> Self {
         self.model_timeout = timeout.max(Duration::from_millis(1));
         self
+    }
+
+    /// Configures the deployment-default thinking-content policy (ADR 0059).
+    ///
+    /// Workspaces without an explicit override inherit `policy.enabled`; each
+    /// harness step resolves the workspace override before building its host.
+    #[must_use]
+    pub fn with_thinking_content_policy(mut self, policy: ThinkingContentPolicy) -> Self {
+        self.thinking_content_default = policy;
+        self
+    }
+
+    /// Loads explicit workspace runtime-setting overrides for one operation.
+    pub(super) async fn load_runtime_overrides(
+        &self,
+        workspace_id: &str,
+    ) -> Result<RuntimeSettingsOverrides, HarnessError> {
+        let Some(stored) = self
+            .store
+            .get_workspace_runtime_settings(workspace_id)
+            .await?
+        else {
+            return Ok(RuntimeSettingsOverrides::default());
+        };
+        RuntimeSettingsOverrides::from_stored_json(&stored).map_err(|error| {
+            tracing::error!(%error, "stored workspace runtime settings are invalid");
+            HarnessError::Settings("stored workspace runtime settings are invalid".to_owned())
+        })
+    }
+
+    /// Merges explicit overrides onto the runtime's deployment defaults.
+    pub(super) fn resolve_step_settings(
+        &self,
+        overrides: RuntimeSettingsOverrides,
+    ) -> StepRuntimeSettings {
+        let thinking_content = effective_thinking_policy(overrides, self.thinking_content_default);
+        let max_model_attempts = overrides
+            .harness_max_model_attempts
+            .unwrap_or(self.max_model_attempts)
+            .max(1);
+        let model_timeout = overrides
+            .harness_model_timeout_seconds
+            .map_or(self.model_timeout, |seconds| {
+                Duration::from_secs(seconds.max(1))
+            });
+        let base = self.multiagent_quota;
+        let multiagent_quota = MultiagentQuota {
+            max_concurrent_threads: overrides
+                .multiagent_max_concurrent_threads
+                .map_or(base.max_concurrent_threads, i64::from),
+            max_threads_per_session: overrides
+                .multiagent_max_threads_per_session
+                .map_or(base.max_threads_per_session, i64::from),
+        };
+        StepRuntimeSettings {
+            overrides,
+            thinking_content,
+            max_model_attempts,
+            model_timeout,
+            multiagent_quota,
+        }
+    }
+
+    /// Resolves effective settings for the workspace's next harness step.
+    pub(super) async fn resolve_workspace_settings(
+        &self,
+        workspace_id: &str,
+    ) -> Result<StepRuntimeSettings, HarnessError> {
+        let overrides = self.load_runtime_overrides(workspace_id).await?;
+        Ok(self.resolve_step_settings(overrides))
     }
 
     /// Publishes ephemeral previews through a different store handle (the

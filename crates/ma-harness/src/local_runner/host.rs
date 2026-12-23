@@ -20,6 +20,7 @@ use crate::driver::{
 use crate::events;
 use crate::model::ModelUsage;
 use crate::provider::{ModelProviderRoute, ProviderFailure};
+use crate::thinking::ThinkingContentPolicy;
 use crate::{EventDraft, StoredEvent};
 
 /// Preview frame published on the in-memory broadcast channel.
@@ -97,6 +98,7 @@ pub struct InMemoryHost {
     pub(crate) inner: Mutex<Inner>,
     preview_tx: broadcast::Sender<PreviewFrame>,
     cancel: CancelToken,
+    thinking_content: ThinkingContentPolicy,
     pub(crate) usage_ledger: Mutex<Vec<RecordedUsage>>,
 }
 
@@ -130,8 +132,16 @@ impl InMemoryHost {
             }),
             preview_tx,
             cancel: CancelToken::new(),
+            thinking_content: ThinkingContentPolicy::default(),
             usage_ledger: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Configures the optional thinking-content extension policy for this host.
+    #[must_use]
+    pub fn with_thinking_content_policy(mut self, policy: ThinkingContentPolicy) -> Self {
+        self.thinking_content = policy;
+        self
     }
 
     fn lock_inner(&self) -> MutexGuard<'_, Inner> {
@@ -279,7 +289,16 @@ impl HarnessHost for InMemoryHost {
         Duration::from_secs(5)
     }
 
+    fn thinking_content_policy(&self) -> ThinkingContentPolicy {
+        self.thinking_content
+    }
+
     async fn emit_preview(&self, event: &str, data: Value) {
+        if !self.thinking_content.enabled
+            && crate::thinking::is_thinking_content_preview(event, &data)
+        {
+            return;
+        }
         let _ = self.preview_tx.send(PreviewFrame {
             event: event.to_owned(),
             data,

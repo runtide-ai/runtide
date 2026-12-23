@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::outbound::{read_body, search_request_error};
-use super::{WebRuntime, WebToolError, WebToolErrorCode};
+use super::{WebExecutionLimits, WebRuntime, WebToolError, WebToolErrorCode};
 
 const MAX_QUERY_CHARS: usize = 1_024;
 const MAX_SEARCH_RESULTS: usize = 5;
@@ -18,7 +18,11 @@ const MAX_SEARCH_TITLE_CHARS: usize = 512;
 const MAX_SEARCH_SNIPPET_CHARS: usize = 2_048;
 
 impl WebRuntime {
-    pub(super) async fn search(&self, input: &Value) -> Result<Vec<Value>, WebToolError> {
+    pub(super) async fn search(
+        &self,
+        input: &Value,
+        limits: WebExecutionLimits,
+    ) -> Result<Vec<Value>, WebToolError> {
         let query = input
             .get("query")
             .and_then(Value::as_str)
@@ -48,14 +52,17 @@ impl WebRuntime {
                 "web search endpoint is invalid",
             )
         })?;
-        let blocks = tokio::time::timeout(self.timeout(), self.search_request(&endpoint, query))
-            .await
-            .map_err(|_| {
-                WebToolError::new(
-                    WebToolErrorCode::Unavailable,
-                    "web search request timed out",
-                )
-            })??;
+        let blocks = tokio::time::timeout(
+            limits.timeout,
+            self.search_request(&endpoint, query, limits),
+        )
+        .await
+        .map_err(|_| {
+            WebToolError::new(
+                WebToolErrorCode::Unavailable,
+                "web search request timed out",
+            )
+        })??;
         if blocks.is_empty() {
             return Ok(vec![
                 json!({"type": "text", "text": "No web search results found."}),
@@ -68,9 +75,10 @@ impl WebRuntime {
         &self,
         endpoint: &Url,
         query: &str,
+        limits: WebExecutionLimits,
     ) -> Result<Vec<Value>, WebToolError> {
-        let target = self.resolve_target(endpoint).await?;
-        let client = self.build_client(&target)?;
+        let target = self.resolve_target(endpoint, limits.timeout).await?;
+        let client = self.build_client(&target, limits.timeout)?;
         let mut request = client
             .post(target.url.clone())
             .header(ACCEPT, "application/json")

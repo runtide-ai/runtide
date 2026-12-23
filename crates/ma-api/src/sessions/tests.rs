@@ -46,6 +46,24 @@ fn lifecycle_events_are_not_sendable() {
 }
 
 #[test]
+fn server_generated_thinking_extension_events_are_not_sendable() {
+    let request = SendEventsRequest {
+        events: vec![json!({
+            "type": "runtide.thinking",
+            "text": "client supplied reasoning",
+            "truncated": false
+        })],
+    };
+    let error = parse_send_events(&request).expect_err("must reject client write");
+    assert!(
+        error
+            .to_string()
+            .contains("event type \"runtide.thinking\" is not sendable"),
+        "{error}"
+    );
+}
+
+#[test]
 fn settle_events_accept_optional_session_thread_id() {
     for valid in [
         json!({

@@ -4,7 +4,6 @@
 //! quotas, and targeted primary interrupt cascading (ADR 0045).
 
 use axum::http::StatusCode;
-use ma_store::harness::MultiagentQuota;
 use serde_json::{Value, json};
 
 use super::common::Auth;
@@ -249,10 +248,18 @@ async fn quotas_and_targeted_primary_interrupt_cascade_only_unsettled_children()
         ),
         ("SYS_QSUB", vec![MultiReply::Text("sub 1 ok".to_owned())]),
     ]);
-    let runtime = multiagent_runtime(&store, &route).with_multiagent_quota(MultiagentQuota {
-        max_concurrent_threads: 1,
-        max_threads_per_session: 2,
-    });
+    store
+        .set_workspace_runtime_settings(
+            &workspace_id,
+            &json!({
+                "multiagent_max_concurrent_threads": 1,
+                "multiagent_max_threads_per_session": 2,
+            }),
+            "test",
+        )
+        .await
+        .expect("set multiagent quota override");
+    let runtime = multiagent_runtime(&store, &route);
 
     drain_runs(&runtime, &workspace_id, 10).await;
     let threads = list_threads(&router, &admin_key, &session_id, "").await;

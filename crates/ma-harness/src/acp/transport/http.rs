@@ -16,6 +16,7 @@ use secrecy::{ExposeSecret, SecretString};
 use super::io::response_result;
 use super::{
     AcpOpenRequest, AcpStepEvent, AcpStepStream, AcpTransport, AcpTransportError, HttpAcpConfig,
+    prompt_outcome_unknown,
 };
 use crate::acp::protocol::{
     JsonRpcFrame, MAX_STEP_FRAME_BYTES, RequestId, decode_frame, encode_frame,
@@ -28,6 +29,7 @@ use crate::acp::standard::{
 use crate::mcp::{resolve_outbound_addrs, validate_outbound_url};
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// HTTP JSON-RPC transport.
 #[derive(Debug, Clone)]
@@ -56,6 +58,22 @@ impl AcpTransport for HttpAcpTransport {
         request: AcpOpenRequest,
         timeout: Duration,
     ) -> Result<Box<dyn AcpStepStream>, AcpTransportError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut stream = self.open_session(request, timeout).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Err(error) = stream.start_prompt(remaining).await {
+            let _ = stream.close().await;
+            return Err(error);
+        }
+        Ok(stream)
+    }
+
+    async fn open_session(
+        &self,
+        request: AcpOpenRequest,
+        timeout: Duration,
+    ) -> Result<Box<dyn AcpStepStream>, AcpTransportError> {
+        let deadline = tokio::time::Instant::now() + timeout;
         ensure_crypto_provider();
         let parsed = validate_outbound_url(
             &self.config.url,
@@ -75,8 +93,7 @@ impl AcpTransport for HttpAcpTransport {
         .map_err(|error| AcpTransportError::retryable(error.to_string()))?;
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(0)
-            .timeout(timeout);
+            .pool_max_idle_per_host(0);
         if let Some(host) = override_host {
             builder = builder.resolve_to_addrs(&host, &addrs);
         }
@@ -87,18 +104,19 @@ impl AcpTransport for HttpAcpTransport {
             client,
             url: parsed,
             bearer_token: self.config.bearer_token.clone(),
-            timeout,
         });
 
         let initialize = build_initialize_request(RequestId::Number(1))
             .map_err(AcpTransportError::from_protocol)?;
-        let init_response = poster.post(&initialize).await?;
+        let init_response = poster.post(&initialize, setup_remaining(deadline)?).await?;
         let init_result = response_result(&init_response, &RequestId::Number(1), "initialize")?;
         parse_initialize_response(&init_result).map_err(AcpTransportError::from_protocol)?;
 
         let new_session = build_new_session_request(RequestId::Number(2), &self.config.cwd)
             .map_err(AcpTransportError::from_protocol)?;
-        let session_response = poster.post(&new_session).await?;
+        let session_response = poster
+            .post(&new_session, setup_remaining(deadline)?)
+            .await?;
         let session_result =
             response_result(&session_response, &RequestId::Number(2), "session/new")?;
         let session =
@@ -113,7 +131,7 @@ impl AcpTransport for HttpAcpTransport {
             match model_frame {
                 Some(frame) => {
                     let expected = RequestId::Number(next_id);
-                    let response = poster.post(&frame).await?;
+                    let response = poster.post(&frame, setup_remaining(deadline)?).await?;
                     match response {
                         JsonRpcFrame::Response { id, .. } if id == expected => {}
                         JsonRpcFrame::Error { id, error } if id == expected => {
@@ -143,22 +161,24 @@ impl AcpTransport for HttpAcpTransport {
         let prompt_frame =
             build_prompt_request(prompt_id.clone(), &session_id, request.replay_prompt)
                 .map_err(AcpTransportError::from_protocol)?;
-        let prompt_response = poster.post(&prompt_frame).await?;
-        let prompt_result = response_result(&prompt_response, &prompt_id, "session/prompt")?;
-        let result =
-            parse_prompt_response(&prompt_result).map_err(AcpTransportError::from_protocol)?;
-        let updates = inline_updates(&prompt_result);
-        let mut pending: VecDeque<AcpStepEvent> = updates
-            .into_iter()
-            .map(|update| AcpStepEvent::Update(Box::new(update)))
-            .collect();
-        pending.push_back(AcpStepEvent::Finished(result));
 
         Ok(Box::new(HttpAcpStream {
             poster,
             session_id,
-            pending,
+            prompt_id,
+            prompt_frame: Some(prompt_frame),
+            pending: VecDeque::new(),
+            started: false,
         }))
+    }
+}
+
+fn setup_remaining(deadline: tokio::time::Instant) -> Result<Duration, AcpTransportError> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        Err(AcpTransportError::retryable("ACP HTTP setup timed out"))
+    } else {
+        Ok(remaining)
     }
 }
 
@@ -184,11 +204,14 @@ struct HttpPoster {
     client: reqwest::Client,
     url: url::Url,
     bearer_token: Option<SecretString>,
-    timeout: Duration,
 }
 
 impl HttpPoster {
-    async fn post(&self, frame: &JsonRpcFrame) -> Result<JsonRpcFrame, AcpTransportError> {
+    async fn post(
+        &self,
+        frame: &JsonRpcFrame,
+        timeout: Duration,
+    ) -> Result<JsonRpcFrame, AcpTransportError> {
         let body =
             encode_frame(frame, MAX_STEP_FRAME_BYTES).map_err(AcpTransportError::from_protocol)?;
         let mut request = self
@@ -196,7 +219,7 @@ impl HttpPoster {
             .post(self.url.clone())
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "application/json")
-            .timeout(self.timeout)
+            .timeout(timeout)
             .body(body);
         if let Some(token) = &self.bearer_token {
             let header = HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
@@ -245,7 +268,18 @@ async fn read_limited_body(
 struct HttpAcpStream {
     poster: Arc<HttpPoster>,
     session_id: SessionId,
+    prompt_id: RequestId,
+    prompt_frame: Option<JsonRpcFrame>,
     pending: VecDeque<AcpStepEvent>,
+    started: bool,
+}
+
+fn prompt_post_error(error: AcpTransportError) -> AcpTransportError {
+    if error.retryable {
+        prompt_outcome_unknown(error.message)
+    } else {
+        AcpTransportError::terminal(error.message)
+    }
 }
 
 #[async_trait]
@@ -254,10 +288,41 @@ impl AcpStepStream for HttpAcpStream {
         Ok(self.pending.pop_front())
     }
 
+    async fn start_prompt(&mut self, timeout: Duration) -> Result<(), AcpTransportError> {
+        if self.started {
+            return Err(AcpTransportError::terminal(
+                "ACP HTTP prompt was already started",
+            ));
+        }
+        let Some(prompt_frame) = self.prompt_frame.take() else {
+            return Err(AcpTransportError::terminal(
+                "ACP HTTP prompt frame is missing",
+            ));
+        };
+        self.started = true;
+        let prompt_response = self
+            .poster
+            .post(&prompt_frame, timeout)
+            .await
+            .map_err(prompt_post_error)?;
+        let prompt_result = response_result(&prompt_response, &self.prompt_id, "session/prompt")
+            .map_err(prompt_post_error)?;
+        let result = parse_prompt_response(&prompt_result)
+            .map_err(AcpTransportError::from_protocol)
+            .map_err(prompt_post_error)?;
+        let updates = inline_updates(&prompt_result);
+        self.pending = updates
+            .into_iter()
+            .map(|update| AcpStepEvent::Update(Box::new(update)))
+            .collect();
+        self.pending.push_back(AcpStepEvent::Finished(result));
+        Ok(())
+    }
+
     async fn cancel(&mut self) -> Result<(), AcpTransportError> {
         let frame = build_cancel_notification(&self.session_id)
             .map_err(AcpTransportError::from_protocol)?;
-        let _ = self.poster.post(&frame).await?;
+        let _ = self.poster.post(&frame, CANCEL_TIMEOUT).await?;
         Ok(())
     }
 

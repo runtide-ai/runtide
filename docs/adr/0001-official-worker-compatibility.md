@@ -3,7 +3,7 @@
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
 - **Related**: [`docs/compatibility.md`](../compatibility.md), [`docs/roadmap.md`](../roadmap.md)
-- **Amended by**: [ADR 0008](0008-auth-context-and-workspace-selection.md) (environment key issuance surface)
+- **Amended by**: [ADR 0008](0008-auth-context-and-workspace-selection.md) (environment key issuance surface), [ADR 0055](0055-worker-result-flush-and-reclaim-fencing.md) (worker protocol compatibility note: bounded stop-time result flush and internal poll-secret `claim_generation` hint; public Work shape unchanged)
 
 ## Context
 

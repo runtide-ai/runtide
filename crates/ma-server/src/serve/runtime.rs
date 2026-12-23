@@ -34,6 +34,7 @@ pub(super) fn build_harness_runtime(
     )
     .with_registry(Arc::clone(registry))
     .with_preview_store(preview_store.clone())
+    .with_thinking_content_policy(config.thinking_content_policy())
     .with_blob(blob)
     .with_mcp(Arc::new(
         McpRuntime::new(

@@ -69,6 +69,7 @@ async fn connect_replicas() -> Replicas {
         oidc_issuer: None,
         oauth_runtime: ma_server::mcp_oauth::OAuthRuntimeConfig::default(),
         harnesses: Arc::new(ma_harness::registry::HarnessRegistry::new()),
+        runtime_settings_defaults: ma_server::runtime_settings::RuntimeSettings::default(),
     };
     let state_b = AppState {
         store: store_b.clone(),
@@ -82,6 +83,7 @@ async fn connect_replicas() -> Replicas {
         oidc_issuer: None,
         oauth_runtime: ma_server::mcp_oauth::OAuthRuntimeConfig::default(),
         harnesses: Arc::new(ma_harness::registry::HarnessRegistry::new()),
+        runtime_settings_defaults: ma_server::runtime_settings::RuntimeSettings::default(),
     };
     Replicas {
         router_a: build_router(state_a),

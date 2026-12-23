@@ -121,17 +121,16 @@ fn latest_usage_anchor_requires_matching_successful_span() {
 }
 
 #[test]
-fn latest_usage_anchor_treats_input_tokens_as_inclusive_prompt_total() {
-    // Providers normalize `non_cached + cache_read + cache_write` into
-    // `model_usage.input_tokens`, so the anchor must price the inclusive total
-    // once instead of re-adding the cache breakdown.
+fn latest_usage_anchor_sums_non_cached_and_cache_input_tokens_once() {
+    // `model_usage.input_tokens` is non-cached input; context-window estimation
+    // adds cache read/creation once so cached prompt tokens are still counted.
     let anchor = latest_usage_anchor(&[
         model_start("s1"),
         model_end(
             "e1",
             "s1",
             Some(json!({
-                "input_tokens": 22,
+                "input_tokens": 10,
                 "output_tokens": 3,
                 "cache_read_input_tokens": 5,
                 "cache_creation_input_tokens": 7,
@@ -139,11 +138,44 @@ fn latest_usage_anchor_treats_input_tokens_as_inclusive_prompt_total() {
             false,
         ),
     ])
-    .expect("inclusive-total anchor");
-    assert_eq!(
-        anchor.tokens, 25,
-        "cache tokens inside input_tokens must not be counted twice (37 would double count)"
-    );
+    .expect("inclusive prompt anchor");
+    assert_eq!(anchor.tokens, 25);
+
+    let all_cached = latest_usage_anchor(&[
+        model_start("s2"),
+        model_end(
+            "e2",
+            "s2",
+            Some(json!({
+                "input_tokens": 0,
+                "output_tokens": 3,
+                "cache_read_input_tokens": 50,
+                "cache_creation_input_tokens": 0,
+            })),
+            false,
+        ),
+    ])
+    .expect("all-cached prompt anchor");
+    assert_eq!(all_cached.tokens, 53);
+
+    let nested = latest_usage_anchor(&[
+        model_start("s3"),
+        model_end(
+            "e3",
+            "s3",
+            Some(json!({
+                "input_tokens": 0,
+                "output_tokens": 2,
+                "cache_creation": {
+                    "ephemeral_5m_input_tokens": 5,
+                    "ephemeral_1h_input_tokens": 7,
+                },
+            })),
+            false,
+        ),
+    ])
+    .expect("nested cache-creation anchor");
+    assert_eq!(nested.tokens, 14);
 }
 
 #[test]

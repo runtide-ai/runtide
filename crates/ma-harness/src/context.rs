@@ -468,6 +468,10 @@ pub fn derive_model_context_with_mcp_exposure(
                 messages.extend(span_messages);
                 index = next_index;
             }
+            // Extension thinking content is display/audit data only and never model context.
+            crate::events::RUNTIDE_THINKING_EVENT_TYPE => {
+                index += 1;
+            }
             _ => {
                 index += 1;
             }

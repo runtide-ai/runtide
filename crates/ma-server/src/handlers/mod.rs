@@ -3,10 +3,12 @@
 //! HTTP handlers for the control-plane API surface.
 
 pub(crate) mod admin;
+pub(crate) mod admin_members;
 pub(crate) mod admin_prices;
 pub(crate) mod agents;
 pub(crate) mod audit;
 pub(crate) mod complete;
+pub(crate) mod context;
 pub(crate) mod deployment_runs;
 pub(crate) mod deployments;
 pub(crate) mod dreams;
@@ -16,6 +18,7 @@ pub(crate) mod git_credential;
 pub(crate) mod harnesses;
 pub(crate) mod memory;
 pub(crate) mod models;
+pub(crate) mod runtime_settings;
 pub(crate) mod session_events;
 pub(crate) mod session_resources;
 pub(crate) mod session_threads;
@@ -26,15 +29,22 @@ pub(crate) mod tunnels;
 pub(crate) mod user_profiles;
 pub(crate) mod vaults;
 pub(crate) mod work;
+pub(crate) mod workspaces;
 
 use ma_api::ApiError;
 use ma_domain::identity::Permission;
 use ma_domain::{AuthContext, Principal, Scope};
+use ma_store::authority::ActorAuthority;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::error::ApiFailure;
 use crate::middleware::encode_page_cursor;
+
+/// Builds explicit store authority from an authenticated Workspace context.
+pub(crate) fn actor_authority(context: &AuthContext) -> ActorAuthority {
+    ActorAuthority::from_context(context)
+}
 
 /// Builds an audit actor label from the authenticated principal.
 pub(crate) fn actor(context: &AuthContext) -> String {

@@ -481,7 +481,27 @@ async fn kubernetes_idle_reclamation_quota_shutdown_and_retry_cleanup() {
     assert!(rejected.content.contains("quota"), "{}", rejected.content);
     assert_eq!(runtime.create_count(), 1);
 
-    factory.reap_idle().await.expect("reap idle");
+    let first_identity = first.instance_identity().expect("Pod identity");
+    first
+        .write_file(".tmp/.runtide-hydrated", b"ok")
+        .await
+        .expect("hydration marker");
+    assert!(matches!(
+        first.verify_binding().await.expect("verify"),
+        ma_worker::sandbox::SandboxBindingState::Ready { identity } if identity == first_identity
+    ));
+    let pod_name = runtime.pod_names()[0].clone();
+    runtime.replace_pod_identity(&pod_name);
+    assert!(matches!(
+        first.verify_binding().await.expect("verify replaced"),
+        ma_worker::sandbox::SandboxBindingState::Replaced { expected, .. } if expected == first_identity
+    ));
+    let reports = factory.reap_idle().await.expect("reap idle");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].work_id, "work_1");
+    assert_eq!(reports[0].claim_generation, 1);
+    assert_eq!(reports[0].session_id, "session-1");
+    assert_eq!(reports[0].instance_identity, first_identity);
     assert!(runtime.pod_names().is_empty(), "idle Pod reclaimed");
 
     let allowed = second

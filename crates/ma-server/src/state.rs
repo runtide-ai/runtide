@@ -13,6 +13,7 @@ use tokio::sync::watch;
 
 use crate::mcp_oauth::OAuthRuntimeConfig;
 use crate::middleware::PreAuthLimiter;
+use crate::runtime_settings::RuntimeSettings;
 use crate::session_fanout::SessionEventFanout;
 
 /// Process shutdown signal shared with long-lived HTTP streams.
@@ -102,6 +103,8 @@ pub struct AppState {
     pub oauth_runtime: OAuthRuntimeConfig,
     /// Registered executable harness drivers available to this server.
     pub harnesses: Arc<HarnessRegistry>,
+    /// Deployment defaults for workspace-overridable runtime settings.
+    pub runtime_settings_defaults: RuntimeSettings,
 }
 
 impl AppState {
@@ -124,6 +127,7 @@ impl AppState {
             oidc_issuer: None,
             oauth_runtime: OAuthRuntimeConfig::default(),
             harnesses: Arc::new(HarnessRegistry::new()),
+            runtime_settings_defaults: RuntimeSettings::default(),
         }
     }
 }
@@ -143,6 +147,7 @@ impl fmt::Debug for AppState {
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oauth_runtime", &self.oauth_runtime)
             .field("harnesses", &self.harnesses)
+            .field("runtime_settings_defaults", &self.runtime_settings_defaults)
             .finish()
     }
 }

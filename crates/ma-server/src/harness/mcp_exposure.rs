@@ -11,7 +11,7 @@ use ma_store::harness::{HarnessLease, HarnessMcpToolStateWrite};
 use serde_json::Value;
 
 use super::subagent::ThreadContext;
-use super::{HarnessError, HarnessRuntime, McpDiscoveryOutcome};
+use super::{HarnessError, HarnessRuntime, McpDiscoveryOutcome, StepRuntimeSettings};
 
 pub(super) mod support;
 use self::support::{
@@ -24,6 +24,8 @@ use self::support::{
 pub(super) struct McpThreadExposure {
     pub(super) plan: McpExposurePlan,
     pub(super) state: HarnessMcpToolStateWrite,
+    /// Whether this step is using a transiently degraded discovery catalog.
+    pub(super) degraded: bool,
 }
 
 /// Catalog, discovered MCP tools, and optional frozen exposure prepared for one step.
@@ -41,11 +43,24 @@ impl HarnessRuntime {
         lease: &HarnessLease,
         ctx: &ThreadContext,
         capabilities: &HarnessCapabilities,
+        runtime_settings: StepRuntimeSettings,
     ) -> Result<Option<PreparedStepTools>, HarnessError> {
         let effective_session = ctx.effective_session_for_thread();
-        let discovered_mcp = if capabilities.mcp_tools {
-            match Box::pin(self.discover_mcp_tools(lease, &effective_session)).await? {
-                McpDiscoveryOutcome::Ready(tools) => tools,
+        let (discovered_mcp, degraded_discovery) = if capabilities.mcp_tools {
+            match Box::pin(self.discover_mcp_tools(
+                lease,
+                &effective_session,
+                runtime_settings.overrides,
+            ))
+            .await?
+            {
+                McpDiscoveryOutcome::Ready { tools, degraded } => {
+                    let degraded_discovery = !degraded.is_empty();
+                    if degraded_discovery {
+                        self.report_mcp_degraded(lease, &degraded).await?;
+                    }
+                    (tools, degraded_discovery)
+                }
                 McpDiscoveryOutcome::Interrupted => {
                     self.cancel_after_interrupt(lease, ctx).await?;
                     return Ok(None);
@@ -56,7 +71,7 @@ impl HarnessRuntime {
                 }
             }
         } else {
-            BTreeMap::new()
+            (BTreeMap::new(), false)
         };
         let mut tools = match capabilities
             .authoritative_tool_catalog(&ctx.thread.agent_snapshot, &discovered_mcp)
@@ -69,7 +84,14 @@ impl HarnessRuntime {
             }
         };
         let mcp_exposure = if capabilities.mcp_tool_exposure && self.mcp.is_some() {
-            self.prepare_mcp_exposure(lease, ctx, &tools).await?
+            self.prepare_mcp_exposure(
+                lease,
+                ctx,
+                &tools,
+                degraded_discovery,
+                runtime_settings.overrides,
+            )
+            .await?
         } else {
             None
         };
@@ -97,16 +119,18 @@ impl HarnessRuntime {
         lease: &HarnessLease,
         ctx: &ThreadContext,
         catalog: &ToolCatalog,
+        degraded: bool,
+        overrides: crate::runtime_settings::RuntimeSettingsOverrides,
     ) -> Result<Option<McpThreadExposure>, HarnessError> {
         let Some(mcp) = &self.mcp else {
             return Ok(None);
         };
-        let config = mcp.exposure_config();
-        let base_limits = mcp.discovery_limits();
+        let config = mcp.effective_exposure_config(overrides);
+        let base_limits = mcp.effective_discovery_limits(overrides);
         let base_ttl = mcp.discovery_cache_config().ttl;
         let snapshot = &ctx.thread.agent_snapshot;
         let Some(fingerprint) =
-            baseline_fingerprint_with_base(snapshot, config, base_limits, base_ttl)
+            baseline_fingerprint_with_base(snapshot, &config, base_limits, base_ttl)
         else {
             return Ok(None);
         };
@@ -131,10 +155,19 @@ impl HarnessRuntime {
                 active_tools: active_tools.clone(),
                 deferred_summary: state.deferred_summary.clone(),
             };
-            return Ok(Some(McpThreadExposure { plan, state }));
+            return Ok(Some(McpThreadExposure {
+                plan,
+                state,
+                degraded,
+            }));
+        }
+        if degraded {
+            // Never freeze an exposure baseline from an incomplete discovery:
+            // keep available eager tools for this step and retry next step.
+            return Ok(None);
         }
         let Some(baseline) =
-            compute_mcp_baseline_with_base(snapshot, catalog, config, base_limits, base_ttl)
+            compute_mcp_baseline_with_base(snapshot, catalog, &config, base_limits, base_ttl)
         else {
             return Ok(None);
         };
@@ -158,6 +191,10 @@ impl HarnessRuntime {
             active_tools: Vec::new(),
             deferred_summary: state.deferred_summary.clone(),
         };
-        Ok(Some(McpThreadExposure { plan, state }))
+        Ok(Some(McpThreadExposure {
+            plan,
+            state,
+            degraded: false,
+        }))
     }
 }

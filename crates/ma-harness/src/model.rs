@@ -312,9 +312,13 @@ impl ToolEntry {
 }
 
 /// Token usage reported for a model call.
+///
+/// `input_tokens` is non-cached prompt input; provider/ACP adapters normalize
+/// cache-inclusive input totals before constructing this type. Cache read and
+/// cache write tokens are reported in their own fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelUsage {
-    /// Prompt input tokens.
+    /// Non-cached prompt input tokens.
     pub input_tokens: Option<u64>,
     /// Generated output tokens.
     pub output_tokens: Option<u64>,

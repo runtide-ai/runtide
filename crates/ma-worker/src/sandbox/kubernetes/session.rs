@@ -9,35 +9,45 @@ use std::time::Duration;
 
 use tracing::{debug, warn};
 
-use super::super::contract::SandboxError;
+use super::super::contract::{ReapedSandbox, SandboxError};
 use super::super::egress::EgressGatewayState;
 use super::super::session::{
     ActiveWorkClaim, SessionContainerAdmission, SessionContainerLabels,
     SessionContainerRejectReason, SessionLifecyclePolicy, admit_session_container,
     plan_orphan_cleanup,
 };
-use super::runtime::{PodRuntime, PodRuntimeError, PodSpec};
+use super::runtime::{PodInspect, PodRuntime, PodRuntimeError, PodSpec};
 use tokio::time::Instant;
 
 const SESSION_CREATE_TIMEOUT: Duration = Duration::from_secs(120);
 const REMOVE_RETRY_ATTEMPTS: usize = 3;
 const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(25);
 
+mod maintenance;
+
 #[derive(Debug, Clone)]
 struct ManagedPod {
     name: String,
+    session_id: String,
+    identity: String,
     last_used: Instant,
     active_execs: usize,
 }
 
 impl ManagedPod {
-    fn new(name: String) -> Self {
+    fn new(name: String, session_id: String) -> Self {
         Self {
             name,
+            session_id,
+            identity: String::new(),
             last_used: Instant::now(),
             active_execs: 0,
         }
     }
+}
+
+fn pod_identity(info: &PodInspect) -> String {
+    format!("{}:{}", info.uid, info.generation)
 }
 
 #[derive(Debug, Default)]
@@ -117,18 +127,25 @@ impl PodSessionManager {
     }
 
     /// Ensures a live Pod exists for `labels`, adopting or creating as needed.
+    ///
+    /// Returns the Pod name and its captured `uid:generation` instance identity.
     pub(super) async fn ensure_pod(
         &self,
         labels: &SessionContainerLabels,
         proposed_name: &str,
+        session_id: &str,
         spec: &PodSpec,
-    ) -> Result<String, SandboxError> {
+    ) -> Result<(String, String), SandboxError> {
         let key = key_for(labels);
-        if let Some(name) = self.tracked_name(&key) {
+        if let Some((name, expected)) = self.tracked_binding(&key) {
             match self.runtime.inspect(&name).await {
-                Ok(Some(info)) if info.running && labels_equal(&info.labels, labels) => {
+                Ok(Some(info))
+                    if info.running
+                        && labels_equal(&info.labels, labels)
+                        && pod_identity(&info) == expected =>
+                {
                     self.touch(&key);
-                    return Ok(name);
+                    return Ok((name, expected));
                 }
                 Ok(Some(_)) | Ok(None) => self.remove_stale_entry(&key).await,
                 Err(error) => {
@@ -147,7 +164,7 @@ impl PodSessionManager {
         {
             let mut state = self.lock_state();
             if let Some(entry) = state.pods.get(&key) {
-                return Ok(entry.name.clone());
+                return Ok((entry.name.clone(), entry.identity.clone()));
             }
             let active = state.pods.len();
             match admit_session_container(
@@ -158,9 +175,10 @@ impl PodSessionManager {
                 &self.lifecycle,
             ) {
                 SessionContainerAdmission::Admit => {
-                    state
-                        .pods
-                        .insert(key.clone(), ManagedPod::new(proposed_name.to_owned()));
+                    state.pods.insert(
+                        key.clone(),
+                        ManagedPod::new(proposed_name.to_owned(), session_id.to_owned()),
+                    );
                 }
                 SessionContainerAdmission::Reject(reason) => {
                     return Err(SandboxError::Rejected(reject_message(reason)));
@@ -180,16 +198,39 @@ impl PodSessionManager {
                 return Err(error);
             }
         };
-        if let Some(adopted) = self.adopt_existing(labels, &key, &observed).await? {
+        if let Some(adopted) = self
+            .adopt_existing(labels, &key, &observed, session_id)
+            .await?
+        {
             return Ok(adopted);
         }
         let created =
             tokio::time::timeout(SESSION_CREATE_TIMEOUT, self.runtime.create_and_start(spec)).await;
         match created {
-            Ok(Ok(())) => {
-                self.touch(&key);
-                Ok(spec.name.clone())
-            }
+            Ok(Ok(())) => match self.runtime.inspect(&spec.name).await {
+                Ok(Some(info)) if info.running && labels_equal(&info.labels, labels) => {
+                    let identity = pod_identity(&info);
+                    if let Some(entry) = self.lock_state().pods.get_mut(&key) {
+                        entry.identity = identity.clone();
+                    }
+                    self.touch(&key);
+                    Ok((spec.name.clone(), identity))
+                }
+                Ok(_) => {
+                    self.rollback_reservation(&key, proposed_name);
+                    let _ = self.force_remove(&spec.name).await;
+                    Err(SandboxError::Rejected(
+                        "created sandbox pod could not be verified".to_owned(),
+                    ))
+                }
+                Err(error) => {
+                    self.rollback_reservation(&key, proposed_name);
+                    let _ = self.force_remove(&spec.name).await;
+                    Err(SandboxError::Rejected(format!(
+                        "created sandbox pod inspect failed: {error}"
+                    )))
+                }
+            },
             Ok(Err(error)) => {
                 self.rollback_reservation(&key, proposed_name);
                 let _ = self.force_remove(&spec.name).await;
@@ -207,9 +248,12 @@ impl PodSessionManager {
         }
     }
 
-    fn tracked_name(&self, key: &ClaimKey) -> Option<String> {
+    fn tracked_binding(&self, key: &ClaimKey) -> Option<(String, String)> {
         let state = self.lock_state();
-        state.pods.get(key).map(|entry| entry.name.clone())
+        state
+            .pods
+            .get(key)
+            .map(|entry| (entry.name.clone(), entry.identity.clone()))
     }
 
     async fn remove_stale_entry(&self, key: &ClaimKey) {
@@ -260,7 +304,8 @@ impl PodSessionManager {
         labels: &SessionContainerLabels,
         key: &ClaimKey,
         observed: &[super::super::session::ObservedContainer],
-    ) -> Result<Option<String>, SandboxError> {
+        session_id: &str,
+    ) -> Result<Option<(String, String)>, SandboxError> {
         let mut matching: Vec<String> = observed
             .iter()
             .filter(|pod| {
@@ -275,11 +320,14 @@ impl PodSessionManager {
         for name in matching {
             match self.runtime.inspect(&name).await {
                 Ok(Some(info)) if info.running && labels_equal(&info.labels, labels) => {
+                    let identity = pod_identity(&info);
                     if let Some(entry) = self.lock_state().pods.get_mut(key) {
                         entry.name = name.clone();
+                        entry.session_id = session_id.to_owned();
+                        entry.identity = identity.clone();
                         entry.last_used = Instant::now();
                     }
-                    return Ok(Some(name));
+                    return Ok(Some((name, identity)));
                 }
                 Ok(Some(_)) => {
                     let _ = self.force_remove(&name).await;
@@ -364,32 +412,6 @@ impl PodSessionManager {
         {
             debug!(pod = %entry.name, error = %error, "failed to remove broken sandbox pod");
         }
-    }
-
-    /// Reclaims Pods that have been idle longer than the configured timeout.
-    pub(super) async fn reap_idle(&self, now: Instant) -> Result<(), SandboxError> {
-        let timeout = self.lifecycle.idle_timeout;
-        let due: Vec<ClaimKey> = {
-            let state = self.lock_state();
-            state
-                .pods
-                .iter()
-                .filter(|(_, entry)| {
-                    entry.active_execs == 0
-                        && now.saturating_duration_since(entry.last_used) >= timeout
-                })
-                .map(|(key, _)| key.clone())
-                .collect()
-        };
-        for key in due {
-            let removed = { self.lock_state().pods.remove(&key) };
-            if let Some(entry) = removed
-                && let Err(error) = self.force_remove(&entry.name).await
-            {
-                warn!(pod = %entry.name, error = %error, "failed to reap idle sandbox pod");
-            }
-        }
-        Ok(())
     }
 
     /// Startup orphan reconciliation before claiming new work.

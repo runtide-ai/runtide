@@ -8,10 +8,14 @@ use agent_client_protocol_schema::v1::{ContentBlock, SessionUpdate, ToolCallStat
 use ma_api::ids::{IdPrefix, new_id};
 use serde_json::{Value, json};
 
+use crate::events::RUNTIDE_THINKING_EVENT_TYPE;
 use crate::model::{
     AssistantContentPart, AssistantMessage, FinishDetails, ModelUsage, ReasoningPart, TextPart,
 };
 use crate::provider::{ModelOutput, extract_model_output};
+use crate::thinking::{
+    ThinkingContentBlock, ThinkingContentPolicy, extract_thinking_blocks, truncate_utf8_bytes,
+};
 
 use super::protocol::AcpProtocolError;
 
@@ -72,6 +76,8 @@ pub struct AcpAssembledOutput {
     pub output: ModelOutput,
     /// Pre-allocated thinking event id, if any.
     pub thinking_event_id: Option<String>,
+    /// Completed readable reasoning blocks for optional `runtide.thinking` commits.
+    pub thinking_blocks: Vec<ThinkingContentBlock>,
     /// Pre-allocated message event id, if any.
     pub message_event_id: Option<String>,
     /// Malformed tool calls (reserved; standard ACP tool calls are diagnostic only).
@@ -90,6 +96,9 @@ pub struct AcpStreamMapper {
     thinking_index: Option<usize>,
     message_event_id: Option<String>,
     thinking_event_id: Option<String>,
+    thinking_content_event_id: Option<String>,
+    thinking_preview_bytes: usize,
+    thinking_policy: ThinkingContentPolicy,
     context_usage: Option<AcpContextUsage>,
     tool_calls: Vec<AcpToolCallObservation>,
     usage: Option<ModelUsage>,
@@ -97,10 +106,17 @@ pub struct AcpStreamMapper {
 }
 
 impl AcpStreamMapper {
-    /// Creates an empty mapper.
+    /// Creates an empty mapper with the thinking-content extension disabled.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the attempt's immutable thinking-content policy snapshot.
+    #[must_use]
+    pub fn with_thinking_policy(mut self, policy: ThinkingContentPolicy) -> Self {
+        self.thinking_policy = policy;
+        self
     }
 
     /// Applies one standard Zed ACP v1 `session/update` payload.
@@ -195,10 +211,14 @@ impl AcpStreamMapper {
     /// Consumes the mapper and builds the provider-neutral model output.
     pub fn finish(self) -> Result<AcpAssembledOutput, AcpProtocolError> {
         let finish = self.finish.ok_or(AcpProtocolError::MissingFinish)?;
+        let thinking_ids: Vec<String> = self.thinking_content_event_id.iter().cloned().collect();
+        let thinking_blocks =
+            extract_thinking_blocks(&self.content, &thinking_ids, self.thinking_policy);
         let output = extract_model_output(AssistantMessage::new(self.content), self.usage, finish);
         Ok(AcpAssembledOutput {
             output,
             thinking_event_id: self.thinking_event_id,
+            thinking_blocks,
             message_event_id: self.message_event_id,
             invalid_tool_inputs: HashMap::new(),
             context_usage: self.context_usage,
@@ -306,8 +326,29 @@ impl AcpStreamMapper {
         if let Some(AssistantContentPart::Reasoning(part)) = self.content.get_mut(index) {
             part.text.push_str(&text);
         }
-        let event_id = self.ensure_event_id(true);
-        previews.push(acp_event_delta(&event_id, 0, "thinking", &text));
+        // Official `agent.thinking` previews are start-only; readable content is
+        // streamed exclusively under the opt-in `runtide.thinking` extension.
+        if self.thinking_policy.enabled {
+            let remaining = self
+                .thinking_policy
+                .max_bytes
+                .saturating_sub(self.thinking_preview_bytes);
+            if remaining > 0 {
+                let (piece, _) = truncate_utf8_bytes(&text, remaining);
+                if !piece.is_empty() {
+                    let event_id = self
+                        .thinking_content_event_id
+                        .get_or_insert_with(|| new_id(IdPrefix::Event))
+                        .clone();
+                    if self.thinking_preview_bytes == 0 {
+                        previews.push(acp_event_start(&event_id, RUNTIDE_THINKING_EVENT_TYPE));
+                    }
+                    self.thinking_preview_bytes =
+                        self.thinking_preview_bytes.saturating_add(piece.len());
+                    previews.push(acp_event_delta(&event_id, 0, "thinking", piece));
+                }
+            }
+        }
         Ok(previews)
     }
 

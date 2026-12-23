@@ -178,10 +178,16 @@ impl HarnessDriver for NativeHarnessDriver {
                 }
             };
 
+            let thinking_policy = host.thinking_content_policy();
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let stream_result = match tokio::time::timeout(
                 input.step_timeout.min(remaining),
-                stream_model_output(host, route.as_ref(), Arc::clone(&prepared.request)),
+                stream_model_output(
+                    host,
+                    route.as_ref(),
+                    Arc::clone(&prepared.request),
+                    thinking_policy,
+                ),
             )
             .await
             {
@@ -202,6 +208,7 @@ impl HarnessDriver for NativeHarnessDriver {
                         attempt,
                         output: assembled.output,
                         thinking_event_id: assembled.thinking_event_id,
+                        thinking_blocks: assembled.thinking_blocks,
                         message_event_id: assembled.message_event_id,
                         invalid_tool_inputs: assembled.invalid_tool_inputs,
                     })));

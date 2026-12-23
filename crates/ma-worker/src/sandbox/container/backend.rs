@@ -205,6 +205,8 @@ pub(super) struct ExecProcess {
 pub(super) struct ContainerInspect {
     /// Whether the container is running.
     pub running: bool,
+    /// Provider instance identity (Docker container id).
+    pub id: String,
     /// Container labels.
     pub labels: BTreeMap<String, String>,
 }

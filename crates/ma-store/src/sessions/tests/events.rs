@@ -144,6 +144,7 @@ fn primary_visibility_rules_match_adr_0045() {
     for hidden in [
         "agent.message",
         "agent.thinking",
+        "runtide.thinking",
         "agent.mcp_tool_result",
         "session.error",
         "span.model_request_start",

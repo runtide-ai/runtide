@@ -2,9 +2,7 @@
 
 //! Shared MCP OAuth refresh exchange, guarded HTTP, and validation probes.
 
-use std::sync::Arc;
-use std::time::Duration;
-
+mod timeout;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use ma_harness::mcp;
@@ -12,6 +10,8 @@ use ma_store::Store;
 use ma_store::kms::Kms;
 use ma_store::vaults::{CommitRotatedOutcome, CredentialRow, RotatedOAuthToken};
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
+use std::time::Duration;
 use time::OffsetDateTime;
 
 /// Default outbound timeout for OAuth refresh and validation probes.

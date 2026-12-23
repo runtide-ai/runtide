@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::config::{Config, WebConfig};
+use crate::runtime_settings::RuntimeSettingsOverrides;
 
 mod fetch;
 mod outbound;
@@ -87,6 +88,17 @@ pub enum WebRuntimeConfigError {
     InvalidSearchEndpoint(String),
 }
 
+/// Effective per-operation web limits resolved for one workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebExecutionLimits {
+    /// Per-operation timeout.
+    pub timeout: Duration,
+    /// Maximum response bytes read for one fetch.
+    pub fetch_max_bytes: usize,
+    /// Maximum redirects followed by one fetch.
+    pub fetch_max_redirects: usize,
+}
+
 /// Canonical result of one web tool execution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WebCallResult {
@@ -142,11 +154,22 @@ impl WebRuntime {
         Ok(Self { production, config })
     }
 
-    /// Executes one web tool call and returns canonical result content blocks.
+    /// Executes one web tool call using the runtime's deployment limits.
     pub async fn execute(&self, tool: &str, input: &Value) -> WebCallResult {
+        let limits = self.default_limits();
+        self.execute_with_limits(tool, input, limits).await
+    }
+
+    /// Executes one web tool call using effective per-workspace limits.
+    pub async fn execute_with_limits(
+        &self,
+        tool: &str,
+        input: &Value,
+        limits: WebExecutionLimits,
+    ) -> WebCallResult {
         let outcome = match tool {
-            "web_fetch" => self.fetch(input).await,
-            "web_search" => self.search(input).await,
+            "web_fetch" => self.fetch(input, limits).await,
+            "web_search" => self.search(input, limits).await,
             _ => Err(WebToolError::new(
                 WebToolErrorCode::InvalidToolInput,
                 "unsupported web tool",
@@ -161,7 +184,31 @@ impl WebRuntime {
         }
     }
 
-    fn timeout(&self) -> Duration {
-        Duration::from_secs(self.config.timeout_seconds.max(1))
+    /// Returns deployment-default execution limits.
+    #[must_use]
+    pub fn default_limits(&self) -> WebExecutionLimits {
+        WebExecutionLimits {
+            timeout: Duration::from_secs(self.config.timeout_seconds.max(1)),
+            fetch_max_bytes: self.config.fetch_max_bytes,
+            fetch_max_redirects: self.config.fetch_max_redirects,
+        }
+    }
+
+    /// Applies explicit workspace overrides onto deployment limits while
+    /// keeping global allowed hosts and search endpoint/key unchanged.
+    #[must_use]
+    pub fn effective_limits(&self, overrides: RuntimeSettingsOverrides) -> WebExecutionLimits {
+        let base = self.default_limits();
+        WebExecutionLimits {
+            timeout: overrides
+                .web_timeout_seconds
+                .map_or(base.timeout, |seconds| Duration::from_secs(seconds.max(1))),
+            fetch_max_bytes: overrides
+                .web_fetch_max_bytes
+                .unwrap_or(base.fetch_max_bytes),
+            fetch_max_redirects: overrides
+                .web_fetch_max_redirects
+                .unwrap_or(base.fetch_max_redirects),
+        }
     }
 }

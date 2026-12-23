@@ -65,17 +65,20 @@ pub(in crate::harness) fn execute_mcp_meta_tool(
                     "released": outcome.released,
                 });
                 *active_tools = outcome.active_tools.clone();
-                let state_write = HarnessMcpToolStateWrite {
+                // A degraded discovery step only sees a partial catalog, so it
+                // must not persist a pruned selection over the stored active set
+                // (ADR 0054); the in-memory selection still applies to this step.
+                let state_write = (!exposure.degraded).then(|| HarnessMcpToolStateWrite {
                     mode: exposure.state.mode.clone(),
                     server_modes: exposure.state.server_modes.clone(),
                     deferred_summary: exposure.state.deferred_summary.clone(),
                     baseline_fingerprint: exposure.state.baseline_fingerprint.clone(),
                     active_tools: json!(outcome.active_tools),
-                };
+                });
                 McpMetaOutcome {
                     text: payload.to_string(),
                     is_error: false,
-                    state_write: Some(state_write),
+                    state_write,
                 }
             }
             Err(error) => meta_error(error),

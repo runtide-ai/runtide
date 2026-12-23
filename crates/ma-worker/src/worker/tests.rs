@@ -10,6 +10,9 @@ mod fakes;
 mod harness;
 mod hydration;
 mod lease;
+mod reaper;
+mod runtime;
+mod runtime_control;
 mod session_lifecycle;
 mod skill_packages;
 mod sse_codec;
@@ -22,11 +25,11 @@ use std::sync::Arc;
 use serde_json::json;
 use tokio::sync::watch;
 
-use super::lifecycle::*;
+use super::attachment::lease::next_heartbeat_delay;
 use super::tools::*;
 use super::*;
 use crate::sandbox::{
-    KubernetesWorkVolume, SandboxCapabilities, SandboxEgressMode, SandboxIsolation,
+    KubernetesWorkVolume, SandboxCapabilities, SandboxEgressMode, SandboxIsolation, ToolExecution,
 };
 use fakes::*;
 
@@ -181,6 +184,49 @@ fn child_ask_does_not_head_of_line_block_other_threads() {
 }
 
 #[test]
+fn suppress_unsettled_skips_replayed_calls_and_allows_later_live_calls() {
+    let mut state = SessionToolState::default();
+    state.apply(&json!({
+        "type": "agent.tool_use",
+        "id": "sevt_old",
+        "name": "bash",
+        "input": {"command": "echo old"},
+        "evaluated_permission": "allow"
+    }));
+    state.suppress_unsettled();
+    assert!(state.next_eligible().is_none());
+    state.apply(&json!({"type": "user.tool_result", "tool_use_id": "sevt_old"}));
+    assert!(state.next_eligible().is_none());
+    state.apply(&json!({
+        "type": "agent.tool_use",
+        "id": "sevt_live",
+        "name": "bash",
+        "input": {"command": "echo live"},
+        "evaluated_permission": "allow"
+    }));
+    let call = state.next_eligible().expect("live call is eligible");
+    assert_eq!(call.id, "sevt_live");
+}
+
+#[test]
+fn stopped_memory_sync_failure_keeps_the_real_tool_execution_result() {
+    let executed = ToolExecution::ok("real output");
+    let kept = preserve_execution_after_stop(
+        executed.clone(),
+        Err("memory sync cancelled".to_owned()),
+        true,
+    );
+    assert_eq!(kept.content, "real output");
+    assert!(!kept.is_error);
+    let rewritten = preserve_execution_after_stop(executed, Err("conflict".to_owned()), false);
+    assert!(rewritten.is_error);
+    assert_eq!(
+        rewritten.content,
+        "real output\nMemory sync failed: conflict"
+    );
+}
+
+#[test]
 fn deterministic_tool_result_event_id_is_stable() {
     let first = tool_result_event_id("sevt_tool");
     let second = tool_result_event_id("sevt_tool");
@@ -203,82 +249,6 @@ fn heartbeat_delay_respects_server_ttl_and_latency_budget() {
         next_heartbeat_delay(Duration::from_secs(10), Duration::from_millis(100)),
         Duration::from_millis(50)
     );
-}
-
-#[test]
-fn slot_worker_ids_preserve_single_worker_identity_and_differentiate_slots() {
-    let mut config = WorkerConfig::new("http://127.0.0.1:8080", "env_1", "ma_env_key");
-    config.deployment_profile = DeploymentProfile::Development;
-    config.worker_id = "worker_base".to_owned();
-    let worker = Worker {
-        config,
-        sandbox_factory: Arc::new(LocalSandboxFactory::default()),
-        claim_generations: Arc::new(AtomicU64::new(0)),
-    };
-    assert_eq!(worker.slot_worker_id(0, 1), "worker_base");
-    let ids: std::collections::HashSet<String> =
-        (0..4).map(|slot| worker.slot_worker_id(slot, 4)).collect();
-    assert_eq!(ids.len(), 4);
-    for slot in 0..4 {
-        assert!(ids.contains(&format!("worker_base-{slot}")));
-    }
-}
-
-#[tokio::test]
-async fn heartbeat_stops_work_when_lease_is_not_extended() {
-    let server = MockServer::start(vec![route(
-        "POST",
-        "*/work/work_1/heartbeat",
-        vec![Reply::json(
-            200,
-            json!({"state": "active", "ttl_seconds": 30, "lease_extended": false}),
-        )],
-    )])
-    .await;
-    let worker = raw_worker(|config| config.heartbeat_interval_seconds = 0);
-    let client = WorkerClient::new(&server.base_url).expect("client");
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-    let state = Arc::new(std::sync::Mutex::new(None));
-    let handle = worker.spawn_heartbeat(
-        client,
-        harness::work_item(),
-        stop_tx,
-        state,
-        tokio::time::Instant::now() + Duration::from_secs(30),
-    );
-    tokio::time::timeout(Duration::from_secs(2), stop_rx.changed())
-        .await
-        .expect("lease loss notifies stop")
-        .expect("watch changed");
-    assert!(*stop_rx.borrow());
-    handle.await.expect("heartbeat task");
-}
-
-#[tokio::test]
-async fn slow_heartbeat_times_out_before_lease_expiry() {
-    let server = MockServer::start(vec![route(
-        "POST",
-        "*/work/work_1/heartbeat",
-        vec![Reply::Hang],
-    )])
-    .await;
-    let worker = raw_worker(|config| config.heartbeat_interval_seconds = 0);
-    let client = WorkerClient::new(&server.base_url).expect("client");
-    let (stop_tx, mut stop_rx) = watch::channel(false);
-    let state = Arc::new(std::sync::Mutex::new(None));
-    let handle = worker.spawn_heartbeat(
-        client,
-        harness::work_item(),
-        stop_tx,
-        state,
-        tokio::time::Instant::now() + Duration::from_millis(50),
-    );
-    tokio::time::timeout(Duration::from_secs(2), stop_rx.changed())
-        .await
-        .expect("heartbeat timeout notifies stop")
-        .expect("watch changed");
-    assert!(*stop_rx.borrow());
-    handle.abort();
 }
 
 #[tokio::test]
@@ -353,9 +323,7 @@ fn worker_new_requires_container_image_and_rejects_bad_runtime() {
     );
 }
 
-use crate::client::WorkerClient;
-use crate::client::tests::mock_server::{MockServer, Reply, route};
-use harness::{raw_worker, temp_work_root};
+use harness::temp_work_root;
 
 #[tokio::test]
 async fn worker_new_selects_kubernetes_factory_in_production() {

@@ -12,7 +12,7 @@ use super::io::response_result;
 use super::pool_lifecycle::{Reservation, shutdown_entry};
 use super::pool_process::{ProcessEntry, lock, setup_exchange, spawn_process_entry};
 use super::pool_state::{Acquire, PoolInner, PoolKey, try_acquire};
-use super::pool_stream::{PromptSpec, start_prompt};
+use super::pool_stream::{PromptSpec, pending_stream};
 use super::{
     AcpOpenRequest, AcpStepStream, AcpTransport, AcpTransportError, StdioAcpConfig,
     StdioAcpTransport,
@@ -87,12 +87,30 @@ impl AcpTransport for PooledStdioAcpTransport {
         if let Some(one_shot) = &self.one_shot {
             return one_shot.open(request, timeout).await;
         }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut stream = self.open_session(request, timeout).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Err(error) = stream.start_prompt(remaining).await {
+            let _ = stream.close().await;
+            return Err(error);
+        }
+        Ok(stream)
+    }
+
+    async fn open_session(
+        &self,
+        request: AcpOpenRequest,
+        timeout: Duration,
+    ) -> Result<Box<dyn AcpStepStream>, AcpTransportError> {
+        if let Some(one_shot) = &self.one_shot {
+            return one_shot.open_session(request, timeout).await;
+        }
         let Some(inner) = &self.inner else {
             return Err(AcpTransportError::terminal(
                 "ACP transport is not initialized",
             ));
         };
-        open_pooled(Arc::clone(inner), request, timeout).await
+        open_pool_session(Arc::clone(inner), request, timeout).await
     }
 
     async fn shutdown(&self) -> Result<(), AcpTransportError> {
@@ -107,7 +125,7 @@ struct Acquired {
     model: Option<String>,
 }
 
-async fn open_pooled(
+async fn open_pool_session(
     inner: Arc<PoolInner>,
     request: AcpOpenRequest,
     timeout: Duration,
@@ -129,7 +147,12 @@ async fn open_pooled(
             model: acquired.model.clone(),
             prompt,
         };
-        return start_prompt(&inner, &acquired.entry, spec, acquired.reservation).await;
+        return Ok(pending_stream(
+            &inner,
+            &acquired.entry,
+            spec,
+            acquired.reservation,
+        ));
     }
     setup_new_session(&inner, acquired, key, request, deadline).await
 }
@@ -418,5 +441,5 @@ async fn setup_new_session(
         model: request.model,
         prompt: request.replay_prompt,
     };
-    start_prompt(inner, &entry, spec, reservation).await
+    Ok(pending_stream(inner, &entry, spec, reservation))
 }

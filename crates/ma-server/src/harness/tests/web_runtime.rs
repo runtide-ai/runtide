@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Json, State};
@@ -15,6 +16,7 @@ use tokio::task::JoinHandle;
 
 use crate::config::WebConfig;
 use crate::harness::web_runtime::{WebCallResult, WebRuntime, WebToolErrorCode};
+use crate::runtime_settings::RuntimeSettingsOverrides;
 
 fn dev_config() -> WebConfig {
     WebConfig {
@@ -333,6 +335,59 @@ async fn search_success_empty_unconfigured_and_errors() {
         .await;
     assert!(unconfigured.is_error);
     assert!(result_text(&unconfigured).contains("not configured"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn workspace_overrides_drive_effective_web_limits() {
+    let router = Router::new()
+        .route("/page", get(page))
+        .route("/redirect", get(redirect))
+        .route("/hang", get(hang));
+    let (addr, task) = spawn(router).await;
+    let web = runtime(dev_config(), false);
+    let overrides = RuntimeSettingsOverrides {
+        web_timeout_seconds: Some(1),
+        web_fetch_max_bytes: Some(5),
+        web_fetch_max_redirects: Some(0),
+        ..RuntimeSettingsOverrides::default()
+    };
+    let limits = web.effective_limits(overrides);
+    assert_eq!(limits.timeout, Duration::from_secs(1));
+    assert_eq!(limits.fetch_max_bytes, 5);
+    assert_eq!(limits.fetch_max_redirects, 0);
+
+    let truncated = web
+        .execute_with_limits(
+            "web_fetch",
+            &json!({"url": format!("http://{addr}/page")}),
+            limits,
+        )
+        .await;
+    assert!(!truncated.is_error, "{truncated:?}");
+    let text = result_text(&truncated);
+    assert!(text.contains("Truncated: true"), "{text}");
+    assert!(text.ends_with("hello"), "{text}");
+
+    let redirect = web
+        .execute_with_limits(
+            "web_fetch",
+            &json!({"url": format!("http://{addr}/redirect")}),
+            limits,
+        )
+        .await;
+    assert!(redirect.is_error);
+    assert!(result_text(&redirect).contains("too many redirects"));
+
+    let timed_out = web
+        .execute_with_limits(
+            "web_fetch",
+            &json!({"url": format!("http://{addr}/hang")}),
+            limits,
+        )
+        .await;
+    assert!(timed_out.is_error);
+    assert!(result_text(&timed_out).contains("timed out"));
     task.abort();
 }
 

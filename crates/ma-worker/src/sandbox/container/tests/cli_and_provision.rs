@@ -8,6 +8,7 @@ use futures_util::StreamExt;
 use secrecy::SecretString;
 
 use super::*;
+use crate::sandbox::SandboxBindingState;
 use crate::sandbox::container::SandboxEgressMode;
 use crate::sandbox::container::backend::{ContainerRuntime, ExecChunk};
 use crate::sandbox::container::cli::{CliBackend, bounded_detail};
@@ -334,4 +335,20 @@ async fn container_sandbox_proxied_credential_registration_and_validation() {
 
     let _ = std::fs::remove_dir_all(&base);
     runtime.cleanup();
+}
+
+pub(super) async fn assert_replaced_container_binding(
+    runtime: &FakeContainerRuntime,
+    sandbox: &dyn Sandbox,
+    first_identity: &str,
+) {
+    let container_name = runtime.container_names()[0].clone();
+    let id_path = runtime.state.join(format!("{container_name}.id"));
+    std::fs::write(&id_path, "replaced-container-id\n").expect("replace id");
+    assert!(matches!(
+        sandbox.verify_binding().await.expect("verify replaced"),
+        SandboxBindingState::Replaced { expected, actual }
+            if expected == first_identity && actual == "replaced-container-id"
+    ));
+    std::fs::write(&id_path, format!("{first_identity}\n")).expect("restore id");
 }

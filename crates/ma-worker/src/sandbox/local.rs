@@ -22,23 +22,26 @@ use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
 use serde_json::Value;
-use tokio::io::AsyncReadExt;
 #[cfg(not(unix))]
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 use super::contract::{
-    LocalSandboxOptions, MAX_TOOL_TIMEOUT_MS, Sandbox, SandboxCapabilities, SandboxError,
-    ToolExecution,
+    HYDRATION_MARKER_PATH, LocalSandboxOptions, MAX_TOOL_TIMEOUT_MS, Sandbox, SandboxBindingState,
+    SandboxCapabilities, SandboxError, ToolExecution,
 };
 #[cfg(unix)]
 use super::fd::{DirIdentity, FsError, SecureRoot};
+use super::local_io::read_bytes_no_follow;
+#[cfg(not(unix))]
+use super::local_io::{seal_read_only_tree, set_private_file, write_bytes_no_follow};
 use super::local_shell::set_private_dir;
 
 /// Local filesystem sandbox for development and tests.
 #[derive(Debug)]
 pub struct LocalSandbox {
     pub(super) root: PathBuf,
+    instance_identity: String,
     #[cfg(unix)]
     secure: SecureRoot,
     pub(super) options: LocalSandboxOptions,
@@ -112,11 +115,13 @@ impl LocalSandbox {
             tokio::fs::create_dir_all(&tmp).await?;
             set_private_dir(&tmp).await?;
         }
+        let instance_identity = workdir_identity(&root).await?;
         let mut options = options;
         options.bash_timeout_ms = options.bash_timeout_ms.clamp(1, MAX_TOOL_TIMEOUT_MS);
         Ok(Self {
             shell: super::shell::PersistentShell::new(root.clone(), options.max_output_bytes),
             root,
+            instance_identity,
             #[cfg(unix)]
             secure,
             options,
@@ -1003,6 +1008,41 @@ impl Sandbox for LocalSandbox {
         &self.root
     }
 
+    fn instance_identity(&self) -> Option<String> {
+        Some(self.instance_identity.clone())
+    }
+
+    async fn verify_binding(&self) -> Result<SandboxBindingState, SandboxError> {
+        let metadata = match tokio::fs::symlink_metadata(&self.root).await {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SandboxBindingState::Missing);
+            }
+            Err(error) => return Err(SandboxError::Io(error)),
+        };
+        if !metadata.is_dir() {
+            return Ok(SandboxBindingState::Missing);
+        }
+        let actual = identity_from_metadata(&metadata, &self.root);
+        if actual != self.instance_identity {
+            return Ok(SandboxBindingState::Replaced {
+                expected: self.instance_identity.clone(),
+                actual,
+            });
+        }
+        let marker = self.root.join(HYDRATION_MARKER_PATH);
+        match tokio::fs::symlink_metadata(&marker).await {
+            Ok(metadata) if metadata.is_file() => Ok(SandboxBindingState::Ready {
+                identity: self.instance_identity.clone(),
+            }),
+            Ok(_) => Ok(SandboxBindingState::Incomplete),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(SandboxBindingState::Incomplete)
+            }
+            Err(error) => Err(SandboxError::Io(error)),
+        }
+    }
+
     fn capabilities(&self) -> SandboxCapabilities {
         SandboxCapabilities::local()
     }
@@ -1043,93 +1083,18 @@ impl Sandbox for LocalSandbox {
     }
 }
 
-#[cfg(not(unix))]
-async fn seal_read_only_tree(root: PathBuf, read_only: bool) -> Result<(), SandboxError> {
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        let mut files = Vec::new();
-        let mut dirs = vec![root.clone()];
-        let mut stack = vec![root];
-        while let Some(dir) = stack.pop() {
-            let metadata = std::fs::symlink_metadata(&dir)?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                continue;
-            }
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                let metadata = std::fs::symlink_metadata(&path)?;
-                if metadata.file_type().is_symlink() {
-                    continue;
-                }
-                if metadata.is_dir() {
-                    dirs.push(path.clone());
-                    stack.push(path);
-                } else if metadata.is_file() {
-                    files.push(path);
-                }
-            }
-        }
-        let _ = (files, dirs, read_only);
-        Ok(())
-    })
-    .await
-    .map_err(|error| {
-        SandboxError::Io(std::io::Error::other(format!(
-            "read-only seal task failed: {error}"
-        )))
-    })?
-    .map_err(SandboxError::Io)
+async fn workdir_identity(root: &Path) -> Result<String, SandboxError> {
+    let metadata = tokio::fs::symlink_metadata(root).await?;
+    Ok(identity_from_metadata(&metadata, root))
 }
 
-pub(super) async fn read_bytes_no_follow(
-    path: &Path,
-    max_bytes: usize,
-) -> std::io::Result<Vec<u8>> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags((nix::fcntl::OFlag::O_NOFOLLOW | nix::fcntl::OFlag::O_NONBLOCK).bits());
-    let file = options.open(path).await?;
-    let metadata = file.metadata().await?;
-    if !metadata.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "path is not a regular file",
-        ));
-    }
-    let mut bytes = Vec::new();
-    let mut limited = file.take((max_bytes as u64).saturating_add(1));
-    limited.read_to_end(&mut bytes).await?;
-    Ok(bytes)
+#[cfg(unix)]
+fn identity_from_metadata(metadata: &std::fs::Metadata, _root: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!("local:{}:{}", metadata.dev(), metadata.ino())
 }
 
 #[cfg(not(unix))]
-pub(super) async fn write_bytes_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    let mut file = options.open(path).await?;
-    let metadata = file.metadata().await?;
-    if !metadata.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "path is not a regular file",
-        ));
-    }
-    file.write_all(bytes).await?;
-    file.flush().await?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-pub(super) async fn set_private_file(path: &Path) -> Result<(), SandboxError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
+fn identity_from_metadata(_metadata: &std::fs::Metadata, root: &Path) -> String {
+    format!("local:{}", root.to_string_lossy())
 }

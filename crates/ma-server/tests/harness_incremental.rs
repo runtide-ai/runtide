@@ -49,14 +49,20 @@ mod outcomes_states;
 mod outcomes_stream;
 #[path = "harness_incremental/pluggable_harness.rs"]
 mod pluggable_harness;
+#[path = "harness_incremental/runtime_settings.rs"]
+mod runtime_settings;
 #[path = "harness_incremental/session_active.rs"]
 mod session_active;
 #[path = "harness_incremental/skills.rs"]
 mod skills;
+#[path = "harness_incremental/thinking_content.rs"]
+mod thinking_content;
 #[path = "harness_incremental/timeout_attempt_closure.rs"]
 mod timeout_attempt_closure;
 #[path = "harness_incremental/web_tools.rs"]
 mod web_tools;
+#[path = "harness_incremental/work_secret.rs"]
+mod work_secret;
 #[path = "harness_incremental/worker_result_fencing.rs"]
 mod worker_result_fencing;
 

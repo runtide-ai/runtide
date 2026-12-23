@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Active pooled ACP prompt streams and session binding finalization.
+//! Pending/active pooled ACP prompt streams and session binding finalization.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -25,64 +25,28 @@ pub(super) struct PromptSpec {
     pub(super) prompt: Vec<ContentBlock>,
 }
 
-pub(super) async fn start_prompt(
+struct PendingPrompt {
+    entry: Arc<ProcessEntry>,
+    spec: PromptSpec,
+    reservation: Reservation,
+}
+
+pub(super) fn pending_stream(
     inner: &Arc<PoolInner>,
     entry: &Arc<ProcessEntry>,
     spec: PromptSpec,
-    mut reservation: Reservation,
-) -> Result<Box<dyn AcpStepStream>, AcpTransportError> {
-    let (tx, rx) = mpsc::unbounded_channel();
-    {
-        let mut runtime = lock(&entry.runtime);
-        if !entry.alive.load(Ordering::SeqCst) {
-            return Err(AcpTransportError::retryable(
-                "ACP subprocess is not running",
-            ));
-        }
-        runtime.active.insert(spec.acp_session_id.clone(), tx);
-        runtime.reservations = runtime.reservations.saturating_sub(1);
-        runtime.last_activity = tokio::time::Instant::now();
-    }
-    reservation.disarm();
-    let session_id = SessionId::new(spec.acp_session_id.clone());
-    let prompt_id = entry.next_id();
-    let frame = match build_prompt_request(prompt_id.clone(), &session_id, spec.prompt) {
-        Ok(frame) => frame,
-        Err(error) => {
-            inner.drop_active_slot(entry.id, &spec.acp_session_id, &prompt_id);
-            return Err(AcpTransportError::from_protocol(error));
-        }
-    };
-    {
-        let mut runtime = lock(&entry.runtime);
-        runtime.pending.insert(
-            prompt_id.clone(),
-            PendingResponse::Prompt {
-                session_id: spec.acp_session_id.clone(),
-            },
-        );
-    }
-    if entry.write_tx.send(frame).is_err() {
-        let error =
-            AcpTransportError::retryable("failed to write ACP subprocess stdin: channel closed");
-        inner.fail_process(entry.id, error.clone()).await;
-        return Err(error);
-    }
-    Ok(Box::new(PooledAcpStream {
+    reservation: Reservation,
+) -> Box<dyn AcpStepStream> {
+    Box::new(PooledAcpStream {
         inner: Arc::clone(inner),
         process_id: entry.id,
-        acp_session_id: spec.acp_session_id,
-        prompt_id,
-        key: spec.key,
-        session_id: spec.session_id,
-        model: spec.model,
-        rx,
-        finished: None,
-        reusable: false,
-        cancelled: false,
-        cancel_sent: false,
-        closed: false,
-    }))
+        pending: Some(PendingPrompt {
+            entry: Arc::clone(entry),
+            spec,
+            reservation,
+        }),
+        active: None,
+    })
 }
 
 fn finish_allows_reuse(finish: &FinishDetails) -> bool {
@@ -93,9 +57,7 @@ fn finish_allows_reuse(finish: &FinishDetails) -> bool {
     }
 }
 
-struct PooledAcpStream {
-    inner: Arc<PoolInner>,
-    process_id: u64,
+struct ActivePrompt {
     acp_session_id: String,
     prompt_id: RequestId,
     key: PoolKey,
@@ -106,27 +68,34 @@ struct PooledAcpStream {
     reusable: bool,
     cancelled: bool,
     cancel_sent: bool,
-    closed: bool,
+}
+
+struct PooledAcpStream {
+    inner: Arc<PoolInner>,
+    process_id: u64,
+    pending: Option<PendingPrompt>,
+    active: Option<ActivePrompt>,
 }
 
 impl PooledAcpStream {
     fn finish_session(&mut self, allow_reuse: bool) {
-        if self.closed {
+        self.pending = None;
+        let Some(active) = self.active.take() else {
             return;
-        }
-        self.closed = true;
-        let reusable = allow_reuse && self.reusable && self.finished.is_some() && !self.cancelled;
-        let need_cancel = self.finished.is_none() && !self.cancel_sent;
+        };
+        let reusable =
+            allow_reuse && active.reusable && active.finished.is_some() && !active.cancelled;
+        let need_cancel = active.finished.is_none() && !active.cancel_sent;
         let cancel_frame = need_cancel
-            .then(|| build_cancel_notification(&SessionId::new(self.acp_session_id.clone())).ok())
+            .then(|| build_cancel_notification(&SessionId::new(active.acp_session_id.clone())).ok())
             .flatten();
         let entry = self.inner.finalize_session(SessionCompletion {
             process_id: self.process_id,
-            acp_session_id: &self.acp_session_id,
-            prompt_id: &self.prompt_id,
-            key: &self.key,
-            runde_session_id: &self.session_id,
-            model: self.model.as_deref(),
+            acp_session_id: &active.acp_session_id,
+            prompt_id: &active.prompt_id,
+            key: &active.key,
+            runde_session_id: &active.session_id,
+            model: active.model.as_deref(),
             reusable,
         });
         if let (Some(entry), Some(frame)) = (entry, cancel_frame) {
@@ -144,14 +113,25 @@ impl Drop for PooledAcpStream {
 #[async_trait]
 impl AcpStepStream for PooledAcpStream {
     async fn next_event(&mut self) -> Result<Option<AcpStepEvent>, AcpTransportError> {
-        if self.closed {
-            return Ok(None);
+        if self.active.is_none() {
+            return if self.pending.is_some() {
+                Err(AcpTransportError::terminal("ACP prompt has not started"))
+            } else {
+                Ok(None)
+            };
         }
-        match self.rx.recv().await {
+        let inbound = match self.active.as_mut() {
+            Some(active) => active.rx.recv().await,
+            None => return Ok(None),
+        };
+        match inbound {
             Some(SessionInbound::Event(event @ AcpStepEvent::Update(_))) => Ok(Some(event)),
             Some(SessionInbound::Event(AcpStepEvent::Finished(result))) => {
-                self.reusable = !self.cancelled && finish_allows_reuse(&result.finish);
-                self.finished = Some(result.finish.clone());
+                let Some(active) = self.active.as_mut() else {
+                    return Ok(None);
+                };
+                active.reusable = !active.cancelled && finish_allows_reuse(&result.finish);
+                active.finished = Some(result.finish.clone());
                 Ok(Some(AcpStepEvent::Finished(result)))
             }
             Some(SessionInbound::Error(error)) => {
@@ -167,16 +147,94 @@ impl AcpStepStream for PooledAcpStream {
         }
     }
 
+    async fn start_prompt(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> Result<(), AcpTransportError> {
+        let _ = timeout;
+        if self.active.is_some() {
+            return Err(AcpTransportError::terminal(
+                "ACP pooled prompt was already started",
+            ));
+        }
+        let Some(PendingPrompt {
+            entry,
+            spec,
+            mut reservation,
+        }) = self.pending.take()
+        else {
+            return Err(AcpTransportError::terminal(
+                "ACP pooled prompt stream is not pending",
+            ));
+        };
+        if !entry.alive.load(Ordering::SeqCst) {
+            return Err(AcpTransportError::retryable(
+                "ACP subprocess is not running",
+            ));
+        }
+        let PromptSpec {
+            acp_session_id,
+            key,
+            session_id,
+            model,
+            prompt,
+        } = spec;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let prompt_id = entry.next_id();
+        let acp_session = SessionId::new(acp_session_id.clone());
+        let frame = build_prompt_request(prompt_id.clone(), &acp_session, prompt)
+            .map_err(AcpTransportError::from_protocol)?;
+        {
+            let mut runtime = lock(&entry.runtime);
+            if !entry.alive.load(Ordering::SeqCst) {
+                return Err(AcpTransportError::retryable(
+                    "ACP subprocess is not running",
+                ));
+            }
+            runtime.active.insert(acp_session_id.clone(), tx);
+            runtime.pending.insert(
+                prompt_id.clone(),
+                PendingResponse::Prompt {
+                    session_id: acp_session_id.clone(),
+                },
+            );
+            runtime.reservations = runtime.reservations.saturating_sub(1);
+            runtime.last_activity = tokio::time::Instant::now();
+        }
+        reservation.disarm();
+        drop(reservation);
+        if entry.write_tx.send(frame).is_err() {
+            let error = AcpTransportError::retryable(
+                "failed to write ACP subprocess stdin: channel closed",
+            );
+            self.inner.fail_process(entry.id, error.clone()).await;
+            return Err(error);
+        }
+        self.active = Some(ActivePrompt {
+            acp_session_id,
+            prompt_id,
+            key,
+            session_id,
+            model,
+            rx,
+            finished: None,
+            reusable: false,
+            cancelled: false,
+            cancel_sent: false,
+        });
+        Ok(())
+    }
+
     async fn cancel(&mut self) -> Result<(), AcpTransportError> {
-        if self.closed {
+        let Some(active) = self.active.as_mut() else {
+            return Ok(());
+        };
+        active.cancelled = true;
+        active.reusable = false;
+        if active.cancel_sent {
             return Ok(());
         }
-        self.cancelled = true;
-        self.reusable = false;
-        if self.cancel_sent {
-            return Ok(());
-        }
-        self.cancel_sent = true;
+        active.cancel_sent = true;
         let entry = {
             let state = lock(&self.inner.state);
             state.processes.get(&self.process_id).cloned()
@@ -184,11 +242,11 @@ impl AcpStepStream for PooledAcpStream {
         let Some(entry) = entry else {
             return Ok(());
         };
-        let frame = build_cancel_notification(&SessionId::new(self.acp_session_id.clone()))
+        let frame = build_cancel_notification(&SessionId::new(active.acp_session_id.clone()))
             .map_err(AcpTransportError::from_protocol)?;
         if entry.write_tx.send(frame).is_err() {
             tracing::debug!(
-                session_id = %self.acp_session_id,
+                session_id = %active.acp_session_id,
                 "failed to queue ACP session/cancel"
             );
         }
