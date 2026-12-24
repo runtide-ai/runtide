@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Identity, workspace membership, invitations, context, and lifecycle (ADR 0060): OIDC human
+  identity resolution creates only a global user, Workspace list/create/rename and owner-only
+  archive (`POST /v1/runtide/admin/workspaces/archive`, no unarchive/delete), explicit memberships,
+  link-token invitations and member removal, owner guards, current-Workspace context, and archived
+  Workspace access gate plus worker/session/work/scheduler semantics (environment poll HTTP `200`
+  JSON `null`, in-flight claim settlement, denied new work and scheduling). Organization management,
+  SAML/SCIM, and owner transfer remain deferred.
+
 - Optional Runtide thinking-content extension (ADR 0059): `MA_THINKING_CONTENT_ENABLED`
   (default `false`) and `MA_THINKING_CONTENT_MAX_BYTES` (default `65536`, range
   `1024..=1048576`) opt in to server-generated `runtide.thinking` canonical events

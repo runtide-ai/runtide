@@ -280,6 +280,19 @@ pub(crate) async fn update_current_workspace(
     Ok(Json(render::workspace(&row)))
 }
 
+/// `POST /v1/runtide/admin/workspaces/archive`
+pub(crate) async fn archive_current_workspace(
+    State(state): State<AppState>,
+    Extension(context): Extension<AuthContext>,
+) -> ApiResult<Json<Value>> {
+    require_permission(&context, Permission::AssignOwner)?;
+    let row = state
+        .store
+        .archive_workspace(context.workspace_id.as_str(), &actor(&context))
+        .await?;
+    Ok(Json(render::workspace(&row)))
+}
+
 /// `GET /v1/runtide/admin/environments/{environment_id}/keys`
 pub(crate) async fn list_environment_keys(
     State(state): State<AppState>,

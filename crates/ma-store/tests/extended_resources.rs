@@ -21,12 +21,13 @@ use support::db::{create_temp_database, database_url, drop_temp_database, unique
 use support::rls;
 
 #[tokio::test]
-async fn p7_tables_enforce_workspace_rls_under_application_role() {
+async fn extended_resource_tables_enforce_workspace_rls_under_application_role() {
     let base_url = database_url();
     let base_admin = Store::connect(&base_url).await.expect("base admin connect");
     rls::require_role_capability(&base_admin).await;
-    let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_p7_rls").await;
-    let (role_name, role_password) = rls::role_identity("runtide_p7_app");
+    let (db_name, fresh_url) =
+        create_temp_database(&base_admin, "runtide_extended_resources_rls").await;
+    let (role_name, role_password) = rls::role_identity("runtide_extended_resources_app");
     let outcome: Result<(), String> = async {
         let temp_admin = support::db::connect_migrated(&fresh_url)
             .await
@@ -41,8 +42,8 @@ async fn p7_tables_enforce_workspace_rls_under_application_role() {
         // Isolation is asserted behaviorally below (no-context invisibility,
         // per-workspace visibility, rejected cross-workspace writes, and
         // no-op cross-workspace updates) instead of probing policy metadata.
-        let ws_a = unique("ws_p7_rls_a");
-        let ws_b = unique("ws_p7_rls_b");
+        let ws_a = unique("ws_extended_resources_rls_a");
+        let ws_b = unique("ws_extended_resources_rls_b");
         for workspace_id in [&ws_a, &ws_b] {
             sqlx::query("INSERT INTO workspaces (id, name) VALUES ($1, $1)")
                 .bind(workspace_id)
@@ -266,7 +267,7 @@ async fn tunnel_tokens_are_encrypted_rotate_with_dek_and_certificates_enforce_ca
     let database_url = database_url();
     let store = Store::connect(&database_url).await.expect("connect");
     store.migrate().await.expect("migrate");
-    let workspace_id = unique("ws_p7_tunnel");
+    let workspace_id = unique("ws_extended_resources_tunnel");
     let workspace_name = workspace_id.clone();
     store
         .with_workspace_context(workspace_id.as_str(), async {
@@ -278,7 +279,7 @@ async fn tunnel_tokens_are_encrypted_rotate_with_dek_and_certificates_enforce_ca
         })
         .await
         .expect("insert workspace");
-    let kms = LocalKms::new("p7-tunnel-test-master-key");
+    let kms = LocalKms::new("extended-resource-test-master-key");
     let tunnel_id = unique("tnl");
     let token_id = unique("ttok");
     let token = generate_tunnel_token().expect("token");
@@ -431,4 +432,113 @@ async fn tunnel_tokens_are_encrypted_rotate_with_dek_and_certificates_enforce_ca
             ));
         })
         .await;
+}
+
+#[tokio::test]
+async fn enrollment_functions_resolve_by_hash_under_application_role() {
+    let base_url = database_url();
+    let base_admin = Store::connect(&base_url).await.expect("base admin connect");
+    rls::require_role_capability(&base_admin).await;
+    let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_enroll_app").await;
+    let (role_name, role_password) = rls::role_identity("runtide_enroll_app");
+    let outcome: Result<(), String> = async {
+        let temp_admin = support::db::connect_migrated(&fresh_url)
+            .await
+            .map_err(|error| error.to_string())?;
+        rls::create_role(
+            &temp_admin,
+            &role_name,
+            &role_password,
+            "NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS",
+        )
+        .await?;
+        let workspace_id = unique("ws_enroll");
+        sqlx::query("INSERT INTO workspaces (id, name) VALUES ($1, $1)")
+            .bind(&workspace_id)
+            .execute(temp_admin.pool())
+            .await
+            .map_err(|error| format!("seed workspace: {error}"))?;
+        let app_store =
+            rls::connect_role(&rls::role_url(&fresh_url, &role_name, &role_password)?).await?;
+        let profile_id = unique("uprof_enroll");
+        let token_hash = vec![0x5A_u8; 32];
+        app_store
+            .with_workspace_context(workspace_id.as_str(), async {
+                sqlx::query(
+                    "INSERT INTO user_profiles \
+                     (id, workspace_id, external_id, name, relationship, metadata) \
+                     VALUES ($1, $2, 'ext_enroll', 'Enroll User', 'external', \
+                             '{\"team\":\"ops\"}'::jsonb)",
+                )
+                .bind(&profile_id)
+                .bind(&workspace_id)
+                .execute(app_store.pool())
+                .await?;
+                sqlx::query(
+                    "INSERT INTO user_profile_enrollment_urls \
+                     (id, workspace_id, user_profile_id, token_hash, expires_at) \
+                     VALUES ($1, $2, $3, $4, now() + interval '1 hour')",
+                )
+                .bind(unique("upe_enroll"))
+                .bind(&workspace_id)
+                .bind(&profile_id)
+                .bind(&token_hash)
+                .execute(app_store.pool())
+                .await?;
+                Ok::<_, sqlx::Error>(())
+            })
+            .await
+            .map_err(|error| format!("seed enrollment under app role: {error}"))?;
+
+        let direct: i64 = sqlx::query_scalar("SELECT count(*) FROM user_profile_enrollment_urls")
+            .fetch_one(app_store.pool())
+            .await
+            .map_err(|error| format!("no-context count: {error}"))?;
+        if direct != 0 {
+            return Err(format!("unset RLS context saw {direct} enrollment rows"));
+        }
+
+        let pending = app_store
+            .lookup_user_profile_enrollment(&token_hash)
+            .await
+            .map_err(|error| format!("lookup under app role: {error}"))?;
+        if pending.user_profile_id != profile_id
+            || pending.external_id.as_deref() != Some("ext_enroll")
+            || pending.relationship != "external"
+        {
+            return Err(format!("unexpected pending enrollment: {pending:?}"));
+        }
+
+        let completed = app_store
+            .complete_user_profile_enrollment(&token_hash)
+            .await
+            .map_err(|error| format!("complete under app role: {error}"))?;
+        if completed.user_profile_id != profile_id {
+            return Err(format!("unexpected completion: {completed:?}"));
+        }
+        let repeated = app_store
+            .complete_user_profile_enrollment(&token_hash)
+            .await;
+        if !matches!(repeated, Err(ma_store::StoreError::NotFound)) {
+            return Err(format!("repeat completion must be not found: {repeated:?}"));
+        }
+        let audit_count: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM audit_log \
+             WHERE workspace_id = $1 AND action = 'user_profile.enrollment.complete'",
+        )
+        .bind(&workspace_id)
+        .fetch_one(temp_admin.pool())
+        .await
+        .map_err(|error| format!("audit count: {error}"))?;
+        if audit_count != 1 {
+            return Err(format!(
+                "expected one completion audit row, got {audit_count}"
+            ));
+        }
+        Ok(())
+    }
+    .await;
+    drop_temp_database(&base_admin, &db_name).await;
+    rls::drop_role(&base_admin, &role_name).await;
+    outcome.expect("enrollment functions under application role");
 }

@@ -386,6 +386,9 @@ pub(crate) async fn wake_threads_on_events_tx(
     session_status: &str,
     stop_reason: Option<&Value>,
 ) -> Result<(), StoreError> {
+    if crate::mutation_guard::workspace_is_archived(tx, workspace_id).await? {
+        return Ok(());
+    }
     let mut woken_threads: HashSet<&str> = HashSet::new();
     let mut broadcast_interrupt = false;
 

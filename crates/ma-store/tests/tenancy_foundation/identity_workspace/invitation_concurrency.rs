@@ -6,12 +6,12 @@ use ma_store::StoreError;
 use ma_store::invitation::{InvitationLookupState, hash_invitation_token};
 
 use super::FIXTURE_ISSUER;
-use super::m2_invitations::{authority, canonical_principal, coded, resolve_user};
+use super::invitations::{authority, canonical_principal, coded, resolve_user};
 use crate::support::db::{connect_migrated, unique, with_temp_database};
 
 #[tokio::test]
 async fn invitation_concurrency_inviter_ineligibility_and_cross_workspace() {
-    with_temp_database("runtide_m2_invite_concurrent", |url| async move {
+    with_temp_database("runtide_identity_invite_concurrent", |url| async move {
         let store = connect_migrated(&url)
             .await
             .map_err(|error| error.to_string())?;
@@ -290,7 +290,7 @@ async fn invitation_concurrency_inviter_ineligibility_and_cross_workspace() {
 
 #[tokio::test]
 async fn invitation_accept_vs_inviter_removal_linearizes() {
-    with_temp_database("runtide_m2_accept_remove", |url| async move {
+    with_temp_database("runtide_identity_accept_remove", |url| async move {
         let store = connect_migrated(&url)
             .await
             .map_err(|error| error.to_string())?;

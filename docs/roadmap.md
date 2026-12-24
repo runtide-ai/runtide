@@ -40,6 +40,10 @@ summary and `spec/pins.md` for current drift status rather than assuming pins ar
   projection, cross-thread settle routing, targeted/broadcast interrupts, and quotas).
 - Session resources: attach, list, get, update, delete for `file`, `memory_store`,
   `github_repository`.
+- Session-scoped output artifacts are not exposed (`/v1/sessions/{id}/outputs` or
+  `/mnt/session/outputs` capture): this stage uses Files, session resources (file mounts and
+  `read_write` memory-store write-back), session events, and dream output in a new memory store holding one memory at `/dream.md`. A future
+  sessions-output extension requires a separate ADR and must reuse Files/Blob.
 - Idempotency and revision CAS as specified in ADR 0004.
 
 Acceptance: official SDK create-session → open-stream → send-event → receive-events round trip;
@@ -233,7 +237,12 @@ Contract for deployments and models: [ADR 0029](adr/0029-deployments-and-models-
   `pending`/`running`/`completed`/`failed`/`canceled` lifecycle, validated `memory_store`/`sessions`
   inputs, model/speed and instructions validation, audit records, and workspace RLS (migration
   `0020_extended_resources.sql`). Creation persists a `pending` dream; cancellation and terminal-only
-  archival are enforced.
+  archival are enforced. The background server executor (ADR 0062, migration
+  `0058_dream_executor_leases.sql`) claims and runs dreams with lease/generation fencing, bounded
+  inputs, workspace budget checks, model retries, a new workspace memory store with `/dream.md`
+  output, usage ledger accounting, and archive cancellation of non-terminal dreams. Dream UI,
+  arbitrary output targets, trust grants, new public fields, and cross-workspace Sessions/Dreams
+  remain out of scope.
 - `tunnels` (10 operations): tunnel create/list/get/archive, reveal/rotate connector token, and
   certificate create/list/get/archive. Connector tokens are encrypted at rest with the workspace
   DEK/AAD and returned only from reveal/rotate with `Cache-Control: no-store`; rotation records an
@@ -241,14 +250,20 @@ Contract for deployments and models: [ADR 0029](adr/0029-deployments-and-models-
   keys, storing the DER SHA-256 fingerprint and expiry with a two-active-certificate cap.
 - `user_profiles` (5 operations): create/list/get/update and enrollment URL creation, with
   `external`/`resold`/`internal` relationships, metadata limits, and merge-patch updates. Enrollment
-  URLs use a random token stored only as SHA-256, expire after 24 hours, are built from the
-  effective server base URL (`MA_SERVER_BASE_URL`, falling back to `MA_BASE_URL` when unset or
-  blank, then `http://127.0.0.1:8080`), and return `Cache-Control: no-store`.
+  URLs use a random token stored only as SHA-256, expire after 24 hours, are built from the effective
+  enrollment base URL (`MA_ENROLLMENT_BASE_URL`, falling back to the resolved server base URL:
+  `MA_SERVER_BASE_URL`, then `MA_BASE_URL` when unset or blank, then `http://127.0.0.1:8080`), and
+  return `Cache-Control: no-store`. The issued URL is consumed by public
+  `GET /user-profiles/enrollment/{token}` (pending minimal context, read-only) and
+  `POST /user-profiles/enrollment/{token}/complete` (single-use atomic completion with audit) routes
+  without API key or beta headers; unknown, expired, consumed, and archived-Workspace tokens return
+  the same `404 not_found_error`. `trust_grants` remains `{}` with no management API.
 - `complete` (1 operation): `POST /v1/complete` validates the pinned legacy completion request and
   proxies the configured provider's `/v1/complete` endpoint; streaming responses are rejected.
 - Route beta rules: `mcp-tunnels-2026-06-22` is required for tunnels; `dreaming-2026-04-21` or
   `managed-agents-2026-04-01` for dreams; `user_profiles` and `complete` accept an absent beta
-  header for official SDK compatibility.
+  header for official SDK compatibility. The public enrollment consumption routes are outside
+  `/v1` and require no beta header.
 - The implemented pinned OpenAPI surface is now 113 operations across 14 resource groups, enforced
   by `python3 scripts/check-spec-surface.py`; the remaining 8 operations are the `v1/messages`
   group.
@@ -257,6 +272,7 @@ Remaining in the extended API surface:
 
 - No tunnel data-plane or connector runtime is implemented: tunnels, certificates, and
   connector tokens are control-plane resources and credentials only, and no runtime routes MCP
-  traffic through the generated `t-*.tunnels...` domains.
+  traffic through the generated `t-*.tunnels...` domains. This is an explicit scope boundary for
+  the current stage; a future connector/runtime requires a separate ADR and deployment unit.
 - The stateless `/v1/messages` API (8 operations) remains out of scope. OpenAI Agents API
   compatibility is a separate decision requiring its own ADR.

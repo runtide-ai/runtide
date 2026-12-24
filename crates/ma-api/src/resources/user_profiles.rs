@@ -343,3 +343,69 @@ pub struct EnrollmentUrlResponse {
     #[serde(rename = "type")]
     pub kind: EnrollmentUrlType,
 }
+
+/// Discriminator for public enrollment consumption objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserProfileEnrollmentType {
+    /// The only valid public enrollment object type.
+    UserProfileEnrollment,
+}
+
+/// Public enrollment lifecycle status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserProfileEnrollmentStatus {
+    /// Token is valid and has not been consumed.
+    Pending,
+    /// Token was consumed by a completion request.
+    Completed,
+}
+
+/// Minimal public user profile context returned while enrollment is pending.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentProfileContext {
+    /// Profile identifier.
+    pub id: String,
+    /// Optional external identifier.
+    pub external_id: Option<String>,
+    /// Optional display name.
+    pub name: Option<String>,
+    /// Relationship enum.
+    pub relationship: UserProfileRelationship,
+    /// Metadata map.
+    pub metadata: BTreeMap<String, String>,
+    /// Trust grants placeholder; always empty in the public projection.
+    pub trust_grants: BTreeMap<String, UserProfileTrustGrant>,
+}
+
+/// Response body for `GET /user-profiles/enrollment/{token}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentContextResponse {
+    /// Object type.
+    #[serde(rename = "type")]
+    pub kind: UserProfileEnrollmentType,
+    /// Enrollment lifecycle status.
+    pub status: UserProfileEnrollmentStatus,
+    /// Minimal public profile context.
+    pub user_profile: EnrollmentProfileContext,
+    /// Enrollment expiry timestamp.
+    pub expires_at: String,
+}
+
+/// Response body for `POST /user-profiles/enrollment/{token}/complete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnrollmentCompleteResponse {
+    /// Object type.
+    #[serde(rename = "type")]
+    pub kind: UserProfileEnrollmentType,
+    /// Enrollment lifecycle status.
+    pub status: UserProfileEnrollmentStatus,
+    /// Completed profile identifier.
+    pub user_profile_id: String,
+    /// Completion timestamp.
+    pub completed_at: String,
+}

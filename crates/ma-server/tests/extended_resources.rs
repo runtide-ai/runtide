@@ -14,12 +14,20 @@ mod common;
 mod complete_proxy;
 #[path = "extended_resources/complete_upstream_errors.rs"]
 mod complete_upstream_errors;
+#[path = "extended_resources/dream_executor.rs"]
+mod dream_executor;
+#[path = "extended_resources/dream_executor_fencing.rs"]
+mod dream_executor_fencing;
+#[path = "extended_resources/dream_executor_support.rs"]
+mod dream_executor_support;
 #[path = "extended_resources/equal_created_at_cursor.rs"]
 mod equal_created_at_cursor;
 #[path = "extended_resources/secret_issuance_idempotency.rs"]
 mod secret_issuance_idempotency;
 #[path = "extended_resources/tunnels.rs"]
 mod tunnels;
+#[path = "extended_resources/user_profile_enrollment.rs"]
+mod user_profile_enrollment;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 

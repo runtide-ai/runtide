@@ -384,3 +384,177 @@ async fn scheduler_failure_behavior_continues_then_stops_on_auto_pause() {
     // The rate-limited deployment's cursor is already at `now`, so the second tick is idempotent.
     assert_eq!(runs_for(&server, &key, &rate_id).await.len(), 2);
 }
+
+#[tokio::test]
+async fn archived_workspace_skips_scheduled_runs_but_still_sweeps_pending_runs() {
+    let server = setup().await;
+    let key = server.admin_key.clone();
+    let deps = seed_dependencies(&server).await;
+    let kms = LocalKms::new(KMS_KEY);
+    let deployment_id = create_scheduled_deployment(&server, &deps, "* * * * *").await;
+    let base = utc("2027-01-01T00:00:00Z");
+    set_schedule_anchor(&server, &deployment_id, base).await;
+    let revision = server
+        .store
+        .get_deployment(&server.workspace_id, &deployment_id)
+        .await
+        .expect("deployment")
+        .revision;
+    let occurrence = base + Duration::minutes(1);
+    let claim_now = occurrence + Duration::seconds(10);
+    let pending_run_id = new_id(IdPrefix::DeploymentRun);
+    let claimed = server
+        .store
+        .claim_scheduled_deployment_run(
+            &server.workspace_id,
+            &deployment_id,
+            &pending_run_id,
+            revision,
+            occurrence,
+            claim_now,
+        )
+        .await
+        .expect("claim before archive");
+    assert!(claimed.is_some());
+
+    let (status, archived) = send(
+        &server,
+        "POST",
+        "/v1/runtide/admin/workspaces/archive",
+        &key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    assert!(!archived["archived_at"].is_null());
+
+    let blocked_run_id = new_id(IdPrefix::DeploymentRun);
+    let blocked = server
+        .store
+        .claim_scheduled_deployment_run(
+            &server.workspace_id,
+            &deployment_id,
+            &blocked_run_id,
+            revision,
+            base + Duration::minutes(2),
+            claim_now + Duration::seconds(5),
+        )
+        .await
+        .expect("archived claim");
+    assert!(blocked.is_none());
+
+    let now = claim_now + Duration::seconds(301);
+    let summary = tick(&server, &kms, now).await;
+    assert_eq!(summary.swept, 1, "{summary:?}");
+    assert_eq!(summary.fired, 0, "{summary:?}");
+    assert_eq!(summary.scanned, 0, "{summary:?}");
+    assert_eq!(summary.failed, 0, "{summary:?}");
+    let run_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM deployment_runs \
+         WHERE workspace_id = $1 AND deployment_id = $2",
+    )
+    .bind(&server.workspace_id)
+    .bind(&deployment_id)
+    .fetch_one(server.store.pool())
+    .await
+    .expect("run count");
+    assert_eq!(run_count, 1);
+    let error: Option<Value> = sqlx::query_scalar(
+        "SELECT error FROM deployment_runs \
+         WHERE workspace_id = $1 AND deployment_id = $2",
+    )
+    .bind(&server.workspace_id)
+    .bind(&deployment_id)
+    .fetch_one(server.store.pool())
+    .await
+    .expect("run error");
+    assert_eq!(
+        error.as_ref().and_then(|value| value["type"].as_str()),
+        Some("unknown_error")
+    );
+}
+
+#[tokio::test]
+async fn archive_racing_scheduled_claim_and_manual_run_leaves_no_stranded_runs() {
+    let server = setup().await;
+    let deps = seed_dependencies(&server).await;
+    let deployment_id = create_scheduled_deployment(&server, &deps, "* * * * *").await;
+    let base = utc("2027-01-01T00:00:00Z");
+    set_schedule_anchor(&server, &deployment_id, base).await;
+    let revision = server
+        .store
+        .get_deployment(&server.workspace_id, &deployment_id)
+        .await
+        .expect("deployment")
+        .revision;
+    let occurrence = base + Duration::minutes(1);
+    let claim_now = occurrence + Duration::seconds(10);
+
+    let mut archive_tx = server.store.pool().begin().await.expect("archive tx");
+    sqlx::query("UPDATE workspaces SET archived_at = now() WHERE id = $1")
+        .bind(&server.workspace_id)
+        .execute(&mut *archive_tx)
+        .await
+        .expect("archive update");
+    let scheduled_id = new_id(IdPrefix::DeploymentRun);
+    let store_scheduled = server.store.clone();
+    let ws_scheduled = server.workspace_id.clone();
+    let dep_scheduled = deployment_id.clone();
+    let scheduled_handle = tokio::spawn(async move {
+        store_scheduled
+            .claim_scheduled_deployment_run(
+                &ws_scheduled,
+                &dep_scheduled,
+                &scheduled_id,
+                revision,
+                occurrence,
+                claim_now,
+            )
+            .await
+    });
+    let manual_id = new_id(IdPrefix::DeploymentRun);
+    let store_manual = server.store.clone();
+    let ws_manual = server.workspace_id.clone();
+    let dep_manual = deployment_id.clone();
+    let manual_handle = tokio::spawn(async move {
+        store_manual
+            .begin_manual_deployment_run(&ws_manual, &dep_manual, &manual_id, revision)
+            .await
+    });
+    tokio::task::yield_now().await;
+    archive_tx.commit().await.expect("archive commit");
+
+    let (scheduled_task, manual_task) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(scheduled_handle, manual_handle)
+        })
+        .await
+        .expect("archive race must not deadlock");
+    assert!(
+        scheduled_task
+            .expect("scheduled task")
+            .expect("scheduled result")
+            .is_none()
+    );
+    let manual_error = manual_task
+        .expect("manual task")
+        .expect_err("manual run must be denied");
+    assert!(
+        matches!(
+            manual_error,
+            ma_store::StoreError::ForbiddenCoded { code, .. }
+                if code == ma_domain::ErrorCode::WorkspaceArchived.as_str()
+        ),
+        "{manual_error:?}"
+    );
+    let run_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM deployment_runs \
+         WHERE workspace_id = $1 AND deployment_id = $2",
+    )
+    .bind(&server.workspace_id)
+    .bind(&deployment_id)
+    .fetch_one(server.store.pool())
+    .await
+    .expect("run count");
+    assert_eq!(run_count, 0);
+}

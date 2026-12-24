@@ -30,7 +30,7 @@ fn app_state(store: ma_store::Store) -> AppState {
         )),
         kms: Arc::new(LocalKms::new("test-master-key")),
         max_body_bytes: 1024 * 1024,
-        server_base_url: "http://127.0.0.1:8080".to_owned(),
+        enrollment_base_url: "http://127.0.0.1:8080".to_owned(),
         session_fanout: fanout,
         models: ma_server::default_models_client(),
         auth_limiter: Arc::new(ma_server::PreAuthLimiter::default()),

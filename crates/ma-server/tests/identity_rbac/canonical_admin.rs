@@ -215,7 +215,6 @@ async fn canonical_principal_filters_isolation_and_removed_aliases() {
             "GET",
             format!("/v1/runtide/admin/workspaces/{workspace_id}/audit_log"),
         ),
-        ("POST", "/v1/runtide/admin/workspaces/archive".to_owned()),
     ] {
         let (status, body) = send(router, method, &path, Auth::ApiKey(admin_key), None, &[]).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}: {body}");

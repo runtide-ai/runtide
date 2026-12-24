@@ -2,5 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-
+marker=$(git rev-parse --git-path runtide-local-ci-passed)
+head=$(git rev-parse HEAD)
+if [[ -f "$marker" && "$(<"$marker")" == "$head" && -z "$(git status --porcelain)" ]]; then
+    echo "pre-push: local-ci passed for HEAD ${head:0:12}; skipping make check" >&2
+    exit 0
+fi
 make check

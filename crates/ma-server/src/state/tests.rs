@@ -23,7 +23,7 @@ async fn debug_redacts_secret_bearing_dependencies() {
         blob: Arc::new(blob),
         kms: Arc::new(LocalKms::new("kms-master-secret")),
         max_body_bytes: 1024,
-        server_base_url: "http://127.0.0.1:8080".to_owned(),
+        enrollment_base_url: "http://127.0.0.1:8080".to_owned(),
         session_fanout: fanout,
         models: crate::default_models_client(),
         auth_limiter: Arc::new(PreAuthLimiter::default()),

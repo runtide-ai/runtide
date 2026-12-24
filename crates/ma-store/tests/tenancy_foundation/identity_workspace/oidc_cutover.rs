@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! M3 cutover migration 0056 coverage: legacy OIDC JIT helper removal and
+//! OIDC cutover migration 0056 coverage: legacy OIDC JIT helper removal and
 //! preservation of the security-definer identity helpers.
 
 use crate::support::db::{connect_migrated, with_temp_database};
@@ -44,7 +44,7 @@ async fn fresh_database_0056_drops_legacy_oidc_jit_helper() {
                 .await
                 .map_err(|error| error.to_string())?;
             if !exists {
-                return Err(format!("M3 cutover must preserve security helper {signature}"));
+                return Err(format!("OIDC cutover must preserve security helper {signature}"));
             }
         }
         Ok(())

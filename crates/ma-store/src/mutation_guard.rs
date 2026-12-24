@@ -32,6 +32,49 @@ pub(crate) async fn lock_workspace_for_mutation(
     }
 }
 
+/// Locks the Workspace row `FOR SHARE` (conflicting with archive `FOR UPDATE`)
+/// and returns `Some(archived)` or `None` when the Workspace row is missing.
+pub(crate) async fn lock_workspace_archived_share(
+    connection: &mut PgConnection,
+    workspace_id: &str,
+) -> Result<Option<bool>, StoreError> {
+    let archived_at: Option<Option<OffsetDateTime>> =
+        sqlx::query_scalar("SELECT archived_at FROM workspaces WHERE id = $1 FOR SHARE")
+            .bind(workspace_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+    Ok(archived_at.map(|value| value.is_some()))
+}
+
+/// Locks the Workspace row `FOR SHARE` and rejects a missing or archived
+/// Workspace before creating new sessions, turns, or work.
+pub(crate) async fn lock_workspace_for_new_work(
+    connection: &mut PgConnection,
+    workspace_id: &str,
+) -> Result<(), StoreError> {
+    match lock_workspace_archived_share(connection, workspace_id).await? {
+        None => Err(StoreError::NotFound),
+        Some(true) => Err(StoreError::forbidden(
+            ErrorCode::WorkspaceArchived,
+            "workspace is archived",
+        )),
+        Some(false) => Ok(()),
+    }
+}
+
+/// Reads the Workspace archive state without locking.
+pub(crate) async fn workspace_is_archived(
+    connection: &mut PgConnection,
+    workspace_id: &str,
+) -> Result<bool, StoreError> {
+    let archived_at: Option<Option<OffsetDateTime>> =
+        sqlx::query_scalar("SELECT archived_at FROM workspaces WHERE id = $1")
+            .bind(workspace_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+    Ok(matches!(archived_at, Some(Some(_))))
+}
+
 /// Reads the Workspace archive state without locking and rejects archived
 /// Workspaces for admin read projections.
 pub(crate) async fn ensure_workspace_readable(

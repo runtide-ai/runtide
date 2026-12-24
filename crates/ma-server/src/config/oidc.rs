@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! OIDC configuration validation shared with the M1 identity normalization.
+//! OIDC configuration validation shared with the OIDC identity normalization.
 
 use super::*;
 

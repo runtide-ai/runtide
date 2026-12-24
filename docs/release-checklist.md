@@ -40,7 +40,14 @@ verification scripts against their own cluster before cutting over traffic:
 - **Cluster & role verification**: run `scripts/validate-production-deployment.sh` against the
   target Compose/Kubernetes deployment with the non-owner, non-BYPASSRLS application database role,
   separate privileged background and migration roles, Vault Transit KMS, S3 blobs, and isolated
-  sandbox runtime ([`production-validation.md`](production-validation.md));
+  sandbox runtime, including `--worker-probe-url` when the worker probe listener is enabled
+  ([`production-validation.md`](production-validation.md),
+  [`deployment-topology.md`](deployment-topology.md));
+- **Default-stack session smoke**: run `scripts/smoke-default-stack.sh` against the target with an
+  existing Environment and attached worker (`SMOKE_REQUIRE_TOOL=true`), a workspace API key, and a
+  configured model provider; retain the pass summary and verify the resulting session events
+  (artifact upload/download is covered in the deployment golden path) ([`deployment-topology.md`](deployment-topology.md),
+  [`testing.md`](testing.md));
 - **Upgrade & rollback rehearsal**: exercise multi-replica rollout, migration hook, and rollback
   using `scripts/upgrade-runtide.sh` with canary probing;
 - **Backup & PITR restore drill**: verify scheduled backup sets, WAL archiving, blob/KMS backup,
@@ -50,6 +57,9 @@ verification scripts against their own cluster before cutting over traffic:
 - **Sandbox isolation verification**: run `scripts/validate-sandbox.sh` on the target node pool /
   runtime to verify resource limits, read-only mounts, egress denial, path confinement, and
   process cleanup ([`production-sandbox-validation.md`](production-sandbox-validation.md));
+- **Capacity and failure acceptance**: record target measurements for the gaps in
+  [`capacity-and-failure.md`](capacity-and-failure.md) (real PostgreSQL/model-provider/worker
+  sandbox load, failover, and restore behavior) alongside the validation evidence;
 - **Regulated-environment compliance**: the repository includes an internal security review
   ([`security-review.md`](security-review.md)) and threat model
   ([`threat-model-sandbox-egress.md`](threat-model-sandbox-egress.md)); organizations with
@@ -99,10 +109,12 @@ production environment. These checks are required for the release, not optional 
   non-BYPASSRLS, and the migration/background roles remain distinct and privileged.
 - **Real PostgreSQL test evidence.** Run the identity/workspace database suites against real
   PostgreSQL (not mocks or skipped suites): migration/fresh-schema and `0054`-`0056` backfill and
-  reconciliation, global-table privilege/RLS/security-definer checks, concurrent invitation
-  accept/removal/role/archive behavior, invitation and member flows, and owner-role/credential
-  guards. Use the commands and matrix in [`testing.md`](testing.md); suites must fail rather than
-  skip when `MA_DATABASE_URL` is missing.
+  reconciliation, global-table privilege/RLS/security-definer checks, owner-only archive endpoint
+  audit/idempotence, archived access-gate and invitation precedence matrix, concurrent archive vs
+  session/turn/work/member/role/invitation writes, worker poll `200 null` and in-flight claim
+  settlement, archived scheduler skipping, invitation accept/removal/role behavior, invitation and
+  member flows, and owner-role/credential guards. Use the commands and matrix in
+  [`testing.md`](testing.md); suites must fail rather than skip when `MA_DATABASE_URL` is missing.
 - **Backup, restore, and rollback evidence.** Take a backup covering PostgreSQL, blobs, and the
   key material needed to unwrap workspace DEKs before applying the cutover, and retain restore or
   restore-drill evidence for the same release commit (`docs/backup-restore.md`). Record whether the
@@ -117,12 +129,31 @@ production environment. These checks are required for the release, not optional 
   and unknown Workspace selections are denied with `workspace_not_accessible`; missing selection
   returns `workspace_selection_required`; and human owner role/removal changes are rejected with
   `owner_role_immutable`. Retain the report without secrets or private identifiers.
-- **Explicitly deferred.** This release does not deliver a Workspace archive endpoint (only the
-  archived-Workspace access gate), Organization management, SAML/SCIM, or owner transfer. Archived
-  Workspace worker scheduling is not full archive lifecycle management. Do not represent these as
-  delivered in release notes or operator evidence.
+- **Workspace archive acceptance.** Verify the owner-only `POST /v1/runtide/admin/workspaces/archive`
+  route succeeds for an owner (human or owner-role Workspace API key), rejects admin/developer/viewer
+  with `403`, writes exactly one `workspace.archive` audit record, and returns `403 workspace_archived`
+  on repeat without altering `archived_at`. Verify archived human/API-key data and admin routes,
+  invitation lookup/accept precedence (`workspace_archived` after expired/revoked/used), read-only
+  Workspace list/context exceptions, environment-key poll HTTP `200` JSON `null` without long-poll,
+  in-flight ack/heartbeat/stop/session-token settlement, denied new sessions/turns/work/scheduler
+  runs, and continued settlement/reaper/outbox/audit/retention behavior. Confirm no unarchive or
+  delete endpoint exists and document operator export/backup-PITR recovery; operator owner recovery
+  uses `ma-server bootstrap --workspace-name '<exact existing Workspace name>' --admin` after
+  verifying the exact name, and while zero active human owners exist uses the owner bootstrap
+  invitation (see [`upgrade.md`](upgrade.md#workspace-archive-and-owner-recovery)). Retain the report
+  without secrets or private identifiers.
+- **Explicitly deferred.** This release does not deliver Organization management, SAML/SCIM, or
+  owner transfer. Do not represent these as delivered in release notes or operator evidence.
 
 ## Pull request gates
+
+Before pushing, run `make local-ci` (`scripts/local-ci.sh`) with `MA_DATABASE_URL`,
+`cargo-llvm-cov`, `cargo-deny`, and a reachable Docker daemon. This runs the locally reproducible
+CI matrix, including database mode, the full feature/test matrix, and coverage ratchet; see
+[`testing.md`](testing.md#local-ci-equivalent-gate). `--skip-docker` is only for draft iteration and
+cannot replace remote CI. A full run on a clean worktree records the HEAD for the pre-push hook so
+repeated pushes of the same commit do not rerun `make check`; any new commit falls back to the normal
+hook.
 
 Pull requests run the full CI matrix plus these gates in `.github/workflows/ci.yml`:
 
@@ -284,6 +315,10 @@ GitHub release upload once `release-gate` passes. The release operator still mus
 
 ## Chart and upgrade documentation
 
+- [`deployment-topology.md`](deployment-topology.md) — recommended production topology, supported
+  and unsupported combinations, component responsibilities, and first-run path.
+- [`capacity-and-failure.md`](capacity-and-failure.md) — capacity and failure acceptance matrix,
+  evidence classes, and target measurement checklist.
 - [`helm.md`](helm.md) — Helm chart prerequisites, values, migrations, sandbox runtime wiring, and
   network policy defaults.
 - [`upgrade.md`](upgrade.md) — pre-upgrade checks, migrations, rollout, rollback, and

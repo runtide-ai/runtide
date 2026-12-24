@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 use crate::identity_global::count_active_human_owners;
+use crate::mutation_guard::lock_workspace_for_mutation;
 use crate::work::SessionTokenAuth;
 use crate::{Store, StoreError, map_unique_conflict};
 
@@ -377,6 +378,7 @@ impl Store {
     ) -> Result<WorkspaceRow, StoreError> {
         let trimmed = validate_workspace_name(name)?;
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        lock_workspace_for_mutation(&mut tx, workspace_id).await?;
         let row = sqlx::query_as::<_, WorkspaceRow>(
             "UPDATE workspaces SET name = $2 WHERE id = $1 \
              RETURNING id, name, created_at, archived_at",
@@ -398,6 +400,60 @@ impl Store {
             None,
         )
         .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    /// Archives the workspace as a one-way state transition and audits it.
+    /// Repeating archive on an already archived Workspace is rejected without
+    /// changing `archived_at` or writing another audit record.
+    pub async fn archive_workspace(
+        &self,
+        workspace_id: &str,
+        actor: &str,
+    ) -> Result<WorkspaceRow, StoreError> {
+        let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        lock_workspace_for_mutation(&mut tx, workspace_id).await?;
+        let row = sqlx::query_as::<_, WorkspaceRow>(
+            "UPDATE workspaces SET archived_at = now() WHERE id = $1 \
+             RETURNING id, name, created_at, archived_at",
+        )
+        .bind(workspace_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let canceled_dreams: Vec<String> = sqlx::query_scalar(
+            "UPDATE dreams SET status = 'canceled', ended_at = COALESCE(ended_at, now()), \
+                    lease_owner = NULL, lease_expires_at = NULL \
+             WHERE workspace_id = $1 AND status IN ('pending', 'running') \
+             RETURNING id",
+        )
+        .bind(workspace_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        self.append_audit(
+            &mut tx,
+            workspace_id,
+            actor,
+            "workspace.archive",
+            Some("workspace"),
+            Some(workspace_id),
+            "success",
+            None,
+        )
+        .await?;
+        for dream_id in &canceled_dreams {
+            self.append_audit(
+                &mut tx,
+                workspace_id,
+                actor,
+                "dream.cancel",
+                Some("dream"),
+                Some(dream_id.as_str()),
+                "success",
+                None,
+            )
+            .await?;
+        }
         tx.commit().await?;
         Ok(row)
     }

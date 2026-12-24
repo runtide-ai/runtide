@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! User profile create/list/get/update and enrollment URL endpoints.
+//! User profile create/list/get/update, enrollment URL issuance, and public
+//! enrollment consumption endpoints.
 
 use std::collections::BTreeMap;
 
 use axum::Json;
+use axum::extract::rejection::PathRejection;
 use axum::extract::{Extension, Path, State};
 use axum::http::HeaderValue;
 use axum::http::header::CACHE_CONTROL;
@@ -15,14 +17,17 @@ use ma_api::ApiError;
 use ma_api::format_timestamp;
 use ma_api::ids::{IdPrefix, new_id};
 use ma_api::resources::{
-    CreateUserProfileRequest, EnrollmentUrlResponse, EnrollmentUrlType, UpdateUserProfileRequest,
-    UserProfileListOrder, UserProfileListResponse, UserProfileRelationship, UserProfileResponse,
-    UserProfileTrustGrant, UserProfileType,
+    CreateUserProfileRequest, EnrollmentCompleteResponse, EnrollmentContextResponse,
+    EnrollmentProfileContext, EnrollmentUrlResponse, EnrollmentUrlType, UpdateUserProfileRequest,
+    UserProfileEnrollmentStatus, UserProfileEnrollmentType, UserProfileListOrder,
+    UserProfileListResponse, UserProfileRelationship, UserProfileResponse, UserProfileTrustGrant,
+    UserProfileType,
 };
 use ma_domain::AuthContext;
 use ma_store::user_profiles::{
     NewUserProfile, UserProfileListFilters, UserProfileRow, UserProfileUpdate,
 };
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
@@ -34,6 +39,7 @@ use crate::handlers::{
 use crate::state::AppState;
 
 const ENROLLMENT_URL_TTL_HOURS: i64 = 24;
+const ENROLLMENT_TOKEN_CHARS: usize = 43;
 
 fn invalid(message: impl Into<String>) -> ApiFailure {
     ApiFailure(ApiError::InvalidRequest(message.into()))
@@ -192,14 +198,93 @@ pub(crate) async fn update(
     Ok(Json(render_user_profile(&row)?))
 }
 
-fn enrollment_base_url(server_base_url: &str) -> ApiResult<&str> {
-    let base = server_base_url.trim().trim_end_matches('/');
-    if base.is_empty() || crate::config::validate_public_url("server_base_url", base).is_err() {
+fn enrollment_base_url(enrollment_base_url: &str) -> ApiResult<&str> {
+    let base = enrollment_base_url.trim().trim_end_matches('/');
+    if base.is_empty() || crate::config::validate_public_url("enrollment_base_url", base).is_err() {
         return Err(ApiFailure(ApiError::Api(
-            "server base URL is not configured or invalid".to_owned(),
+            "enrollment base URL is not configured or invalid".to_owned(),
         )));
     }
     Ok(base)
+}
+
+fn enrollment_token_hash(token: &str) -> Option<Vec<u8>> {
+    if token.len() != ENROLLMENT_TOKEN_CHARS
+        || !token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(Sha256::digest(token.as_bytes()).to_vec())
+}
+
+fn enrollment_not_found() -> ApiFailure {
+    ApiFailure(ApiError::NotFound("resource not found".to_owned()))
+}
+
+fn json_no_store<T: Serialize>(body: T) -> Response {
+    let mut response = Json(body).into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// `GET /user-profiles/enrollment/{token}`
+pub(crate) async fn get_enrollment(
+    State(state): State<AppState>,
+    token: Result<Path<String>, PathRejection>,
+) -> ApiResult<Response> {
+    let Path(token) = token.map_err(|_| enrollment_not_found())?;
+    let token_hash = enrollment_token_hash(&token).ok_or_else(enrollment_not_found)?;
+    let row = state
+        .store
+        .lookup_user_profile_enrollment(&token_hash)
+        .await?;
+    let relationship = UserProfileRelationship::parse(&row.relationship).ok_or_else(|| {
+        ApiFailure(ApiError::Api(
+            "stored user profile relationship is invalid".to_owned(),
+        ))
+    })?;
+    let metadata =
+        serde_json::from_value::<BTreeMap<String, String>>(row.metadata).map_err(|_| {
+            ApiFailure(ApiError::Api(
+                "stored user profile metadata is invalid".to_owned(),
+            ))
+        })?;
+    Ok(json_no_store(EnrollmentContextResponse {
+        kind: UserProfileEnrollmentType::UserProfileEnrollment,
+        status: UserProfileEnrollmentStatus::Pending,
+        user_profile: EnrollmentProfileContext {
+            id: row.user_profile_id,
+            external_id: row.external_id,
+            name: row.name,
+            relationship,
+            metadata,
+            trust_grants: BTreeMap::new(),
+        },
+        expires_at: format_timestamp(row.expires_at),
+    }))
+}
+
+/// `POST /user-profiles/enrollment/{token}/complete`
+pub(crate) async fn complete_enrollment(
+    State(state): State<AppState>,
+    token: Result<Path<String>, PathRejection>,
+) -> ApiResult<Response> {
+    let Path(token) = token.map_err(|_| enrollment_not_found())?;
+    let token_hash = enrollment_token_hash(&token).ok_or_else(enrollment_not_found)?;
+    let completed = state
+        .store
+        .complete_user_profile_enrollment(&token_hash)
+        .await?;
+    Ok(json_no_store(EnrollmentCompleteResponse {
+        kind: UserProfileEnrollmentType::UserProfileEnrollment,
+        status: UserProfileEnrollmentStatus::Completed,
+        user_profile_id: completed.user_profile_id,
+        completed_at: format_timestamp(completed.completed_at),
+    }))
 }
 
 /// `POST /v1/user_profiles/{user_profile_id}/enrollment_url`
@@ -209,7 +294,7 @@ pub(crate) async fn create_enrollment_url(
     Path(user_profile_id): Path<String>,
 ) -> ApiResult<Response> {
     require_write(&context)?;
-    let base = enrollment_base_url(&state.server_base_url)?;
+    let base = enrollment_base_url(&state.enrollment_base_url)?;
     let token_bytes = ma_store::kms::random_bytes(32).map_err(ma_store::StoreError::from)?;
     let token = URL_SAFE_NO_PAD.encode(token_bytes);
     let token_hash = Sha256::digest(token.as_bytes()).to_vec();
@@ -230,9 +315,5 @@ pub(crate) async fn create_enrollment_url(
         expires_at: format_timestamp(expires_at),
         kind: EnrollmentUrlType::EnrollmentUrl,
     };
-    let mut response = Json(body).into_response();
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(response)
+    Ok(json_no_store(body))
 }

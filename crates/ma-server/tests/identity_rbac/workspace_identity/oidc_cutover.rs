@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! M3 cutover HTTP/DB coverage: workspace-selected OIDC selector/claim and
+//! OIDC cutover HTTP/DB coverage: workspace-selected OIDC selector/claim and
 //! membership errors, archived-Workspace gating, and the 0056 disabled-principal
-//! fixture invariant. Mounted from the shared Workspace M2 OIDC harness.
+//! fixture invariant. Mounted from the shared Workspace Identity OIDC harness.
 
 use axum::http::StatusCode;
 use ma_api::ids::{IdPrefix, new_id};
@@ -19,7 +19,7 @@ fn workspace_token(harness: &OidcHarness, subject: &str, workspace_claim: Option
         "iss": harness.issuer,
         "aud": harness.audience,
         "sub": subject,
-        "name": "M3 Human",
+        "name": "OIDC Human",
         "email": format!("{subject}@example.test"),
         "exp": now + 300,
         "nbf": now - 10,
@@ -49,7 +49,7 @@ async fn workspace_selected_oidc_selector_claim_assertion_and_membership_errors(
         store,
         &workspace_a,
         &harness.issuer,
-        "m3-owner",
+        "oidc-owner",
         "Owner",
         "owner",
     )
@@ -58,7 +58,7 @@ async fn workspace_selected_oidc_selector_claim_assertion_and_membership_errors(
         store,
         &workspace_a,
         &harness.issuer,
-        "m3-admin",
+        "oidc-admin",
         "Admin",
         "admin",
     )
@@ -67,7 +67,7 @@ async fn workspace_selected_oidc_selector_claim_assertion_and_membership_errors(
         store,
         &workspace_a,
         &harness.issuer,
-        "m3-developer",
+        "oidc-developer",
         "Developer",
         "developer",
     )
@@ -76,17 +76,17 @@ async fn workspace_selected_oidc_selector_claim_assertion_and_membership_errors(
         store,
         &workspace_a,
         &harness.issuer,
-        "m3-viewer",
+        "oidc-viewer",
         "Viewer",
         "viewer",
     )
     .await;
 
-    let owner_token = workspace_token(&harness, "m3-owner", None);
+    let owner_token = workspace_token(&harness, "oidc-owner", None);
     let selector = [("x-runtide-workspace-id", workspace_a.as_str())];
 
     // Selector overrides a workspace claim; the claim is the default.
-    let claimed_b = workspace_token(&harness, "m3-owner", Some(&workspace_b));
+    let claimed_b = workspace_token(&harness, "oidc-owner", Some(&workspace_b));
     let (status, body) = send(
         router,
         "GET",
@@ -112,7 +112,7 @@ async fn workspace_selected_oidc_selector_claim_assertion_and_membership_errors(
         StatusCode::FORBIDDEN,
         "workspace_not_accessible",
     );
-    let claimed_a = workspace_token(&harness, "m3-owner", Some(&workspace_a));
+    let claimed_a = workspace_token(&harness, "oidc-owner", Some(&workspace_a));
     let (status, body) = send(
         router,
         "GET",
@@ -188,7 +188,7 @@ async fn workspace_selected_oidc_selector_claim_assertion_and_membership_errors(
     assert_eq!(status, StatusCode::OK, "{body}");
 
     // The selector is non-authorizing: non-members and unknown workspaces fail.
-    let nonmember_token = workspace_token(&harness, "m3-nonmember", None);
+    let nonmember_token = workspace_token(&harness, "oidc-nonmember", None);
     let (status, body) = send(
         router,
         "GET",
@@ -210,7 +210,7 @@ async fn workspace_selected_oidc_selector_claim_assertion_and_membership_errors(
         "/v1/agents",
         Auth::Bearer(&owner_token),
         None,
-        &[("x-runtide-workspace-id", "ws_missing_m3")],
+        &[("x-runtide-workspace-id", "ws_missing_oidc")],
     )
     .await;
     assert_coded(
@@ -248,7 +248,7 @@ async fn workspace_selected_oidc_selector_claim_assertion_and_membership_errors(
         store,
         &workspace_a,
         &harness.issuer,
-        "m3-removed",
+        "oidc-removed",
         "Removed",
         "developer",
     )
@@ -263,7 +263,7 @@ async fn workspace_selected_oidc_selector_claim_assertion_and_membership_errors(
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{removed}");
-    let removed_token = workspace_token(&harness, "m3-removed", None);
+    let removed_token = workspace_token(&harness, "oidc-removed", None);
     let (status, body) = send(
         router,
         "GET",
@@ -283,7 +283,7 @@ async fn workspace_selected_oidc_selector_claim_assertion_and_membership_errors(
         store,
         &workspace_a,
         &harness.issuer,
-        "m3-disabled",
+        "oidc-disabled",
         "Disabled",
         "developer",
     )
@@ -316,7 +316,7 @@ async fn workspace_selected_oidc_selector_claim_assertion_and_membership_errors(
         (true, true),
         "disabled principal fixture must satisfy the 0056 membership invariant"
     );
-    let disabled_token = workspace_token(&harness, "m3-disabled", None);
+    let disabled_token = workspace_token(&harness, "oidc-disabled", None);
     let (status, body) = send(
         router,
         "GET",
@@ -333,9 +333,9 @@ async fn workspace_selected_oidc_selector_claim_assertion_and_membership_errors(
         "workspace_not_accessible",
     );
     // Membership roles drive admin access; token role claims never grant roles.
-    let admin_token = workspace_token(&harness, "m3-admin", None);
-    let developer_token = workspace_token(&harness, "m3-developer", None);
-    let viewer_token = workspace_token(&harness, "m3-viewer", None);
+    let admin_token = workspace_token(&harness, "oidc-admin", None);
+    let developer_token = workspace_token(&harness, "oidc-developer", None);
+    let viewer_token = workspace_token(&harness, "oidc-viewer", None);
     let (status, body) = send(
         router,
         "GET",
@@ -401,12 +401,12 @@ async fn archived_workspace_gate_blocks_human_and_key_data_routes_but_keeps_cont
         store,
         &workspace_id,
         &harness.issuer,
-        "m3-archive-owner",
+        "oidc-archive-owner",
         "Archive Owner",
         "owner",
     )
     .await;
-    let owner_token = workspace_token(&harness, "m3-archive-owner", None);
+    let owner_token = workspace_token(&harness, "oidc-archive-owner", None);
     let selector = [("x-runtide-workspace-id", workspace_id.as_str())];
 
     let (status, body) = send(
@@ -480,7 +480,7 @@ async fn archived_workspace_gate_blocks_human_and_key_data_routes_but_keeps_cont
     }
 
     // Non-members never learn archive state; membership is checked first.
-    let nonmember_token = workspace_token(&harness, "m3-archive-nonmember", None);
+    let nonmember_token = workspace_token(&harness, "oidc-archive-nonmember", None);
     let (status, body) = send(
         router,
         "GET",

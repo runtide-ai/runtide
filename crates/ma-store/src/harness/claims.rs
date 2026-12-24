@@ -39,10 +39,44 @@ impl Store {
             Some(ws) => self.begin_scoped_tx(ws).await?,
             None => self.pool().begin().await?,
         };
+        let candidate_workspaces: Vec<String> = match workspace_id {
+            Some(ws) => vec![ws.to_owned()],
+            None => {
+                sqlx::query_scalar(
+                    "SELECT DISTINCT workspace_id FROM harness_runs \
+                 WHERE state NOT IN ('completed', 'cancelled', 'failed') \
+                   AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= $1) \
+                   AND (runnable = true OR lease_expires_at IS NOT NULL) \
+                 ORDER BY workspace_id",
+                )
+                .bind(now)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+        };
+        if candidate_workspaces.is_empty() {
+            tx.commit().await?;
+            return Ok(Vec::new());
+        }
+        let locked_workspaces: Vec<(String, Option<OffsetDateTime>)> = sqlx::query_as(
+            "SELECT id, archived_at FROM workspaces \
+             WHERE id = ANY($1::text[]) ORDER BY id FOR SHARE",
+        )
+        .bind(&candidate_workspaces)
+        .fetch_all(&mut *tx)
+        .await?;
+        let allowed_workspaces: Vec<String> = locked_workspaces
+            .into_iter()
+            .filter_map(|(id, archived_at)| archived_at.is_none().then_some(id))
+            .collect();
+        if allowed_workspaces.is_empty() {
+            tx.commit().await?;
+            return Ok(Vec::new());
+        }
         let mut rows = sqlx::query_as::<_, HarnessRunRow>(&format!(
             "WITH candidates AS ( \
                 SELECT id FROM harness_runs \
-                WHERE ($1::text IS NULL OR workspace_id = $1) \
+                WHERE workspace_id = ANY($1::text[]) \
                   AND state NOT IN ('completed', 'cancelled', 'failed') \
                   AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= $2) \
                   AND (runnable = true OR lease_expires_at IS NOT NULL) \
@@ -60,7 +94,7 @@ impl Store {
              WHERE id IN (SELECT id FROM candidates) \
              RETURNING {RUN_COLUMNS}"
         ))
-        .bind(workspace_id)
+        .bind(&allowed_workspaces)
         .bind(now)
         .bind(owner_id)
         .bind(expires)

@@ -4,7 +4,8 @@ This runbook guides operators through validating a Runtide deployment on their t
 Docker Compose infrastructure — covering role separation, Vault Transit KMS, S3 storage, sandbox
 isolation, multi-replica rollouts, and zero-downtime upgrades/rollbacks. It complements
 [`release-checklist.md`](release-checklist.md), [`helm.md`](helm.md), [`upgrade.md`](upgrade.md),
-and [`backup-restore.md`](backup-restore.md).
+[`backup-restore.md`](backup-restore.md), [`deployment-topology.md`](deployment-topology.md), and
+[`capacity-and-failure.md`](capacity-and-failure.md).
 
 ## CI coverage vs. operator target verification
 
@@ -21,6 +22,7 @@ Pre-flight syntax and manifest checks (runnable locally without cluster access):
 
 ```sh
 bash -n scripts/validate-production-deployment.sh scripts/upgrade-runtide.sh
+bash scripts/validate-production-deployment.sh --help >/dev/null
 python3 -c 'import yaml; yaml.safe_load(open("charts/runtide/values.yaml"))'
 docker compose -f docker-compose.yml config >/dev/null
 # When Helm is installed:
@@ -87,8 +89,8 @@ rendering (`runtide.validateValues`) for equivalent invalid values.
 
 The server's pre-auth limiter keys its token bucket by the TCP peer IP (`ConnectInfo`), not by
 client-supplied headers such as `X-Forwarded-For`; PROXY protocol headers are not parsed or
-accepted. Every `/v1/**` API route consumes a token, while `/healthz`, `/readyz`, and `/metrics`
-are exempt so API bursts cannot cause probe 429s.
+accepted. Every `/v1/**` API route and the public user-profile enrollment routes consume a token,
+while `/healthz`, `/readyz`, and `/metrics` are exempt so API bursts cannot cause probe 429s.
 The default is `600` requests/minute per peer per server replica. Ingress header forwarding does
 not change the bucket key because client-supplied headers are ignored. Only an L4 path that
 preserves the client source address gives each client its own TCP peer. The Helm chart renders
@@ -158,14 +160,18 @@ GRANT EXECUTE ON FUNCTION runtide_identity_resolve(text,text,text) TO runtide_ap
 GRANT EXECUTE ON FUNCTION runtide_workspace_member_list() TO runtide_app;
 GRANT EXECUTE ON FUNCTION runtide_workspace_membership_list(text) TO runtide_app;
 GRANT EXECUTE ON FUNCTION runtide_invitation_lookup(bytea) TO runtide_app;
+GRANT EXECUTE ON FUNCTION runtide_user_profile_enrollment_lookup(bytea) TO runtide_app;
+GRANT EXECUTE ON FUNCTION runtide_user_profile_enrollment_complete(bytea,text) TO runtide_app;
 ```
 
 The validation script checks the five pre-context auth/identity helpers
 (`runtide_authenticate_api_key`, `runtide_authenticate_environment_key`,
 `runtide_authenticate_session_token`, `runtide_identity_resolve`, and
-`runtide_workspace_member_list`); the `0055` membership-list and invitation-lookup helpers are
-also required for user-level and invitation flows and must be granted when the application role
-is not named `runtide_app`.
+`runtide_workspace_member_list`); the `0055` membership-list and invitation-lookup helpers and the
+`0057` public enrollment lookup/completion helpers are also required for user-level, invitation,
+and enrollment flows and must be granted when the application role is not named `runtide_app`.
+Migration `0057`'s security-definer functions require the same privileged schema-owner/BYPASSRLS
+migration role as `0054`-`0056`.
 
 The application role must not be a superuser, must not have `BYPASSRLS`, and must not own public
 tables. The background role must be distinct and have `BYPASSRLS` (or superuser). `FORCE ROW LEVEL
@@ -192,13 +198,15 @@ bearer first login creates only a global user, workspace-selected routes require
 via the non-authorizing `x-runtide-workspace-id` selector or verified claim default, and
 `anthropic-workspace-id` is an assertion only. Archived Workspaces deny human OIDC and Workspace
 API key data/admin routes with `403 workspace_archived` while active human members retain read-only
-context/workspace-list access; no archive endpoint is exposed in this release.
+context/workspace-list access; the owner-only archive endpoint and archived worker/scheduler behavior
+are implemented with no unarchive or delete endpoint.
 
 ## Validate the target deployment
 
 `scripts/validate-production-deployment.sh` prints and optionally writes a concise pass/fail
-evidence report. It never prints secret values or database URLs. Exit status is 0 only when every
-executed check passes; skipped checks are reported explicitly. When OIDC is configured and
+evidence report. It never prints secret values, database URLs, or authentication headers. Exit
+status is 0 only when every executed check passes; skipped checks are reported explicitly. When
+OIDC is configured and
 `user_identities` exists, the script also verifies that the configured issuer matches the
 migrated issuer set after ASCII-space and trailing-`/` normalization.
 
@@ -233,12 +241,37 @@ endpoints, and effective container env/args. It checks:
   server startup/liveness/readiness probes, server/worker termination grace periods, non-root
   read-only filesystems, disabled ServiceAccount token automount, server and worker PDBs, pinned
   images, and at least two ready server Service endpoints.
-- worker container runtime socket wiring for the `docker` runtime (from rendered pod volumes).
+- worker container runtime socket wiring for the `docker` runtime (from rendered pod volumes);
+- optional worker probe listener checks when `--worker-probe-url` is supplied: `GET /healthz`
+  (`200` + body `ok`), `GET /readyz` (`200` + body `ready`), and `GET /metrics` (`200` + Prometheus
+  text with `runtide_worker_up 1`).
 
 Use `--skip-database` or `--skip-http` only for static validation and record the skip in the
-evidence report. When `MA_WORKER_PROBE_ADDR` is enabled (the Helm chart enables worker probes by
-default), worker readiness is also observable via `/readyz` and `/metrics`; otherwise observe
-worker readiness through pod status, logs, claim activity, and restart counts.
+evidence report. `--skip-http` skips both server and worker HTTP checks.
+
+### Worker probe check (optional)
+
+When `MA_WORKER_PROBE_ADDR` is enabled (the Helm chart enables worker probes by default), pass
+`--worker-probe-url URL` to validate the worker probe listener. The script checks `GET /healthz`
+(`200` with body `ok`), `GET /readyz` (`200` with body `ready`, failing on `503` during shutdown
+drain), and `GET /metrics` (`200` with `runtide_worker_up 1`). The URL must use `https`, except
+loopback `http` (`localhost`, `127.x.x.x`, or `[::1]`) is accepted for local port-forward tunnels;
+non-loopback plaintext `http` fails. The listener is unauthenticated, so use a port-forward or a
+network where ingress to that port is restricted. When the option is omitted the report records a
+SKIP; when `--skip-http` is set the worker probe check is also skipped.
+
+```sh
+kubectl -n runtide port-forward deploy/runtide-worker 9090:9090
+# In another shell:
+bash scripts/validate-production-deployment.sh \
+  --mode k8s --k8s-namespace runtide --k8s-release runtide \
+  --server-url https://runtide.example.internal \
+  --worker-probe-url http://127.0.0.1:9090 \
+  --output evidence/validation-k8s-$(date -u +%Y%m%dT%H%M%SZ).txt
+```
+
+When the worker probe is not checked, observe worker readiness through pod status, logs, claim
+activity, and restart counts.
 
 ### Compose target (development or operator-maintained production-like)
 
@@ -296,7 +329,8 @@ Expected evidence:
   endpoints from the ingress/load balancer throughout the rollout.
 - Stopping one worker pod while work is in flight does not lose work: the pod drains within
   `terminationGracePeriodSeconds` (120s), and expired leases are reclaimed by remaining workers
-  according to heartbeat/lease settings. Check server audit/events or worker logs for the
+  according to heartbeat/lease settings. When the worker probe is enabled, `/readyz` returns `503`
+  during drain while `/healthz` stays `200`. Check server audit/events or worker logs for the
   replacement worker claiming subsequent work and verify no duplicate completion.
 - A voluntary disruption respects the PDB (`kubectl drain <node> --dry-run=server` or a staged
   node drain shows at least one server/worker replica remains available).
@@ -400,4 +434,6 @@ the following on their target topology before serving production traffic:
   verification harness);
 - multi-replica rollout/eviction behavior, zero-downtime upgrade and rollback under real load, and
   the backup/PITR restore drill;
+- capacity and failure measurement on target hardware, PostgreSQL, model-provider limits, and
+  worker sandbox topology as listed in [`capacity-and-failure.md`](capacity-and-failure.md);
 - target-specific gateway/ingress configuration and any organization-required security review.

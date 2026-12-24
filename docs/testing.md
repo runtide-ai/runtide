@@ -11,6 +11,37 @@ This document describes the test strategy enforced locally and in CI.
 | Integration (database) | `crates/*/tests/*.rs` | Requires Postgres through `MA_DATABASE_URL`. `DATABASE_URL` is defined by `.env.example` and CI for future `#[sqlx::test]` adoption; current suites read `MA_DATABASE_URL` directly. |
 | Compatibility | `compat/{typescript,python,go,java,csharp,ruby,php}`, `compat/worker`, `scripts/check-spec-surface.py`, `scripts/check-pins.py`, `scripts/check-upstream-drift.py` | Pinned Tier 1 official TypeScript, Python, Go, and Java SDK smokes, Tier 2 official C#, Ruby, and PHP SDK smokes, and official Python/TypeScript/Go `EnvironmentWorker` and `ant` CLI worker smokes against a live local server with a local mock Anthropic Messages provider (the official-worker matrix enables `--probe-unknown-tools` so each worker receives unknown `delegate_to_agent`/`web_search` tool-use events before `bash`); pinned OpenAPI digest/route surface, SDK/CLI/image pin consistency, and the scheduled upstream SDK/CLI/OpenAPI drift report. |
 
+## Local CI-equivalent gate
+
+`make local-ci` (`scripts/local-ci.sh`) is the pre-push gate that runs the locally reproducible CI
+matrix in one command. It requires a dedicated PostgreSQL database through `MA_DATABASE_URL`,
+`cargo-llvm-cov`, `cargo-deny`, and—for a full run—a reachable Docker daemon. The script
+re-executes under a controlled environment containing only the required variables, so local
+development settings such as `MA_DEPLOYMENT_PROFILE`, `MA_KMS_PROVIDER`, or cached worker keys
+cannot change CI-equivalent results. It also checks free disk space before starting; clean
+`target/llvm-cov-target` when coverage runs are short on disk.
+
+The full gate runs:
+
+- formatting, workspace clippy, complexity lint, and both `ma-harness` no-default-features clippy
+  configurations;
+- rustdoc, license, env documentation, pinned OpenAPI/pins, doc drift, test/dependency hygiene,
+  and complexity ratchet checks;
+- `cargo deny --offline check bans licenses sources`;
+- migration verification, the full workspace all-targets/all-features test suite, and both
+  `ma-harness` no-default-features test targets;
+- database-mode `cargo llvm-cov` with the global 80% line gate and
+  `coverage-thresholds.json` ratchet;
+- Docker sandbox validation against `debian:bookworm-slim`.
+
+`bash scripts/local-ci.sh --dry-run` checks prerequisites and prints the command sequence without
+executing it. `--skip-docker` is for draft or PR iteration where remote CI covers Docker; it does
+not write the pre-push marker. A successful full run on a clean worktree writes a marker for the
+current HEAD that `.githooks/pre-push` reuses instead of repeating `make check` for each push. Any
+new commit or dirty worktree falls back to the normal hook. Jobs that depend on GitHub-hosted
+services or additional toolchains (Helm, SDK/worker compatibility smokes, MinIO/S3 integration,
+container image build/scan, and secrets scan) still require PR CI before merge.
+
 ## Database tests
 
 - CI supplies `DATABASE_URL` and `MA_DATABASE_URL` pointing at the service Postgres database and
@@ -56,15 +87,21 @@ through `MA_DATABASE_URL` and fails with an explicit message when it is missing;
 | Offline unit and contract | `cargo test --workspace --lib --bins --all-features`, `cargo test -p ma-api --test contract --all-features`, `cargo test -p ma-worker --test sandbox_conformance --all-features` (`make test` with `MA_DATABASE_URL` unset) | No database or network; identity normalization, domain identity rules, route/header contracts, and deterministic request validation. |
 | Offline lint, docs, and hygiene | `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --all-features -- -D warnings`; `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`; `bash scripts/check-doc-drift.sh`; `bash scripts/check-test-hygiene.sh`; `bash scripts/check-license-headers.sh`; `bash scripts/check-env-example.sh`; `python3 scripts/check-dependency-hygiene.py` | No database or network; formatting, lints, rustdoc, documentation drift, test placement, headers, documented environment variables, and dependency hygiene. `make check` bundles these with the local test mode. |
 | Tenancy foundation | `cargo test -p ma-store --test tenancy_foundation` | Real PostgreSQL; migration `0054`-`0056` schema/backfill/reconciliation, first-login identity resolution creating only a global user (no workspace/principal), old-JIT-absent and `0056` cutover checks, global-table privilege boundary, forced RLS on workspace-owned tables, membership/invitation/owner guards, security-definer grants, and failure/rollback paths. |
-| Identity RBAC and admin flows | `cargo test -p ma-server --test identity_rbac` | Real PostgreSQL; OIDC/human identity behavior, Workspace selection and membership enforcement, invitation/member/admin routes (including invitation idempotency rejection), owner-role immutability, scope/capability checks, audit behavior, and rate/idempotency contract for identity routes. |
+| Identity RBAC and admin flows | `cargo test -p ma-server --test identity_rbac` | Real PostgreSQL; OIDC/human identity behavior, Workspace selection and membership enforcement, owner-only archive endpoint audit/idempotence and archived access-gate/invitation precedence matrix, deterministic archive vs new-session/turn/work/member-role-invitation write races, invitation/member/admin routes (including invitation idempotency rejection), owner-role immutability, scope/capability checks, audit behavior, and rate/idempotency contract for identity routes. |
+| Archived worker and scheduler behavior | `cargo test -p ma-server --test work_queue_credentials`; `cargo test -p ma-server --test deployments` | Real PostgreSQL; archived environment-key poll HTTP `200` JSON `null` without long-poll, in-flight ack/heartbeat/stop/session-token tool results, denied new work/harness claims, and skipped scheduled deployment runs with continued pending-run sweep. |
 | OIDC identity scope | `cargo test -p ma-store --test oidc_identity_scope` | Real PostgreSQL; migration `0021` workspace-scoped legacy OIDC lookup isolation and existing-mapping retention. |
 | Extended resources secret issuance | `cargo test -p ma-server --test extended_resources secret_issuance` | Real PostgreSQL; secret-issuance idempotency rejection and behavior for tunnel token reveal/rotate, user-profile enrollment URLs, and environment-key issuance routes. |
+| User-profile enrollment consumption | `cargo test -p ma-server --test extended_resources user_profile_enrollment` | Real PostgreSQL; public GET/POST enrollment consumption without API credentials, no-store headers and pre-auth limiting, uniform `404 not_found_error` for malformed/unknown/expired/archived/consumed tokens, atomic concurrent completion, completion audit rows, and unchanged profile/trust grants. |
+| Dream executor | `cargo test -p ma-server --test extended_resources dream` | Real PostgreSQL; scripted provider routes verify pending→running→completed with a new `/dream.md` output memory store, audit and usage ledger rows, bounded memory-store/session inputs and truncation, missing/archived input failures, empty/oversized output failures, provider retry exhaustion, workspace budget short-circuit, lease renewal/reclaim/exhaustion and stale-generation fencing, cancel and workspace-archive races without orphan output, and workspace isolation. |
 
 The `tenancy_foundation` suite includes the migration, role/grant, RLS, concurrency, invitation,
 membership, owner-guard, old-JIT-absent, and `0056` cutover coverage listed in
-[`release-checklist.md`](release-checklist.md); `oidc_identity_scope` covers the legacy migration
-`0021` workspace-scoped OIDC mapping isolation. Keep the migration and role tests on real
-PostgreSQL; unit mocks are not evidence for RLS, SECURITY DEFINER grants, or concurrent locking.
+[`release-checklist.md`](release-checklist.md); `identity_rbac` covers the archive endpoint,
+archived access matrix, and deterministic archive/write races; `work_queue_credentials` and
+`deployments` cover archived worker polling/in-flight settlement and scheduler skipping; and
+`oidc_identity_scope` covers the legacy migration `0021` workspace-scoped OIDC mapping isolation.
+Keep the migration and role tests on real PostgreSQL; unit mocks are not evidence for RLS,
+SECURITY DEFINER grants, or concurrent locking.
 Record fresh-schema and upgrade/backfill results, the `0054`-`0056` migration order/checksum
 output, and backup/restore or restore-drill evidence for the release commit; see
 [Database tests](#database-tests), [Production validation, backup, and sandbox commands](#production-validation-backup-and-sandbox-commands),
@@ -189,11 +226,16 @@ cluster they perform local syntax, configuration, and prerequisite checks.
 
 | Area | Command | Checks / target requirement |
 | --- | --- | --- |
-| Production deployment | `bash scripts/validate-production-deployment.sh --mode k8s --k8s-namespace NS --k8s-release RELEASE --server-url https://... --output FILE` (also `env`/`compose` modes) | Production profile env/values, database role properties and forced RLS, migration checksums, `/healthz`/`/readyz`/authenticated metrics, replicas, probes, PDBs, rollout strategy, and endpoints; target cluster/DB/Vault/S3/runtime required for live checks. |
+| Production deployment | `bash scripts/validate-production-deployment.sh --mode k8s --k8s-namespace NS --k8s-release RELEASE --server-url https://... --worker-probe-url http://127.0.0.1:9090 --output FILE` (also `env`/`compose` modes; loopback `http` is for port-forward tunnels, otherwise `https`) | Production profile env/values, database role properties and forced RLS, migration checksums, `/healthz`/`/readyz`/authenticated metrics, optional worker probe `/healthz`/`/readyz`/`/metrics`, replicas, probes, PDBs, rollout strategy, and endpoints; target cluster/DB/Vault/S3/runtime required for live checks. |
+| Default-stack session smoke | `MA_API_KEY=... MA_BASE_URL=https://... SMOKE_ENVIRONMENT_ID=env_... SMOKE_REQUIRE_TOOL=true scripts/smoke-default-stack.sh` | Creates an Agent/Session, consumes SSE with event-log fallback, waits for terminal session status, and requires assistant output plus worker tool result evidence when `SMOKE_REQUIRE_TOOL=true`; creates resources and requires a configured model provider/worker. |
 | Zero-downtime upgrade/rollback | `bash scripts/upgrade-runtide.sh upgrade --namespace NS --release RELEASE --values FILE --image-digest sha256:... --server-url https://... --evidence-dir DIR` and `... rollback` | Enables the Helm migration hook, continuously probes health/readiness, waits for rollouts, verifies the migration Job, and writes evidence files; target Kubernetes/Helm cluster required. |
 | Container sandbox | `bash scripts/validate-sandbox.sh --image <ref> --evidence-out FILE` | Runs the ignored `production_sandbox_validation` harness against the configured container runtime/image for limits, read-only mounts, egress denial, path confinement, timeout/cancel cleanup, and cleanup ownership; target runtime required. The local sandbox is never selected. |
 | Backup set and PITR | `scripts/backup-set.sh`, `scripts/verify-backup-set.sh`, `scripts/pitr-archive.sh`, `scripts/pitr-basebackup.sh`, `scripts/pitr-restore.sh` | Complete backup sets with manifest/checksums/blob/KMS reference, WAL archiving helper, verified base backups, and PITR staging; `deploy/backup/` provides Kubernetes CronJob/PVC/ConfigMap templates. |
 | Restore/drill | `scripts/restore-postgres.sh`, `scripts/restore-drill.sh --backup-set DIR --report FILE` | Empty-target restore with tombstone reconciliation and a temporary-database drill that writes a `runtide.restore-drill.v1` JSON report with measured timing and RPO/RTO notes; target implementation of scheduling, offsite copy, WAL archive, and blob/KMS recovery remains operator evidence. |
+
+Capacity and failure evidence classes — release-build measurements, functional test coverage, and
+target-hardware/sandbox measurement gaps — are summarized in
+[`capacity-and-failure.md`](capacity-and-failure.md).
 
 ## Security gates
 

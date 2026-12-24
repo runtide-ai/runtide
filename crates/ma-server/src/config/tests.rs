@@ -778,6 +778,7 @@ fn transaction_pooler_requires_listen_url_in_all_profiles() {
 mod acp;
 mod check;
 mod doctor;
+mod enrollment;
 mod file;
 mod load;
 mod mcp;

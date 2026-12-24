@@ -377,6 +377,10 @@ fn build_router_inner(
                 .patch(handlers::admin::update_current_workspace),
         )
         .route(
+            "/runtide/admin/workspaces/archive",
+            post(handlers::admin::archive_current_workspace),
+        )
+        .route(
             "/runtide/admin/api_keys",
             get(handlers::admin::list_current_api_keys)
                 .post(handlers::admin::create_current_api_key),
@@ -472,16 +476,49 @@ fn build_router_inner(
         middleware::preauth_limit,
     ));
 
+    let enrollment = Router::new()
+        .route(
+            "/user-profiles/enrollment/{token}",
+            get(handlers::user_profiles::get_enrollment),
+        )
+        .route(
+            "/user-profiles/enrollment/{token}/complete",
+            post(handlers::user_profiles::complete_enrollment),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::public_enrollment,
+        ));
+
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics_endpoint))
+        .merge(enrollment)
         .nest("/v1", v1)
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .layer(axum::Extension(shutdown))
         .with_state(state)
+}
+
+fn redact_enrollment_path(uri: &axum::http::Uri) -> String {
+    if uri.path().starts_with("/user-profiles/enrollment/") {
+        return "/user-profiles/enrollment/<redacted>".to_owned();
+    }
+    uri.to_string()
+}
+
+fn request_span(request: &axum::http::Request<axum::body::Body>) -> tracing::Span {
+    let uri = redact_enrollment_path(request.uri());
+    tracing::span!(
+        tracing::Level::DEBUG,
+        "request",
+        method = %request.method(),
+        uri = %uri,
+        version = ?request.version(),
+    )
 }
 
 #[derive(Debug, Serialize)]

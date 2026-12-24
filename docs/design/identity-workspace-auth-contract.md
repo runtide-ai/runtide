@@ -1,9 +1,8 @@
 # Design: Identity and workspace authentication contract
 
 - **Status**: Accepted design. The backend route-family, credential, header, idempotency,
-  rate-limit, RLS, and error contract described here is implemented. The companion session
-  contract and archived-Workspace endpoint/scheduling behavior remain planned; this document does
-  not claim those.
+  rate-limit, RLS, error, and archived-Workspace endpoint/scheduling contract described here is
+  implemented. The companion session contract remains planned; this document does not claim it.
 - **Scope**: Backend HTTP surface under `/v1/**` plus non-`/v1` probes and metrics.
 - **Related**: [ADR 0008](../adr/0008-auth-context-and-workspace-selection.md),
   [ADR 0010](../adr/0010-credential-dispatch-and-idempotency.md),
@@ -49,7 +48,7 @@ Credentials are dispatched by route family and credential prefix, never by handl
 | 7 | Existing non-admin Runtide extension routes | `GET/PATCH /v1/runtide/runtime-settings` and future non-admin extension routes | Workspace-selected lane: human OIDC or workspace API key; environment and session tokens rejected unless a route explicitly states otherwise | Required for human OIDC; fixed for workspace API key | Non-admin `/v1/runtide/**` requires `anthropic-beta` containing `managed-agents-2026-04-01`; `anthropic-version` validated when present | Existing workspace-scoped idempotency for keyed writes; workspace rate limit |
 | 8 | User-level routes | `GET/POST /v1/runtide/workspaces`, `POST /v1/runtide/invitations/lookup`, `POST /v1/runtide/invitations/accept` | Verified human OIDC only. Workspace API keys and other non-human credentials return `403 permission_error` with `details.error_code = "human_identity_required"` | **None**: no selector, no default workspace claim, no fabricated Workspace id; accept/create derive Workspace id on the server (§5) | Requires `anthropic-beta` containing `managed-agents-2026-04-01`; `anthropic-version` validated when present | `Idempotency-Key` rejected with `400 invalid_request_error` and `details.error_code = "idempotency_not_supported"`; pre-auth limit plus per-global-user bucket (§8) |
 | 9 | Context | `GET /v1/runtide/context` | Human OIDC without or with Workspace selection, or workspace API key. Environment and session tokens return `403 permission_error` with `details.error_code = "context_credential_required"` | Optional for human OIDC; fixed for workspace API key | Requires `anthropic-beta` containing `managed-agents-2026-04-01`; `anthropic-version` validated when present | No mutating idempotency; OIDC without a selected Workspace uses the user-level lane and per-user bucket; workspace-selected OIDC and workspace API key use the workspace rate limit |
-| 10 | Admin member and invitation routes (workspace archive endpoint deferred) | `/v1/runtide/admin/members`, `/v1/runtide/admin/members/{principal_id}`, `/v1/runtide/admin/invitations`, `/v1/runtide/admin/invitations/{invitation_id}` | Human OIDC (workspace-selected lane) or workspace API key with `WorkspaceAdmin`; current Workspace and owner/admin role rules per membership design §5.2-§5.4. Environment and session tokens rejected | Current Workspace implicit; human OIDC selection resolved from §5; workspace API key fixed to its Workspace | **Exempt** from `anthropic-beta` and `anthropic-version` | Existing admin protocol, except `POST /v1/runtide/admin/invitations` is secret issuance and rejects `Idempotency-Key` with `400 invalid_request_error` and `details.error_code = "idempotency_not_supported"`; workspace rate limit |
+| 10 | Admin member and invitation routes | `/v1/runtide/admin/members`, `/v1/runtide/admin/members/{principal_id}`, `/v1/runtide/admin/invitations`, `/v1/runtide/admin/invitations/{invitation_id}` | Human OIDC (workspace-selected lane) or workspace API key with `WorkspaceAdmin`; current Workspace and owner/admin role rules per membership design §5.2-§5.4. Environment and session tokens rejected | Current Workspace implicit; human OIDC selection resolved from §5; workspace API key fixed to its Workspace | **Exempt** from `anthropic-beta` and `anthropic-version` | Existing admin protocol, except `POST /v1/runtide/admin/invitations` is secret issuance and rejects `Idempotency-Key` with `400 invalid_request_error` and `details.error_code = "idempotency_not_supported"`; workspace rate limit |
 
 Pinned `/v1/**` JSON/OpenAPI wire shapes and Environment Worker wire shapes do not change. Human
 OIDC authentication/selection semantics on existing routes change as defined in ADR 0060 and the
@@ -242,14 +241,17 @@ the existing message-only `400 invalid_request_error`.
 
 ## 9. Archived Workspace and in-flight work
 
-The archived-Workspace access gate and in-flight behavior are fixed by ADR 0060 and membership
-design §5.2/§6. This document does not include a Workspace archive endpoint or full
-archived-Workspace worker scheduling:
+The archived-Workspace lifecycle, access gate, and worker/scheduler behavior are fixed by ADR 0060
+and membership design §5.2/§6. `POST /v1/runtide/admin/workspaces/archive` is the owner-only
+archive endpoint (current Workspace implicit, owner-only `AssignOwner` in middleware and handler);
+it sets `archived_at`, writes a `workspace.archive` audit record, returns the `workspace`
+projection, and rejects a repeated archive with `403 workspace_archived` without another state
+transition. There is no unarchive or delete endpoint.
 
 - After archive commit, new human and workspace-API-key data/admin requests return
-  `403 workspace_archived` after membership/credential checks. Member and invitation admin routes
-  are not exempt (a future archive endpoint would not be exempt either). Invitation accept
-  returns `409 workspace_archived` for a valid token; lookup reports state `workspace_archived`.
+  `403 workspace_archived` after membership/credential checks. Member, invitation, and archive
+  admin routes are not exempt. Invitation accept returns `409 workspace_archived` for a valid token;
+  lookup reports state `workspace_archived`; expired/revoked/used take precedence.
 - `GET /v1/runtide/workspaces` and active human `GET /v1/runtide/context` remain readable with
   archive state; workspace API key context returns `403 workspace_archived`.
 - Environment-key `poll` returns the existing empty response: HTTP `200` with JSON `null`, never
@@ -258,7 +260,9 @@ archived-Workspace worker scheduling:
   available for already-claimed in-flight work while new sessions, turns, and work are denied.
 - The locking invariants hold: new work/session/turn creation transactions lock the Workspace row
   and re-read `archived_at`; archive and membership/invitation mutations use the canonical lock
-  order; in-flight settlement, reaper, outbox/SSE delivery, audit, and retention continue.
+  order; in-flight settlement, reaper, outbox/SSE delivery, audit, retention/cleanup, and
+  archived-Workspace data retention/export continue. New sessions, user turns, new work, retries,
+  harness claims, and scheduled deployment runs are denied or skipped for archived Workspaces.
 
 ## 10. Implementation alignment
 

@@ -82,7 +82,7 @@ impl fmt::Debug for OidcVerifier {
 
 impl OidcVerifier {
     /// Creates a verifier for `config`, normalizing the configured issuer with
-    /// the shared M1 identity normalization. The normalized issuer is cached
+    /// the shared OIDC identity normalization. The normalized issuer is cached
     /// in `config.issuer` and reused for every claim validation.
     pub fn new(mut config: OidcConfig) -> Result<Self, OidcError> {
         ensure_crypto_provider();

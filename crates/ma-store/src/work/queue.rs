@@ -53,6 +53,14 @@ impl Store {
         session_id: &str,
         environment_id: &str,
     ) -> Result<(), StoreError> {
+        let Some(archived) =
+            crate::mutation_guard::lock_workspace_archived_share(tx, workspace_id).await?
+        else {
+            return Ok(());
+        };
+        if archived {
+            return Ok(());
+        }
         let environment: Option<(Option<OffsetDateTime>, Option<String>)> = sqlx::query_as(
             "SELECT archived_at, config->>'type' FROM environments \
              WHERE workspace_id = $1 AND id = $2",
@@ -116,6 +124,16 @@ impl Store {
         environment_id: &str,
     ) -> Result<Option<EnvironmentWorkRow>, StoreError> {
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        let Some(archived) =
+            crate::mutation_guard::lock_workspace_archived_share(&mut tx, workspace_id).await?
+        else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        if archived {
+            tx.commit().await?;
+            return Ok(None);
+        }
         let session: Option<(Option<OffsetDateTime>, String, String)> = sqlx::query_as(
             "SELECT archived_at, status, environment_id FROM sessions \
              WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
@@ -222,8 +240,6 @@ impl Store {
         worker_id: Option<&str>,
         reclaim_older_than_ms: i64,
     ) -> Result<Option<(EnvironmentWorkRow, String)>, StoreError> {
-        self.ensure_environment_active(workspace_id, environment_id)
-            .await?;
         if reclaim_older_than_ms < 1 {
             return Err(StoreError::Invalid(
                 "reclaim_older_than_ms must be positive".to_owned(),
@@ -287,7 +303,27 @@ impl Store {
              ) \
              SELECT {WORK_COLUMNS} FROM claim"
         );
-        let mut conn = self.scoped_conn(workspace_id).await?;
+        let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        let Some(archived) =
+            crate::mutation_guard::lock_workspace_archived_share(&mut tx, workspace_id).await?
+        else {
+            return Err(StoreError::NotFound);
+        };
+        if archived {
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let environment: Option<Option<OffsetDateTime>> = sqlx::query_scalar(
+            "SELECT archived_at FROM environments \
+             WHERE workspace_id = $1 AND id = $2",
+        )
+        .bind(workspace_id)
+        .bind(environment_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if !matches!(environment, Some(None)) {
+            return Err(StoreError::NotFound);
+        }
         let row = sqlx::query_as::<_, EnvironmentWorkRow>(&sql)
             .bind(workspace_id)
             .bind(environment_id)
@@ -297,9 +333,9 @@ impl Store {
             .bind(reclaim_before)
             .bind(&token_id)
             .bind(&hash)
-            .fetch_optional(&mut *conn)
+            .fetch_optional(&mut *tx)
             .await?;
-        conn.finish().await?;
+        tx.commit().await?;
         let Some(row) = row else {
             return Ok(None);
         };

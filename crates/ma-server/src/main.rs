@@ -86,6 +86,8 @@ mod tests {
             bind_addr: "127.0.0.1:8080".parse().expect("addr"),
             server_base_url: "https://runtide.example.test".to_owned(),
             server_base_url_env: "MA_SERVER_BASE_URL",
+            enrollment_base_url: "https://runtide.example.test".to_owned(),
+            enrollment_base_url_env: "MA_SERVER_BASE_URL",
             database_url: SecretString::from("postgres://user:secret@localhost/runtide"),
             database_background_url: None,
             database_migrate_url: None,

@@ -63,6 +63,25 @@ fn apply_no_store(response: &mut Response) {
         .insert(PRAGMA, HeaderValue::from_static("no-cache"));
 }
 
+fn preauth_client(request: &Request) -> String {
+    request
+        .extensions()
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn enforce_preauth_limit(state: &AppState, request: &Request) -> Result<(), Response> {
+    match state.auth_limiter.check(&preauth_client(request)) {
+        Ok(()) => Ok(()),
+        Err(retry_after_seconds) => {
+            let mut response = rate_limited_response(retry_after_seconds);
+            apply_no_store(&mut response);
+            Err(response)
+        }
+    }
+}
+
 /// Bounds unauthenticated `/v1/**` traffic before credential extraction, DB
 /// lookups, or OIDC verification. Health/readiness probes and `/metrics` are
 /// exempt so API load cannot trigger probe restarts.
@@ -71,17 +90,38 @@ pub(crate) async fn preauth_limit(
     request: Request,
     next: Next,
 ) -> Response {
-    let client = request
-        .extensions()
-        .get::<ConnectInfo<std::net::SocketAddr>>()
-        .map(|info| info.0.ip().to_string())
-        .unwrap_or_else(|| "unknown".to_owned());
-    if let Err(retry_after_seconds) = state.auth_limiter.check(&client) {
-        let mut response = rate_limited_response(retry_after_seconds);
-        apply_no_store(&mut response);
+    if let Err(response) = enforce_preauth_limit(&state, &request) {
         return response;
     }
     next.run(request).await
+}
+
+/// Bounds unauthenticated public enrollment traffic with the shared pre-auth
+/// limiter and global concurrent budget, and marks every response no-store.
+pub(crate) async fn public_enrollment(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Err(response) = enforce_preauth_limit(&state, &request) {
+        return response;
+    }
+    let Some(_permit) = state.auth_limiter.try_accept() else {
+        let mut response = rate_limited_response(1);
+        apply_no_store(&mut response);
+        return response;
+    };
+    let request_id = ma_store::audit::new_request_id();
+    let header_id = request_id.clone();
+    let started = Instant::now();
+    let _in_flight = metrics::global().track_in_flight();
+    let mut response = ma_store::audit::with_request_id(request_id, next.run(request)).await;
+    apply_no_store(&mut response);
+    metrics::global().record_request(response.status().as_u16(), started.elapsed());
+    if let Ok(value) = HeaderValue::from_str(&header_id) {
+        response.headers_mut().insert("x-request-id", value);
+    }
+    response
 }
 
 /// Runs the full API middleware pipeline for `/v1/**` routes.

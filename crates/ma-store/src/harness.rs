@@ -327,6 +327,9 @@ impl Store {
         session_status: &str,
         stop_reason: Option<&Value>,
     ) -> Result<(), StoreError> {
+        if crate::mutation_guard::workspace_is_archived(tx, workspace_id).await? {
+            return Ok(());
+        }
         let idle_requires_action = session_status == "idle" && is_requires_action_stop(stop_reason);
         let interrupt_wakes =
             matches!(session_status, "running" | "rescheduling") || idle_requires_action;
@@ -425,6 +428,10 @@ impl Store {
                AND hr.state = 'waiting_worker' \
                AND hr.runnable = false \
                AND ($1::text IS NULL OR hr.workspace_id = $1) \
+               AND EXISTS ( \
+                   SELECT 1 FROM workspaces w \
+                   WHERE w.id = hr.workspace_id AND w.archived_at IS NULL \
+               ) \
                AND EXISTS ( \
                    SELECT 1 FROM harness_tool_calls c \
                    LEFT JOIN environment_work w \

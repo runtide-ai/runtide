@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use sqlx::{FromRow, Postgres, QueryBuilder};
 use time::OffsetDateTime;
 
+use crate::identity_global::map_identity_function_error;
 use crate::pagination::push_composite_cursor;
 use crate::{Store, StoreError, map_unique_conflict};
 
@@ -72,6 +73,32 @@ pub struct UserProfileListFilters {
     pub after_created_at: Option<OffsetDateTime>,
     /// Composite cursor profile ID.
     pub after_id: Option<String>,
+}
+
+/// Pending public enrollment context resolved by token hash.
+#[derive(Debug, Clone, FromRow)]
+pub struct PendingEnrollmentRow {
+    /// Enrolled user profile.
+    pub user_profile_id: String,
+    /// Optional external identifier.
+    pub external_id: Option<String>,
+    /// Optional display name.
+    pub name: Option<String>,
+    /// Relationship string.
+    pub relationship: String,
+    /// Metadata map.
+    pub metadata: Value,
+    /// Enrollment expiry timestamp.
+    pub expires_at: OffsetDateTime,
+}
+
+/// Result of atomically consuming an enrollment URL.
+#[derive(Debug, Clone, FromRow)]
+pub struct CompletedEnrollment {
+    /// Enrolled user profile.
+    pub user_profile_id: String,
+    /// Consumption timestamp.
+    pub completed_at: OffsetDateTime,
 }
 
 impl Store {
@@ -242,6 +269,42 @@ impl Store {
         .await?;
         tx.commit().await?;
         Ok(row)
+    }
+
+    /// Resolves a pending, unexpired enrollment token hash in an unarchived
+    /// Workspace without consuming it or requiring a Workspace context.
+    pub async fn lookup_user_profile_enrollment(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<PendingEnrollmentRow, StoreError> {
+        sqlx::query_as::<_, PendingEnrollmentRow>(
+            "SELECT user_profile_id, external_id, name, relationship, metadata, expires_at \
+             FROM runtide_user_profile_enrollment_lookup($1)",
+        )
+        .bind(token_hash)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(map_identity_function_error)?
+        .ok_or(StoreError::NotFound)
+    }
+
+    /// Atomically consumes a pending, unexpired enrollment token hash and
+    /// appends the completion audit record in the same statement.
+    pub async fn complete_user_profile_enrollment(
+        &self,
+        token_hash: &[u8],
+    ) -> Result<CompletedEnrollment, StoreError> {
+        let request_id = crate::audit::current_request_id();
+        sqlx::query_as::<_, CompletedEnrollment>(
+            "SELECT user_profile_id, completed_at \
+             FROM runtide_user_profile_enrollment_complete($1, $2)",
+        )
+        .bind(token_hash)
+        .bind(request_id)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(map_identity_function_error)?
+        .ok_or(StoreError::NotFound)
     }
 
     /// Persists an enrollment URL token hash for an existing user profile.

@@ -97,6 +97,9 @@ production guards documented in docs/helm.md.
 {{- if not (hasPrefix "https://" .Values.server.publicBaseUrl) -}}
 {{- fail "deploymentProfile=production requires server.publicBaseUrl to use https" -}}
 {{- end -}}
+{{- if and .Values.server.enrollmentBaseUrl (not (hasPrefix "https://" .Values.server.enrollmentBaseUrl)) -}}
+{{- fail "deploymentProfile=production requires server.enrollmentBaseUrl to use https" -}}
+{{- end -}}
 {{- if not (hasPrefix "https://" .Values.server.model.anthropicBaseUrl) -}}
 {{- fail "deploymentProfile=production requires server.model.anthropicBaseUrl to use https" -}}
 {{- end -}}

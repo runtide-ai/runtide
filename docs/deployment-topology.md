@@ -1,0 +1,204 @@
+# Deployment topology
+
+This document fixes the recommended production topology for Runtide, the supported and unsupported
+deployment combinations, component responsibilities, and the first-run path from an empty
+deployment to a working session. It complements [`architecture.md`](architecture.md),
+[`helm.md`](helm.md), [`production-validation.md`](production-validation.md),
+[`capacity-and-failure.md`](capacity-and-failure.md), [`backup-restore.md`](backup-restore.md),
+and [`upgrade.md`](upgrade.md).
+
+The deployment profile guards in `ma-server`, `ma-worker`, and `charts/runtide` enforce the
+security boundary: the `production` profile refuses local KMS, local blob storage, the local
+subprocess sandbox, `MA_AUTO_MIGRATE=true`, and plaintext external URLs. The production profile
+also requires the background database URL to be set; the chart's production migration Job and
+the validation script require the migration URL, and the script enforces distinct roles and
+role privileges against the target database. Partial OIDC
+configuration is rejected by server configuration parsing/validation (the chart additionally
+requires configured OIDC issuer and JWKS URLs to use `https`).
+
+## Recommended production topology
+
+The recommended production deployment is Kubernetes 1.27+ with the Helm chart in
+[`charts/runtide`](../charts/runtide):
+
+| Area | Recommended production choice |
+| --- | --- |
+| Orchestration | Kubernetes 1.27+ (chart `kubeVersion: ">=1.27.0"`) with Helm 3 and `charts/runtide`; `deploymentProfile: production` (`MA_DEPLOYMENT_PROFILE=production`) for server and worker. |
+| Database | External PostgreSQL 17 with three distinct roles: a schema-owner/migration role (`MA_DATABASE_MIGRATE_URL`), a non-owner non-`BYPASSRLS` application role (`MA_DATABASE_URL`), and a privileged `BYPASSRLS`/superuser background role (`MA_DATABASE_BACKGROUND_URL`). Forced RLS is enabled on workspace-owned tables; migrations run in a dedicated Job, never from server startup. |
+| Blob storage | External S3-compatible object storage over `https` (`MA_BLOB_BACKEND=s3`, `MA_S3_ENDPOINT`, `MA_S3_BUCKET`, `MA_S3_REGION`, and access keys in a Secret). |
+| Secrets and envelope encryption | External HashiCorp Vault Transit over `https` (`MA_KMS_PROVIDER=vault`, `MA_VAULT_ADDR`, `MA_VAULT_TRANSIT_KEY`, token in a Secret; optional namespace). |
+| Identity and ingress | An external OIDC Identity Provider, an operator-provided same-origin auth BFF, and a TLS ingress/reverse proxy in front of the server Service. The BFF is an authentication and deployment boundary only: it completes the OIDC flow, holds the browser session, and forwards the verified OIDC bearer plus the non-authorizing `x-runtide-workspace-id` selector. The repository does not ship a BFF, and `ma-server` does not distinguish a BFF-forwarded OIDC bearer from a direct one. |
+| Control plane | `ma-server` Deployment with at least two replicas, `RollingUpdate` with `maxUnavailable: 0`, startup/liveness/readiness probes, a PodDisruptionBudget, non-root read-only containers, disabled ServiceAccount token automount, and at least two ready Service endpoints. |
+| Environment execution | `ma-worker` Deployment with at least two replicas and a PodDisruptionBudget. The recommended production sandbox provider is `container` (`MA_SANDBOX_PROVIDER=container`): it uses the Docker API socket (`worker.runtimeSocket.enabled=true` with `MA_SANDBOX_CONTAINER_RUNTIME=docker`) and a `hostPath` work root equal to `worker.workRoot`, on a dedicated worker node pool, with a pinned sandbox image and configured CPU/memory/PID/disk limits. |
+| Worker egress | `none` by default. `proxied` requires exact allowlist entries, the fixed proxy port, and the ADR 0042 host/network firewall acknowledgement; plaintext HTTP proxying is development-only. |
+| Network policy | Chart NetworkPolicies deny worker ingress by default and restrict server/worker egress; tighten the default CIDRs and add `extraEgress` for Vault/S3 endpoints on non-443 ports. |
+| Observability | Server `/metrics` with `MA_METRICS_TOKEN`, optional OTLP/HTTP request spans (`MA_OTEL_EXPORTER_OTLP_ENDPOINT`), structured redacted logs, and the worker probe listener (`MA_WORKER_PROBE_ADDR`) enabled by the chart. |
+
+### Sandbox provider support and non-default providers
+
+The container sandbox provider using the Docker API socket and a `hostPath` work root is the
+recommended production choice because it maps one claim to one persistent runtime container on a
+dedicated worker node pool. The Kubernetes Pod sandbox provider (`MA_SANDBOX_PROVIDER=kubernetes`)
+remains fully supported as an alternate under the same `Sandbox` contract: it uses the same claim
+labels, reuse, startup orphan reconciliation, idle reclamation, per-worker cap, bounded removal,
+fail-closed admission, and resource-limit contract, with its own namespace, ServiceAccount RBAC,
+shared work volume, deny-all NetworkPolicy, and quota/NetworkPolicy acknowledgement (ADR 0043).
+Deploy either provider; do not mix providers for one worker Deployment.
+
+The repository `docker-compose.yml` `app` and `worker` profiles are development-only (ADR 0018).
+The local subprocess sandbox, local KMS, and local blob directory remain development-only providers
+and are refused by the `production` profile. This default deployment does not delete non-default
+providers: the Kubernetes Pod sandbox provider, operator-maintained production-like Compose
+deployments, and the development profile remain supported in the roles described below.
+
+## Supported and unsupported combinations
+
+| Combination | Status | Notes |
+| --- | --- | --- |
+| Local development stack (`make quickstart`, `.env.example` local providers, loopback HTTP) | Supported, development only | `MA_DEPLOYMENT_PROFILE=development`; local KMS/blob/subprocess sandbox, loopback HTTP, optional Compose Postgres/MinIO. Never production. |
+| Kubernetes 1.27+ with `charts/runtide` + container sandbox (Docker API socket + matching `hostPath` work root) | Supported, recommended production | `deploymentProfile: production`; external PostgreSQL 17, S3, Vault Transit, OIDC/BFF, TLS ingress; server and worker replicas >= 2; migration hook or Job. |
+| Kubernetes 1.27+ with `charts/runtide` + Kubernetes Pod sandbox provider | Supported, production alternate | Same `Sandbox` contract as the container provider; requires an existing sandbox namespace, pinned image, shared `pvc:` or `hostPath:` work volume matching `worker.workRootVolume`, `https` API URL, and `quotaEnforcementAcknowledged=true` after enforcing per-Pod PID/disk quota and NetworkPolicy; `proxied` egress is rejected. |
+| Operator-maintained production-like Compose | Supported only with target validation | Must use external PostgreSQL roles, Vault Transit, HTTPS S3, an `https` worker server URL, and a reachable container/Kubernetes sandbox runtime. The repository compose file intentionally fails production validation; the operator maintains this configuration and validates it in `compose`/`env` mode. |
+| Local KMS (`MA_KMS_PROVIDER=local`) in production | Unsupported | Refused by the production profile and chart render validation; use Vault Transit. |
+| Local blob storage (`MA_BLOB_BACKEND=local`) in production | Unsupported | Refused by the production profile and chart render validation; use S3-compatible storage. |
+| Local subprocess sandbox (`MA_SANDBOX_PROVIDER=local`) in production | Unsupported | Refused by worker startup and chart render validation; use `container` or `kubernetes`. |
+| `MA_AUTO_MIGRATE=true` / `server.autoMigrate=true` in production | Unsupported | Server production profile and chart reject it; run `ma-server migrate` in the migration Job/hook before rolling Deployments. |
+| Mixed database roles in production | Unsupported | Application, background, and migration URLs must be distinct roles as documented; the application role must be non-owner and non-`BYPASSRLS`, the background and migration roles privileged. The production profile requires the background URL to be present; the chart's production migration Job and `scripts/validate-production-deployment.sh` require the migration URL, and the script rejects mixed roles and missing/unsafe role privileges against the target database. |
+| Plaintext external URLs in production | Unsupported | `http://` is refused for the server public base URL, OIDC issuer/JWKS, Vault, S3, OTLP, model-provider base URLs, the worker `--base-url`, and the Kubernetes API URL. Loopback endpoints are development-only; validation accepts loopback `http` only for local port-forward tunnel checks. |
+| Partial OIDC configuration | Unsupported | Leave `MA_OIDC_ISSUER`, `MA_OIDC_AUDIENCE`, and `MA_OIDC_JWKS_URI` all empty to disable OIDC, or set all three; a partial configuration fails server startup, the chart requires any configured issuer/JWKS URL to use `https`, and `scripts/validate-production-deployment.sh` rejects partial configuration. Production requires `https` issuer and JWKS. |
+| Non-pinned sandbox images or workloads in production | Unsupported | `MA_SANDBOX_CONTAINER_IMAGE` and `MA_SANDBOX_KUBERNETES_IMAGE` (and release images) must use an explicit tag or `@sha256:` digest, not `:latest` or an implicit tag; the validation script checks image pinning. |
+| Runtime socket / `hostPath` work-root mismatch | Unsupported | With the Docker runtime the host daemon resolves the work root on the host: `worker.runtimeSocket.enabled=true` requires `worker.workRootVolume.type=hostPath` with `hostPath` equal to `worker.workRoot` and `hostPathType=Directory`, pre-created owned by UID/GID 10001. An `emptyDir` or `pvc` path inside the pod is not the host daemon's path; the chart rejects mismatches. |
+| Container sandbox without runtime access, or unsupported egress combinations | Unsupported | `container` with the `docker` runtime requires a mounted socket; `podman`/absolute-path runtimes require the CLI in the worker image and a runtime that rejects `storage-opt` fail closed. `proxied` egress requires an allowlist, fixed `egressProxyPort >= 1024`, ADR 0042 firewall acknowledgement, and internal-network support; `egressAllowHttp` is development-only. The Kubernetes provider supports `none` egress only and rejects `proxied`. |
+| Mixed old/new server binaries across the OIDC/membership migration | Unsupported | Complete the migration Job through `0056` and stop old servers before rolling the new server image; old binaries that call the dropped `runtide_oidc_principal` helper or use legacy OIDC JIT provisioning are unsupported against the new schema. Deploy the server cutover together with a client that supports the Workspace selector contract. |
+| Worker probe disabled (`worker.probe.enabled=false`) | Supported with recorded skip | The chart enables `worker.probe.enabled=true` by default; with probes disabled, the validation script records a skip when `--worker-probe-url` is omitted and fails if a supplied URL is unreachable. Observe worker readiness through pod status, logs, claim activity, and restart counts. |
+
+## Component responsibilities, configuration, health, and observability
+
+Configuration precedence for `ma-server` is built-in defaults < declarative config file
+< `MA_*` environment variables < explicit CLI flags. In Kubernetes, chart values render non-secret
+settings into `<fullname>-server`/`<fullname>-worker` ConfigMaps and secrets into the referenced
+Secret; the optional `runtide.toml` file must be regular, mode `0600`, and is rejected under the
+production profile when group/other-accessible. `ma-server config check` and `ma-server doctor`
+inspect effective configuration without mutating state. `ma-worker` reads its flags and
+`MA_WORKER_*`/`MA_SANDBOX_*` environment variables from the worker ConfigMap, Secret, and CLI args.
+
+| Component | Responsibility | Configuration source | Health and readiness | Logs, metrics, OTel |
+| --- | --- | --- | --- | --- |
+| `ma-server` | Stateless HTTP/SSE control plane: REST resources, durable event log and outbox, authentication/authorization and forced-RLS workspace scoping, harness and deployment schedulers, server-side MCP/web tools, outcome evaluation, retention and maintenance tasks. | Helm server ConfigMap and Secret (`MA_*` variables), chart values, optional `runtide.toml` (`MA_CONFIG_FILE`/`--config`), CLI flags. The shared Secret carries the three database URLs, Vault token, S3 keys, model-provider keys, and `MA_WORKER_ENVIRONMENT_KEY` for the worker. | Kubernetes startup/liveness use `GET /healthz` (`200` + `{"status":"ok"}`, no database round trip); readiness uses `GET /readyz` (`200` + `{"status":"ready"}`, or `503` `api_error` when PostgreSQL is unreachable or the schema is behind/out-of-order/checksum-mismatched). Probes are exempt from pre-auth rate limiting. | Structured logs via `RUST_LOG`/`logFilter` and `MA_LOG_FORMAT=json|text`; sensitive structured fields are redacted. Prometheus `GET /metrics` is protected by `MA_METRICS_TOKEN` when set (otherwise open; treat as internal). Optional OTLP/HTTP JSON root request spans via `MA_OTEL_EXPORTER_OTLP_ENDPOINT`, `MA_OTEL_SERVICE_NAME`, `MA_OTEL_SAMPLE_RATE`; unset disables export, production requires `https`. |
+| `ma-worker` | Environment Work client for one environment: poll/claim, heartbeat/stop/ack, session event streaming, resource hydration (files, skills, memory, GitHub), sandbox execution, memory write-back, and bounded cleanup. It does not run the agent loop or hold model-provider credentials. | Worker ConfigMap/Secret and Deployment args: `--base-url` (`worker.serverUrl`), `--environment-id` (`worker.environmentId`), `--work-root`, `MA_WORKER_ENVIRONMENT_KEY` (Secret), `MA_WORKER_ID`, `MA_WORKER_CONCURRENCY`, sandbox provider/runtime/image/egress variables, and optional `MA_WORKER_PROBE_ADDR`. | Optional lightweight HTTP listener when `MA_WORKER_PROBE_ADDR` is set (chart default `0.0.0.0:9090`): `GET /healthz` returns `200` text `ok` (startup/liveness), `GET /readyz` returns `200` text `ready` while running and `503` during shutdown drain (readiness), `GET /metrics` returns `200` Prometheus text. A bind failure stops worker startup with an error naming `MA_WORKER_PROBE_ADDR`. The listener has no bearer token: bind it only to loopback or to a network whose ingress to that port is restricted; the chart's NetworkPolicy denies worker ingress by default and admits probe/metrics sources only through `networkPolicy.worker.probeIngressFrom`. Worker readiness does not probe the server or sandbox runtime. | Structured logs via `RUST_LOG`/`logFilter` and `MA_LOG_FORMAT=json|text` with redaction. Probe `/metrics` exposes `runtide_worker_up`, `runtide_worker_active`, `runtide_worker_concurrency`, `runtide_worker_info{worker_id,environment_id}`, attachment/permit/reaper counters, cleanup failures, and lease losses. The worker has no OTLP exporter; use platform log/metric collection. |
+| Migration Job | One-shot `ma-server migrate`: applies pending append-only migrations with the privileged `MA_DATABASE_MIGRATE_URL`, then, when OIDC is configured, runs the issuer preflight against stored `user_identities`. Also supports `validate-constraints` when release notes require it. | Rendered by the chart as a `pre-install,pre-upgrade` hook Job when `migrations.enabled=true` (requires an externally managed Secret) or created manually with the release image, server ConfigMap, and Secret. | No long-running health endpoint. Success/failure is the Job status (default `backoffLimit: 0`); server `/readyz` fails until migrations are complete. Capture `kubectl logs job/<fullname>-migrate` before TTL cleanup. | Migration logs are structured/redacted stdout/stderr from `ma-server`; the Job does not expose `/metrics` or OTLP spans. Use Kubernetes Job events, logs, and the validation script's migration checksum checks. |
+| PostgreSQL 17 | System of record for workspaces, resources, sessions/events, work queue, harness runs, identity/memberships, audit, usage, outbox, and deletion tombstones; forced RLS enforces workspace isolation. Also serves `LISTEN`/`NOTIFY` for SSE and scheduler wakeups. | External operator-managed service. Application/background/migration credentials are supplied through the server Secret; role grants and migration setup follow [`production-validation.md`](production-validation.md). Connection pool sizing and `MA_DATABASE_POOL_MODE` are server settings (`direct` or PgBouncer `transaction_pooler` with `MA_DATABASE_LISTEN_URL`). | Not probed by `/healthz`; `/readyz` pings PostgreSQL and checks schema state. Use platform database health checks, replication/backup monitoring, and connection-pool metrics. | PostgreSQL logs/metrics are platform-owned; no OTel spans are emitted by the database. Server `/metrics` exposes `runtide_db_pool_connections`; connection budgeting is documented in [`performance.md`](performance.md). |
+| S3-compatible blob storage | Stores file uploads, skill bundles, and content-addressed blob objects under `<workspace_id>/<sha256>/<record_id>`; object integrity is verified on download. | `MA_BLOB_BACKEND=s3` with `MA_S3_ENDPOINT` (`https`), bucket, region, access key, and secret in the server Secret. | Not probed by `/readyz`; storage failures surface as typed 5xx responses without records or layout details, and corrupted/missing objects fail closed. Use the provider's health/object-storage monitoring. | Provider logs/metrics/audit are operator-owned; server logs request failures and `/metrics` exposes HTTP error counters. No OTel instrumentation on blob calls. |
+| Vault Transit | Wraps/unwraps per-workspace DEKs for envelope encryption of credentials, session resources, tunnel tokens, and OAuth secrets; supports DEK versioning. | `MA_KMS_PROVIDER=vault` (`https` address, token in Secret, transit key, optional namespace). The local KMS is development-only. | Not probed by `/readyz`; unreachable/failing Vault surfaces as typed errors on credential operations, and startup/doctor checks verify Vault client construction. Use Vault health/monitoring. | Vault audit/log/metrics are operator-owned; server logs redact tokens and never logs plaintext secrets. No OTel instrumentation on KMS calls. |
+| OIDC IdP and same-origin auth BFF | External IdP issues and signs OIDC tokens/JWKS; the operator-provided BFF handles login/session boundaries and forwards the verified OIDC bearer with the non-authorizing Workspace selector. `ma-server` verifies tokens, maps subjects to global users, and enforces active Workspace membership. | Server `MA_OIDC_ISSUER`, `MA_OIDC_AUDIENCE`, `MA_OIDC_JWKS_URI` (all empty or all set; `https` in production), plus claim-name settings. IdP/BFF configuration is operator-owned. | Not probed by `/readyz`; OIDC authentication failures return `401`/`403` error envelopes. Use IdP/BFF health checks and server request errors. | IdP/BFF logs/metrics are operator-owned. Server logs authentication/authorization failures without token contents; OIDC requests are covered by server request spans when OTLP is configured. |
+| TLS ingress / reverse proxy | Terminates TLS for the public server URL and routes API/SSE traffic to the server Service; may also provide L4 source-address preservation if pre-auth rate limiting needs per-client buckets. | Chart `ingress.*` values or the platform ingress/reverse-proxy configuration; TLS secret/certificate management is operator-owned. `server.publicBaseUrl` and worker `serverUrl` use the resulting `https` URL. | Use ingress controller health and server `/healthz`/`/readyz` probes. `X-Forwarded-For` is ignored by the server's pre-auth limiter (keyed by TCP peer IP); PROXY protocol headers are not parsed. | Ingress access logs/metrics are operator-owned. Server traces/logs cover the upstream request; ingress must not buffer or cache SSE streams. |
+
+## First-run golden path
+
+This path starts from an empty production deployment and ends with a completed session and durable
+session results. Adapt resource names to your environment.
+
+1. **Provision external dependencies and secrets.** Create the PostgreSQL 17 database and the three
+   roles/grants from [`production-validation.md`](production-validation.md); create the
+   S3-compatible bucket and credentials; create the Vault Transit key and token; register the OIDC
+   application with the IdP and BFF; provision TLS ingress; build/mirror the pinned Runtide image
+   and sandbox image; prepare the dedicated worker node pool with the pre-created
+   `worker.workRoot` directory and Docker API socket; create the namespace and a Secret holding the
+   required `MA_*` values (never put secrets in a values file).
+2. **Render and install with migrations first.** Copy
+   [`charts/runtide/values-production.example.yaml`](../charts/runtide/values-production.example.yaml),
+   replace placeholders, and run `helm lint`/`helm template`. Run `ma-server migrate` before the
+   server serves traffic: either set `migrations.enabled=true` for the chart's pre-upgrade hook
+   Job (requires an externally managed Secret) or apply a manual Job with the same image,
+   ConfigMap, and Secret. The migration uses `MA_DATABASE_MIGRATE_URL`; confirm the Job succeeds
+   and capture its logs. Server `/readyz` remains `503` until the schema is current.
+3. **Validate the target deployment.** Run
+   `scripts/validate-production-deployment.sh --mode k8s ...` with server and worker probe URLs
+   (loopback `http` is accepted only for `kubectl port-forward` tunnels; otherwise use `https`).
+   The script checks profile settings, database roles/RLS/grants/migration checksums, server
+   `/healthz`/`/readyz`/authenticated `/metrics`, optional worker `/healthz`/`/readyz`/`/metrics`,
+   replicas, probes, PDBs, rollout strategy, and endpoints. Port-forward usage and acceptance
+   evidence are in [`production-validation.md`](production-validation.md).
+4. **Establish the first credential and Workspace.**
+   - **OIDC/BFF path:** a human signs in through the BFF, which forwards the verified OIDC bearer.
+     First OIDC login creates only a global user and identity mapping; it creates no Workspace,
+     principal, membership, or viewer. Create a Workspace with `POST /v1/runtide/workspaces` (the
+     caller becomes its human owner and the Workspace gets its canonical service principal), or
+     select an existing Workspace through the BFF/session with the non-authorizing
+     `x-runtide-workspace-id` selector (or the verified claim default). Workspace-selected data
+     routes require active membership; `anthropic-workspace-id` is only an assertion. Invitations
+     use `POST /v1/runtide/admin/invitations`, `/v1/runtide/invitations/lookup`, and
+     `/v1/runtide/invitations/accept`.
+   - **Operator/headless bootstrap path:** run
+     `ma-server bootstrap --workspace-name '<name>' --admin` with the server image and
+     environment. It creates or finds the Workspace and prints one workspace API key once; retain
+     it securely. `--admin` gives that key the `workspace_admin` scope. For an existing Workspace
+     with zero active human owners, follow the owner bootstrap and invitation procedure in
+     [`upgrade.md`](upgrade.md#workspace-archive-and-owner-recovery); always verify the exact
+     existing Workspace name before running bootstrap.
+5. **Create the Environment, Agent, and worker credentials.** Using a Workspace credential (API
+   key with `x-api-key` plus the `managed-agents-2026-04-01` beta header, or OIDC bearer plus
+   Workspace selection), create a self-hosted Environment with `POST /v1/environments`
+   (`{"name": "...", "config": {"type": "self_hosted"}}`) and an Agent with `POST /v1/agents`.
+   Create the Environment service key with
+   `POST /v1/runtide/admin/environments/{environment_id}/keys` (workspace-admin permission); the
+   plaintext `ma_env_...` key is returned once. Put it in the Secret as
+   `MA_WORKER_ENVIRONMENT_KEY`, set `worker.environmentId` to the `env_...` id, and roll the worker
+   Deployment. Confirm the worker probe (`/healthz`, `/readyz`, `/metrics`) and worker logs show
+   successful environment polling and claims. For model turns, configure the server's
+   `MA_ANTHROPIC_API_KEY` (or `MA_MODEL_PROVIDERS_JSON` with its `api_key_env` Secret references).
+6. **Create a Session and run a Turn with SSE.** Create a Session with `POST /v1/sessions`
+   referencing the Agent and Environment. Open `GET /v1/sessions/{id}/events/stream` (use
+   `?replay=1` or `Last-Event-ID` to resume from the durable log), then append a user turn with
+   `POST /v1/sessions/{id}/events` (`user.message`). The server harness runs the agent loop and
+   dispatches tool work on the Environment Work queue. A worker for that Environment claims the
+   work over the official protocol, hydrates resources, executes bash/file tools in its sandbox,
+   heartbeats, and streams results back. SSE carries canonical events and ephemeral previews; a
+   reconnect or lag replays canonical events from `session_events`. Turn completion is observable
+   as `session.status_idle` or `session.status_terminated` (and outcome evaluation spans when
+   `user.define_outcome` is active). Run the repeatable acceptance smoke against this deployment
+   with `MA_BASE_URL`, `MA_API_KEY`, `SMOKE_ENVIRONMENT_ID`, `SMOKE_MODEL`, and
+   `SMOKE_REQUIRE_TOOL=true` via `scripts/smoke-default-stack.sh`; it checks probes, creates an
+   Agent/Session, consumes the SSE stream with event-log fallback, and requires assistant output
+   plus tool-use/tool-result evidence from the connected worker when tool execution is required.
+7. **Exercise the sandbox and worker lifecycle.** Follow the container or Kubernetes Pod provider
+   validation in [`production-sandbox-validation.md`](production-sandbox-validation.md) on the
+   target node pool: the sandbox image must be pinned, CPU/memory/PID/disk limits enforced,
+   read-only mounts and path confinement verified, egress denied or proxied with the ADR 0042
+   firewall acknowledgement, and timeout/cancellation/cleanup verified. Chart worker identity
+   defaults to the pod name so a restarted container reconciles its own stale sandbox
+   containers/Pods; a fixed `worker.workerId` requires a non-surging upgrade strategy and is
+   rejected when multiple live replicas could share it. Draining a worker returns `/readyz` `503`
+   before exit and honors `terminationGracePeriodSeconds`.
+8. **Verify artifacts and session results.** Upload file artifacts with `POST /v1/files`
+   (multipart field `file`), skills with `POST /v1/skills`, and session resources with
+   `POST /v1/sessions/{id}/resources`. File and skill content is stored in the configured S3 blob
+   store; downloads verify the recorded digest, and storage failures leave no database record and
+   return a typed error. Session events, outcome evaluations, usage ledger entries, and audit rows
+   remain durable in PostgreSQL and are replayable through the events/SSE endpoints; memory
+   write-back uses CAS preconditions. Confirm the session result/events and a downloaded artifact
+   from the target deployment.
+9. **Put backup, upgrade, and recovery procedures in service.** Configure backup sets, WAL/PITR,
+   blob snapshots/versioning, and KMS key-material backup per [`backup-restore.md`](backup-restore.md)
+   and [`deploy/backup/README.md`](../deploy/backup/README.md), and run a restore drill. Use
+   [`upgrade.md`](upgrade.md) and `scripts/upgrade-runtide.sh` for zero-downtime upgrades and
+   rollbacks, with the migration Job before Deployment rollouts. Record target evidence from
+   [`production-validation.md`](production-validation.md) and the capacity/failure acceptance
+   checks in [`capacity-and-failure.md`](capacity-and-failure.md). Workspace archiving is one-way
+   (no unarchive or delete endpoint); see
+   [`upgrade.md`](upgrade.md#workspace-archive-and-owner-recovery) for archive behavior, backup/PITR
+   export or restore, and owner bootstrap recovery.
+
+## Local development, Docker Compose, and Kubernetes boundary
+
+| Boundary | What runs | Profile and providers | Production use |
+| --- | --- | --- | --- |
+| Local native development | Host `ma-server`/`ma-worker`, local or container PostgreSQL, optional MinIO | `MA_DEPLOYMENT_PROFILE=development`; local KMS/blob/subprocess sandbox; loopback HTTP; `make db-up`, `make migrate`, `make run-server`, `.env.example` | Development and tests only. |
+| Repository Docker Compose | `postgres` and `minio` services plus `app` (`migrate`/`server`) and `worker` profiles in [`docker-compose.yml`](../docker-compose.yml) | `development` profile, local KMS/blob, `MA_SANDBOX_PROVIDER=local`, loopback HTTP; `worker` profile is an extra development service | Development only (ADR 0018). The repository compose file intentionally fails `validate-production-deployment.sh --mode compose`. |
+| Operator-maintained production-like Compose | Operator-owned compose/production environment with external services | External PostgreSQL roles, Vault Transit, HTTPS S3, `https` worker URL, container/Kubernetes sandbox runtime | Supported combination only with target validation (`compose`/`env` modes plus sandbox validation); not shipped in the repository and not the recommended topology. |
+| Kubernetes with `charts/runtide` | Server and worker Deployments, migration hook/Job, PDBs, NetworkPolicies, optional Ingress/HPA/monitors | `deploymentProfile: production`; external PostgreSQL 17, S3, Vault Transit, OIDC/BFF, TLS ingress; container sandbox recommended or Kubernetes Pod sandbox alternate | Recommended production deployment. Chart render-time validation and binary startup guards reject unsafe combinations. |
+
+This boundary does not remove the non-default providers: the Kubernetes Pod sandbox provider
+remains a supported production alternate under the same `Sandbox` contract, operator-maintained
+production-like Compose remains supported with validation, and local KMS/blob/subprocess sandbox
+remain available in the development profile for local evaluation and tests.

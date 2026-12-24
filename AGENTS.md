@@ -35,6 +35,7 @@ depends on `ma-domain` and `ma-tls`; `ma-server` depends on `ma-api`, `ma-domain
 
 ```bash
 make check        # fmt-check + lint + test + doc + license + env + spec + hygiene checks
+make local-ci     # full local CI gate (Postgres, feature clippy, tests, coverage, Docker)
 make fmt          # rewrite formatting
 make lint         # cargo clippy (--all-targets -D warnings + prod complexity limits)
 make test         # full test suite; offline subset when MA_DATABASE_URL is unset

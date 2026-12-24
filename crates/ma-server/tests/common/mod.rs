@@ -187,7 +187,7 @@ impl TestContext {
             blob: Arc::new(LocalBlobStore::new(self.blob_dir.clone())),
             kms: Arc::new(LocalKms::new(KMS_KEY)),
             max_body_bytes: self.max_body_bytes,
-            server_base_url: "http://127.0.0.1:8080".to_owned(),
+            enrollment_base_url: "http://127.0.0.1:8080".to_owned(),
             session_fanout: Arc::new(SessionEventFanout::new(self.store.clone())),
             models: ma_server::default_models_client(),
             auth_limiter: Arc::new(ma_server::PreAuthLimiter::default()),

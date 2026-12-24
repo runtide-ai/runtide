@@ -594,6 +594,42 @@ fn user_profile_responses_and_enrollment_url_match_wire_shape() {
     assert_eq!(value["type"], "enrollment_url");
     assert_eq!(UserProfileListOrder::Asc.as_str(), "asc");
     assert_eq!(UserProfileListOrder::Desc.as_str(), "desc");
+
+    let pending = ma_api::resources::EnrollmentContextResponse {
+        kind: ma_api::resources::UserProfileEnrollmentType::UserProfileEnrollment,
+        status: ma_api::resources::UserProfileEnrollmentStatus::Pending,
+        user_profile: ma_api::resources::EnrollmentProfileContext {
+            id: "uprof_1".to_owned(),
+            external_id: Some("ext_1".to_owned()),
+            name: Some("Example".to_owned()),
+            relationship: UserProfileRelationship::External,
+            metadata: std::collections::BTreeMap::from([("team".to_owned(), "ops".to_owned())]),
+            trust_grants: std::collections::BTreeMap::new(),
+        },
+        expires_at: "2026-01-02T00:00:00.000Z".to_owned(),
+    };
+    let value = serde_json::to_value(&pending).expect("serialize pending");
+    assert_eq!(value["type"], "user_profile_enrollment");
+    assert_eq!(value["status"], "pending");
+    assert_eq!(value["user_profile"]["relationship"], "external");
+    assert_eq!(value["user_profile"]["trust_grants"], json!({}));
+    let decoded: ma_api::resources::EnrollmentContextResponse =
+        serde_json::from_value(value).expect("decode pending");
+    assert_eq!(decoded, pending);
+
+    let completed = ma_api::resources::EnrollmentCompleteResponse {
+        kind: ma_api::resources::UserProfileEnrollmentType::UserProfileEnrollment,
+        status: ma_api::resources::UserProfileEnrollmentStatus::Completed,
+        user_profile_id: "uprof_1".to_owned(),
+        completed_at: "2026-01-01T12:00:00.000Z".to_owned(),
+    };
+    let value = serde_json::to_value(&completed).expect("serialize completed");
+    assert_eq!(value["type"], "user_profile_enrollment");
+    assert_eq!(value["status"], "completed");
+    assert_eq!(value["user_profile_id"], "uprof_1");
+    let decoded: ma_api::resources::EnrollmentCompleteResponse =
+        serde_json::from_value(value).expect("decode completed");
+    assert_eq!(decoded, completed);
 }
 
 #[test]

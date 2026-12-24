@@ -3,12 +3,15 @@
 `charts/runtide` deploys the Runtide control plane (`ma-server`) and reference environment worker
 (`ma-worker`) to Kubernetes. The chart is the production-like deployment artifact described in
 ADR 0018; it wires the environment variables read by the current binaries and does not bundle
-Postgres, S3/blob storage, Vault Transit KMS, or an ingress controller.
+Postgres, S3/blob storage, Vault Transit KMS, or an ingress controller. The recommended production
+topology, supported/unsupported combinations, and first-run path are in
+[`deployment-topology.md`](deployment-topology.md).
 
 ## Status and scope
 
 - The chart defaults to `deploymentProfile: production`, with the server wired to Vault Transit
-  KMS and S3 blobs and the worker wired to the container (or Kubernetes Pod) sandbox provider; production values must
+  KMS and S3 blobs and the worker wired to the container sandbox provider (recommended) or the
+  Kubernetes Pod sandbox provider (supported alternate); production values must
   also enable the runtime socket and use a `hostPath` work root equal to `worker.workRoot`. The
   Kubernetes Pod sandbox provider is selected with `worker.sandbox.provider=kubernetes` and has its
   own values, RBAC, and volume/acknowledgement checks (ADR 0043). Render-time validation
@@ -75,8 +78,10 @@ Postgres, S3/blob storage, Vault Transit KMS, or an ingress controller.
 - An environment (`env_...`) and environment service key (`ma_env_...`) for the worker, created
   through the server admin API/CLI.
 - An `https` public server URL (`server.publicBaseUrl` / `MA_SERVER_BASE_URL`) when enrollment links
-  or other absolute URLs are needed; production requires `https`. The chart also wires
-  `server.auth.rateLimitPerMinute` and `server.auth.maxConcurrent` into the server ConfigMap.
+  or other absolute URLs are needed, and optionally a separate `https` enrollment base URL
+  (`server.enrollmentBaseUrl` / `MA_ENROLLMENT_BASE_URL`) when enrollment links use a different
+  host; production requires `https`. The chart also wires `server.auth.rateLimitPerMinute` and
+  `server.auth.maxConcurrent` into the server ConfigMap.
 
 ## Quick install
 
@@ -231,9 +236,9 @@ that still call the dropped JIT helper are unsupported across this cutover, and
 `scripts/validate-production-deployment.sh` fails if the legacy helper still exists. Release the
 matching client that supports the Workspace selector contract together with this server change
 rather than deploying the cutover independently ahead of it. Archived Workspace gating applies to
-human OIDC and Workspace API key data/admin routes (context and Workspace list
-remain readable for active human members); no archive endpoint or archived worker scheduling is
-exposed in this release.
+human OIDC and Workspace API key data/admin routes (context and Workspace list remain readable for
+active human members); the owner-only archive endpoint and archived worker/scheduler behavior are
+implemented with no unarchive or delete endpoint.
 
 ## Values reference
 
@@ -269,9 +274,10 @@ the required production overrides.
 | `strategy` | `RollingUpdate` with `maxUnavailable: 0`, `maxSurge: 1` | Deployment rollout strategy; keep `maxUnavailable: 0` with at least two replicas for zero-downtime upgrades |
 | `progressDeadlineSeconds` | `600` | Deployment progress deadline |
 | `publicBaseUrl` | `https://runtide.example.internal` | `MA_SERVER_BASE_URL`; public base URL used for absolute server URLs such as user-profile enrollment links; must be `https` in production |
+| `enrollmentBaseUrl` | `""` | Optional `MA_ENROLLMENT_BASE_URL`; public base URL for user-profile enrollment links, defaulting to `publicBaseUrl` when empty; must be `https` in production |
 | `bindHost`, `port` | `0.0.0.0`, `8080` | `MA_BIND_ADDR`; container/service/probe port; IPv6 hosts are bracketed automatically |
 | `autoMigrate` | `false` | `MA_AUTO_MIGRATE` |
-| `auth.rateLimitPerMinute` | `600` | `MA_AUTH_RATE_LIMIT_PER_MINUTE`; pre-authentication request budget per TCP peer IP for `/v1/**` routes (`/healthz`, `/readyz`, `/metrics` exempt; see the L4/`externalTrafficPolicy` caveat in the pre-authentication rate limiting paragraph below; size for aggregate traffic behind ingress/SNAT) |
+| `auth.rateLimitPerMinute` | `600` | `MA_AUTH_RATE_LIMIT_PER_MINUTE`; pre-authentication request budget per TCP peer IP for `/v1/**` routes and public user-profile enrollment routes (`/healthz`, `/readyz`, `/metrics` exempt; see the L4/`externalTrafficPolicy` caveat in the pre-authentication rate limiting paragraph below; size for aggregate traffic behind ingress/SNAT) |
 | `auth.maxConcurrent` | `128` | `MA_AUTH_MAX_CONCURRENT`; global concurrent authentication-attempt budget |
 | `logFilter` | `info,ma_server=info` | `RUST_LOG` |
 | `logFormat` | `json` | `MA_LOG_FORMAT` (`text` or `json`; sensitive structured-field names are redacted in both) |
@@ -324,8 +330,9 @@ the required production overrides.
 
 Pre-authentication rate limiting (`server.auth.rateLimitPerMinute` /
 `MA_AUTH_RATE_LIMIT_PER_MINUTE`, default `600`) keeps one in-memory token bucket per TCP peer IP
-(`ConnectInfo`) per server replica for every `/v1/**` route; `/healthz`, `/readyz`, and `/metrics`
-are exempt so probe checks never receive `429`. The bucket key is only the TCP peer IP: `X-Forwarded-For` is ignored
+(`ConnectInfo`) per server replica for every `/v1/**` route and every public user-profile
+enrollment route; `/healthz`, `/readyz`, and `/metrics` are exempt so probe checks never receive
+`429`. The bucket key is only the TCP peer IP: `X-Forwarded-For` is ignored
 and PROXY protocol headers are not parsed or accepted, so ingress header forwarding does not
 change the bucket key. Only an L4 path that preserves the client source address gives each client
 its own bucket. The chart renders `server.service.type`
@@ -458,6 +465,9 @@ worker drains, and `GET /metrics` returns Prometheus text including `runtide_wor
 naming the address and `MA_WORKER_PROBE_ADDR`. The chart enables the listener by default
 (`worker.probe.enabled=true`) and wires the `metrics` container port plus startup, liveness, and
 readiness probes; set `worker.probe.enabled=false` when running without Kubernetes probes.
+`scripts/validate-production-deployment.sh --worker-probe-url URL` checks `/healthz`, `/readyz`, and
+`/metrics` on this listener when supplied and records a skip when the option is absent or
+`--skip-http` is set; see [`production-validation.md`](production-validation.md).
 
 #### Container sandbox in Kubernetes
 
@@ -689,9 +699,9 @@ CIDRs for your network before production use.
 The repository includes operator scripts for the 1.0 acceptance gates:
 
 - `scripts/validate-production-deployment.sh` checks production profile env/values, database role
-  properties and forced RLS, migration state/checksums, `/healthz` and `/readyz`, and Kubernetes
-  replica/probe/PDB/rollout/endpoint state. It supports `env`, `k8s`, and `compose` configuration
-  sources.
+  properties and forced RLS, migration state/checksums, `/healthz` and `/readyz`, optional worker
+  probe endpoints (`--worker-probe-url`), and Kubernetes replica/probe/PDB/rollout/endpoint state.
+  It supports `env`, `k8s`, and `compose` configuration sources.
 - `scripts/upgrade-runtide.sh` runs a Helm upgrade/rollback with the migration hook enabled, a
   continuous canary probe during the rollout, rollout/readiness/migration-job verification, and
   evidence capture.

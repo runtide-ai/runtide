@@ -144,6 +144,8 @@ async fn application_and_background_roles_have_no_global_identity_table_dml() {
             ("runtide_workspace_member_list()", true),
             ("runtide_workspace_membership_list(text)", true),
             ("runtide_invitation_lookup(bytea)", true),
+            ("runtide_user_profile_enrollment_lookup(bytea)", true),
+            ("runtide_user_profile_enrollment_complete(bytea,text)", true),
             ("runtide_normalize_oidc_issuer(text)", false),
             ("runtide_derive_user_id(text,text)", false),
         ] {
@@ -162,6 +164,8 @@ async fn application_and_background_roles_have_no_global_identity_table_dml() {
         for signature in [
             "runtide_workspace_membership_list(text)",
             "runtide_invitation_lookup(bytea)",
+            "runtide_user_profile_enrollment_lookup(bytea)",
+            "runtide_user_profile_enrollment_complete(bytea,text)",
         ] {
             if role_executes(&store, signature, bg_oid).await? {
                 return Err(format!("runtide_bg must not execute {signature}"));
@@ -170,6 +174,8 @@ async fn application_and_background_roles_have_no_global_identity_table_dml() {
         for signature in [
             "runtide_workspace_membership_list(text)",
             "runtide_invitation_lookup(bytea)",
+            "runtide_user_profile_enrollment_lookup(bytea)",
+            "runtide_user_profile_enrollment_complete(bytea,text)",
         ] {
             let function_props: (bool, bool, Vec<String>) = sqlx::query_as(
                 "SELECT p.prosecdef, \

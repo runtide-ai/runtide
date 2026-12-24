@@ -89,8 +89,8 @@ pub struct AppState {
     pub kms: Arc<dyn Kms>,
     /// Maximum request body size in bytes.
     pub max_body_bytes: usize,
-    /// Public base URL used to build absolute server URLs.
-    pub server_base_url: String,
+    /// Effective public base URL used to build user-profile enrollment links.
+    pub enrollment_base_url: String,
     /// Shared per-session canonical SSE fan-out.
     pub session_fanout: Arc<SessionEventFanout>,
     /// Configured provider Models API client.
@@ -120,7 +120,7 @@ impl AppState {
             )),
             kms: Arc::new(ma_store::kms::LocalKms::new("test-master-key")),
             max_body_bytes: 1024 * 1024,
-            server_base_url: "http://127.0.0.1:8080".to_owned(),
+            enrollment_base_url: "http://127.0.0.1:8080".to_owned(),
             session_fanout,
             models: crate::default_models_client(),
             auth_limiter: Arc::new(PreAuthLimiter::default()),
@@ -140,7 +140,7 @@ impl fmt::Debug for AppState {
             .field("blob", &self.blob)
             .field("kms", &self.kms)
             .field("max_body_bytes", &self.max_body_bytes)
-            .field("server_base_url", &self.server_base_url)
+            .field("enrollment_base_url", &self.enrollment_base_url)
             .field("session_fanout", &self.session_fanout)
             .field("models", &self.models)
             .field("auth_limiter", &self.auth_limiter)

@@ -135,6 +135,11 @@ async fn finish_failed_run(
 
 fn map_session_error(error: StoreError) -> (DeploymentErrorType, String) {
     match error {
+        StoreError::ForbiddenCoded { code, message }
+            if code == ma_domain::ErrorCode::WorkspaceArchived.as_str() =>
+        {
+            (DeploymentErrorType::WorkspaceArchived, message)
+        }
         StoreError::RateLimited(message) => (DeploymentErrorType::SessionRateLimited, message),
         StoreError::NotFound => (
             DeploymentErrorType::SessionResourceNotFound,

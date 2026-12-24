@@ -7,8 +7,9 @@
 # container sandbox, https worker URL, required database URLs), database role
 # properties (non-owner/non-BYPASSRLS application role, separate privileged
 # background and migration roles, forced RLS, auth/identity helper grants, retired OIDC JIT
-# absence), migration state/checksums, issuer normalization, HTTP checks, and (k8s) replica,
-# probe, PDB, rollout strategy, grace-period, and endpoint readiness.
+# absence), migration state/checksums, issuer normalization, server and optional worker probe
+# HTTP checks, and (k8s) replica, probe, PDB, rollout strategy, grace-period, and endpoint
+# readiness.
 #
 # Usage:
 #   scripts/validate-production-deployment.sh [options]
@@ -21,11 +22,13 @@
 #   --compose-file FILE        Compose file (mode compose, default: docker-compose.yml)
 #   --server-url URL           Server base URL for HTTP checks
 #                              (default: $MA_BASE_URL or http://127.0.0.1:8080)
+#   --worker-probe-url URL     Worker probe listener base URL (/healthz, /readyz, /metrics);
+#                              https or loopback http (for port-forward tunnels)
 #   --worker-base-url URL      Worker --base-url when not inferred (mode env)
 #   --worker-environment-id ID Worker --environment-id when not inferred (mode env)
 #   --migrations-dir DIR       Expected migrations directory (default: repository migrations/)
 #   --skip-database            Skip database role/migration checks
-#   --skip-http                Skip HTTP health/readiness checks
+#   --skip-http                Skip HTTP health/readiness checks (server and worker)
 #   --static                   Alias for --skip-database --skip-http
 #   --output FILE              Write the evidence report to FILE as well as stdout
 #   -h, --help                 Show this help
@@ -43,7 +46,7 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 repo_root="$(cd "$script_dir/.." && pwd)"
 
 usage() {
-  sed -n '2,38p' "$0"
+  sed -n '2,41p' "$0"
 }
 
 mode="env"
@@ -52,6 +55,7 @@ k8s_namespace=""
 k8s_release=""
 compose_file="docker-compose.yml"
 server_url="${MA_BASE_URL:-}"
+worker_probe_url=""
 worker_base_url="${WORKER_BASE_URL:-}"
 worker_environment_id="${WORKER_ENVIRONMENT_ID:-}"
 migrations_dir="$repo_root/migrations"
@@ -89,6 +93,11 @@ while [ "$#" -gt 0 ]; do
     --server-url)
       [ "$#" -ge 2 ] || { echo "--server-url requires a value" >&2; exit 2; }
       server_url="$2"
+      shift 2
+      ;;
+    --worker-probe-url)
+      [ "$#" -ge 2 ] || { echo "--worker-probe-url requires a value" >&2; exit 2; }
+      worker_probe_url="$2"
       shift 2
       ;;
     --worker-base-url)
@@ -1320,6 +1329,51 @@ check_http() {
   fi
 }
 
+# ---------------------------- Worker probe checks ---------------------------
+check_worker_http() {
+  if [ "$skip_http" = true ]; then
+    record_skip "worker-http" "worker HTTP checks skipped by --skip-http"
+    return
+  fi
+  if [ -z "$worker_probe_url" ]; then
+    record_skip "worker-http" "worker probe URL not supplied; pass --worker-probe-url to check /healthz, /readyz, and /metrics"
+    return
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    record_fail "worker-http" "curl is required for worker probe HTTP checks"
+    return
+  fi
+  local base_url health_code ready_code metrics_code body_file="$tmpdir/worker-http.body"
+  base_url="$(trim "$worker_probe_url")"
+  base_url="${base_url%/}"
+  local loopback_http_re='^http://(localhost|127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|\[::1\])(:[0-9]{1,5})?(/.*)?$'
+  if [[ "$base_url" != https://* ]] && ! [[ "$base_url" =~ $loopback_http_re ]]; then
+    record_fail "worker-http" "worker probe URL must use https in production (loopback http is allowed for port-forward tunnels)"
+    return
+  fi
+
+  health_code="$(curl -sS --max-time 5 -o "$body_file" -w '%{http_code}' "$base_url/healthz" 2>/dev/null || true)"
+  if [ "$health_code" = "200" ] && grep -Eq '^[[:space:]]*ok[[:space:]]*$' "$body_file" 2>/dev/null; then
+    record_pass "worker-http" "GET /healthz returned 200 ok"
+  else
+    record_fail "worker-http" "GET /healthz failed (HTTP ${health_code:-000})"
+  fi
+
+  ready_code="$(curl -sS --max-time 5 -o "$body_file" -w '%{http_code}' "$base_url/readyz" 2>/dev/null || true)"
+  if [ "$ready_code" = "200" ] && grep -Eq '^[[:space:]]*ready[[:space:]]*$' "$body_file" 2>/dev/null; then
+    record_pass "worker-http" "GET /readyz returned 200 ready"
+  else
+    record_fail "worker-http" "GET /readyz failed (HTTP ${ready_code:-000}); the worker may be shutting down or unreachable"
+  fi
+
+  metrics_code="$(curl -sS --max-time 5 -o "$body_file" -w '%{http_code}' "$base_url/metrics" 2>/dev/null || true)"
+  if [ "$metrics_code" = "200" ] && grep -Eq '^runtide_worker_up 1$' "$body_file" 2>/dev/null; then
+    record_pass "worker-http" "GET /metrics returned 200 (worker probe listener is unauthenticated)"
+  else
+    record_fail "worker-http" "GET /metrics failed (HTTP ${metrics_code:-000})"
+  fi
+}
+
 # ------------------------------- Kubernetes topology checks -----------------
 check_k8s_topology() {
   if [ "$mode" != "k8s" ]; then
@@ -1449,13 +1503,13 @@ check_k8s_topology() {
   else
     record_fail "k8s" "worker PodDisruptionBudget is missing"
   fi
-  record_skip "k8s" "worker has no HTTP probe; observe worker logs, claim activity, and pod restarts"
 }
 
 check_server_profile
 check_worker_profile
 check_database
 check_http
+check_worker_http
 check_k8s_topology
 
 report_line "SUMMARY passed=$pass_count failed=$fail_count skipped=$skip_count"

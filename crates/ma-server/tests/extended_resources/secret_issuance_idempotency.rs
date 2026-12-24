@@ -231,7 +231,7 @@ async fn enrollment_url_rejects_missing_or_invalid_base_url_without_persisting()
         "https://api.example.test#fragment",
     ] {
         let mut state = context.state();
-        state.server_base_url = base_url.to_owned();
+        state.enrollment_base_url = base_url.to_owned();
         let router = ma_server::build_router(state);
         let (status, body) = common::send(
             &router,
@@ -247,7 +247,7 @@ async fn enrollment_url_rejects_missing_or_invalid_base_url_without_persisting()
             StatusCode::INTERNAL_SERVER_ERROR,
             &body,
             "api_error",
-            "server base URL is not configured or invalid",
+            "enrollment base URL is not configured or invalid",
         );
         let enrollment_count: i64 = context
             .store
@@ -268,4 +268,40 @@ async fn enrollment_url_rejects_missing_or_invalid_base_url_without_persisting()
             "base URL {base_url:?} must not persist an enrollment row"
         );
     }
+
+    let mut state = context.state();
+    state.enrollment_base_url = "https://enroll.example.test/".to_owned();
+    let router = ma_server::build_router(state);
+    let (status, enrollment) = common::send(
+        &router,
+        "POST",
+        &format!("/v1/user_profiles/{profile_id}/enrollment_url?beta=true"),
+        Auth::ApiKey(&context.admin_key),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{enrollment}");
+    assert!(
+        enrollment["url"]
+            .as_str()
+            .expect("url")
+            .starts_with("https://enroll.example.test/user-profiles/enrollment/"),
+        "{enrollment}"
+    );
+    let enrollment_count: i64 = context
+        .store
+        .with_workspace_context(context.workspace_id.as_str(), async {
+            sqlx::query_scalar(
+                "SELECT count(*)::bigint FROM user_profile_enrollment_urls \
+                 WHERE workspace_id = $1 AND user_profile_id = $2",
+            )
+            .bind(&context.workspace_id)
+            .bind(&profile_id)
+            .fetch_one(context.store.pool())
+            .await
+        })
+        .await
+        .expect("enrollment count");
+    assert_eq!(enrollment_count, 1);
 }

@@ -25,7 +25,9 @@ pub async fn with_request_id<F: Future>(request_id: String, future: F) -> F::Out
     REQUEST_ID.scope(request_id, future).await
 }
 
-fn current_request_id() -> String {
+/// Returns the request id scoped by the HTTP middleware, or a fresh one outside
+/// an HTTP request.
+pub(crate) fn current_request_id() -> String {
     REQUEST_ID
         .try_with(Clone::clone)
         .unwrap_or_else(|_| new_request_id())

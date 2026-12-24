@@ -109,7 +109,7 @@ pub(crate) async fn serve(config_path: Option<String>) -> anyhow::Result<()> {
     let runtime = runtime::build_harness_runtime(
         &config,
         &background_store,
-        resolver,
+        resolver.clone(),
         &registry,
         &store,
         state.kms.clone(),
@@ -184,6 +184,12 @@ pub(crate) async fn serve(config_path: Option<String>) -> anyhow::Result<()> {
     let deployment_scheduler_worker = tokio::spawn(async move {
         run_deployment_scheduler_worker(scheduler_store, scheduler_kms, scheduler_shutdown).await;
     });
+    let dream_executor_worker = tokio::spawn(ma_server::dream_executor::run_worker(
+        background_store.clone(),
+        resolver,
+        ma_server::dream_executor::DreamExecutorSettings::from_config(&config),
+        shutdown_rx.clone(),
+    ));
     let (workspace_tx, workspace_rx) = tokio::sync::mpsc::channel::<Option<String>>(256);
     let notifications_active = if let Ok(mut events) = runtime.store_subscribe().await {
         let mut notification_shutdown = shutdown_rx.clone();
@@ -285,11 +291,13 @@ pub(crate) async fn serve(config_path: Option<String>) -> anyhow::Result<()> {
     outbox_worker.abort();
     retention_worker.abort();
     deployment_scheduler_worker.abort();
+    dream_executor_worker.abort();
     registry_loader::shutdown_harness(&mut dispatcher, &registry).await;
     let _ = maintenance.await;
     let _ = outbox_worker.await;
     let _ = retention_worker.await;
     let _ = deployment_scheduler_worker.await;
+    let _ = dream_executor_worker.await;
     observability::shutdown(Duration::from_secs(5)).await;
     result
 }
@@ -543,7 +551,7 @@ pub(crate) fn build_state(config: &Config, store: Store) -> anyhow::Result<AppSt
         blob,
         kms,
         max_body_bytes: config.max_body_bytes,
-        server_base_url: config.server_base_url.clone(),
+        enrollment_base_url: config.enrollment_base_url.clone(),
         session_fanout,
         models,
         auth_limiter: Arc::new(ma_server::PreAuthLimiter::new(
