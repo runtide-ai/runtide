@@ -95,6 +95,15 @@ Migrations are append-only and have no automatic down migrations.
    Re-run `ma-server migrate` only after old binaries are stopped and the rows satisfy these
    invariants; `0056` still verifies them and rolls back the whole transaction on any remaining
    mismatch.
+
+   Migrations `0058`, `0059`, and `0060` are additive/expand-only and compatible with application
+   rollback. `0058` adds nullable/defaulted internal dream lease and attempt columns plus a
+   claimable index; old binaries ignore the columns and indexes and simply do not execute dreams,
+   while a rollback from the new server leaves any pending/running dreams without an executor
+   until a new server is restored. `0059` and `0060` add concurrent indexes for queue retention
+   cuts; old binaries ignore them. If a concurrent index build fails or is interrupted, inspect
+   `pg_index.indisvalid`, drop the invalid index with `DROP INDEX CONCURRENTLY`, and re-run
+   `ma-server migrate` as described below; do not run destructive down migrations.
 2. If the release notes mention legacy `NOT VALID` constraints, run:
    ```sh
    ma-server validate-constraints
@@ -116,7 +125,7 @@ Migrations are append-only and have no automatic down migrations.
    has a protocol change that requires strict server-before-worker ordering, upgrade the server
    image/values first, wait for `/readyz` and rollout completion, then roll the worker.
 
-Migrations `0024`-`0042` create or drop indexes with `CONCURRENTLY` in single-statement
+Migrations `0024`-`0042`, `0059`-`0060` create or drop indexes with `CONCURRENTLY` in single-statement
 `-- no-transaction` files; run one migrator at a time because a second migrator waiting on the
 advisory lock can deadlock with a concurrent index build. If a concurrent index migration fails,
 inspect `pg_index.indisvalid`, remove any invalid index with `DROP INDEX CONCURRENTLY`, and re-run
@@ -334,6 +343,16 @@ and external Postgres/S3/Vault services.
 
 The repository is pre-1.0. There are no accepted 1.0 upgrade guarantees yet; breaking changes
 between 0.x releases are documented in `CHANGELOG.md` and added to this section as they occur.
+Retention sweeps prune idle worker records, session tokens of terminal `stopped` work once both
+the work terminal timestamp and any `revoked_at` are older than the window, and terminal `stopped`
+work rows with bounded oldest-first batches; active, queued, starting, and stopping work and their
+tokens are never deleted, and terminal work deletion can cascade its remaining tokens beyond the
+token batch count. Defaults are 7 days for idle worker records, 7 days for terminal-work session
+tokens, and 30 days for terminal work, overridable per Workspace through `retention_overrides`
+(`environment_work_worker_days`, `session_token_days`, `environment_work_days`). Keep
+`environment_work_days >= session_token_days` so terminal-work deletion does not cascade a token
+before its token window elapses. Configure longer windows before upgrading when audit or forensic
+retention must exceed them, and keep every window longer than the longest running work lifetime.
 `0.x` tags are published as GitHub pre-releases while stable `1.0`+ tags receive normal release
 notes without a pre-release flag. Before upgrading production clusters, operators should rehearse
 target deployment/upgrade/rollback validation, backup/PITR restore drills, and sandbox validation

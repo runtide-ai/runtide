@@ -203,6 +203,9 @@ impl InMemoryHost {
                 provider_id: attempt.provider_id.clone(),
                 wire_model: attempt.wire_model.clone(),
                 message: Some(output.provider_message.clone()),
+                manifest: Some(crate::manifest::AttemptManifest::from_value(
+                    &attempt.manifest,
+                )),
             },
         );
         self.record_usage(
@@ -212,6 +215,31 @@ impl InMemoryHost {
             output.usage.clone().unwrap_or_default(),
             UsageKind::Model,
         );
+    }
+
+    /// Closes an interrupted or failed conversation attempt with its reported usage.
+    pub(crate) fn close_attempt(
+        &self,
+        attempt: &DriverAttemptRef,
+        usage: Option<&ModelUsage>,
+        timestamp: &str,
+    ) {
+        let end =
+            events::model_request_end(&attempt.start_id, true, &model_usage_json(usage), timestamp);
+        self.append_draft(end);
+        self.record_terminal_usage(attempt, usage);
+    }
+
+    fn record_terminal_usage(&self, attempt: &DriverAttemptRef, usage: Option<&ModelUsage>) {
+        if let Some(usage) = usage {
+            self.record_usage(
+                attempt.attempt_id.clone(),
+                attempt.provider_id.clone(),
+                attempt.wire_model.clone(),
+                usage.clone(),
+                UsageKind::Model,
+            );
+        }
     }
 
     fn record_usage(
@@ -316,8 +344,10 @@ impl HarnessHost for InMemoryHost {
         let manifest = json!({
             "provider_id": start.provider_id,
             "wire_model": start.wire_model,
+            "system_sha256": crate::manifest::system_sha256(&start.system_prompt),
             "message_count": start.message_count,
             "tool_count": start.tool_count,
+            "tools_sha256": start.tools_sha256,
         });
         {
             let mut inner = self.lock_inner();
@@ -332,6 +362,7 @@ impl HarnessHost for InMemoryHost {
                     provider_id: start.provider_id.clone(),
                     wire_model: start.wire_model.clone(),
                     message: None,
+                    manifest: Some(crate::manifest::AttemptManifest::from_value(&manifest)),
                 },
             );
         }
@@ -346,7 +377,7 @@ impl HarnessHost for InMemoryHost {
 
     async fn record_attempt_retry(&self, retry: DriverAttemptRetry) -> Result<(), DriverError> {
         let ts = events::now_timestamp();
-        let usage = model_usage_json(None);
+        let usage = model_usage_json(retry.usage.as_ref());
         let drafts = [
             events::model_request_end(&retry.attempt.start_id, true, &usage, &ts),
             events::session_error(
@@ -368,6 +399,8 @@ impl HarnessHost for InMemoryHost {
         if let Some(attempt) = inner.attempts.get_mut(&retry.attempt.start_id) {
             attempt.message = None;
         }
+        drop(inner);
+        self.record_terminal_usage(&retry.attempt, retry.usage.as_ref());
         Ok(())
     }
 

@@ -240,6 +240,7 @@ impl HarnessHost for ServerHarnessHost<'_> {
             &start.system_prompt,
             start.message_count,
             start.tool_count,
+            &start.tools_sha256,
         );
         let mut start_events = Vec::new();
         if status_needed {
@@ -289,7 +290,8 @@ impl HarnessHost for ServerHarnessHost<'_> {
 
     async fn record_attempt_retry(&self, retry: DriverAttemptRetry) -> Result<(), DriverError> {
         let ts_err = events::now_timestamp();
-        let usage = model_usage(None);
+        let usage = model_usage(retry.usage.as_ref());
+        let usage_delta = retry.usage.as_ref().map(|_| usage.clone());
         let end = events::model_request_end(&retry.attempt.start_id, true, &usage, &ts_err);
         let retry_status = if retry.failure.retryable || retry.failure.context_overflow {
             "retrying"
@@ -324,6 +326,7 @@ impl HarnessHost for ServerHarnessHost<'_> {
         ];
         let mut commit = HarnessCommit {
             events: evs,
+            usage_delta,
             attempts: vec![attempt_write],
             ..Default::default()
         };
@@ -334,6 +337,10 @@ impl HarnessHost for ServerHarnessHost<'_> {
             .await
             .map_err(|error| DriverError::Host(error.to_string()))?;
         self.set_status("rescheduling");
+        if let Some(usage) = retry.usage.as_ref() {
+            let next = add_usage(&self.current_usage(), Some(usage));
+            self.set_usage(next);
+        }
         Ok(())
     }
 
@@ -350,8 +357,14 @@ impl HarnessHost for ServerHarnessHost<'_> {
         let checkpoint_event_id = draft.id.clone();
         let next_session_usage = add_usage(&self.current_usage(), Some(&compaction.usage));
         let usage = model_usage(Some(&compaction.usage));
-        let mut manifest =
-            request_manifest(&compaction.provider_id, &compaction.wire_model, "", 0, 0);
+        let mut manifest = request_manifest(
+            &compaction.provider_id,
+            &compaction.wire_model,
+            "",
+            0,
+            0,
+            &ma_harness::manifest::tools_sha256(&[]),
+        );
         if let Some(object) = manifest.as_object_mut() {
             object.insert("kind".to_owned(), json!("context_compaction"));
             object.insert("trigger".to_owned(), json!(compaction.trigger.as_str()));
@@ -399,7 +412,10 @@ impl HarnessRuntime {
             return self.fail_terminal(lease, ctx, &failed.failure).await;
         };
         let ts_err = events::now_timestamp();
-        let usage = model_usage(None);
+        // Terminal failure has no host-local usage mirror: `usage_delta` is the authoritative
+        // session update and the run settles without another step reading a cached snapshot.
+        let usage = model_usage(failed.usage.as_ref());
+        let usage_delta = failed.usage.as_ref().map(|_| usage.clone());
         let end = events::model_request_end(&attempt.start_id, true, &usage, &ts_err);
         let retry_status = if failed.exhausted {
             "exhausted"
@@ -435,6 +451,7 @@ impl HarnessRuntime {
         let terminal_event = ctx.status_event(next_status, stop_reason.clone(), &ts_err);
         let mut commit = HarnessCommit {
             events: vec![new_event(end), new_event(error_event), terminal_event],
+            usage_delta,
             run: HarnessRunUpdate {
                 state: Some("failed".to_owned()),
                 release_lease: true,

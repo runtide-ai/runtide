@@ -5,13 +5,14 @@
 //! checkpoint override rebaselines immediately. Also covers the retry gate that keeps a provider
 //! failure marked both retryable and context-overflow from being resent raw.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::json;
 
 use super::compaction::{
-    WINDOW, checkpoint_event, is_summary_message, project, rendered, snapshot, turn_at, user_event,
+    WINDOW, checkpoint_event, is_summary_message, matching_attempts, project, rendered, snapshot,
+    turn_at, user_event,
 };
 use super::compaction_driver::{
     MockHost, Reply, ScriptedRoute, drive_step, drive_step_with_attempts, failed,
@@ -77,7 +78,7 @@ fn project_with_override(
     checkpoint: &CompactionCheckpoint,
 ) -> ModelContext {
     let snapshot = snapshot();
-    let attempts = HashMap::new();
+    let attempts = matching_attempts(events, &snapshot, "mock", "model");
     derive_model_context_with_resources_and_checkpoint(
         events,
         &snapshot,
@@ -157,6 +158,7 @@ async fn stored_checkpoint_drops_usage_anchor_that_counted_the_summarized_prefix
         host.commits().is_empty(),
         "a rebaselined suffix must not re-trigger threshold compaction"
     );
+
     assert_eq!(route.calls(), 1, "no summarizer call before the request");
     assert_eq!(host.attempts(), 1);
     assert_eq!(host.retries(), 0);
@@ -283,4 +285,52 @@ async fn retryable_context_overflow_is_not_retried_raw() {
         host.commits().is_empty(),
         "an inapplicable compaction commits no checkpoint"
     );
+}
+
+#[test]
+fn checkpoint_keeps_anchor_only_while_request_manifest_matches() {
+    let mut events = turn_at(0, "old", "old question", "old answer");
+    events.push(checkpoint_event(
+        5,
+        Some("thread_1"),
+        "## Goal\nold discussion",
+        4,
+    ));
+    events.extend(usage_span(6, "fresh", "fresh answer", 100, 20));
+
+    let matching = project(&events);
+    assert_eq!(
+        matching.usage_anchor,
+        Some(UsageAnchor {
+            tokens: 120,
+            prefix_message_count: 2,
+        })
+    );
+
+    let snapshot = snapshot();
+    let attempts = matching_attempts(&events, &snapshot, "mock", "model");
+    let changed_snapshot = json!({
+        "system": "changed system",
+        "tools": snapshot["tools"].clone(),
+    });
+    let changed = derive_model_context_with_resources_and_checkpoint(
+        &events,
+        &changed_snapshot,
+        "thread_1",
+        &attempts,
+        "mock",
+        "model",
+        &BTreeMap::new(),
+        &[],
+        &[],
+        None,
+    )
+    .expect("changed projection");
+    assert_eq!(
+        changed.usage_anchor, None,
+        "the anchored system manifest no longer matches the changed prompt"
+    );
+    let projected = rendered(&changed.messages);
+    assert!(is_summary_message(&changed.messages[0]), "{projected:?}");
+    assert!(projected[1].contains("fresh answer"), "{projected:?}");
 }

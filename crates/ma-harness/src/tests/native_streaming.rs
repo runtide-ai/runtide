@@ -271,6 +271,57 @@ async fn resume_continues_the_sequence_watermark() {
     assert_eq!(appended[0].event_type, "user.message");
 }
 
+#[tokio::test]
+async fn invalid_tool_arguments_produce_bounded_error_without_raw_payload() {
+    let secret = "SENSITIVE-RAW-TOOL-ARGUMENTS";
+    let raw = format!("{secret}{}", "x".repeat(64 * 1024));
+    let route = ScriptedRoute::new(vec![
+        Scripted::InvalidTool {
+            name: "bash".to_owned(),
+            raw,
+        },
+        Scripted::Text("recovered"),
+    ]);
+    let host = Arc::new(InMemoryHost::new(
+        Arc::clone(&route) as Arc<dyn ModelProviderRoute>
+    ));
+
+    let outcome = runner(Arc::clone(&host))
+        .run(snapshot(), THREAD, "call bash with malformed arguments")
+        .await
+        .expect("run");
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            final_message: Some("recovered".to_owned()),
+        }
+    );
+
+    let events = host.events();
+    let tool_use = only(&events, "agent.tool_use");
+    assert_eq!(tool_use.data["name"], "bash");
+    assert_eq!(tool_use.data["input"], json!({}));
+    assert_eq!(tool_use.data["evaluated_permission"], "deny");
+
+    let result = only(&events, "agent.tool_result");
+    assert_eq!(result.data["is_error"], true);
+    let text = result.data["content"][0]["text"]
+        .as_str()
+        .expect("tool result text");
+    assert!(text.contains("Invalid tool arguments"), "{text}");
+    assert!(text.contains("bash"), "{text}");
+    assert!(text.contains("line 1 column"), "{text}");
+    assert!(!text.contains(secret), "{text}");
+    assert!(!text.contains(&"x".repeat(64)), "{text}");
+    assert!(text.len() <= crate::truncation::MAX_TOOL_ERROR_TEXT_BYTES);
+    let payload = serde_json::to_string(&result.data).expect("error payload");
+    assert!(
+        payload.len() <= 4 * 1024,
+        "error event payload must stay bounded, got {} bytes",
+        payload.len()
+    );
+}
+
 struct OutOfOrderRoute {
     calls: std::sync::atomic::AtomicUsize,
 }

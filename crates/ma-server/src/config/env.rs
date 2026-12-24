@@ -132,6 +132,24 @@ impl Config {
             optional(&lookup, ENV_DATABASE_ACQUIRE_TIMEOUT_MS),
             DEFAULT_DATABASE_ACQUIRE_TIMEOUT_MS,
         )?;
+        let database_statement_timeout_ms = parse_bounded_positive::<u64>(
+            ENV_DATABASE_STATEMENT_TIMEOUT_MS,
+            optional(&lookup, ENV_DATABASE_STATEMENT_TIMEOUT_MS),
+            ma_store::DEFAULT_STATEMENT_TIMEOUT_MS,
+            ma_store::MAX_STATEMENT_TIMEOUT_MS,
+        )?;
+        let database_idle_in_transaction_session_timeout_ms = parse_bounded_positive::<u64>(
+            ENV_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
+            optional(&lookup, ENV_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS),
+            ma_store::DEFAULT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
+            ma_store::MAX_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
+        )?;
+        let database_max_lifetime_ms = parse_bounded_positive::<u64>(
+            ENV_DATABASE_MAX_LIFETIME_MS,
+            optional(&lookup, ENV_DATABASE_MAX_LIFETIME_MS),
+            ma_store::DEFAULT_MAX_LIFETIME_MS,
+            ma_store::MAX_CONNECTION_LIFETIME_MS,
+        )?;
         let max_body_bytes = match optional(&lookup, ENV_MAX_BODY_BYTES) {
             None => DEFAULT_MAX_BODY_BYTES,
             Some(value) => parse_usize(ENV_MAX_BODY_BYTES, &value)?,
@@ -304,6 +322,9 @@ impl Config {
             max_connections,
             lock_connections,
             database_acquire_timeout_ms,
+            database_statement_timeout_ms,
+            database_idle_in_transaction_session_timeout_ms,
+            database_max_lifetime_ms,
             max_body_bytes,
             kms_provider,
             kms_master_key: optional(&lookup, ENV_KMS_MASTER_KEY).map(SecretString::from),

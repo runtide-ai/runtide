@@ -34,34 +34,26 @@ pub(super) struct AssembledStream {
 
 pub(super) enum NativeStreamOutcome {
     Output(Box<AssembledStream>),
-    Interrupted,
+    Interrupted {
+        usage: Option<ModelUsage>,
+    },
+    Failed {
+        failure: ProviderFailure,
+        usage: Option<ModelUsage>,
+    },
+    LeaseLost {
+        stage: &'static str,
+        usage: Option<ModelUsage>,
+    },
 }
 
-async fn connect_stream(
-    host: &dyn HarnessHost,
-    route: &dyn ModelProviderRoute,
-    request: Arc<ModelRequest>,
-    interrupt_check: &mut tokio::time::Interval,
-    lease_renew: &mut tokio::time::Interval,
-) -> Result<Result<Option<ModelEventStream>, ProviderFailure>, DriverError> {
-    let connect = route.stream(request);
-    tokio::pin!(connect);
-    loop {
-        tokio::select! {
-            result = &mut connect => return Ok(result.map(Some)),
-            _ = interrupt_check.tick() => {
-                if host.check_interrupt().await? {
-                    return Ok(Ok(None));
-                }
-            }
-            _ = lease_renew.tick() => {
-                if !host.renew_lease().await? {
-                    return Err(DriverError::LeaseLost {
-                        stage: "while connecting to provider",
-                    });
-                }
-            }
-        }
+pub(super) fn model_timeout_failure() -> ProviderFailure {
+    ProviderFailure {
+        message: "model request timed out".to_owned(),
+        retryable: true,
+        retry_after: None,
+        error_type: "model_request_failed_error".to_owned(),
+        context_overflow: false,
     }
 }
 
@@ -340,10 +332,7 @@ impl StreamAccumulator {
             ModelStreamEvent::ToolInputError(ev) => {
                 self.invalid_tool_inputs.insert(
                     ev.id.clone(),
-                    format!(
-                        "Invalid tool arguments: the input is not valid JSON. Received: {}",
-                        ev.raw
-                    ),
+                    crate::truncation::tool_input_error_message(&ev.name, &ev.raw),
                 );
                 self.content
                     .push(AssistantContentPart::ToolCall(ToolCallPart {
@@ -377,7 +366,10 @@ pub(super) async fn stream_model_output(
     route: &dyn ModelProviderRoute,
     request: Arc<ModelRequest>,
     policy: ThinkingContentPolicy,
-) -> Result<Result<NativeStreamOutcome, ProviderFailure>, DriverError> {
+    timeout: Duration,
+) -> Result<NativeStreamOutcome, DriverError> {
+    let timeout = tokio::time::sleep(timeout);
+    tokio::pin!(timeout);
     let mut interrupt_check = tokio::time::interval(INTERRUPT_POLL_INTERVAL);
     interrupt_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     interrupt_check.tick().await;
@@ -385,27 +377,65 @@ pub(super) async fn stream_model_output(
     lease_renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     lease_renew.tick().await;
 
-    let mut stream =
-        match connect_stream(host, route, request, &mut interrupt_check, &mut lease_renew).await? {
-            Ok(Some(stream)) => stream,
-            Ok(None) => return Ok(Ok(NativeStreamOutcome::Interrupted)),
-            Err(failure) => return Ok(Err(failure)),
-        };
+    let connect = route.stream(request);
+    tokio::pin!(connect);
+    let connect_result = loop {
+        tokio::select! {
+            biased;
+            result = &mut connect => break result,
+            () = &mut timeout => {
+                return Ok(NativeStreamOutcome::Failed {
+                    failure: model_timeout_failure(),
+                    usage: None,
+                });
+            }
+            _ = interrupt_check.tick() => {
+                if host.check_interrupt().await? {
+                    return Ok(NativeStreamOutcome::Interrupted { usage: None });
+                }
+            }
+            _ = lease_renew.tick() => {
+                if !host.renew_lease().await? {
+                    return Ok(NativeStreamOutcome::LeaseLost {
+                        stage: "while connecting to provider",
+                        usage: None,
+                    });
+                }
+            }
+        }
+    };
+    let mut stream: ModelEventStream = match connect_result {
+        Ok(stream) => stream,
+        Err(failure) => {
+            return Ok(NativeStreamOutcome::Failed {
+                failure,
+                usage: None,
+            });
+        }
+    };
 
     let mut acc = StreamAccumulator::new(policy);
     loop {
         let next = tokio::select! {
+            biased;
             item = stream.next() => item,
+            () = &mut timeout => {
+                return Ok(NativeStreamOutcome::Failed {
+                    failure: model_timeout_failure(),
+                    usage: acc.usage,
+                });
+            }
             _ = interrupt_check.tick() => {
                 if host.check_interrupt().await? {
-                    return Ok(Ok(NativeStreamOutcome::Interrupted));
+                    return Ok(NativeStreamOutcome::Interrupted { usage: acc.usage });
                 }
                 continue;
             }
             _ = lease_renew.tick() => {
                 if !host.renew_lease().await? {
-                    return Err(DriverError::LeaseLost {
+                    return Ok(NativeStreamOutcome::LeaseLost {
                         stage: "while streaming",
+                        usage: acc.usage,
                     });
                 }
                 continue;
@@ -416,19 +446,27 @@ pub(super) async fn stream_model_output(
         };
         let event = match item {
             Ok(event) => event,
-            Err(failure) => return Ok(Err(failure)),
+            Err(failure) => {
+                return Ok(NativeStreamOutcome::Failed {
+                    failure,
+                    usage: acc.usage,
+                });
+            }
         };
         acc.apply(host, event).await;
     }
 
     let Some(finish) = acc.finish.take() else {
-        return Ok(Err(ProviderFailure {
-            message: "stream ended without terminal finish event".to_owned(),
-            retryable: true,
-            retry_after: None,
-            error_type: "model_request_failed_error".to_owned(),
-            context_overflow: false,
-        }));
+        return Ok(NativeStreamOutcome::Failed {
+            failure: ProviderFailure {
+                message: "stream ended without terminal finish event".to_owned(),
+                retryable: true,
+                retry_after: None,
+                error_type: "model_request_failed_error".to_owned(),
+                context_overflow: false,
+            },
+            usage: acc.usage,
+        });
     };
 
     let message = AssistantMessage::new(acc.content);
@@ -438,11 +476,11 @@ pub(super) async fn stream_model_output(
         &acc.reasoning_completed,
         acc.policy,
     );
-    Ok(Ok(NativeStreamOutcome::Output(Box::new(AssembledStream {
+    Ok(NativeStreamOutcome::Output(Box::new(AssembledStream {
         output: extract_model_output(message, acc.usage, finish),
         thinking_event_id: acc.thinking_event_id,
         thinking_blocks,
         message_event_id: acc.message_event_id,
         invalid_tool_inputs: acc.invalid_tool_inputs,
-    }))))
+    })))
 }

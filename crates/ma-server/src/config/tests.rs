@@ -16,70 +16,6 @@ fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String
 }
 
 #[test]
-fn applies_defaults() {
-    let config = Config::from_source(lookup(&[(
-        ENV_DATABASE_URL,
-        "postgres://localhost/runtide",
-    )]))
-    .expect("config");
-    assert_eq!(config.bind_addr, "127.0.0.1:8080".parse().expect("addr"));
-    assert_eq!(
-        config.database_url.expose_secret(),
-        "postgres://localhost/runtide"
-    );
-    assert!(config.database_background_url.is_none());
-    assert!(config.database_migrate_url.is_none());
-    assert!(config.database_listen_url.is_none());
-    assert_eq!(
-        config.database_pool_mode,
-        ma_store::DatabasePoolMode::Direct
-    );
-    assert_eq!(config.dek_cache_ttl_seconds, DEFAULT_DEK_CACHE_TTL_SECONDS);
-    assert_eq!(
-        config.background_database_url().expose_secret(),
-        "postgres://localhost/runtide"
-    );
-    assert_eq!(
-        config.migration_database_url().expose_secret(),
-        "postgres://localhost/runtide"
-    );
-    assert_eq!(
-        config.retention_interval_seconds,
-        DEFAULT_RETENTION_INTERVAL_SECONDS
-    );
-    assert!(!config.auto_migrate);
-    assert_eq!(config.max_connections, DEFAULT_MAX_CONNECTIONS);
-    assert_eq!(config.lock_connections, DEFAULT_LOCK_CONNECTIONS);
-    assert_eq!(
-        config.database_acquire_timeout_ms,
-        DEFAULT_DATABASE_ACQUIRE_TIMEOUT_MS
-    );
-    assert_eq!(config.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
-    assert_eq!(config.deployment_profile, "production");
-    assert_eq!(config.blob_backend, "local");
-    assert_eq!(config.blob_dir, DEFAULT_BLOB_DIR);
-    assert_eq!(config.s3_region, DEFAULT_S3_REGION);
-    assert_eq!(config.kms_provider, "local");
-    assert!(config.kms_master_key.is_none());
-    assert_eq!(config.vault_addr, None);
-    assert!(config.vault_token.is_none());
-    assert_eq!(config.vault_transit_key, None);
-    assert_eq!(config.vault_namespace, None);
-    assert!(config.mcp_allowed_hosts.is_empty());
-    assert_eq!(config.oidc, None);
-    assert_eq!(config.log_format, LogFormat::Text);
-    assert!(config.metrics_token.is_none());
-    assert_eq!(config.otel_exporter_otlp_endpoint, None);
-    assert_eq!(config.otel_service_name, DEFAULT_OTEL_SERVICE_NAME);
-    assert_eq!(config.otel_sample_rate, DEFAULT_OTEL_SAMPLE_RATE);
-    assert_eq!(
-        config.auth_rate_limit_per_minute,
-        DEFAULT_AUTH_RATE_LIMIT_PER_MINUTE
-    );
-    assert_eq!(config.auth_max_concurrent, DEFAULT_AUTH_MAX_CONCURRENT);
-}
-
-#[test]
 fn accepts_overrides() {
     let config = Config::from_source(lookup(&[
         (ENV_DATABASE_URL, "postgres://db/runtide"),
@@ -103,6 +39,12 @@ fn accepts_overrides() {
         (ENV_MAX_CONNECTIONS, "32"),
         (ENV_LOCK_CONNECTIONS, "6"),
         (ENV_DATABASE_ACQUIRE_TIMEOUT_MS, "15000"),
+        (ENV_DATABASE_STATEMENT_TIMEOUT_MS, "90000"),
+        (
+            ENV_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
+            "180000",
+        ),
+        (ENV_DATABASE_MAX_LIFETIME_MS, "3600000"),
         (ENV_HARNESS_CONCURRENCY, "256"),
         (ENV_MAX_BODY_BYTES, "2048"),
         (ENV_KMS_PROVIDER, "vault"),
@@ -166,6 +108,12 @@ fn accepts_overrides() {
     assert_eq!(config.max_connections, 32);
     assert_eq!(config.lock_connections, 6);
     assert_eq!(config.database_acquire_timeout_ms, 15_000);
+    assert_eq!(config.database_statement_timeout_ms, 90_000);
+    assert_eq!(
+        config.database_idle_in_transaction_session_timeout_ms,
+        180_000
+    );
+    assert_eq!(config.database_max_lifetime_ms, 3_600_000);
     assert_eq!(config.harness_concurrency, 256);
     assert_eq!(config.max_body_bytes, 2048);
     assert_eq!(config.kms_provider, "vault");
@@ -297,6 +245,21 @@ fn rejects_invalid_numeric_and_blob_settings() {
         (ENV_DATABASE_ACQUIRE_TIMEOUT_MS, "0"),
         (ENV_DATABASE_ACQUIRE_TIMEOUT_MS, "-5"),
         (ENV_DATABASE_ACQUIRE_TIMEOUT_MS, "slow"),
+        (ENV_DATABASE_STATEMENT_TIMEOUT_MS, "0"),
+        (ENV_DATABASE_STATEMENT_TIMEOUT_MS, "-1"),
+        (ENV_DATABASE_STATEMENT_TIMEOUT_MS, "3600001"),
+        (ENV_DATABASE_STATEMENT_TIMEOUT_MS, "slow"),
+        (ENV_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS, "0"),
+        (ENV_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS, "-1"),
+        (
+            ENV_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
+            "3600001",
+        ),
+        (ENV_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS, "slow"),
+        (ENV_DATABASE_MAX_LIFETIME_MS, "0"),
+        (ENV_DATABASE_MAX_LIFETIME_MS, "-1"),
+        (ENV_DATABASE_MAX_LIFETIME_MS, "86400001"),
+        (ENV_DATABASE_MAX_LIFETIME_MS, "forever"),
         (ENV_DATABASE_POOL_MODE, "session_pooler"),
         (ENV_DEK_CACHE_TTL_SECONDS, "-1"),
         (ENV_DEK_CACHE_TTL_SECONDS, "forever"),
@@ -407,6 +370,12 @@ fn debug_redacts_secret_fields() {
     );
     assert!(debug.contains("max_connections:"), "{debug}");
     assert!(debug.contains("database_acquire_timeout_ms:"), "{debug}");
+    assert!(debug.contains("database_statement_timeout_ms:"), "{debug}");
+    assert!(
+        debug.contains("database_idle_in_transaction_session_timeout_ms:"),
+        "{debug}"
+    );
+    assert!(debug.contains("database_max_lifetime_ms:"), "{debug}");
     assert!(debug.contains("oidc: Some(OidcConfig"), "{debug}");
     assert!(debug.contains("issuer: \"https://idp.example\""), "{debug}");
     assert!(
@@ -777,6 +746,7 @@ fn transaction_pooler_requires_listen_url_in_all_profiles() {
 
 mod acp;
 mod check;
+mod defaults;
 mod doctor;
 mod enrollment;
 mod file;

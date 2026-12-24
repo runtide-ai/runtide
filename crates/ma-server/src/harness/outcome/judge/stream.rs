@@ -20,8 +20,8 @@ const JUDGE_MAX_TOKENS: u64 = 4096;
 
 pub(super) enum AttemptOutcome {
     Success { text: String, usage: JudgeUsage },
-    Failure(String),
-    Interrupted,
+    Failure { message: String, usage: JudgeUsage },
+    Interrupted { usage: JudgeUsage },
 }
 
 pub(super) enum WaitOutcome {
@@ -48,16 +48,17 @@ pub(super) async fn run_attempt(
     let mut stream: ModelEventStream = match route.stream(Arc::new(request)).await {
         Ok(stream) => stream,
         Err(failure) => {
-            return Ok(AttemptOutcome::Failure(format!(
-                "{}: {}",
-                failure.error_type, failure.message
-            )));
+            return Ok(AttemptOutcome::Failure {
+                message: format!("{}: {}", failure.error_type, failure.message),
+                usage: JudgeUsage::default(),
+            });
         }
     };
     let timeout = tokio::time::sleep(model_timeout);
     tokio::pin!(timeout);
     let mut interrupt_tick = tokio::time::interval(JUDGE_INTERRUPT_POLL);
     interrupt_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interrupt_tick.tick().await;
     let mut lease_tick = tokio::time::interval(runtime.lease_renew_interval());
     lease_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     lease_tick.tick().await;
@@ -69,11 +70,14 @@ pub(super) async fn run_attempt(
         tokio::select! {
             biased;
             () = &mut timeout => {
-                return Ok(AttemptOutcome::Failure("judge request timed out".to_owned()));
+                return Ok(AttemptOutcome::Failure {
+                    message: "judge request timed out".to_owned(),
+                    usage,
+                });
             }
             _ = interrupt_tick.tick() => {
                 if interrupted(runtime, lease).await? {
-                    return Ok(AttemptOutcome::Interrupted);
+                    return Ok(AttemptOutcome::Interrupted { usage });
                 }
             }
             _ = lease_tick.tick() => {
@@ -88,15 +92,16 @@ pub(super) async fn run_attempt(
             item = stream.next() => {
                 match item {
                     None => {
-                        return Ok(AttemptOutcome::Failure(
-                            "judge model stream ended without finish".to_owned(),
-                        ));
+                        return Ok(AttemptOutcome::Failure {
+                            message: "judge model stream ended without finish".to_owned(),
+                            usage,
+                        });
                     }
                     Some(Err(failure)) => {
-                        return Ok(AttemptOutcome::Failure(format!(
-                            "{}: {}",
-                            failure.error_type, failure.message
-                        )));
+                        return Ok(AttemptOutcome::Failure {
+                            message: format!("{}: {}", failure.error_type, failure.message),
+                            usage,
+                        });
                     }
                     Some(Ok(event)) => match event {
                         ModelStreamEvent::TextStart(ev) => {

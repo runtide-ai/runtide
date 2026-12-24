@@ -59,7 +59,7 @@ async fn lease_loss_during_retry_backoff_aborts_the_step() {
         .execute_step(&host, &input)
         .await
         .expect_err("lease loss during backoff must abort the step");
-    let DriverError::LeaseLost { stage } = error else {
+    let DriverError::LeaseLost { stage, .. } = error else {
         panic!("expected lease loss, got {error:?}");
     };
     assert!(

@@ -23,6 +23,8 @@ mod pending_confirmation_recovery;
 mod support;
 #[path = "harness_recovery_faults/usage_ledger_recovery.rs"]
 mod usage_ledger_recovery;
+#[path = "harness_recovery_faults/wake_suite.rs"]
+mod wake_suite;
 
 use std::collections::VecDeque;
 use std::error::Error;

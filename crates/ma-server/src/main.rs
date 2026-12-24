@@ -98,6 +98,10 @@ mod tests {
             max_connections,
             lock_connections,
             database_acquire_timeout_ms: timeout_ms,
+            database_statement_timeout_ms: ma_store::DEFAULT_STATEMENT_TIMEOUT_MS,
+            database_idle_in_transaction_session_timeout_ms:
+                ma_store::DEFAULT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
+            database_max_lifetime_ms: ma_store::DEFAULT_MAX_LIFETIME_MS,
             max_body_bytes: 1024,
             kms_provider: "local".to_owned(),
             kms_master_key: None,
@@ -235,7 +239,10 @@ mod tests {
 
     #[test]
     fn store_config_propagates_pool_settings() {
-        let config = test_config(32, 8, 12_500);
+        let mut config = test_config(32, 8, 12_500);
+        config.database_statement_timeout_ms = 7_000;
+        config.database_idle_in_transaction_session_timeout_ms = 13_000;
+        config.database_max_lifetime_ms = 900_000;
         let store_config = store_config(&config);
         assert_eq!(
             store_config.database_url,
@@ -244,8 +251,30 @@ mod tests {
         assert_eq!(store_config.max_connections, 32);
         assert_eq!(store_config.lock_connections, 8);
         assert_eq!(store_config.acquire_timeout, Duration::from_millis(12_500));
+        assert_eq!(store_config.statement_timeout, Duration::from_millis(7_000));
+        assert_eq!(
+            store_config.idle_in_transaction_session_timeout,
+            Duration::from_millis(13_000)
+        );
+        assert_eq!(store_config.max_lifetime, Duration::from_millis(900_000));
         assert_eq!(store_config.pool_mode, ma_store::DatabasePoolMode::Direct);
         assert!(store_config.rls_pool_hooks);
+
+        let background = background_store_config(&config);
+        assert_eq!(background.statement_timeout, Duration::from_millis(7_000));
+        assert_eq!(
+            background.idle_in_transaction_session_timeout,
+            Duration::from_millis(13_000)
+        );
+        assert_eq!(background.max_lifetime, Duration::from_millis(900_000));
+
+        let migration = migration_store_config(&config);
+        assert_eq!(migration.statement_timeout, Duration::from_millis(7_000));
+        assert_eq!(
+            migration.idle_in_transaction_session_timeout,
+            Duration::from_millis(13_000)
+        );
+        assert_eq!(migration.max_lifetime, Duration::from_millis(900_000));
     }
 
     #[test]
@@ -363,6 +392,18 @@ mod tests {
         assert_eq!(
             store_config.acquire_timeout,
             Duration::from_millis(ma_store::DEFAULT_ACQUIRE_TIMEOUT_MS)
+        );
+        assert_eq!(
+            store_config.statement_timeout,
+            Duration::from_millis(ma_store::DEFAULT_STATEMENT_TIMEOUT_MS)
+        );
+        assert_eq!(
+            store_config.idle_in_transaction_session_timeout,
+            Duration::from_millis(ma_store::DEFAULT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS)
+        );
+        assert_eq!(
+            store_config.max_lifetime,
+            Duration::from_millis(ma_store::DEFAULT_MAX_LIFETIME_MS)
         );
     }
 }

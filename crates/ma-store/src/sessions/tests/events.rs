@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use ma_domain::outcome::{is_outcome_feedback_message, outcome_feedback_text};
 
 use crate::Store;
-use crate::sessions::outcome::{advance_active_outcome, apply_projection};
+use crate::sessions::outcome::{advance_active_outcome, apply_projection, has_open_outcome};
 use crate::sessions::projection::{
     is_primary_visible, needs_primary_projection, project_event_payload,
 };
@@ -213,7 +213,7 @@ fn outcome_aggregate_projects_running_evaluating_and_revision_states() {
         json!({"type": "user.define_outcome", "outcome_id": outcome_id}),
     );
     advance_active_outcome(&mut active, &define);
-    apply_projection(&mut outcomes, &define, active.as_deref());
+    apply_projection(&mut outcomes, &define, active.as_deref(), true);
     assert_eq!(active.as_deref(), Some(outcome_id));
     assert_eq!(outcomes[0]["result"], "pending");
 
@@ -223,7 +223,7 @@ fn outcome_aggregate_projects_running_evaluating_and_revision_states() {
         json!({"type": "span.model_request_start"}),
     );
     advance_active_outcome(&mut active, &model_start);
-    apply_projection(&mut outcomes, &model_start, active.as_deref());
+    apply_projection(&mut outcomes, &model_start, active.as_deref(), true);
     assert_eq!(outcomes[0]["result"], "running");
     assert!(outcomes[0]["completed_at"].is_null());
 
@@ -233,7 +233,7 @@ fn outcome_aggregate_projects_running_evaluating_and_revision_states() {
         json!({"type": "span.outcome_evaluation_start", "outcome_id": outcome_id, "iteration": 0}),
     );
     advance_active_outcome(&mut active, &start);
-    apply_projection(&mut outcomes, &start, active.as_deref());
+    apply_projection(&mut outcomes, &start, active.as_deref(), true);
     assert_eq!(outcomes[0]["result"], "evaluating");
     assert!(outcomes[0]["explanation"].is_null());
     assert!(outcomes[0]["completed_at"].is_null());
@@ -251,7 +251,7 @@ fn outcome_aggregate_projects_running_evaluating_and_revision_states() {
         }),
     );
     advance_active_outcome(&mut active, &end);
-    apply_projection(&mut outcomes, &end, active.as_deref());
+    apply_projection(&mut outcomes, &end, active.as_deref(), true);
     assert_eq!(outcomes[0]["result"], "needs_revision");
     assert_eq!(outcomes[0]["explanation"], "missing tests");
     assert!(outcomes[0]["completed_at"].is_null());
@@ -272,7 +272,7 @@ fn outcome_aggregate_projects_running_evaluating_and_revision_states() {
         json!({"type": "span.model_request_start"}),
     );
     advance_active_outcome(&mut active, &revision_start);
-    apply_projection(&mut outcomes, &revision_start, active.as_deref());
+    apply_projection(&mut outcomes, &revision_start, active.as_deref(), true);
     assert_eq!(outcomes[0]["result"], "running");
     assert_eq!(outcomes[0]["explanation"], "missing tests");
     assert!(outcomes[0]["completed_at"].is_null());
@@ -282,7 +282,7 @@ fn outcome_aggregate_projects_running_evaluating_and_revision_states() {
         "span.outcome_evaluation_start",
         json!({"type": "span.outcome_evaluation_start", "outcome_id": outcome_id, "iteration": 1}),
     );
-    apply_projection(&mut outcomes, &start_1, active.as_deref());
+    apply_projection(&mut outcomes, &start_1, active.as_deref(), true);
     assert_eq!(outcomes[0]["result"], "evaluating");
     assert_eq!(outcomes[0]["iteration"], 1);
 
@@ -299,7 +299,7 @@ fn outcome_aggregate_projects_running_evaluating_and_revision_states() {
         }),
     );
     advance_active_outcome(&mut active, &satisfied);
-    apply_projection(&mut outcomes, &satisfied, active.as_deref());
+    apply_projection(&mut outcomes, &satisfied, active.as_deref(), true);
     assert_eq!(outcomes[0]["result"], "satisfied");
     assert_eq!(outcomes[0]["completed_at"], "2026-01-01T00:00:02.000Z");
     assert!(active.is_none());
@@ -310,23 +310,35 @@ fn outcome_aggregate_projects_running_evaluating_and_revision_states() {
         json!({"type": "span.model_request_start"}),
     );
     advance_active_outcome(&mut active, &later_start);
-    apply_projection(&mut outcomes, &later_start, active.as_deref());
+    apply_projection(&mut outcomes, &later_start, active.as_deref(), true);
     assert_eq!(outcomes[0]["result"], "satisfied");
 }
 
 #[test]
-fn superseding_user_message_keeps_aggregate_unchanged_on_model_start() {
+fn superseding_user_message_converges_open_outcome_rows() {
     let mut outcomes = vec![outcome_row()];
+    outcomes[0]["result"] = json!("evaluating");
     let mut active = Some("outc_1".to_owned());
+    assert!(has_open_outcome(&outcomes));
     let message = new_event(
         "sevt_msg",
         "user.message",
-        json!({"type": "user.message", "content": [{"type": "text", "text": "new task"}]}),
+        json!({
+            "type": "user.message",
+            "processed_at": "2026-01-01T00:00:05.000Z",
+            "content": [{"type": "text", "text": "new task"}],
+        }),
     );
     advance_active_outcome(&mut active, &message);
-    apply_projection(&mut outcomes, &message, active.as_deref());
+    apply_projection(&mut outcomes, &message, active.as_deref(), true);
     assert!(active.is_none());
-    assert_eq!(outcomes[0]["result"], "pending");
+    assert_eq!(outcomes[0]["result"], "interrupted");
+    assert_eq!(
+        outcomes[0]["explanation"],
+        "outcome evaluation superseded by newer user input"
+    );
+    assert_eq!(outcomes[0]["completed_at"], "2026-01-01T00:00:05.000Z");
+    assert!(!has_open_outcome(&outcomes));
 
     let model_start = new_event(
         "sevt_model",
@@ -334,6 +346,105 @@ fn superseding_user_message_keeps_aggregate_unchanged_on_model_start() {
         json!({"type": "span.model_request_start"}),
     );
     advance_active_outcome(&mut active, &model_start);
-    apply_projection(&mut outcomes, &model_start, active.as_deref());
+    apply_projection(&mut outcomes, &model_start, active.as_deref(), true);
+    assert_eq!(outcomes[0]["result"], "interrupted");
+    assert_eq!(outcomes[0]["completed_at"], "2026-01-01T00:00:05.000Z");
+}
+
+#[test]
+fn new_define_outcome_converges_other_open_rows_and_keeps_new_entry() {
+    let mut pending = outcome_row();
+    pending["outcome_id"] = json!("outc_pending");
+    let mut running = outcome_row();
+    running["outcome_id"] = json!("outc_running");
+    running["result"] = json!("running");
+    let mut evaluating = outcome_row();
+    evaluating["outcome_id"] = json!("outc_evaluating");
+    evaluating["result"] = json!("evaluating");
+    let mut revising = outcome_row();
+    revising["outcome_id"] = json!("outc_revising");
+    revising["result"] = json!("needs_revision");
+    let mut terminal = outcome_row();
+    terminal["outcome_id"] = json!("outc_done");
+    terminal["result"] = json!("satisfied");
+    terminal["completed_at"] = json!("2026-01-01T00:00:01.000Z");
+    let new_entry = json!({
+        "type": "outcome_evaluation",
+        "outcome_id": "outc_2",
+        "description": "new work",
+        "result": "pending",
+        "iteration": 0,
+        "completed_at": null,
+        "explanation": null,
+    });
+    let mut outcomes = vec![pending, running, evaluating, revising, terminal, new_entry];
+    let mut active = Some("outc_evaluating".to_owned());
+    let define = NewSessionEvent {
+        id: "sevt_define_2".to_owned(),
+        event_type: "user.define_outcome".to_owned(),
+        payload: json!({
+            "type": "user.define_outcome",
+            "outcome_id": "outc_2",
+            "processed_at": "2026-01-01T00:00:06.000Z",
+        }),
+        thread_id: None,
+        outcome: None,
+    };
+    advance_active_outcome(&mut active, &define);
+    apply_projection(&mut outcomes, &define, active.as_deref(), true);
+    assert_eq!(active.as_deref(), Some("outc_2"));
+    for entry in &outcomes[..4] {
+        assert_eq!(entry["result"], "interrupted");
+        assert_eq!(
+            entry["explanation"],
+            "outcome evaluation superseded by newer user input"
+        );
+        assert_eq!(entry["completed_at"], "2026-01-01T00:00:06.000Z");
+    }
+    assert_eq!(outcomes[4]["result"], "satisfied");
+    assert_eq!(outcomes[4]["completed_at"], "2026-01-01T00:00:01.000Z");
+    assert_eq!(outcomes[5]["result"], "pending");
+    assert!(outcomes[5]["completed_at"].is_null());
+    assert!(has_open_outcome(&outcomes));
+}
+
+#[test]
+fn child_thread_input_does_not_converge_primary_outcome_rows() {
+    let mut outcomes = vec![outcome_row()];
+    let message = new_event(
+        "sevt_child_msg",
+        "user.message",
+        json!({
+            "type": "user.message",
+            "processed_at": "2026-01-01T00:00:05.000Z",
+            "content": [{"type": "text", "text": "child-targeted message"}],
+        }),
+    );
+    apply_projection(&mut outcomes, &message, None, false);
     assert_eq!(outcomes[0]["result"], "pending");
+    assert!(outcomes[0]["completed_at"].is_null());
+    assert!(has_open_outcome(&outcomes));
+
+    let new_row = json!({
+        "type": "outcome_evaluation",
+        "outcome_id": "outc_child_define",
+        "description": "child event",
+        "result": "pending",
+        "iteration": 0,
+        "completed_at": null,
+        "explanation": null,
+    });
+    outcomes.push(new_row);
+    let define = new_event(
+        "sevt_child_define",
+        "user.define_outcome",
+        json!({
+            "type": "user.define_outcome",
+            "outcome_id": "outc_child_define",
+            "processed_at": "2026-01-01T00:00:06.000Z",
+        }),
+    );
+    apply_projection(&mut outcomes, &define, None, false);
+    assert_eq!(outcomes[0]["result"], "pending");
+    assert_eq!(outcomes[1]["result"], "pending");
 }

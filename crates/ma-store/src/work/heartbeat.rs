@@ -250,9 +250,19 @@ impl Store {
         .await?;
         let session_id = (updated.data_type == "session").then(|| updated.data_id.clone());
         tx.commit().await?;
-        if let Some(session_id) = session_id {
-            self.wake_harness_for_session_after_commit(workspace_id, &session_id, "work_stopped")
-                .await?;
+        if let Some(session_id) = session_id
+            && let Err(error) = self
+                .wake_harness_for_session_after_commit(workspace_id, &session_id, "work_stopped")
+                .await
+        {
+            // The stopped work row is already committed; report the committed
+            // state and let the durable compensation sweep re-wake the run.
+            tracing::warn!(
+                workspace_id = %workspace_id,
+                session_id = %session_id,
+                error = %error,
+                "failed to wake harness after stopping work"
+            );
         }
         Ok(updated)
     }

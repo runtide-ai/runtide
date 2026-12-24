@@ -7,6 +7,7 @@ use secrecy::SecretString;
 use super::super::schema::{SETTINGS, spec_for_key};
 use super::super::{Config, LoadedConfig, ValueSource};
 
+mod database_timeouts;
 mod urls;
 
 pub(super) const REDACTED: &str = "<redacted>";
@@ -38,7 +39,7 @@ fn push_row(rows: &mut Vec<SettingRow>, loaded: &LoadedConfig, key: &'static str
     }
 }
 
-fn push_plain(
+pub(super) fn push_plain(
     rows: &mut Vec<SettingRow>,
     loaded: &LoadedConfig,
     key: &'static str,
@@ -131,12 +132,7 @@ fn push_database_rows(rows: &mut Vec<SettingRow>, config: &Config, loaded: &Load
         "max_connections",
         config.max_connections.to_string(),
     );
-    push_plain(
-        rows,
-        loaded,
-        "database_acquire_timeout_ms",
-        config.database_acquire_timeout_ms.to_string(),
-    );
+    database_timeouts::push_rows(rows, config, loaded);
     push_plain(
         rows,
         loaded,

@@ -20,6 +20,7 @@ pub mod events;
 #[cfg(feature = "local-runner")]
 pub mod local_runner;
 pub mod loop_guard;
+pub mod manifest;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 pub mod mcp_types;

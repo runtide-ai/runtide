@@ -557,6 +557,16 @@ async fn interrupt_during_evaluation_emits_interrupted_end() {
         ends[0]["explanation"],
         "outcome evaluation interrupted by user"
     );
+    assert_eq!(
+        ends[0]["usage"],
+        json!({
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+        }),
+        "an interrupt after judge usage was reported must keep that usage on the end span"
+    );
     let idle = events_of_type(&listing, "session.status_idle");
     assert_eq!(
         idle.last().expect("idle")["stop_reason"],

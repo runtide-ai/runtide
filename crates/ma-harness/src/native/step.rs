@@ -13,7 +13,7 @@ use crate::driver::{
 };
 use crate::loop_guard::{LoopGuardConfig, LoopGuardDecision};
 use crate::media::ResolvedMediaFile;
-use crate::model::Message;
+use crate::model::{Message, ModelUsage};
 use crate::policy::McpExposurePlan;
 use crate::provider::{ModelProviderRoute, ModelRequest, ProviderFailure};
 use crate::retry::{ProviderErrorKind, official_error_type};
@@ -97,6 +97,7 @@ pub(super) async fn recover_context_overflow(
     loop_guard: LoopGuardConfig,
     attempt: &DriverAttemptRef,
     failure: &ProviderFailure,
+    usage: Option<&ModelUsage>,
     tokens_before: u64,
     resolved_files: &HashMap<String, ResolvedMediaFile>,
 ) -> Result<OverflowRecovery, DriverError> {
@@ -113,6 +114,7 @@ pub(super) async fn recover_context_overflow(
             host.record_attempt_retry(DriverAttemptRetry {
                 attempt: attempt.clone(),
                 failure: failure.clone(),
+                usage: usage.cloned(),
             })
             .await?;
             let exposure = input.mcp_exposure.with_active_tools_cleared();
@@ -146,6 +148,7 @@ pub(super) fn failed_before_attempt(failure: ProviderFailure) -> DriverStepOutco
         attempt: None,
         failure,
         exhausted: false,
+        usage: None,
     }))
 }
 
@@ -230,6 +233,7 @@ pub(super) struct PreparedRequest {
     pub(super) system_prompt: String,
     pub(super) message_count: usize,
     pub(super) tool_count: usize,
+    pub(super) tools_sha256: String,
     pub(super) prompt_tokens: u64,
 }
 
@@ -253,6 +257,7 @@ pub(super) fn prepare_request(
                 context_overflow: false,
             },
             exhausted: false,
+            usage: None,
         })));
     }
     let cache = crate::cache::request_cache_breakpoints_with_stable_base(
@@ -299,11 +304,13 @@ pub(super) fn prepare_request(
                     context_overflow: true,
                 },
                 exhausted: false,
+                usage: None,
             })));
         }
     };
     let message_count = request_messages.len();
     let tool_count = context.tools.tools.len();
+    let tools_sha256 = crate::manifest::tools_sha256(&context.tools.tools);
     let request = Arc::new(ModelRequest {
         system: context.system.clone(),
         messages: request_messages,
@@ -317,6 +324,7 @@ pub(super) fn prepare_request(
         system_prompt: context.system,
         message_count,
         tool_count,
+        tools_sha256,
         prompt_tokens,
     })
 }

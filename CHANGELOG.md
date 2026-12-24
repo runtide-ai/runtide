@@ -9,6 +9,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- User-profile enrollment consumption (ADR 0061): public `GET /user-profiles/enrollment/{token}`
+  returns the pending minimal profile context without consuming the token, and
+  `POST /user-profiles/enrollment/{token}/complete` atomically consumes it once with a
+  `user_profile.enrollment.complete` audit row while leaving profile fields and `trust_grants`
+  unchanged. Tokens remain SHA-256-at-rest with 24-hour expiry; unknown, malformed, expired,
+  consumed, or archived-Workspace tokens return a uniform `404 not_found_error`; public responses
+  are `no-store` with server-generated request ids. Migration `0057` adds nullable `consumed_at`
+  and narrow `SECURITY DEFINER` lookup/completion functions. `MA_ENROLLMENT_BASE_URL` (with
+  server-base fallback and production HTTPS validation) separates enrollment links from other
+  public server URLs.
+
+- Minimal Dream executor (ADR 0062): background server worker claims pending or lease-expired
+  dreams with claim generations, lease renewal, bounded input collection from memory stores and
+  sessions, provider routing and timeouts, cancellation/archive fencing, budget checks, and
+  usage-ledger accounting. Completion transactionally creates a new memory store with one
+  `/dream.md` memory and records outputs/usage; failures are bounded and terminal; migration
+  `0058` adds internal lease/attempt columns and a claimable index without changing the pinned
+  Dream response shape.
+
+- Bounded PostgreSQL connection timeouts and lifetime (`MA_DATABASE_STATEMENT_TIMEOUT_MS`,
+  `MA_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS`, `MA_DATABASE_MAX_LIFETIME_MS`) applied to
+  primary, advisory-lock, background, and migration pools with validated defaults and
+  server/doctor/Helm configuration. Documentation covers timeout nesting, idempotency transaction
+  interactions, migration statement limits, and transaction-pooler startup option forwarding.
+
+- Independent deployment smoke entry points `make smoke-default-stack` and `make smoke-acp` wrap
+  the existing post-deploy acceptance scripts; they require a running configured server and are
+  documented as deployment/harness verification rather than `local-ci` prerequisites.
+
+- Bounded retention cleanup for queue auxiliary and terminal work data: `sweep_retention` now
+  deletes idle `environment_work_workers` rows (default 7 days after last poll), `session_tokens`
+  of terminal `stopped` `environment_work` once both the work terminal timestamp and any
+  `revoked_at` exceed the token window (default 7 days), and terminal `stopped` work rows
+  (default 30 days after stop), with per-workspace `retention_overrides` keys
+  `environment_work_worker_days`, `session_token_days`, and `environment_work_days`. Non-terminal
+  work (`queued`, `starting`, `active`, `stopping`) and its tokens are never deleted; each sweep
+  class is bounded by the retention batch limit, migrations `0059`-`0060` add matching concurrent
+  indexes for the worker and terminal-work cuts, and successful cleanup emits structured info logs
+  with the deleted counts.
+
 - Identity, workspace membership, invitations, context, and lifecycle (ADR 0060): OIDC human
   identity resolution creates only a global user, Workspace list/create/rename and owner-only
   archive (`POST /v1/runtide/admin/workspaces/archive`, no unarchive/delete), explicit memberships,
@@ -139,6 +179,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sessions default to `0.0` with no backfill.
 
 ### Fixed
+
+- Outcome recovery and failed-attempt usage (ADR 0063): execution loss or lease expiry during
+  outcome evaluation now re-enters evaluation in the recovered primary run instead of permanently
+  ending the outcome with an interrupted span and zero usage; only explicit user interrupts remain
+  terminal interrupted. Superseded non-terminal outcome projections converge to `interrupted`
+  without synthetic end spans, and `has_open_outcome` no longer stays stuck. Model-attempt usage
+  accumulated before failure, timeout, interrupt, or judge retry is carried through driver/judge
+  failure surfaces and committed once per attempt while the lease still permits it; lease-loss
+  stale owners surface usage on the driver error without writing, and total judge usage includes
+  retries in the ledger and session accounting.
+
+- Usage-anchor invalidation and compaction context preservation: persisted attempt manifests now
+  include deterministic system/tool fingerprints so adding memory stores, skills/memory tools, or
+  changing MCP tool definitions discards stale anchors and falls back to full prompt estimation.
+  Compaction transcripts retain `user.define_outcome` and delegated `agent.thread_message_received`
+  prompts as first-class records; checkpoint rebuild deterministically re-injects active primary
+  outcome definitions (with file rubric pointers) and child task prompts after the boundary.
+
+- Harness wake compensation and stopping reliability: child-run wake failures are retried with
+  bounded backoff and propagated instead of silently parking the parent; stopping finalize commits
+  terminal state before per-row wake attempts and a row wake failure no longer skips remaining
+  rows. A single bounded compensation sweep now covers expired workers, terminal-child threads,
+  and custom-result parks with state gating, actionable-workspace selection, and per-workspace
+  batch limits, preserving idempotency and isolation across workspaces.
+
+- Malformed tool-input errors no longer echo provider raw arguments; canonical tool-result error
+  text is bounded to 2 KiB of valid UTF-8 with deterministic middle truncation and an explicit
+  marker across native, local-runner, and server paths (including deferred MCP rejection errors).
 
 - MCP tool-call outcome-unknown handling and same-input retry authorization (ADR 0056): failures
   after `tools/call` is dispatched (timeout, disconnect, transport/service/protocol errors) and

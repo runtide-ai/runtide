@@ -28,6 +28,10 @@ const ENV_AUTO_MIGRATE: &str = "MA_AUTO_MIGRATE";
 const ENV_LOCK_CONNECTIONS: &str = "MA_IDEMPOTENCY_LOCK_CONNECTIONS";
 const ENV_MAX_CONNECTIONS: &str = "MA_DATABASE_MAX_CONNECTIONS";
 const ENV_DATABASE_ACQUIRE_TIMEOUT_MS: &str = "MA_DATABASE_ACQUIRE_TIMEOUT_MS";
+const ENV_DATABASE_STATEMENT_TIMEOUT_MS: &str = "MA_DATABASE_STATEMENT_TIMEOUT_MS";
+const ENV_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS: &str =
+    "MA_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS";
+const ENV_DATABASE_MAX_LIFETIME_MS: &str = "MA_DATABASE_MAX_LIFETIME_MS";
 const ENV_MAX_BODY_BYTES: &str = "MA_MAX_BODY_BYTES";
 const ENV_KMS_PROVIDER: &str = "MA_KMS_PROVIDER";
 const ENV_KMS_MASTER_KEY: &str = "MA_KMS_MASTER_KEY";
@@ -256,6 +260,12 @@ pub struct Config {
     pub lock_connections: u32,
     /// Time to wait for a database connection from either pool, in milliseconds.
     pub database_acquire_timeout_ms: u64,
+    /// Per-statement Postgres timeout for both pools, in milliseconds (`1..=3600000`).
+    pub database_statement_timeout_ms: u64,
+    /// Idle-in-transaction session timeout for both pools, in milliseconds (`1..=3600000`).
+    pub database_idle_in_transaction_session_timeout_ms: u64,
+    /// Maximum lifetime of pooled Postgres connections, in milliseconds (`1..=86400000`).
+    pub database_max_lifetime_ms: u64,
     /// Maximum request body size in bytes.
     pub max_body_bytes: usize,
     /// KMS provider: `local` or `vault`.
@@ -379,6 +389,15 @@ impl fmt::Debug for Config {
                 "database_acquire_timeout_ms",
                 &self.database_acquire_timeout_ms,
             )
+            .field(
+                "database_statement_timeout_ms",
+                &self.database_statement_timeout_ms,
+            )
+            .field(
+                "database_idle_in_transaction_session_timeout_ms",
+                &self.database_idle_in_transaction_session_timeout_ms,
+            )
+            .field("database_max_lifetime_ms", &self.database_max_lifetime_ms)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("kms_provider", &self.kms_provider)
             .field("kms_master_key", &redacted(&self.kms_master_key))

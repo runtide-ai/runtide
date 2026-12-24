@@ -29,6 +29,22 @@ use super::{
     ScriptedResolver, ScriptedRoute, create_agent, create_environment, create_session, events, send,
 };
 
+fn attempt_start(
+    provider_id: &str,
+    wire_model: &str,
+    message_count: usize,
+    tool_count: usize,
+) -> DriverAttemptStart {
+    DriverAttemptStart {
+        provider_id: provider_id.to_owned(),
+        wire_model: wire_model.to_owned(),
+        system_prompt: String::new(),
+        message_count,
+        tool_count,
+        tools_sha256: ma_harness::manifest::tools_sha256(&[]),
+    }
+}
+
 fn completed_step(attempt: DriverAttemptRef, output: ModelOutput) -> DriverStepOutcome {
     DriverStepOutcome::Completed(Box::new(DriverStepOutput {
         attempt,
@@ -73,16 +89,8 @@ impl HarnessDriver for EchoPluggableDriver {
         host: &dyn HarnessHost,
         input: &DriverStepInput,
     ) -> Result<DriverStepOutcome, DriverError> {
-        let attempt = match host
-            .begin_attempt(DriverAttemptStart {
-                provider_id: "echo".to_owned(),
-                wire_model: "echo-v1".to_owned(),
-                system_prompt: String::new(),
-                message_count: input.events.len(),
-                tool_count: 0,
-            })
-            .await?
-        {
+        let start = attempt_start("echo", "echo-v1", input.events.len(), 0);
+        let attempt = match host.begin_attempt(start).await? {
             AttemptStartOutcome::Started(attempt) => attempt,
             AttemptStartOutcome::Interrupted => {
                 return Ok(DriverStepOutcome::InterruptedBeforeAttempt);
@@ -132,16 +140,8 @@ impl HarnessDriver for ToolCallingDriver {
         host: &dyn HarnessHost,
         input: &DriverStepInput,
     ) -> Result<DriverStepOutcome, DriverError> {
-        let attempt = match host
-            .begin_attempt(DriverAttemptStart {
-                provider_id: "tool-driver".to_owned(),
-                wire_model: "tool-v1".to_owned(),
-                system_prompt: String::new(),
-                message_count: input.events.len(),
-                tool_count: 2,
-            })
-            .await?
-        {
+        let start = attempt_start("tool-driver", "tool-v1", input.events.len(), 2);
+        let attempt = match host.begin_attempt(start).await? {
             AttemptStartOutcome::Started(attempt) => attempt,
             AttemptStartOutcome::Interrupted => {
                 return Ok(DriverStepOutcome::InterruptedBeforeAttempt);

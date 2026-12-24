@@ -16,6 +16,30 @@ pub const DEFAULT_SESSION_METADATA_RETENTION_DAYS: i64 = 90;
 pub const DEFAULT_SESSION_EVENTS_RETENTION_DAYS: i64 = 30;
 /// Default audit log retention in days.
 pub const DEFAULT_AUDIT_LOG_RETENTION_DAYS: i64 = 180;
+/// Default retention in days for idle `environment_work_workers` records.
+///
+/// Worker rows are refreshed on every poll, so a row is deleted only after
+/// `last_polled_at` is older than this window. The window must exceed the
+/// worker poll cadence and the longest single running-work lifetime because
+/// retention must outlive any active worker; work reclamation itself depends
+/// on heartbeat TTL rather than this table.
+pub const DEFAULT_ENVIRONMENT_WORK_WORKER_RETENTION_DAYS: i64 = 7;
+/// Default retention in days for `session_tokens` belonging to terminal
+/// (`stopped`) `environment_work` rows.
+///
+/// A token is eligible only when its work's terminal timestamp
+/// (`COALESCE(stopped_at, updated_at)`) and, when present, its `revoked_at` are
+/// both older than this window. Non-terminal work tokens (`queued`, `starting`,
+/// `active`, `stopping`) are never deleted regardless of age. Retention must
+/// exceed the longest running work lifetime and stopping grace so a live
+/// claim's token cannot expire.
+pub const DEFAULT_SESSION_TOKEN_RETENTION_DAYS: i64 = 7;
+/// Default retention in days for terminal (`stopped`) `environment_work` rows.
+///
+/// Non-terminal work (`queued`, `starting`, `active`, `stopping`) is never
+/// deleted regardless of age. Retention must exceed the longest running work
+/// lifetime and stopping grace so recent run history remains queryable.
+pub const DEFAULT_ENVIRONMENT_WORK_RETENTION_DAYS: i64 = 30;
 /// Default rows considered per bounded retention/tombstone batch.
 pub const DEFAULT_RETENTION_BATCH: i64 = 100;
 /// Default maximum attempts before a tombstone stops being claimed.
@@ -33,6 +57,12 @@ pub struct RetentionPolicy {
     pub session_events_days: i64,
     /// Days before audit log rows are deleted.
     pub audit_log_days: i64,
+    /// Days after last poll before idle worker records are deleted.
+    pub environment_work_worker_days: i64,
+    /// Days before session tokens of terminal (`stopped`) work are deleted.
+    pub session_token_days: i64,
+    /// Days after terminal state before stopped work rows are deleted.
+    pub environment_work_days: i64,
 }
 
 impl Default for RetentionPolicy {
@@ -41,6 +71,9 @@ impl Default for RetentionPolicy {
             session_metadata_days: DEFAULT_SESSION_METADATA_RETENTION_DAYS,
             session_events_days: DEFAULT_SESSION_EVENTS_RETENTION_DAYS,
             audit_log_days: DEFAULT_AUDIT_LOG_RETENTION_DAYS,
+            environment_work_worker_days: DEFAULT_ENVIRONMENT_WORK_WORKER_RETENTION_DAYS,
+            session_token_days: DEFAULT_SESSION_TOKEN_RETENTION_DAYS,
+            environment_work_days: DEFAULT_ENVIRONMENT_WORK_RETENTION_DAYS,
         }
     }
 }
@@ -63,6 +96,21 @@ impl RetentionPolicy {
                 defaults.session_events_days,
             ),
             audit_log_days: override_days(overrides, "audit_log_days", defaults.audit_log_days),
+            environment_work_worker_days: override_days(
+                overrides,
+                "environment_work_worker_days",
+                defaults.environment_work_worker_days,
+            ),
+            session_token_days: override_days(
+                overrides,
+                "session_token_days",
+                defaults.session_token_days,
+            ),
+            environment_work_days: override_days(
+                overrides,
+                "environment_work_days",
+                defaults.environment_work_days,
+            ),
         }
     }
 }
@@ -86,6 +134,13 @@ pub struct RetentionSweepResult {
     pub audit_rows_deleted: u64,
     /// Expired `session.deleted` sentinel rows purged.
     pub session_deleted_events_purged: u64,
+    /// Idle `environment_work_workers` rows deleted.
+    pub work_workers_deleted: u64,
+    /// Eligible terminal-work `session_tokens` rows deleted directly
+    /// (excluding foreign-key cascade removals).
+    pub session_tokens_deleted: u64,
+    /// Terminal (`stopped`) `environment_work` rows deleted.
+    pub terminal_work_deleted: u64,
 }
 
 impl RetentionSweepResult {
@@ -96,6 +151,9 @@ impl RetentionSweepResult {
             && self.session_tombstones == 0
             && self.audit_rows_deleted == 0
             && self.session_deleted_events_purged == 0
+            && self.work_workers_deleted == 0
+            && self.session_tokens_deleted == 0
+            && self.terminal_work_deleted == 0
     }
 }
 
@@ -398,34 +456,4 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn policy_defaults_and_overrides() {
-        let defaults = RetentionPolicy::from_overrides(&json!({}));
-        assert_eq!(defaults.session_metadata_days, 90);
-        assert_eq!(defaults.session_events_days, 30);
-        assert_eq!(defaults.audit_log_days, 180);
-
-        let overridden = RetentionPolicy::from_overrides(&json!({
-            "session_metadata_days": 120,
-            "session_events_days": 45,
-            "audit_log_days": 365,
-        }));
-        assert_eq!(overridden.session_metadata_days, 120);
-        assert_eq!(overridden.session_events_days, 45);
-        assert_eq!(overridden.audit_log_days, 365);
-    }
-
-    #[test]
-    fn invalid_overrides_fall_back_to_defaults() {
-        let policy = RetentionPolicy::from_overrides(&json!({
-            "session_metadata_days": 0,
-            "session_events_days": -5,
-            "audit_log_days": "long",
-        }));
-        assert_eq!(policy, RetentionPolicy::default());
-    }
-}
+mod tests;

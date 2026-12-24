@@ -12,15 +12,19 @@ use crate::media::ResolvedMediaFile;
 use crate::policy::{McpExposurePlan, ToolCatalog};
 use crate::{HarnessError, StoredEvent};
 
+mod anchor;
 mod projection;
+mod reinjection;
 mod skills;
 
+use self::anchor::select_usage_anchor;
 use self::projection::{project_span, tool_results, user_content};
+use self::reinjection::reinject_checkpoint_context;
 pub use self::skills::SkillResource;
 use self::skills::render_skill_section;
 
 /// Internal provider attempt replay state keyed by model request start event id.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AttemptState {
     /// Provider id that produced the attempt.
     pub provider_id: String,
@@ -28,6 +32,8 @@ pub struct AttemptState {
     pub wire_model: String,
     /// Assistant message retained internally (may include reasoning/native metadata).
     pub message: Option<AssistantMessage>,
+    /// Request manifest fingerprint used to validate usage-anchor compatibility.
+    pub manifest: Option<crate::manifest::AttemptManifest>,
 }
 
 /// Memory store attached to the session, rendered into the system prompt.
@@ -381,15 +387,14 @@ pub fn derive_model_context_with_mcp_exposure(
         None => events,
     };
     let results = tool_results(slice, thread_id, resolved_files);
-    let mut anchor_source = crate::budget::latest_usage_anchor_for_thread(slice, thread_id);
-    if let (Some(source), Some(floor)) = (&anchor_source, anchor_floor_seq) {
-        let post_checkpoint = slice
-            .get(source.start_event_index)
-            .is_some_and(|event| event.seq > floor);
-        if !post_checkpoint {
-            anchor_source = None;
-        }
-    }
+    let anchor_source = select_usage_anchor(
+        slice,
+        thread_id,
+        attempts,
+        anchor_floor_seq,
+        &system,
+        &tools.tools,
+    );
     let mut anchor_prefix = None;
     let mut messages = Vec::new();
     if let Some(checkpoint) = &checkpoint {
@@ -397,6 +402,7 @@ pub fn derive_model_context_with_mcp_exposure(
             "# Conversation Summary\n\n{}",
             checkpoint.summary
         )));
+        reinject_checkpoint_context(&mut messages, events, thread_id, checkpoint, resolved_files);
     }
     let mut index = 0usize;
     while index < slice.len() {

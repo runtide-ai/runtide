@@ -65,7 +65,7 @@ envelope) and `tokio` (the async runtime the driver contract is built on).
 | `retry`                  | always        | Provider error classification and bounded retry/backoff policy with additive jitter.                |
 | `budget`                 | always        | Usage-anchored output token budgeting against the model context window.                             |
 | `cache`                  | always        | Deterministic prompt-cache breakpoint placement.                                                    |
-| `truncation`             | always        | Bounded, UTF-8-safe truncation of projected tool results.                                           |
+| `truncation`             | always        | Bounded, UTF-8-safe truncation of projected tool results and malformed tool-input error diagnostics. |
 | `compaction`             | always        | Budget trigger, safe transcript boundary, summary request, checkpoint construction.                 |
 | `loop_guard`             | always        | Runaway tool-loop detection over committed events.                                                  |
 | `driver`                 | always        | `HarnessDriver` / `HarnessHost` contract and step data types.                                       |

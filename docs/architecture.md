@@ -24,7 +24,7 @@ flowchart LR
 | `crates/ma-store`   | Postgres pools (handler pool + idempotency lock pool), migrations, resource/work/credential queries, harness persistence/leases, audit log, idempotency locks, `BlobStore` on the `object_store` crate (local filesystem + S3-compatible), `Kms` trait + local KMS, AES-256-GCM envelope helpers. |
 | `crates/ma-harness` | Provider-neutral harness core: canonical event builders, model context derivation with ordered multimodal text/image/document projection and deterministic placeholders (ADR 0046), outcome active-state/evidence/feedback and strict evaluation-span helpers (ADR 0047), tool policy, MCP Streamable HTTP client and tool registration (media-aware content mapping), retries, provider port, executable `HarnessDriver`/`HarnessHost` pluggable contract (ADR 0036) with workspace-scoped media file resolution, built-in `NativeHarnessDriver` (`native@1`) with layered context compaction checkpoints (ADR 0039), `HarnessRegistry`, and the optional `local-runner` embedded host/runner feature (ADR 0039). |
 | `crates/ma-provider` | Provider routing and Anthropic Messages adapter over pinned `opencode-ai` (agent model `effort`/`speed` propagation through typed `AnthropicOptions`, text, image/document media parts with document title/context/citations, and rich tool results, ADR 0046), multi-provider profile configuration and routing (ADR 0057), and the configured Anthropic-compatible/OpenAI-compatible Models and legacy complete API clients. |
-| `crates/ma-server`  | axum application: typed config with optional `runtide.toml` file and `config check`/`doctor` diagnostics, request pipeline (pre-auth rate limit, body limit, strict headers, credential dispatch, idempotency, no-store), HTTP handlers across all 14 implemented resource groups (including dreams/tunnels/user_profiles/complete), MCP runtime/vault resolver and OAuth refresh service, server-side web tool runtime (`web_fetch`/`web_search`, ADR 0044), outcome evaluation judge loop with rubric resolution and recovery (ADR 0047), deployment scheduler, dream executor (ADR 0062), harness scheduler, SSE streaming (shared per-session fan-out + LISTEN/NOTIFY wakeups + polling fallback + local lossy preview frames), `/healthz`, `/readyz`, `migrate`/`bootstrap` and admin HTTP client subcommands. |
+| `crates/ma-server`  | axum application: typed config with optional `runtide.toml` file and `config check`/`doctor` diagnostics, request pipeline (pre-auth rate limit, body limit, strict headers, credential dispatch, idempotency, no-store), HTTP handlers across all 14 implemented resource groups (including dreams/tunnels/user_profiles/complete), MCP runtime/vault resolver and OAuth refresh service, server-side web tool runtime (`web_fetch`/`web_search`, ADR 0044), outcome evaluation judge loop with rubric resolution and recovery (ADR 0047, ADR 0063), deployment scheduler, dream executor (ADR 0062), harness scheduler, SSE streaming (shared per-session fan-out + LISTEN/NOTIFY wakeups + polling fallback + local lossy preview frames), `/healthz`, `/readyz`, `migrate`/`bootstrap` and admin HTTP client subcommands. |
 | `crates/ma-worker`  | Separate official-protocol reference worker binary/library: poll/claim/heartbeat/stop, session event streaming, hydration of files/skills/memory stores/GitHub repositories, memory write-back, and `Sandbox` tools with local (development), container, and Kubernetes Pod (production) providers (persistent claim-labeled session containers/Pods; persistent bash shell per claim via `bash`/`restart` per ADR 0050; read-only resources mirrored outside the writable workdir). |
 
 Dependency rule: `ma-api`, `ma-domain`, and `ma-tls` are leaves; `ma-store` depends on `ma-domain` and
@@ -69,8 +69,10 @@ placeholders and never echo base64.
 `user.define_outcome` is an actionable primary-thread event that wakes the harness run and records
 a `pending` `sessions.outcome_evaluations` row. The active outcome and its next 0-indexed iteration
 are derived from the canonical event log; a new client `user.message` or a primary/broadcast
-`user.interrupt` before an iteration starts supersedes it without emitting spans (the old aggregate
-row stays at its last value), while server-written feedback messages with the exact
+`user.interrupt` before an iteration starts supersedes it without emitting spans (`user.interrupt`
+leaves the old row at its last value, while a non-feedback `user.message` or a newer
+`user.define_outcome` converges non-terminal aggregate rows to terminal `interrupted` as described
+below), while server-written feedback messages with the exact
 `<outcome_feedback iteration="N">...</outcome_feedback>` envelope do not supersede it.
 
 At the primary thread's end-of-turn the server harness evaluates the active outcome in the same
@@ -84,7 +86,11 @@ on start/ongoing spans, then the verdict; `completed_at` only for terminal
 `satisfied`/`max_iterations_reached`/`failed`/`interrupted`; `needs_revision` stays non-terminal).
 `max_iterations` defaults to 3 and clamps to 20; a `needs_revision` on the last allowed cycle
 becomes terminal `max_iterations_reached` and settles idle `end_turn` directly (no separate
-acknowledgment turn).
+acknowledgment turn). A superseded outcome emits no end span, but a non-feedback `user.message`
+or a new `user.define_outcome` converges every older non-terminal aggregate row to terminal
+`interrupted` (explanation `outcome evaluation superseded by newer user input`, `completed_at` at
+the superseding event) while keeping a newly defined outcome row open, so the aggregate never
+stays stuck `evaluating` and `has_open_outcome` no longer treats it as active.
 
 The judge calls the primary thread's agent snapshot model through the existing provider resolver
 (inheriting its `model.effort` / `model.speed` options) with a claims-are-not-proof/untrusted-tool-data system prompt, strict `{"result": "satisfied" |
@@ -99,17 +105,52 @@ stay sticky across the session trajectory. Judge explanations are trimmed and ca
 characters on end spans, aggregates, and feedback. Text rubrics use inline content; file rubrics resolve lazily per
 iteration through workspace-scoped file metadata and `BlobStore` (failures yield a `failed` verdict
 with a sanitized reason). Judge usage is recorded on the end span and in `usage_ledger` under a
-deterministic synthetic `matt_outcome_<start id suffix>` attempt key; `sessions.usage` and thread
-usage continue to aggregate harness model attempts only. Workspace budget checks include pending
-model and judge usage and take precedence over revision.
+deterministic synthetic `matt_outcome_<start id suffix>` attempt key and sums reported usage from
+failed or interrupted judge attempts across retries; `sessions.usage` and thread usage continue to
+aggregate harness model attempts only. A model attempt that fails, times out, or is interrupted
+commits the provider usage accumulated so far once in its attempt row, `span.model_request_end`,
+session usage delta, and ledger entry; retries record each attempt's own share, and crash
+recovery of an in-flight attempt keeps zero usage. The per-attempt timeout bounds provider
+connection and stream waits while event application is bounded by host I/O with the outer
+driver-step watchdog as crash fallback; multi-chunk compaction summary failures remain outside
+this accounting. Workspace budget checks include pending model and judge usage and take precedence
+over revision.
 
 A non-terminal `needs_revision` commits its end span plus a server-written feedback `user.message`
 atomically, then the harness runs the revision model turn with that feedback in context before the
 next evaluation. Evaluation is skipped while any session tool call (including parked children) is
 open and resumes when the settling result arrives. Primary interrupts during judging end the cycle
-`interrupted`; before a start span they emit no span. Recovery closes orphan start spans with a
-deterministic `interrupted` end event id and idempotent payload while settling the primary thread
-idle under the lease fence.
+`interrupted` with the accumulated judge usage; before a start span they emit no span. Execution
+loss during evaluation does not synthesize an `interrupted` end: a recovered primary run whose
+newest start span is unsettled for the active outcome re-enters evaluation with a new
+start/ongoing cycle, judge, and normal end/ledger, while an explicit pending `user.interrupt`
+closes the newest lost start as the terminal `interrupted` end with zero usage. Lease epoch
+fencing rejects stale-owner commits and repeated recovery passes do not re-enter settled outcomes
+(ADR 0063).
+
+## Context compaction and usage anchors
+
+Provider-reported usage anchors are reused only for a request whose rendered system prompt and
+exposed tool catalog match the anchored attempt's request manifest. The manifest records a
+system-prompt SHA-256, tool count, and deterministic tools SHA-256 over tool name, description,
+and canonically ordered `input_schema`; a missing manifest or any mismatch (memory-store or skill
+attachment changes the system prompt, MCP tools are added or removed, or a tool schema changes)
+discards the anchor and budgeting prices the full prompt locally. Anchors that started before the
+latest checkpoint boundary are discarded as before. The manifest remains internal attempt
+telemetry and adds no canonical event or wire fields.
+
+Compaction summaries keep `user.define_outcome` definitions (description plus rubric text, or a
+`[rubric file: <file_id>]` pointer for file rubrics) and child delegation prompts
+(`agent.thread_message_received` without `from_agent_name`) in the summarizer transcript under
+`Outcome` and `Delegated Task` sections; child result messages with `from_agent_name` stay
+excluded to avoid duplicating the delegation tool result. `user.define_outcome` is eligible as a
+safe-boundary start alongside `user.message` and model request spans. Checkpoint reconstruction
+also deterministically re-injects the latest active primary-thread outcome definition when its
+definition was summarized before the boundary and is still active (user-message supersession,
+interrupts, and terminal evaluation results exclude it), and the latest child-thread delegated
+task prompt summarized before the boundary. Re-injected messages follow the summary and precede
+the kept suffix, so usage-anchor prefix counts include them and content already in the suffix is
+never duplicated.
 
 ## ACP Lane A harness bridge
 
@@ -308,6 +349,20 @@ HTTPS public endpoints, rejecting private/localhost hosts. Example local develop
 ]
 ```
 
+## Malformed tool arguments
+
+When a provider stream reports tool input that is not valid JSON, `native@1` and the embedded
+local runner record the call as canonical `agent.tool_use` with `{}` input and
+`evaluated_permission: "deny"`, paired with an error `agent.tool_result` (`is_error: true`).
+The error text names the tool and carries only a parser summary (for example the serde error
+location); provider raw argument bytes are never echoed into the error text, persisted events, or
+subsequent model requests. Malformed-argument error text is capped at 2 KiB of valid UTF-8 with
+deterministic middle truncation and an explicit `[... truncated N of M bytes ...]` marker before
+the canonical event is written. Both the embedded local runner and the server harness apply the
+same cap before persisting driver-supplied error text. Normal tool calls, successful results,
+canonical event schemas, and
+the existing 64 KiB model-projection tool-result truncation are unchanged.
+
 ## Multiagent coordinator and session threads
 
 ADR 0045 defines the `coordinator` multiagent topology on `native@1` (`HarnessCapabilities::subagents`
@@ -388,7 +443,20 @@ step only after every call is terminal. Child completion emits idle/status/messa
 parent, and settles the delegation tool result with the child's final text (bounded to 64 KiB);
 child failures emit child-stream errors and settle the parent call with a bounded error without
 terminating the parent. Recovery resolves open delegation calls from durable child state, and a
-parent lease loss never cancels children.
+parent lease loss never cancels children. Before a parent parks on active children, recovery makes
+each child run runnable with a bounded retry that logs warnings; if a child still cannot be woken,
+the recovery pass fails and the run stays reclaimable after lease expiry instead of parking the
+parent permanently on an unclaimable child. A background compensation sweep discovers only
+workspaces with at least one actionable non-runnable parked run using the same durable-state
+predicate as its update, then sweeps each workspace in its own scoped transaction with bounded
+oldest-first batches (`FOR UPDATE SKIP LOCKED`; 100 runs per batch, up to 10 batches per workspace
+per tick). Actionable runs are `waiting_worker` claims that stopped, changed generation, or lost
+their heartbeat lease (live heartbeats are never woken), `waiting_thread` parents whose delegated
+children are all terminal with no active child run (child `idle` `requires_action` waits stay
+parked), and `waiting_custom_tool`/`waiting_confirmation` runs whose `waiting_custom_result` call
+has its canonical `user.custom_tool_result` event (the custom branch is state-gated so it never
+wakes or relabels `waiting_worker`/`waiting_thread` runs). One workspace failing is isolated, and
+normal idempotent recovery settles each woken run.
 
 For threads with MCP servers, the server harness freezes the exposure baseline and ordered active
 deferred tool state in `harness_mcp_tool_state` (`mode`, per-server classification, deferred
@@ -825,10 +893,13 @@ Every non-2xx response uses `ma_api::ApiError::envelope`. Internal error details
   lookups are read-only. Expired `idempotency_keys` rows are deleted in
   bounded `FOR UPDATE SKIP LOCKED` batches by a background maintenance task started by `ma-server`
   (every 5 minutes while serving, stopping on shutdown), and expired `stopping` environment work is
-  finalized by the background reaper every 5 seconds in workspace-scoped batches. Legacy
+  finalized by the background reaper every 5 seconds in workspace-scoped batches. Work-stop and
+  reaper finalization persist the stopped row before waking the session run; a wake failure warns
+  without rolling back the stopped row or skipping remaining reaper rows, and the compensation
+  sweep re-wakes the run later. Legacy
   single-column foreign keys covered by the composite workspace foreign keys are removed by
   migrations `0043`-`0046`, and audited index additions/redundancy removals are governed by
-  migrations `0024`-`0042` (ADR 0038). Canonical session events are mirrored to a transactional `event_outbox` by a background worker, and retention sweeps mark and physically purge expired sessions/events under workspace policy overrides with deletion tombstones recorded for restore reconciliation. `session_deleted_events` sentinel rows survive the session hard-delete cascade, are purged in bounded batches by `sweep_retention` after the workspace `session_events_days` retention window, and are removed with `session`/`session_events` tombstones by `replay_deletion_tombstones` and restore reconciliation (ADR 0048).
+  migrations `0024`-`0042` (ADR 0038). Canonical session events are mirrored to a transactional `event_outbox` by a background worker, and retention sweeps mark and physically purge expired sessions/events under workspace policy overrides with deletion tombstones recorded for restore reconciliation. `session_deleted_events` sentinel rows survive the session hard-delete cascade, are purged in bounded batches by `sweep_retention` after the workspace `session_events_days` retention window, and are removed with `session`/`session_events` tombstones by `replay_deletion_tombstones` and restore reconciliation (ADR 0048). The same bounded sweep deletes idle `environment_work_workers` rows (default 7 days after last poll), `session_tokens` belonging to terminal `stopped` work once both the work's terminal timestamp (`COALESCE(stopped_at, updated_at)`) and any `revoked_at` are older than the token window (default 7 days), and terminal `stopped` `environment_work` rows (default 30 days after stop), using the per-workspace `environment_work_worker_days`, `session_token_days`, and `environment_work_days` overrides. Non-terminal work (`queued`, `starting`, `active`, `stopping`) and its tokens are never deleted by retention; each sweep class is individually bounded by the batch limit, and while eligible tokens are pruned before terminal work deletion, cascade from terminal work deletion can additionally remove that work's remaining tokens. Queue retention windows must exceed the longest running work lifetime and stopping grace. Migrations `0059`-`0060` add concurrent indexes matching the idle-worker and terminal-work cuts and drive terminal-work token cleanup through `session_tokens_work_idx`.
 - Blobs: `BlobStore` is implemented on the `object_store` crate as `LocalBlobStore` (development,
   `object_store::local::LocalFileSystem`) and `S3BlobStore` (`object_store::aws::AmazonS3` against
   an S3-compatible endpoint, path-style with `allow_http` only for loopback development endpoints;
@@ -924,6 +995,9 @@ workspace defaults).
 | `lock_connections` | `MA_IDEMPOTENCY_LOCK_CONNECTIONS` |
 | `max_connections` | `MA_DATABASE_MAX_CONNECTIONS` |
 | `database_acquire_timeout_ms` | `MA_DATABASE_ACQUIRE_TIMEOUT_MS` |
+| `database_statement_timeout_ms` | `MA_DATABASE_STATEMENT_TIMEOUT_MS` |
+| `database_idle_in_transaction_session_timeout_ms` | `MA_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS` |
+| `database_max_lifetime_ms` | `MA_DATABASE_MAX_LIFETIME_MS` |
 | `max_body_bytes` | `MA_MAX_BODY_BYTES` |
 | `kms_provider` | `MA_KMS_PROVIDER` |
 | `kms_master_key` | `MA_KMS_MASTER_KEY` |
@@ -1050,6 +1124,9 @@ the command exits nonzero when any check fails.
 | `MA_AUTO_MIGRATE` | no | `false` | Apply migrations at startup (development only) |
 | `MA_DATABASE_MAX_CONNECTIONS` | no | `10` | Primary Postgres connection pool size per server replica |
 | `MA_DATABASE_ACQUIRE_TIMEOUT_MS` | no | `5000` | Postgres pool acquire timeout in milliseconds |
+| `MA_DATABASE_STATEMENT_TIMEOUT_MS` | no | `120000` | Per-statement timeout applied to primary and lock pool connections, in milliseconds (`1..=3600000`); bounds one running SQL statement |
+| `MA_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS` | no | `300000` | Idle-in-transaction session timeout applied to primary and lock pool connections, in milliseconds (`1..=3600000`); terminates a transaction left idle between statements |
+| `MA_DATABASE_MAX_LIFETIME_MS` | no | `1800000` | Maximum lifetime of pooled Postgres connections on both pools, in milliseconds (`1..=86400000`); pooled sessions are recycled after this lifetime |
 | `MA_DATABASE_POOL_MODE` | no | `direct` | Postgres pool topology: `direct` (direct Postgres with RLS pool hooks) or `transaction_pooler` (PgBouncer transaction pooling: prepared-statement cache disabled, transaction-local `set_config`, dedicated `MA_DATABASE_LISTEN_URL`) |
 | `MA_DATABASE_LISTEN_URL` | transaction_pooler | primary/background URL | Direct Postgres connection string dedicated to `LISTEN`/`NOTIFY`; required when `MA_DATABASE_POOL_MODE=transaction_pooler` |
 | `MA_IDEMPOTENCY_LOCK_CONNECTIONS` | no | `4` | Separate advisory-lock pool size |

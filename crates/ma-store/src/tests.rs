@@ -6,9 +6,12 @@ use std::time::Duration;
 
 use crate::identity::validate_workspace_name;
 use crate::{
-    DEFAULT_ACQUIRE_TIMEOUT_MS, DEFAULT_LOCK_CONNECTIONS, DEFAULT_MAX_CONNECTIONS,
-    DEFAULT_WORKSPACE_LIMITS_CACHE_TTL_SECONDS, DatabasePoolMode, Store, StoreConfig, StoreError,
-    applied_migrations_match, merge_metadata,
+    DEFAULT_ACQUIRE_TIMEOUT_MS, DEFAULT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
+    DEFAULT_LOCK_CONNECTIONS, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_LIFETIME_MS,
+    DEFAULT_STATEMENT_TIMEOUT_MS, DEFAULT_WORKSPACE_LIMITS_CACHE_TTL_SECONDS, DatabasePoolMode,
+    MAX_CONNECTION_LIFETIME_MS, MAX_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
+    MAX_STATEMENT_TIMEOUT_MS, Store, StoreConfig, StoreError, applied_migrations_match,
+    merge_metadata,
 };
 
 #[path = "dek/tests.rs"]
@@ -64,24 +67,122 @@ async fn store_config_defaults_and_custom_pools() {
         defaults.acquire_timeout,
         Duration::from_millis(DEFAULT_ACQUIRE_TIMEOUT_MS)
     );
+    assert_eq!(
+        defaults.statement_timeout,
+        Duration::from_millis(DEFAULT_STATEMENT_TIMEOUT_MS)
+    );
+    assert_eq!(
+        defaults.idle_in_transaction_session_timeout,
+        Duration::from_millis(DEFAULT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS)
+    );
+    assert_eq!(
+        defaults.max_lifetime,
+        Duration::from_millis(DEFAULT_MAX_LIFETIME_MS)
+    );
 
     let mut custom = StoreConfig::new("postgres://user:super-secret@localhost/runtide");
     custom.max_connections = 32;
     custom.lock_connections = 8;
     custom.acquire_timeout = Duration::from_millis(12_500);
+    custom.statement_timeout = Duration::from_secs(7);
+    custom.idle_in_transaction_session_timeout = Duration::from_secs(13);
+    custom.max_lifetime = Duration::from_secs(900);
     assert_eq!(custom.max_connections, 32);
     assert_eq!(custom.lock_connections, 8);
     assert_eq!(custom.acquire_timeout, Duration::from_millis(12_500));
+    assert_eq!(custom.statement_timeout, Duration::from_secs(7));
+    assert_eq!(
+        custom.idle_in_transaction_session_timeout,
+        Duration::from_secs(13)
+    );
+    assert_eq!(custom.max_lifetime, Duration::from_secs(900));
 
     let debug = format!("{custom:?}");
     assert!(!debug.contains("super-secret"), "{debug}");
     assert!(debug.contains("max_connections: 32"), "{debug}");
     assert!(debug.contains("lock_connections: 8"), "{debug}");
     assert!(debug.contains("acquire_timeout: 12.5s"), "{debug}");
+    assert!(debug.contains("statement_timeout: 7s"), "{debug}");
+    assert!(
+        debug.contains("idle_in_transaction_session_timeout: 13s"),
+        "{debug}"
+    );
+    assert!(debug.contains("max_lifetime: 900s"), "{debug}");
 
     let store = Store::connect_lazy_with_config(custom).expect("lazy store");
     assert!(std::ptr::eq(store.pool(), store.pool()));
     assert!(std::ptr::eq(store.lock_pool(), store.lock_pool()));
+    assert_eq!(
+        store.pool().options().get_max_lifetime(),
+        Some(Duration::from_secs(900))
+    );
+    assert_eq!(
+        store.lock_pool().options().get_max_lifetime(),
+        Some(Duration::from_secs(900))
+    );
+}
+
+fn assert_timeout_rejected(field: &str, config: StoreConfig) {
+    let error = Store::connect_lazy_with_config(config).expect_err("must reject timeout");
+    match error {
+        StoreError::Config(message) => {
+            assert!(message.contains(field), "{field}: {message}");
+        }
+        other => panic!("unexpected error for {field}: {other:?}"),
+    }
+}
+
+fn timeout_config() -> StoreConfig {
+    StoreConfig::new("postgres://localhost/runtide")
+}
+
+#[tokio::test]
+async fn store_config_rejects_zero_and_out_of_range_pool_timeouts() {
+    let mut config = timeout_config();
+    config.statement_timeout = Duration::ZERO;
+    assert_timeout_rejected("statement_timeout", config);
+
+    let mut config = timeout_config();
+    config.statement_timeout = Duration::from_micros(500);
+    assert_timeout_rejected("statement_timeout", config);
+
+    let mut config = timeout_config();
+    config.statement_timeout = Duration::from_millis(MAX_STATEMENT_TIMEOUT_MS + 1);
+    assert_timeout_rejected("statement_timeout", config);
+
+    let mut config = timeout_config();
+    config.idle_in_transaction_session_timeout = Duration::ZERO;
+    assert_timeout_rejected("idle_in_transaction_session_timeout", config);
+
+    let mut config = timeout_config();
+    config.idle_in_transaction_session_timeout =
+        Duration::from_millis(MAX_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS + 1);
+    assert_timeout_rejected("idle_in_transaction_session_timeout", config);
+
+    let mut config = timeout_config();
+    config.max_lifetime = Duration::ZERO;
+    assert_timeout_rejected("max_lifetime", config);
+
+    let mut config = timeout_config();
+    config.max_lifetime = Duration::from_millis(MAX_CONNECTION_LIFETIME_MS + 1);
+    assert_timeout_rejected("max_lifetime", config);
+
+    let mut boundary = StoreConfig::new("postgres://localhost/runtide");
+    boundary.statement_timeout = Duration::from_millis(MAX_STATEMENT_TIMEOUT_MS);
+    boundary.idle_in_transaction_session_timeout =
+        Duration::from_millis(MAX_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS);
+    boundary.max_lifetime = Duration::from_millis(MAX_CONNECTION_LIFETIME_MS);
+    Store::connect_lazy_with_config(boundary).expect("upper bounds are accepted");
+}
+
+#[tokio::test]
+async fn connect_with_config_rejects_invalid_timeouts_before_connecting() {
+    let mut config = StoreConfig::new("postgres://127.0.0.1:1/runtide");
+    config.statement_timeout = Duration::ZERO;
+    let error = Store::connect_with_config(config)
+        .await
+        .expect_err("invalid timeout must fail before connecting");
+    assert!(matches!(error, StoreError::Config(_)), "{error:?}");
 }
 
 #[test]

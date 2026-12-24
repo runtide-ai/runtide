@@ -461,8 +461,9 @@ canonical events in accordance with the official schema:
   use the strict pinned envelopes, and non-terminal revision cycles append a server-owned
   `user.message` feedback event with the exact
   `<outcome_feedback iteration="N">...</outcome_feedback>` text. `sessions.outcome_evaluations` is
-  projected from these events in the same transaction, and orphan start spans are recovered with
-  deterministic idempotent `interrupted` end events.
+  projected from these events in the same transaction; execution loss re-enters evaluation from a
+  recovered primary run (new start/ongoing cycle and normal verdict), while an explicit pending
+  `user.interrupt` closes the newest lost start as terminal `interrupted` with zero usage (ADR 0063).
 
 Live preview frames are SSE-only and match the official preview schema:
 
@@ -519,6 +520,13 @@ Rules:
   to one model response are grouped by that span pair; `span.model_request_end` carries usage and
   error state. `model_usage.input_tokens` is non-cached input with cache read/write reported
   separately; context-window usage anchors sum all input components as the inclusive prompt total.
+  An attempt that ends in a stream error, missing terminal finish, per-attempt timeout, interrupt,
+  or lease loss carries the usage accumulated so far on its driver outcome; retry, failure, and
+  interrupted-attempt commits record it once in the attempt row, `span.model_request_end`, session
+  usage delta, and ledger, while crash-recovered in-flight attempts stay zero and lease-fenced
+  stale owners cannot bill. The per-attempt timeout bounds provider connection and stream waits;
+  applying a received event (preview emission/persistence) runs outside the timeout select and is
+  bounded by host I/O deadlines, with the outer driver-step watchdog as the crash fallback.
 - `agent.message` is persisted for complete visible text content; partial stream text is never
   persisted. `agent.thinking` is persisted as a progress event when a thinking block completes,
   not as reasoning content; when the opt-in extension is enabled, one server-generated
@@ -842,8 +850,10 @@ Rules:
   canonical events (`user.define_outcome`, `user.message`, `user.interrupt`, span events); server
   feedback messages with the exact `<outcome_feedback iteration="N">...</outcome_feedback>`
   envelope do not supersede. A new client `user.message` or primary/broadcast `user.interrupt`
-  before a start span supersedes the active outcome without spans and leaves the existing row
-  unchanged.
+  before a start span supersedes the active outcome without spans; `user.interrupt` leaves the
+  existing row at its last value, while a non-feedback `user.message` converges non-terminal
+  aggregate rows to terminal `interrupted` (a newer `user.define_outcome` does the same except for
+  its own new row).
 - Evaluation runs at the primary thread's end-of-turn inside the same claimed run: the end-of-turn
   model output plus `span.outcome_evaluation_start` and one immediate
   `span.outcome_evaluation_ongoing` commit atomically, then the judge runs, then
@@ -852,10 +862,10 @@ Rules:
   absent). The session stays `running`; terminal verdicts settle idle `end_turn`.
 - `sessions.outcome_evaluations` rows start `pending`, become `running` when a primary model
   request starts while the active outcome is `pending`/`needs_revision` (agent producing or
-  revising; child model requests are ignored and superseded rows stay unchanged), become
+  revising; child model requests are ignored and superseded rows are terminal), become
   `evaluating` on evaluation start/ongoing spans, and project the end result with `completed_at`
   only for terminal verdicts. Interrupt or budget stops before a start span leave the last
-  non-terminal state (`pending`, `running`, or `needs_revision`).
+  non-terminal state (`pending`, `running`, `evaluating`, or `needs_revision`).
 - `max_iterations` defaults to 3 and clamps to 20. A `needs_revision` on the last allowed cycle
   becomes terminal `max_iterations_reached`; the turn settles idle directly (no final
   acknowledgment turn, recorded as a compatibility deviation). `needs_revision` otherwise commits
@@ -1039,11 +1049,17 @@ On acquiring a harness run lease, before any new model request:
 1. **Stale model attempt**: any `harness_model_attempts` row in `started` without a committed
    terminal span end is marked `aborted`. No partial assistant output is synthesized. If the step
    has retry budget, it is retried; otherwise the normal retry-exhausted transition is emitted.
-2. **Orphan outcome span**: any primary-thread `span.outcome_evaluation_start` without a matching
-   `span.outcome_evaluation_end` (`outcome_evaluation_start_id`) is closed with a deterministic
-   `interrupted` end event (id derived from `outcome-evaluation-interrupted:<start id>`, zero usage,
-   fixed execution-loss explanation); the commit also settles the primary thread idle `end_turn`
-   and completes the run under the lease fence so recovery does not start a new model turn.
+2. **Lost outcome evaluation**: when the newest primary-thread `span.outcome_evaluation_start` has
+   no later settling end, superseding `user.define_outcome`/non-feedback `user.message`, and the
+   active outcome still matches its `outcome_id`/`iteration`, the recovered primary run re-enters
+   evaluation (new start/ongoing cycle, judge, normal end and ledger) without a model turn. An
+   explicit pending `user.interrupt` instead closes the newest lost start with one terminal
+   `interrupted` end (user-interrupt explanation, zero usage) and settles idle/cancelled. Old
+   orphan starts are superseded rather than individually ended (ADR 0063). A superseded outcome
+   emits no end span, but its non-terminal `outcome_evaluations` rows converge to terminal
+   `interrupted` (explanation `outcome evaluation superseded by newer user input`, `completed_at`
+   at the superseding event's `processed_at`) on a non-feedback `user.message` or a new
+   `user.define_outcome` (which keeps its own new row open), matching `has_open_outcome`.
 3. **Accepted worker/client result not materialized**: if an open tool call has a matching
    `user.tool_result` / `user.custom_tool_result` and no canonical `agent.tool_result`, materialize
    one canonical result in a fenced transaction.
@@ -1066,8 +1082,9 @@ On acquiring a harness run lease, before any new model request:
    no pending model attempt, and no accepted input to process, emit `session.status_idle` with
    `end_turn` so a crash cannot strand a session.
 
-All recovery transitions are fenced by the acquired lease epoch and are idempotent; deterministic
-outcome end event ids plus canonical event dedupe make replayed outcome recovery a safe no-op.
+All recovery transitions are fenced by the acquired lease epoch and are idempotent; canonical event
+dedupe plus lease-epoch fencing make replayed outcome recovery a safe no-op, and stale owners
+cannot settle a lost evaluation cycle.
 
 ## 10. Server integration, SSE, and configuration
 
@@ -1164,7 +1181,10 @@ defined here.
   `satisfied`/`max_iterations_reached`/`failed`/`interrupted`, judge retry exhaustion and
   incomplete-evidence non-satisfaction, workspace-scoped file rubrics, synthetic ledger usage and
   budget precedence, interrupt before/after start behavior, multiagent primary-visible evidence,
-  SSE/list/replay fidelity, and deterministic idempotent orphan-span recovery.
+  SSE/list/replay fidelity, lease-lost evaluation re-entry with explicit-interrupt termination,
+  and superseded-outcome projection convergence (ADR 0063). Failed, timed-out, interrupted, and
+  child-aborted attempts retain provider usage once per attempt in attempts, spans, session usage,
+  and ledger; multi-chunk compaction summary failures remain a carve-out.
 - Two concurrent harness owners cannot both write for one session: lease epoch fencing rejects
   the stale owner and no stale event is appended. Stale worker claim results return `412` and do
   not alter the session.

@@ -306,7 +306,19 @@ Explicit `DELETE /v1/sessions/{id}` still removes the session immediately and re
 and `session` tombstones for terminal/archived sessions past the workspace's effective retention
 policy (defaults: 30 days session events, 90 days session metadata, 180 days audit logs), deletes
 expired audit rows in bounded batches during the sweep with an audit record, and processes
-tombstones asynchronously with attempts, retries, failure records, and audit entries. Background
+tombstones asynchronously with attempts, retries, failure records, and audit entries. The sweep
+also deletes idle `environment_work_workers` rows (default 7 days after last poll), `session_tokens`
+belonging to terminal `stopped` work once both the work's terminal timestamp
+(`COALESCE(stopped_at, updated_at)`) and any `revoked_at` are older than the token window (default
+7 days; `revoked_at` is the token-level time source when set), and terminal `stopped`
+`environment_work` rows (default 30 days after stop). Each sweep class is individually bounded by
+the batch limit, though deleting terminal work can also cascade that work's remaining tokens beyond
+the token batch count. All windows are overridable per workspace with
+`environment_work_worker_days`, `session_token_days`, and `environment_work_days`. Keep
+`environment_work_days >= session_token_days` so terminal-work deletion does not cascade a token
+before its token window elapses. Non-terminal work
+(`queued`, `starting`, `active`, `stopping`) and its tokens are never deleted; queue retention
+windows must exceed the longest running work lifetime and stopping grace. Background
 workers connect with `MA_DATABASE_BACKGROUND_URL` (falling back to `MA_DATABASE_URL`) and the
 retention sweep interval is configured by `MA_RETENTION_INTERVAL_SECONDS` (default 300). Explicit
 session deletion also records a strict `session.deleted` sentinel in `session_deleted_events` for

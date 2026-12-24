@@ -110,6 +110,7 @@ impl AcpBridgeDriver {
                     if !host.renew_lease().await? {
                         return Err(DriverError::LeaseLost {
                             stage: "while opening ACP transport",
+                            usage: None,
                         });
                     }
                 }
@@ -142,6 +143,7 @@ impl AcpBridgeDriver {
                 cleanup_stream(&mut *stream, "lease_lost").await;
                 Err(DriverError::LeaseLost {
                     stage: "while starting ACP prompt",
+                    usage: None,
                 })
             }
             StartPromptOutcome::Interrupted => {
@@ -194,6 +196,7 @@ impl AcpBridgeDriver {
                         cleanup_stream(&mut *stream, "lease_lost").await;
                         return Err(DriverError::LeaseLost {
                             stage: "while streaming ACP transport",
+                            usage: None,
                         });
                     }
                 }

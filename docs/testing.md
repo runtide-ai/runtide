@@ -75,6 +75,13 @@ container image build/scan, and secrets scan) still require PR CI before merge.
   foreign keys after backfill.
 - `crates/ma-server/tests/maintenance.rs` verifies that expired `idempotency_keys` rows are pruned
   in bounded batches while live rows remain.
+- `crates/ma-store/tests/operations/retention_sweep.rs`,
+  `operations/work_retention.rs`, `operations/work_retention_plan.rs`, and
+  `operations/work_retention_rls.rs` cover bounded session/audit retention and
+  queue-helper/terminal-work retention against real PostgreSQL (threshold edges, non-terminal
+  state preservation, oldest-first batch limits, idempotent repeats, per-workspace policy
+  overrides, index/EXPLAIN plan checks, and forced-RLS workspace scope);
+  `crates/ma-server/tests/retention_lifecycle.rs` covers the HTTP lifecycle.
 
 ## Identity and workspace test gates
 
@@ -145,6 +152,40 @@ Tests assert observable behavior and durable contracts rather than implementatio
   and persistence behavior in database integration tests. Authentication, billing, permissions,
   SSE framing, and interrupts include at least one end-to-end test where the control plane,
   persistence, and HTTP/SSE surfaces meet.
+- **Compaction and usage-anchor regressions are covered at unit and DB layers.** Unit suites
+  (`crates/ma-harness/src/tests/budget.rs`, `compaction_anchor.rs`, `context_compaction.rs`) cover
+  unchanged-manifest anchor reuse, memory-store/skill/MCP tool-count/same-count schema
+  invalidation, checkpoint-boundary anchor rebaselining, outcome/delegated-task transcript
+  serialization with boundary-tag escaping, active-outcome and child-task re-injection across
+  checkpoints, safe boundaries starting at outcomes, and revision feedback after evaluation.
+  Database suites (`crates/ma-server/tests/harness_incremental.rs`) cover persisted attempt
+  manifests, checkpoints, and outcome evaluation against real Postgres.
+- **Tool-input error diagnostics stay bounded.** Tests assert malformed tool arguments keep the
+  tool name and a parser summary, never echo raw provider arguments into error text, canonical
+  `agent.tool_result` payloads, or later model requests, and stay within the 2 KiB error-text
+  budget; see `crates/ma-harness/src/tests/truncation.rs`,
+  `crates/ma-harness/src/tests/native_streaming.rs`, and
+  `crates/ma-server/tests/harness_turns.rs`.
+- **Harness wake compensation is fault-injected.** `crates/ma-server/tests/harness_recovery_faults/wake_suite.rs`
+  runs PostgreSQL trigger faults against a fresh temporary database: a child-run wake that fails
+  once and succeeds on retry, a persistent child wake failure that must leave the parent run
+  reclaimable instead of parked, a failed second-row wake in a three-row stopping reaper batch that
+  must not skip the third row or roll back finalized work, and a failed post-commit stop wake that
+  still returns the committed stopped row. The same suite verifies the compensation sweep wakes
+  expired `waiting_worker`, terminal-child `waiting_thread`, and custom-result parks
+  (`waiting_custom_tool`/`waiting_confirmation`) whose canonical result exists, never wakes a live worker heartbeat, keeps `idle` `requires_action`
+  children parked, respects per-workspace batch caps while eventually waking every eligible run,
+  gates the custom-result branch away from `waiting_worker`, isolates a failing workspace from the
+  remaining workspaces (multi-workspace `wake_isolation` case), and stays idempotent when repeated.
+- **Outcome recovery and failed attempt usage (ADR 0063).** Real-PostgreSQL tests cover lease loss
+  during outcome evaluation re-entering evaluation to a normal verdict, explicit pending interrupts
+  closing a lost cycle as terminal `interrupted`, multiple orphan starts resolving once under
+  lease fencing, and failed, timed-out, interrupted, child-aborted, and judge-retry attempts
+  committing accumulated usage once to attempts, spans, session usage, and ledger; see
+  `crates/ma-server/tests/harness_incremental/outcomes_reevaluation.rs`,
+  `crates/ma-server/tests/harness_incremental/outcomes_recovery.rs`,
+  `crates/ma-server/tests/harness_incremental/attempt_usage.rs`, and
+  `crates/ma-harness/src/tests/native_failures.rs`.
 - **Test code follows repository hygiene.** New tests use existing suites and shared helpers,
   remain deterministic without fixed sleeps, avoid tautological assertions and implementation-only
   defaults, and live in `crates/*/tests/` or dedicated test modules rather than growing grandfathered
@@ -227,11 +268,18 @@ cluster they perform local syntax, configuration, and prerequisite checks.
 | Area | Command | Checks / target requirement |
 | --- | --- | --- |
 | Production deployment | `bash scripts/validate-production-deployment.sh --mode k8s --k8s-namespace NS --k8s-release RELEASE --server-url https://... --worker-probe-url http://127.0.0.1:9090 --output FILE` (also `env`/`compose` modes; loopback `http` is for port-forward tunnels, otherwise `https`) | Production profile env/values, database role properties and forced RLS, migration checksums, `/healthz`/`/readyz`/authenticated metrics, optional worker probe `/healthz`/`/readyz`/`/metrics`, replicas, probes, PDBs, rollout strategy, and endpoints; target cluster/DB/Vault/S3/runtime required for live checks. |
-| Default-stack session smoke | `MA_API_KEY=... MA_BASE_URL=https://... SMOKE_ENVIRONMENT_ID=env_... SMOKE_REQUIRE_TOOL=true scripts/smoke-default-stack.sh` | Creates an Agent/Session, consumes SSE with event-log fallback, waits for terminal session status, and requires assistant output plus worker tool result evidence when `SMOKE_REQUIRE_TOOL=true`; creates resources and requires a configured model provider/worker. |
+| Default-stack session smoke | `MA_API_KEY=... MA_BASE_URL=https://... SMOKE_ENVIRONMENT_ID=env_... SMOKE_REQUIRE_TOOL=true make smoke-default-stack` | Creates an Agent/Session, consumes SSE with event-log fallback, waits for terminal session status, and requires assistant output plus worker tool result evidence when `SMOKE_REQUIRE_TOOL=true`; creates resources and requires a configured model provider/worker. |
+| ACP harness smoke | `MA_API_KEY=... ACP_HARNESS_ID=... ACP_COMMAND=/abs/path make smoke-acp` | Verifies a registered Zed ACP v1 `server_loop` harness, creates an Agent/Session, checks prompt output, mid-turn `user.interrupt`, event stream, and residual child-process cleanup; requires a running server configured with the external ACP command. |
 | Zero-downtime upgrade/rollback | `bash scripts/upgrade-runtide.sh upgrade --namespace NS --release RELEASE --values FILE --image-digest sha256:... --server-url https://... --evidence-dir DIR` and `... rollback` | Enables the Helm migration hook, continuously probes health/readiness, waits for rollouts, verifies the migration Job, and writes evidence files; target Kubernetes/Helm cluster required. |
 | Container sandbox | `bash scripts/validate-sandbox.sh --image <ref> --evidence-out FILE` | Runs the ignored `production_sandbox_validation` harness against the configured container runtime/image for limits, read-only mounts, egress denial, path confinement, timeout/cancel cleanup, and cleanup ownership; target runtime required. The local sandbox is never selected. |
 | Backup set and PITR | `scripts/backup-set.sh`, `scripts/verify-backup-set.sh`, `scripts/pitr-archive.sh`, `scripts/pitr-basebackup.sh`, `scripts/pitr-restore.sh` | Complete backup sets with manifest/checksums/blob/KMS reference, WAL archiving helper, verified base backups, and PITR staging; `deploy/backup/` provides Kubernetes CronJob/PVC/ConfigMap templates. |
 | Restore/drill | `scripts/restore-postgres.sh`, `scripts/restore-drill.sh --backup-set DIR --report FILE` | Empty-target restore with tombstone reconciliation and a temporary-database drill that writes a `runtide.restore-drill.v1` JSON report with measured timing and RPO/RTO notes; target implementation of scheduling, offsite copy, WAL archive, and blob/KMS recovery remains operator evidence. |
+
+`make smoke-default-stack` and `make smoke-acp` are post-deploy acceptance smokes, not part of
+`local-ci` or default pull-request CI: they require a running configured server, model provider,
+and (for ACP) an external harness process. Use them after deployment or quickstart; `local-ci`
+continues to cover repository checks, full tests, migrations, and coverage without external
+harness binaries.
 
 Capacity and failure evidence classes — release-build measurements, functional test coverage, and
 target-hardware/sandbox measurement gaps — are summarized in

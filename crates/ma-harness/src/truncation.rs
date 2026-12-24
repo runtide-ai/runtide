@@ -1,14 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Bounded, UTF-8-safe truncation for projected tool results.
+//! Bounded, UTF-8-safe truncation for projected tool results and tool-input error diagnostics.
 //!
-//! Truncation happens only on the projection path into [`crate::provider::ModelRequest`];
-//! canonical `session_events` rows are never rewritten.
+//! Projection truncation happens only on the path into [`crate::provider::ModelRequest`];
+//! canonical `session_events` rows are never rewritten. Malformed tool arguments are bounded
+//! when their error text is constructed so the raw provider argument string never enters
+//! canonical events or model requests.
 
 /// Maximum bytes of one projected tool result sent to the model.
 pub const MAX_PROJECTED_TOOL_RESULT_BYTES: usize = 64 * 1024;
+/// Maximum bytes of error text written to a canonical tool-result event for malformed tool
+/// arguments.
+pub const MAX_TOOL_ERROR_TEXT_BYTES: usize = 2 * 1024;
+/// Maximum bytes of a tool name embedded in malformed-argument diagnostics.
+const MAX_TOOL_NAME_BYTES: usize = 128;
+/// Maximum bytes of the parser summary embedded in malformed-argument diagnostics.
+const MAX_PARSE_SUMMARY_BYTES: usize = 512;
 /// Upper bound reserved for the truncation marker inside `max_bytes`.
 const MARKER_RESERVE_BYTES: usize = 128;
+
+/// Builds the bounded diagnostic error message for malformed tool arguments.
+///
+/// The message names the tool and includes a safe parser summary produced by re-parsing the
+/// argument string; raw argument text is never echoed. The result is deterministic, valid UTF-8,
+/// and middle-truncated with an explicit marker when it exceeds [`MAX_TOOL_ERROR_TEXT_BYTES`].
+#[must_use]
+pub fn tool_input_error_message(tool_name: &str, raw: &str) -> String {
+    let name = utf8_prefix(tool_name, MAX_TOOL_NAME_BYTES);
+    let message = match serde_json::from_str::<serde::de::IgnoredAny>(raw) {
+        Err(error) => {
+            let summary = truncate_middle(&error.to_string(), MAX_PARSE_SUMMARY_BYTES);
+            format!("Invalid tool arguments for tool {name:?}: input is not valid JSON ({summary})")
+        }
+        Ok(_) => format!("Invalid tool arguments for tool {name:?}: input must be a JSON object"),
+    };
+    truncate_tool_error_text(&message)
+}
+
+/// Bounds an error result text for malformed tool arguments to [`MAX_TOOL_ERROR_TEXT_BYTES`]
+/// using UTF-8-safe middle truncation with an explicit marker.
+#[must_use]
+pub fn truncate_tool_error_text(text: &str) -> String {
+    truncate_middle(text, MAX_TOOL_ERROR_TEXT_BYTES)
+}
 
 /// Truncates an oversized tool result while keeping its head and tail.
 ///

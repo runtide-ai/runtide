@@ -13,11 +13,13 @@ use serde_json::{Value, json};
 
 use super::event;
 use crate::StoredEvent;
+use crate::context::AttemptState;
 use crate::driver::{
     AttemptStartOutcome, DriverAttemptRef, DriverAttemptRetry, DriverAttemptStart, DriverError,
     DriverStepInput, DriverStepOutcome, HarnessDriver, HarnessHost,
 };
 use crate::loop_guard::{LoopGuardConfig, LoopGuardDecision, evaluate, evaluate_for_thread};
+use crate::manifest::AttemptManifest;
 use crate::model::{
     FinishDetails, FinishEvent, FinishReason, Message, ModelEventStream, ModelStreamEvent,
 };
@@ -560,7 +562,21 @@ async fn context_overflow_fails_before_begin_attempt() {
             }),
         ),
     ];
-    let input = step_input(events);
+    let mut input = step_input(events);
+    let catalog = crate::policy::ToolCatalog::from_snapshot(&input.agent_snapshot);
+    input.attempts.insert(
+        "s1".to_owned(),
+        AttemptState {
+            provider_id: "mock".to_owned(),
+            wire_model: "claude-sonnet-4-6".to_owned(),
+            message: None,
+            manifest: Some(AttemptManifest {
+                system_sha256: Some(crate::manifest::system_sha256("")),
+                tool_count: Some(catalog.tools.len()),
+                tools_sha256: Some(crate::manifest::tools_sha256(&catalog.tools)),
+            }),
+        },
+    );
 
     let outcome = NativeHarnessDriver::default()
         .execute_step(&host, &input)

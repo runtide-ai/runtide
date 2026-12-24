@@ -33,6 +33,7 @@ mod mutation_guard;
 mod notifications;
 pub mod outbox;
 mod pagination;
+mod pool_config;
 mod previews;
 pub mod principal;
 mod principal_writes;
@@ -58,6 +59,11 @@ pub use dek::{
     DEFAULT_REENCRYPT_BATCH_SIZE, DekReencryptionBatchReport, WorkspaceKeyVersionMetadata,
 };
 pub use notifications::SessionEventNotice;
+pub use pool_config::{
+    DEFAULT_ACQUIRE_TIMEOUT_MS, DEFAULT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
+    DEFAULT_MAX_LIFETIME_MS, DEFAULT_STATEMENT_TIMEOUT_MS, MAX_CONNECTION_LIFETIME_MS,
+    MAX_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS, MAX_STATEMENT_TIMEOUT_MS,
+};
 pub use previews::{SessionPreview, SessionPreviewFrame, SessionPreviewSubscription};
 pub use rls::ScopedConn;
 pub use store_error::StoreError;
@@ -69,7 +75,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ma_domain::ErrorCode;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::PgConnectOptions;
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 
@@ -80,8 +86,6 @@ use crate::notifications::NotificationHub;
 pub const DEFAULT_MAX_CONNECTIONS: u32 = 10;
 /// Default idempotency lock pool size.
 pub const DEFAULT_LOCK_CONNECTIONS: u32 = 4;
-/// Default time to wait for a connection from either pool, in milliseconds.
-pub const DEFAULT_ACQUIRE_TIMEOUT_MS: u64 = 5_000;
 
 /// Connection pool topology mode for PostgreSQL (`MA_DATABASE_POOL_MODE`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -146,6 +150,26 @@ pub struct StoreConfig {
     pub lock_connections: u32,
     /// Time to wait for a connection from either pool.
     pub acquire_timeout: Duration,
+    /// Per-statement timeout applied to every connection on both pools.
+    ///
+    /// Must be 1 ms..=`MAX_STATEMENT_TIMEOUT_MS`; defaults to
+    /// `DEFAULT_STATEMENT_TIMEOUT_MS` (2 minutes), above the 5-second acquire
+    /// timeout and below `idle_in_transaction_session_timeout`.
+    pub statement_timeout: Duration,
+    /// PostgreSQL `idle_in_transaction_session_timeout` applied to both pools.
+    ///
+    /// Must be 1 ms..=`MAX_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS`; defaults
+    /// to `DEFAULT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS` (5 minutes) so an
+    /// open transaction left idle between statements is terminated after the
+    /// 2-minute statement timeout window and before `max_lifetime`.
+    pub idle_in_transaction_session_timeout: Duration,
+    /// Maximum lifetime of pooled connections on both pools.
+    ///
+    /// Must be 1 ms..=`MAX_CONNECTION_LIFETIME_MS`; defaults to
+    /// `DEFAULT_MAX_LIFETIME_MS` (30 minutes), above the statement and
+    /// idle-in-transaction timeouts so sessions rotate without interrupting
+    /// in-flight work.
+    pub max_lifetime: Duration,
     /// TTL for the in-process zeroizing DEK cache (`Duration::ZERO` disables caching).
     pub dek_cache_ttl: Duration,
     /// TTL for the bounded workspace-limits cache (`Duration::ZERO` disables caching).
@@ -163,6 +187,11 @@ impl StoreConfig {
             max_connections: DEFAULT_MAX_CONNECTIONS,
             lock_connections: DEFAULT_LOCK_CONNECTIONS,
             acquire_timeout: Duration::from_millis(DEFAULT_ACQUIRE_TIMEOUT_MS),
+            statement_timeout: Duration::from_millis(DEFAULT_STATEMENT_TIMEOUT_MS),
+            idle_in_transaction_session_timeout: Duration::from_millis(
+                DEFAULT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
+            ),
+            max_lifetime: Duration::from_millis(DEFAULT_MAX_LIFETIME_MS),
             dek_cache_ttl: Duration::from_secs(DEFAULT_DEK_CACHE_TTL_SECONDS),
             workspace_limits_cache_ttl: Duration::from_secs(
                 DEFAULT_WORKSPACE_LIMITS_CACHE_TTL_SECONDS,
@@ -185,6 +214,12 @@ impl fmt::Debug for StoreConfig {
             .field("max_connections", &self.max_connections)
             .field("lock_connections", &self.lock_connections)
             .field("acquire_timeout", &self.acquire_timeout)
+            .field("statement_timeout", &self.statement_timeout)
+            .field(
+                "idle_in_transaction_session_timeout",
+                &self.idle_in_transaction_session_timeout,
+            )
+            .field("max_lifetime", &self.max_lifetime)
             .field("dek_cache_ttl", &self.dek_cache_ttl)
             .field(
                 "workspace_limits_cache_ttl",
@@ -254,23 +289,20 @@ impl Store {
 
     /// Connects both pools using `config`.
     pub async fn connect_with_config(config: StoreConfig) -> Result<Self, StoreError> {
+        pool_config::validate(&config)?;
         let listen_database_url = resolve_listen_url(&config)?;
-        let main_options = parse_options(&config.database_url, config.pool_mode)?;
+        let main_options = pool_config::parse_options(&config)?;
         let effective_rls_hooks =
             config.pool_mode == DatabasePoolMode::Direct && config.rls_pool_hooks;
-        let main_pool_options = PgPoolOptions::new()
-            .max_connections(config.max_connections)
-            .acquire_timeout(config.acquire_timeout);
+        let main_pool_options = pool_config::pool_options(&config, config.max_connections);
         let main_pool_options = if effective_rls_hooks {
             rls::install_pool_hooks(main_pool_options)
         } else {
             main_pool_options
         };
         let pool = main_pool_options.connect_with(main_options).await?;
-        let lock_options = parse_options(&config.database_url, config.pool_mode)?;
-        let lock_pool = PgPoolOptions::new()
-            .max_connections(config.lock_connections)
-            .acquire_timeout(config.acquire_timeout)
+        let lock_options = pool_config::parse_options(&config)?;
+        let lock_pool = pool_config::pool_options(&config, config.lock_connections)
             .connect_lazy_with(lock_options);
         Ok(Self {
             pool,
@@ -300,23 +332,20 @@ impl Store {
 
     /// Creates lazy pools using `config`.
     pub fn connect_lazy_with_config(config: StoreConfig) -> Result<Self, StoreError> {
+        pool_config::validate(&config)?;
         let listen_database_url = resolve_listen_url(&config)?;
-        let main_options = parse_options(&config.database_url, config.pool_mode)?;
+        let main_options = pool_config::parse_options(&config)?;
         let effective_rls_hooks =
             config.pool_mode == DatabasePoolMode::Direct && config.rls_pool_hooks;
-        let main_pool_options = PgPoolOptions::new()
-            .max_connections(config.max_connections)
-            .acquire_timeout(config.acquire_timeout);
+        let main_pool_options = pool_config::pool_options(&config, config.max_connections);
         let main_pool_options = if effective_rls_hooks {
             rls::install_pool_hooks(main_pool_options)
         } else {
             main_pool_options
         };
         let pool = main_pool_options.connect_lazy_with(main_options);
-        let lock_options = parse_options(&config.database_url, config.pool_mode)?;
-        let lock_pool = PgPoolOptions::new()
-            .max_connections(config.lock_connections)
-            .acquire_timeout(config.acquire_timeout)
+        let lock_options = pool_config::parse_options(&config)?;
+        let lock_pool = pool_config::pool_options(&config, config.lock_connections)
             .connect_lazy_with(lock_options);
         Ok(Self {
             pool,
@@ -517,18 +546,6 @@ fn resolve_listen_url(config: &StoreConfig) -> Result<String, StoreError> {
         ));
     }
     Ok(config.database_url.clone())
-}
-
-fn parse_options(
-    database_url: &str,
-    pool_mode: DatabasePoolMode,
-) -> Result<PgConnectOptions, StoreError> {
-    let options = PgConnectOptions::from_str(database_url)
-        .map_err(|error| StoreError::Config(error.to_string()))?;
-    match pool_mode {
-        DatabasePoolMode::Direct => Ok(options),
-        DatabasePoolMode::TransactionPooler => Ok(options.statement_cache_capacity(0)),
-    }
 }
 #[cfg(test)]
 mod tests;

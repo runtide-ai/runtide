@@ -3,6 +3,7 @@
 //! Classifies model tool calls into built-in, custom, MCP, and web families.
 
 use ma_harness::events;
+use ma_harness::truncation;
 use std::collections::HashSet;
 
 use ma_harness::policy::{
@@ -167,9 +168,9 @@ impl ToolCallCollector<'_> {
         let id = draft.id.clone();
         evs.push(new_event(draft));
         let error_text = if mcp_binding.is_some() && !self.context.is_mcp_exposed(&tool_call.name) {
-            deferred_mcp_not_active_message(&tool_call.name)
+            truncation::truncate_tool_error_text(&deferred_mcp_not_active_message(&tool_call.name))
         } else {
-            error.to_owned()
+            truncation::truncate_tool_error_text(error)
         };
         let result = if family == "mcp" {
             events::agent_mcp_tool_result(&id, &mcp_text_content(&error_text), true, self.ts)

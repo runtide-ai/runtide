@@ -33,7 +33,7 @@ use crate::local_runner::{
 use crate::model::{
     FinishDetails, FinishEvent, FinishReason, ModelEventStream, ModelStreamEvent, ModelUsage,
     ReasoningDeltaEvent, ReasoningEndEvent, ReasoningStartEvent, TextDeltaEvent, TextEndEvent,
-    TextStartEvent,
+    TextStartEvent, ToolInputErrorEvent,
 };
 use crate::native::NativeHarnessDriver;
 use crate::provider::ToolCallOutput;
@@ -60,6 +60,8 @@ pub(super) enum Scripted {
     Hang,
     /// Streams a text block, then never yields another event or the end of the stream.
     Stall(&'static str),
+    /// Streams a malformed tool-call argument error for one tool call.
+    InvalidTool { name: String, raw: String },
 }
 
 impl Scripted {
@@ -88,6 +90,14 @@ impl Scripted {
                 ];
                 events.extend(text_blocks(&[text]));
                 events
+            }
+            Scripted::InvalidTool { name, raw } => {
+                vec![ModelStreamEvent::ToolInputError(ToolInputErrorEvent {
+                    id: "call_invalid".to_owned(),
+                    name: name.clone(),
+                    namespace: None,
+                    raw: raw.clone(),
+                })]
             }
             Scripted::Fail(_) | Scripted::Hang => Vec::new(),
         }
@@ -218,17 +228,19 @@ pub(super) struct HookedHost {
     interrupt_on_retry: bool,
     lose_lease_on_retry: bool,
     lose_lease_after_preview: bool,
+    interrupt_after_preview: bool,
 }
 
 impl HookedHost {
-    pub(super) fn new(route: Arc<ScriptedRoute>) -> Self {
+    pub(super) fn new<R: ModelProviderRoute + 'static>(route: Arc<R>) -> Self {
         Self {
-            inner: InMemoryHost::new(route as Arc<dyn ModelProviderRoute>).into(),
+            inner: InMemoryHost::new(route).into(),
             lease_lost: AtomicBool::new(false),
             lease_renew_interval: Duration::from_secs(5),
             interrupt_on_retry: false,
             lose_lease_on_retry: false,
             lose_lease_after_preview: false,
+            interrupt_after_preview: false,
         }
     }
 
@@ -253,6 +265,12 @@ impl HookedHost {
     /// Reports the lease lost from the first renewal after the provider started answering.
     pub(super) fn lose_lease_after_preview(mut self) -> Self {
         self.lose_lease_after_preview = true;
+        self
+    }
+
+    /// Raises `user.interrupt` from inside the first preview while streaming.
+    pub(super) fn interrupt_after_preview(mut self) -> Self {
+        self.interrupt_after_preview = true;
         self
     }
 
@@ -300,6 +318,9 @@ impl HarnessHost for HookedHost {
     async fn emit_preview(&self, event: &str, data: Value) {
         if self.lose_lease_after_preview {
             self.lease_lost.store(true, Ordering::SeqCst);
+        }
+        if self.interrupt_after_preview {
+            self.inner.cancel_token().cancel();
         }
         self.inner.emit_preview(event, data).await;
     }
@@ -689,8 +710,13 @@ async fn pending_interrupt_aborts_an_attempt_while_resuming_from_requires_action
     let outcome = drive(&host, &input).await.expect("step");
     let start = only(&host.events(), "span.model_request_start").id.clone();
     match outcome {
-        DriverStepOutcome::InterruptedAttempt(attempt) => {
-            assert_eq!(attempt.start_id, start);
+        DriverStepOutcome::InterruptedAttempt(interrupted) => {
+            assert_eq!(interrupted.attempt.start_id, start);
+            let usage = interrupted.usage.as_ref();
+            assert_eq!(
+                usage.map(|usage| (usage.input_tokens, usage.output_tokens)),
+                Some((Some(20), Some(5)))
+            );
         }
         other => panic!("expected interrupted-attempt outcome, got {other:?}"),
     }
@@ -711,8 +737,13 @@ async fn pending_interrupt_aborts_the_attempt_when_not_resuming_from_requires_ac
     let outcome = drive(&host, &input).await.expect("step");
     let start = only(&host.events(), "span.model_request_start").id.clone();
     match outcome {
-        DriverStepOutcome::InterruptedAttempt(attempt) => {
-            assert_eq!(attempt.start_id, start);
+        DriverStepOutcome::InterruptedAttempt(interrupted) => {
+            assert_eq!(interrupted.attempt.start_id, start);
+            let usage = interrupted.usage.as_ref();
+            assert_eq!(
+                usage.map(|usage| (usage.input_tokens, usage.output_tokens)),
+                Some((Some(20), Some(5)))
+            );
         }
         other => panic!("expected interrupted-attempt outcome, got {other:?}"),
     }

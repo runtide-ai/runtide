@@ -85,13 +85,22 @@ impl Store {
                 .await?;
             tx.commit().await?;
             for (data_type, data_id) in &rows {
-                if data_type == "session" {
-                    self.wake_harness_for_session_after_commit(
-                        &workspace_id,
-                        data_id,
-                        "work_stopped",
-                    )
-                    .await?;
+                if data_type != "session" {
+                    continue;
+                }
+                if let Err(error) = self
+                    .wake_harness_for_session_after_commit(&workspace_id, data_id, "work_stopped")
+                    .await
+                {
+                    // The finalized work row is already committed; a failed
+                    // wake must not abort the remaining rows. The durable
+                    // compensation sweep re-wakes the parked run later.
+                    tracing::warn!(
+                        workspace_id = %workspace_id,
+                        session_id = %data_id,
+                        error = %error,
+                        "failed to wake harness after finalizing stopped work"
+                    );
                 }
             }
             total += u64::try_from(rows.len()).unwrap_or(u64::MAX);

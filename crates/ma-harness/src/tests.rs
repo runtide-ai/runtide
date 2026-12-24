@@ -33,6 +33,7 @@ mod compaction_anchor;
 mod compaction_driver;
 mod compaction_guard;
 mod content;
+mod context_compaction;
 #[cfg(feature = "local-runner")]
 mod local_runner;
 #[cfg(feature = "local-runner")]
@@ -259,6 +260,7 @@ fn context_derivation_replays_reasoning_only_for_matching_route() {
             provider_id: "mock".to_owned(),
             wire_model: "model".to_owned(),
             message: Some(message),
+            manifest: None,
         },
     );
     let snapshot = json!({"system": "", "tools": []});
@@ -349,6 +351,7 @@ fn interrupted_span_projects_no_partial_assistant_message() {
             provider_id: "mock".to_owned(),
             wire_model: "model".to_owned(),
             message: None,
+            manifest: None,
         },
     );
     let snapshot = json!({"system": "be helpful", "tools": []});

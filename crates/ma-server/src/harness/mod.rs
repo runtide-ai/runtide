@@ -77,7 +77,17 @@ pub(super) struct StepRuntimeSettings {
 impl From<DriverError> for HarnessError {
     fn from(error: DriverError) -> Self {
         match error {
-            DriverError::LeaseLost { stage } => Self::LeaseLost { stage },
+            DriverError::LeaseLost { stage, usage } => {
+                if let Some(usage) = usage {
+                    tracing::debug!(
+                        stage,
+                        input_tokens = usage.input_tokens.unwrap_or(0),
+                        output_tokens = usage.output_tokens.unwrap_or(0),
+                        "lease lost after provider reported usage; stale owner cannot bill it"
+                    );
+                }
+                Self::LeaseLost { stage }
+            }
             DriverError::Host(message) => Self::Driver(message),
         }
     }
