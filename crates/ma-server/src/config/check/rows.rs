@@ -7,6 +7,8 @@ use secrecy::SecretString;
 use super::super::schema::{SETTINGS, spec_for_key};
 use super::super::{Config, LoadedConfig, ValueSource};
 
+mod urls;
+
 pub(super) const REDACTED: &str = "<redacted>";
 pub(super) const UNSET: &str = "<unset>";
 
@@ -202,12 +204,7 @@ fn push_kms_blob_rows(rows: &mut Vec<SettingRow>, config: &Config, loaded: &Load
 }
 
 fn push_provider_rows(rows: &mut Vec<SettingRow>, config: &Config, loaded: &LoadedConfig) {
-    push_plain(
-        rows,
-        loaded,
-        "server_base_url",
-        config.server_base_url.clone(),
-    );
+    urls::push_url_rows(rows, config, loaded);
     push_plain(
         rows,
         loaded,

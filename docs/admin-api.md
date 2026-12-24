@@ -9,7 +9,7 @@ that have been removed.
 
 The Admin API manages one workspace at a time:
 
-- workspace metadata (read and rename);
+- workspace metadata (read, rename, and owner-only archive);
 - workspace API keys (list, create, revoke);
 - environment service keys (list, create, revoke);
 - audit-log queries;
@@ -58,6 +58,7 @@ Credential and role checks happen before the handler:
 | `/v1/runtide/admin/principals*` | `workspace_admin` | `PrincipalManage` for list/create/disable/principal API keys; `RoleManage` for role list/grant/revoke; `AssignOwner` to grant or revoke `owner`, create an owner principal, mint an owner key, or disable an owner |
 | `/v1/runtide/admin/members*` | `workspace_admin` | `WorkspaceAdmin` for list; `PrincipalManage` plus the owner/admin role matrix for removal |
 | `/v1/runtide/admin/invitations*` | `workspace_admin` | `WorkspaceAdmin`; invitation creation/revocation follows the owner/admin matrix |
+| `POST /v1/runtide/admin/workspaces/archive` | `workspace_admin` | `AssignOwner` (owner only; repeated archive is denied by the archived gate) |
 | everything else under `/v1/runtide/admin` | `workspace_admin` | `WorkspaceAdmin` (`admin` or `owner`) |
 
 Missing or malformed credentials return `401 authentication_error`. Valid credentials without the
@@ -102,7 +103,8 @@ Timestamps are RFC 3339 UTC strings. Every non-2xx response uses the shared erro
 Identity, membership, invitation, and workspace errors may include a stable
 `error.details.error_code` alongside the standard envelope. The admin API returns
 `workspace_archived` (archived current workspace on all admin routes, including workspace
-read/rename and member/invitation routes), `workspace_selection_required` (human OIDC with no
+read/rename/archive, member, and invitation routes; repeated archive returns it without another
+state transition), `workspace_selection_required` (human OIDC with no
 Workspace selector or default claim), `workspace_not_accessible` (human OIDC selection is unknown,
 non-member, removed, disabled, or mismatches the `anthropic-workspace-id` assertion),
 `idempotency_not_supported` (invitation creation),
@@ -130,6 +132,7 @@ All paths below are relative to `/v1/runtide/admin`.
 | --- | --- | --- | --- |
 | `GET /workspaces` | — | none | `workspace` |
 | `PATCH /workspaces` | `{"name": "<string>"}` | none | `workspace` |
+| `POST /workspaces/archive` | — | none | `workspace` (with `archived_at` set) |
 | `GET /api_keys` | — | none | `{"data": [api_key, ...]}` |
 | `POST /api_keys` | optional create-key body | none | issued `api_key` (includes plaintext `key` once) |
 | `DELETE /api_keys/{key_id}` | — | none | revoked `api_key` |
@@ -173,6 +176,17 @@ All paths below are relative to `/v1/runtide/admin`.
 ```
 
 `name` is required; unknown fields are rejected.
+
+#### `POST /workspaces/archive`
+
+No request body is required; clients send an empty body. This owner-only route archives the current
+Workspace implicitly: it sets `archived_at` when unset, writes a `workspace.archive` audit record,
+and returns the existing `workspace` projection with the new `archived_at`. Repeating the archive
+request (including with a different or missing body) returns `403 permission_error` with
+`details.error_code = "workspace_archived"` and does not rewrite `archived_at` or append another
+audit record. Admin, developer, viewer, and non-owner workspace roles are rejected with
+`403 permission_error`. There is no unarchive or delete endpoint; archived data and audit history
+remain retained for operator export or backup/PITR restore.
 
 #### `POST /api_keys` and `POST /principals/{principal_id}/api_keys`
 
@@ -481,7 +495,7 @@ secret issuance and rejects `Idempotency-Key` with
 
 `DELETE /invitations/{invitation_id}` revokes a pending invitation (owner: owner/admin/developer;
 admin: developer only) and returns the revoked summary. Archived Workspaces reject all current
-Workspace admin routes, including workspace read/rename, member, and invitation routes, with
+Workspace admin routes, including workspace read/rename/archive, member, and invitation routes, with
 `403 permission_error` and `details.error_code = "workspace_archived"` after active credential and
 membership validation.
 

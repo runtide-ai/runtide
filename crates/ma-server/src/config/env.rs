@@ -105,33 +105,9 @@ impl Config {
             name: ENV_BIND_ADDR,
             reason: error.to_string(),
         })?;
-        let (server_base_url_raw, server_base_url_env) =
-            match optional(&lookup, ENV_SERVER_BASE_URL) {
-                Some(value) => (value, ENV_SERVER_BASE_URL),
-                None => match optional(&lookup, ENV_CLI_BASE_URL) {
-                    Some(value) => (value, ENV_CLI_BASE_URL),
-                    None => (DEFAULT_SERVER_BASE_URL.to_owned(), ENV_SERVER_BASE_URL),
-                },
-            };
-        let server_base_url = server_base_url_raw.trim().trim_end_matches('/').to_owned();
-        let parsed_base_url =
-            url::Url::parse(&server_base_url).map_err(|error| ConfigError::Invalid {
-                name: server_base_url_env,
-                reason: error.to_string(),
-            })?;
-        if !matches!(parsed_base_url.scheme(), "http" | "https")
-            || parsed_base_url.host().is_none()
-            || !parsed_base_url.username().is_empty()
-            || parsed_base_url.password().is_some()
-            || parsed_base_url.query().is_some()
-            || parsed_base_url.fragment().is_some()
-        {
-            return Err(ConfigError::Invalid {
-                name: server_base_url_env,
-                reason: "must be an http or https URL without credentials, query, or fragment"
-                    .to_owned(),
-            });
-        }
+        let (server_base_url, server_base_url_env) = enrollment::parse_server_base_url(&lookup)?;
+        let (enrollment_base_url, enrollment_base_url_env) =
+            enrollment::parse_enrollment_base_url(&lookup, &server_base_url, server_base_url_env)?;
         let auto_migrate = match optional(&lookup, ENV_AUTO_MIGRATE) {
             None => false,
             Some(value) => parse_bool(ENV_AUTO_MIGRATE, &value)?,
@@ -316,6 +292,8 @@ impl Config {
             bind_addr,
             server_base_url,
             server_base_url_env,
+            enrollment_base_url,
+            enrollment_base_url_env,
             database_url,
             database_background_url,
             database_migrate_url,

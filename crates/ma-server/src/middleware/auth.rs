@@ -68,6 +68,7 @@ fn admin_route_permission(segments: &[&str]) -> Permission {
     match segments.get(2..) {
         Some(["audit_log", ..]) => Permission::AuditRead,
         Some(["principals", ..]) => Permission::PrincipalManage,
+        Some(["workspaces", "archive", ..]) => Permission::AssignOwner,
         _ => Permission::WorkspaceAdmin,
     }
 }

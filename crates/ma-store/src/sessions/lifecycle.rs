@@ -67,6 +67,7 @@ impl Store {
             None
         };
         let mut tx = self.begin_scoped_tx(&input.workspace_id).await?;
+        crate::mutation_guard::lock_workspace_for_new_work(&mut tx, &input.workspace_id).await?;
         // Serialize session creation on the workspace limits row so concurrent
         // requests cannot both pass a max_active_sessions check.
         let configured_limit: Option<Option<i32>> = sqlx::query_scalar(

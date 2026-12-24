@@ -62,9 +62,11 @@ agent = client.beta.agents.create(
 | **Isolated execution** | Official Environment Work queue (`queued` → `starting` → `active` → `stopping` → `stopped`) with claim-bound session tokens, resource hydration (files, skills, memory write-back with CAS, GitHub clone/checkout), persistent session containers via Docker API (`bollard`) with a credential-injecting egress proxy, and a Kubernetes Pod sandbox provider. Local subprocess sandbox is development-only and refused in `production`. |
 | **Operations** | `make quickstart`, `ma-server doctor`, declarative `runtide.toml`, Prometheus `/metrics`, OTLP traces, per-workspace rate limits/quotas/token budgets/cost reports, retention & tombstone sweeps, backup/PITR/restore-drill tooling (`deploy/backup/`), and a hardened Helm chart (`charts/runtide/` with HPA, PDB, NetworkPolicy, ServiceMonitor/PodMonitor, and pre-upgrade migration hook). |
 
-Workspace archiving is enforced as an access gate for human OIDC and workspace API key
-requests; this release does not expose an archive endpoint or full archived-workspace scheduling.
-Organization management, SAML/SCIM, and owner transfer are not implemented.
+Workspace archiving is available through the owner-only
+`POST /v1/runtide/admin/workspaces/archive` route (no unarchive or delete): archived Workspaces
+enforce the access gate for human OIDC and workspace API key requests, return environment-key poll
+HTTP `200` JSON `null`, keep already-claimed work settlable, and deny new sessions, turns, work, and
+scheduling. Organization management, SAML/SCIM, and owner transfer are not implemented.
 
 ---
 
@@ -176,6 +178,8 @@ make db-up     # local Postgres for full integration and coverage suites
 - [`docs/architecture.md`](docs/architecture.md) — component model, tenancy, persistence, and execution lanes
 - [`docs/compatibility.md`](docs/compatibility.md) — Anthropic API & official worker compatibility contract
 - [`docs/benchmarks.md`](docs/benchmarks.md) — reproducible release-build benchmarks and raw outputs
+- [`docs/deployment-topology.md`](docs/deployment-topology.md) — recommended production topology, supported combinations, and first-run path
+- [`docs/capacity-and-failure.md`](docs/capacity-and-failure.md) — capacity and failure acceptance matrix
 - [`docs/helm.md`](docs/helm.md) — Kubernetes deployment with `charts/runtide`
 - [`docs/backup-restore.md`](docs/backup-restore.md) — backup sets, WAL archiving, and PITR restore drills
 - [`docs/adr/`](docs/adr/README.md) — architecture decision records

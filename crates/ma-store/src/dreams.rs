@@ -213,7 +213,8 @@ impl Store {
             }
         }
         let row = sqlx::query_as::<_, DreamRow>(&format!(
-            "UPDATE dreams SET status = 'canceled', ended_at = COALESCE(ended_at, now()) \
+            "UPDATE dreams SET status = 'canceled', ended_at = COALESCE(ended_at, now()), \
+                    lease_owner = NULL, lease_expires_at = NULL \
              WHERE workspace_id = $1 AND id = $2 RETURNING {DREAM_COLUMNS}"
         ))
         .bind(workspace_id)

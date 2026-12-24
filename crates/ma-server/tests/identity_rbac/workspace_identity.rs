@@ -2,7 +2,7 @@
 
 //! HTTP/DB coverage for user-level OIDC routes, context, member/invitation
 //! admin routes, coded errors, idempotency rejection, and per-user limits.
-//! M3 cutover coverage lives in `workspace_m2/m3_cutover.rs` and reuses this
+//! OIDC cutover coverage lives in `workspace_identity/oidc_cutover.rs` and reuses this
 //! module's OIDC harness.
 
 use std::sync::Arc;
@@ -19,29 +19,35 @@ use super::{sign_oidc_token, start_jwks_server};
 use crate::common::{Auth, SetupOptions, TestContext, send};
 use crate::support::db::unique;
 
-#[path = "workspace_m2/admin_flow.rs"]
+#[path = "workspace_identity/admin_flow.rs"]
 mod admin_flow;
-#[path = "workspace_m2/m3_cutover.rs"]
-mod m3_cutover;
-#[path = "workspace_m2/rate_limit.rs"]
+#[path = "workspace_archive.rs"]
+mod archive;
+#[path = "workspace_identity/archive_races.rs"]
+mod archive_races;
+#[path = "workspace_credential_invalidation.rs"]
+mod credential_invalidation;
+#[path = "workspace_identity/oidc_cutover.rs"]
+mod oidc_cutover;
+#[path = "workspace_identity/rate_limit.rs"]
 mod rate_limit;
 
-struct OidcHarness {
-    router: Router,
-    context: TestContext,
-    issuer: String,
-    audience: String,
-    kid: String,
+pub(super) struct OidcHarness {
+    pub(super) router: Router,
+    pub(super) context: TestContext,
+    pub(super) issuer: String,
+    pub(super) audience: String,
+    pub(super) kid: String,
     jwks_task: JoinHandle<()>,
 }
 
 impl OidcHarness {
-    async fn new(workspace_admin: bool) -> Self {
+    pub(super) async fn new(workspace_admin: bool) -> Self {
         let context =
             TestContext::connect(SetupOptions::new(workspace_admin, 4 * 1024 * 1024)).await;
-        let issuer = format!("https://issuer-{}.m2.test", unique("m2"));
-        let audience = "runtide-m2";
-        let kid = "m2-key";
+        let issuer = format!("https://issuer-{}.identity.test", unique("identity"));
+        let audience = "runtide-identity";
+        let kid = "identity-key";
         let (jwks_uri, _hits, jwks_task) = start_jwks_server(kid).await;
         let verifier = OidcVerifier::new(OidcConfig {
             issuer: issuer.clone(),
@@ -63,7 +69,7 @@ impl OidcHarness {
         }
     }
 
-    fn token(&self, subject: &str, display: &str) -> String {
+    pub(super) fn token(&self, subject: &str, display: &str) -> String {
         let now = OffsetDateTime::now_utc().unix_timestamp();
         sign_oidc_token(
             &json!({
@@ -79,7 +85,7 @@ impl OidcHarness {
         )
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.jwks_task.abort();
         let _ = self.jwks_task.await;
     }
@@ -89,7 +95,7 @@ fn error_code(body: &Value) -> Option<&str> {
     body["error"]["details"]["error_code"].as_str()
 }
 
-fn assert_coded(status: StatusCode, body: &Value, expected: StatusCode, code: &str) {
+pub(super) fn assert_coded(status: StatusCode, body: &Value, expected: StatusCode, code: &str) {
     assert_eq!(status, expected, "{body}");
     assert_eq!(body["type"], "error", "{body}");
     assert_eq!(error_code(body), Some(code), "{body}");
@@ -100,8 +106,8 @@ async fn user_level_workspaces_context_and_credential_lanes() {
     let harness = OidcHarness::new(true).await;
     let router = &harness.router;
     let admin_key = &harness.context.admin_key;
-    let alice_token = harness.token("m2-alice", "Alice M2");
-    let bob_token = harness.token("m2-bob", "Bob M2");
+    let alice_token = harness.token("identity-alice", "Alice Identity");
+    let bob_token = harness.token("identity-bob", "Bob Identity");
 
     let (status, body) = send(
         router,
@@ -155,7 +161,7 @@ async fn user_level_workspaces_context_and_credential_lanes() {
         "/v1/runtide/workspaces",
         Auth::Bearer(&alice_token),
         Some(json!({"name": unique("Idem Workspace")})),
-        &[("idempotency-key", "m2-create-1")],
+        &[("idempotency-key", "identity-create-1")],
     )
     .await;
     assert_coded(
@@ -165,7 +171,7 @@ async fn user_level_workspaces_context_and_credential_lanes() {
         "idempotency_not_supported",
     );
 
-    let workspace_name = unique("M2 Workspace");
+    let workspace_name = unique("Identity Workspace");
     let (status, created) = send(
         router,
         "POST",
@@ -243,7 +249,7 @@ async fn user_level_workspaces_context_and_credential_lanes() {
     .await;
     assert_eq!(status, StatusCode::OK, "{no_selection}");
     assert_eq!(no_selection["auth_source"], "oidc");
-    assert_eq!(no_selection["user"]["display_name"], "Alice M2");
+    assert_eq!(no_selection["user"]["display_name"], "Alice Identity");
     assert!(no_selection["workspace"].is_null());
     assert!(no_selection["principal"].is_null());
     assert_eq!(no_selection["capabilities"]["manage_members"], false);
@@ -254,7 +260,7 @@ async fn user_level_workspaces_context_and_credential_lanes() {
         "/v1/runtide/context",
         Auth::Bearer(&alice_token),
         None,
-        &[("x-runtide-workspace-id", "ws_missing_m2")],
+        &[("x-runtide-workspace-id", "ws_missing_identity")],
     )
     .await;
     assert_coded(

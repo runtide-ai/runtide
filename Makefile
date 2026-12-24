@@ -3,11 +3,12 @@
 SHELL := /usr/bin/env bash
 CARGO ?= cargo
 
-.PHONY: help fmt fmt-check lint test doc deny coverage license env-check spec-check hygiene-check check hooks db-up db-down migrate run-server quickstart doctor
+.PHONY: help fmt fmt-check lint test doc deny coverage license env-check spec-check hygiene-check check local-ci hooks db-up db-down migrate run-server quickstart doctor
 
 help:
 	@echo "runtide development targets:"
 	@echo "  make check      fmt-check + clippy + tests + docs + repo checks"
+	@echo "  make local-ci   full local CI gate (Postgres, feature clippy, tests, coverage, Docker; see scripts/local-ci.sh)"
 	@echo "  make fmt        format the workspace"
 	@echo "  make lint       clippy with warnings and production complexity limits denied"
 	@echo "  make test       run all tests (unit + offline contract/conformance without MA_DATABASE_URL; full with it)"
@@ -83,6 +84,9 @@ hygiene-check:
 	python3 scripts/check-complexity-ratchet.py
 
 check: fmt-check lint test doc license env-check spec-check hygiene-check
+
+local-ci:
+	bash scripts/local-ci.sh $(LOCAL_CI_ARGS)
 
 hooks:
 	git config core.hooksPath .githooks

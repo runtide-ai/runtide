@@ -24,7 +24,7 @@ flowchart LR
 | `crates/ma-store`   | Postgres pools (handler pool + idempotency lock pool), migrations, resource/work/credential queries, harness persistence/leases, audit log, idempotency locks, `BlobStore` on the `object_store` crate (local filesystem + S3-compatible), `Kms` trait + local KMS, AES-256-GCM envelope helpers. |
 | `crates/ma-harness` | Provider-neutral harness core: canonical event builders, model context derivation with ordered multimodal text/image/document projection and deterministic placeholders (ADR 0046), outcome active-state/evidence/feedback and strict evaluation-span helpers (ADR 0047), tool policy, MCP Streamable HTTP client and tool registration (media-aware content mapping), retries, provider port, executable `HarnessDriver`/`HarnessHost` pluggable contract (ADR 0036) with workspace-scoped media file resolution, built-in `NativeHarnessDriver` (`native@1`) with layered context compaction checkpoints (ADR 0039), `HarnessRegistry`, and the optional `local-runner` embedded host/runner feature (ADR 0039). |
 | `crates/ma-provider` | Provider routing and Anthropic Messages adapter over pinned `opencode-ai` (agent model `effort`/`speed` propagation through typed `AnthropicOptions`, text, image/document media parts with document title/context/citations, and rich tool results, ADR 0046), multi-provider profile configuration and routing (ADR 0057), and the configured Anthropic-compatible/OpenAI-compatible Models and legacy complete API clients. |
-| `crates/ma-server`  | axum application: typed config with optional `runtide.toml` file and `config check`/`doctor` diagnostics, request pipeline (pre-auth rate limit, body limit, strict headers, credential dispatch, idempotency, no-store), HTTP handlers across all 14 implemented resource groups (including dreams/tunnels/user_profiles/complete), MCP runtime/vault resolver and OAuth refresh service, server-side web tool runtime (`web_fetch`/`web_search`, ADR 0044), outcome evaluation judge loop with rubric resolution and recovery (ADR 0047), deployment scheduler, harness scheduler, SSE streaming (shared per-session fan-out + LISTEN/NOTIFY wakeups + polling fallback + local lossy preview frames), `/healthz`, `/readyz`, `migrate`/`bootstrap` and admin HTTP client subcommands. |
+| `crates/ma-server`  | axum application: typed config with optional `runtide.toml` file and `config check`/`doctor` diagnostics, request pipeline (pre-auth rate limit, body limit, strict headers, credential dispatch, idempotency, no-store), HTTP handlers across all 14 implemented resource groups (including dreams/tunnels/user_profiles/complete), MCP runtime/vault resolver and OAuth refresh service, server-side web tool runtime (`web_fetch`/`web_search`, ADR 0044), outcome evaluation judge loop with rubric resolution and recovery (ADR 0047), deployment scheduler, dream executor (ADR 0062), harness scheduler, SSE streaming (shared per-session fan-out + LISTEN/NOTIFY wakeups + polling fallback + local lossy preview frames), `/healthz`, `/readyz`, `migrate`/`bootstrap` and admin HTTP client subcommands. |
 | `crates/ma-worker`  | Separate official-protocol reference worker binary/library: poll/claim/heartbeat/stop, session event streaming, hydration of files/skills/memory stores/GitHub repositories, memory write-back, and `Sandbox` tools with local (development), container, and Kubernetes Pod (production) providers (persistent claim-labeled session containers/Pods; persistent bash shell per claim via `bash`/`restart` per ADR 0050; read-only resources mirrored outside the writable workdir). |
 
 Dependency rule: `ma-api`, `ma-domain`, and `ma-tls` are leaves; `ma-store` depends on `ma-domain` and
@@ -505,7 +505,7 @@ counter fields, so no synthetic usage is recorded.
 
 ## Request pipeline
 
-All `/v1/**` API routes pass through a pre-authentication limiter
+All `/v1/**` API routes and the two public user-profile enrollment routes pass through a pre-authentication limiter
 (`MA_AUTH_RATE_LIMIT_PER_MINUTE`, `MA_AUTH_MAX_CONCURRENT`) that rejects excess requests with
 `429 rate_limit_error` and `Retry-After` before credential extraction; `/healthz`, `/readyz`, and
 `/metrics` are exempt so API bursts or shared SNAT peer IPs cannot trigger probe failures. The
@@ -534,7 +534,10 @@ bounded by the compile-time constant `MAX_TRACKED_CLIENTS=4096` (not configurabl
 values); at capacity the server drops idle buckets that have refilled to capacity, then evicts one
 least-depleted bucket, preserving active throttling state. Every `/v1/**` request then
 passes through `ma-server::middleware::api_pipeline` and receives `Cache-Control: no-store` and
-`Pragma: no-cache`:
+`Pragma: no-cache`. The public user-profile enrollment routes do not enter `api_pipeline`: they
+require no API key, beta, version, or Workspace headers, consume the same pre-authentication
+token bucket and global concurrent budget before database work, and also receive
+`Cache-Control: no-store` and `Pragma: no-cache`:
 
 1. Body is buffered with a hard size cap (`MA_MAX_BODY_BYTES`, default 10 MiB); overflow returns
    `413 request_too_large`.
@@ -666,6 +669,39 @@ discovery and does not enable OpenAI inference (neither Responses nor Chat Compl
 Bedrock, and Vertex native APIs are not implemented. `POST /v1/complete` keeps legacy Anthropic
 default-provider semantics.
 
+## Dream execution (ADR 0062)
+
+Dreams are executed by a background worker in `ma-server` on the existing background store and
+`ProviderRouter`; no Managed Agents session, environment worker, or sandbox is created. A tick
+claims runnable dreams (`pending`, or `running` whose lease expired) per workspace oldest-first in unarchived
+workspaces with `FOR UPDATE SKIP LOCKED`, up to the concurrency-bound batch, and atomically sets
+`status = running`, lease owner/expiry, `claim_generation + 1`, `attempt_count + 1`, and
+`started_at = COALESCE(started_at, now)`. Renewals require the live owner/generation and an
+unexpired lease; terminal writes verify the same fence inside the transaction so a stale owner,
+canceled dream, or archived workspace cannot overwrite results or leave output rows. Expired
+running dreams at 3 attempts fail closed as `dream_execution_exhausted`.
+
+Execution re-validates and reads declared memory-store memories and primary-visible session events
+in deterministic bounded pages (50,000 characters total, 4,000 per item, 200 items per source,
+truncated with markers) and fails closed for missing/archived inputs before calling the model.
+The workspace monthly token budget is checked first (`dream_budget_exceeded`). The configured model
+is called with no tools and 4096 output tokens under the existing lease TTL, timeout, retry, and
+concurrency settings; lease/cancel checks run before attempts, during stream waits/collection, and
+between retries.
+
+Successful output is written atomically with the fenced dream completion: a new workspace memory
+store named `Dream <dream_id>` with description `Consolidated output of dream <dream_id>`,
+metadata `{"dream_id":"<dream_id>"}`, one `/dream.md` memory, and one `created` version. The dream
+gets `outputs = [{"type":"memory_store","memory_store_id":"<id>"}]`, cumulative usage, `completed`
+status, `ended_at`, and a `dream.complete` audit. Empty or oversized output fails with
+`dream_output_empty`/`dream_output_too_large`; provider failures fail `dream_model_error`; failed
+dreams keep empty outputs and a bounded sanitized `DreamError`. Usage is also written to
+`usage_ledger` with sentinel `session_id = sys:v1/dreams` and deterministic attempt id
+`dream_<dream_id>_<claim_generation>`; ledger failures are logged without changing the dream.
+`POST /v1/dreams/{id}/cancel` and workspace archive clear leases; archiving a workspace cancels all
+non-terminal dreams in the same transaction. The pinned response shape and null `session_id` are
+unchanged.
+
 ## HTTP surface
 
 | Area | Routes |
@@ -681,8 +717,8 @@ default-provider semantics.
 | Deployments | `POST/GET /v1/deployments`, `GET/POST /v1/deployments/{id}`, `POST .../archive`, `POST .../pause`, `POST .../unpause`, `POST .../run` |
 | Deployment runs | `GET /v1/deployment_runs`, `GET /v1/deployment_runs/{id}` |
 | Dreams | `POST/GET /v1/dreams`, `GET /v1/dreams/{id}`, `POST /v1/dreams/{id}/cancel`, `POST /v1/dreams/{id}/archive` |
-| Tunnels | `POST/GET /v1/tunnels`, `GET /v1/tunnels/{id}`, `POST .../archive`, `POST .../reveal_token`, `POST .../rotate_token`, `POST/GET .../certificates`, `GET .../certificates/{certificate_id}`, `POST .../certificates/{certificate_id}/archive` |
-| User profiles | `POST/GET /v1/user_profiles`, `GET/POST /v1/user_profiles/{id}`, `POST /v1/user_profiles/{id}/enrollment_url` (issuance only; the server does not serve `/user-profiles/enrollment/{token}`) |
+| Tunnels | `POST/GET /v1/tunnels`, `GET /v1/tunnels/{id}`, `POST .../archive`, `POST .../reveal_token`, `POST .../rotate_token`, `POST/GET .../certificates`, `GET .../certificates/{certificate_id}`, `POST .../certificates/{certificate_id}/archive`; control-plane resources and credentials only, with no connector or data-plane runtime |
+| User profiles | `POST/GET /v1/user_profiles`, `GET/POST /v1/user_profiles/{id}`, `POST /v1/user_profiles/{id}/enrollment_url`; public `GET /user-profiles/enrollment/{token}` (pending minimal context, read-only) and `POST /user-profiles/enrollment/{token}/complete` (single-use atomic completion with `user_profile.enrollment.complete` audit); no API key/beta, shared pre-auth limiter, `Cache-Control: no-store`, uniform `404 not_found_error` for unknown/malformed/expired/consumed/archived tokens |
 | Legacy completions | `POST /v1/complete` (configured provider proxy with `usage_ledger` accounting and monthly budget precheck; streaming rejected) |
 | Sessions | `POST/GET /v1/sessions` (list accepts `deployment_id`), `GET/POST/DELETE /v1/sessions/{id}`, `POST /v1/sessions/{id}/archive`, `POST/GET /v1/sessions/{id}/events`, `GET /v1/sessions/{id}/events/stream` |
 | Session resources | `POST/GET /v1/sessions/{id}/resources`, `GET/POST/DELETE /v1/sessions/{id}/resources/{resource_id}` |
@@ -691,6 +727,13 @@ default-provider semantics.
 | Environment work | `GET /v1/environments/{id}/work`, `GET .../work/stats`, `GET .../work/poll`, `GET/POST .../work/{work_id}`, `POST .../work/{work_id}/ack`, `POST .../heartbeat`, `POST .../stop` |
 | Admin extension | Canonical contract in [`admin-api.md`](admin-api.md): `GET/PATCH /v1/runtide/admin/workspaces`, `GET/POST /v1/runtide/admin/api_keys`, `DELETE .../api_keys/{key_id}`, `GET/POST /v1/runtide/admin/environments/{id}/keys`, `DELETE .../keys/{key_id}`, `GET /v1/runtide/admin/audit_log`, `GET/POST /v1/runtide/admin/principals`, `DELETE .../principals/{principal_id}`, `GET/POST .../roles`, `DELETE .../roles/{role}`, `POST .../api_keys`, `GET/PUT /v1/runtide/admin/limits`, `GET /v1/runtide/admin/model_prices`, `GET/PUT/DELETE /v1/runtide/admin/model_prices/{provider_id}/{model}`, `GET /v1/runtide/admin/usage`, `GET /v1/runtide/admin/harnesses`, `GET/PUT /v1/runtide/admin/workspaces/harness`, `GET/PUT /v1/runtide/admin/agents/{id}/harness`, `GET /v1/runtide/admin/environments/{id}/work`, `GET .../work/stats` |
 | Unknown / wrong method | `404 not_found_error` / `405 invalid_request_error` in the error envelope |
+
+No session-scoped output artifact route (`/v1/sessions/{id}/outputs`) or sandbox
+`/mnt/session/outputs` capture path is exposed. Current file/artifact surfaces are Files for direct
+client upload/download, session resources for mounted files (`/mnt/session/uploads/*`, input) and
+`read_write` memory-store mounts whose agent-generated files write back to the memory store,
+session events for content blocks referencing Files via `BlobStore`, and dream completion writing
+a new memory store at `/dream.md`.
 
 Every non-2xx response uses `ma_api::ApiError::envelope`. Internal error details are logged via
 `tracing` and never returned to callers.
@@ -744,8 +787,8 @@ Every non-2xx response uses `ma_api::ApiError::envelope`. Internal error details
   caches and session-scoped pool hooks, scopes every workspace query with transaction-local
   `set_config('app.workspace_id', ..., true)` via `Store::begin_scoped_tx`/`Store::scoped_conn`,
   and routes `LISTEN`/`NOTIFY` over a direct `MA_DATABASE_LISTEN_URL` connection. Privileged
-  background workers (outbox, retention, dead-worker recovery, maintenance) use
-  `MA_DATABASE_BACKGROUND_URL` (required in production; development falls back to `MA_DATABASE_URL`)
+  background workers (outbox, retention, dead-worker recovery, maintenance, deployments, dream
+  execution) use `MA_DATABASE_BACKGROUND_URL` (required in production; development falls back to `MA_DATABASE_URL`)
   under a separate BYPASSRLS role with RLS pool hooks disabled and a lazy lock pool. The background
   role bypasses RLS by design; the application role must be non-owner and non-BYPASSRLS for RLS to
   confine requests, migrate with `MA_DATABASE_MIGRATE_URL`, and be granted `EXECUTE` on the
@@ -758,6 +801,15 @@ Every non-2xx response uses `ma_api::ApiError::envelope`. Internal error details
   lookup security-definer functions; the migration conditionally grants EXECUTE only to a role
   named `runtide_app`, so a differently named application role must be granted EXECUTE on both
   functions manually (matching `docs/production-validation.md`). Migration
+  `0057_user_profile_enrollment_consumption.sql` adds `user_profile_enrollment_urls.consumed_at`
+  and narrow token-hash lookup/completion security-definer functions for the public enrollment
+  routes, which check the profile exists and the Workspace is unarchived and write the completion
+  audit row atomically; it grants EXECUTE to the migration role and to `runtide_app` when present,
+  so a differently named application role needs explicit grants on both functions. Migration
+  `0058_dream_executor_leases.sql` adds internal dream execution columns (`started_at`,
+  `lease_owner`, `lease_expires_at`, `claim_generation`, `attempt_count`), non-negative checks,
+  and a partial claim index; the server background dream executor uses these for
+  `FOR UPDATE SKIP LOCKED` claims and generation fencing (ADR 0062). Migration
   `0056_identity_workspace_m3.sql` reconciles mapped
   `kind='user'` principals created by the legacy OIDC JIT helper after 0054 into deterministic
   global users, identities, and memberships (preserving roles, keys, audit history, disabled
@@ -766,8 +818,11 @@ Every non-2xx response uses `ma_api::ApiError::envelope`. Internal error details
   login creates only the global user and identity mapping; Workspace access is authorized by an
   active membership and its `principal_roles`, and OIDC role claims never grant roles. Tunnel
   connector tokens are encrypted with the
-  workspace DEK/AAD; enrollment URL tokens are stored only as SHA-256 hashes with a 24-hour expiry and
-  are neither consumed nor pruned automatically by the server. Expired `idempotency_keys` rows are deleted in
+  workspace DEK/AAD; enrollment URL tokens are stored only as SHA-256 hashes with a 24-hour expiry,
+  consumed at most once via `POST /user-profiles/enrollment/{token}/complete` (which sets
+  `consumed_at` and writes the `user_profile.enrollment.complete` audit row in one statement), and
+  neither expired nor consumed rows are pruned automatically by the server. `GET` enrollment
+  lookups are read-only. Expired `idempotency_keys` rows are deleted in
   bounded `FOR UPDATE SKIP LOCKED` batches by a background maintenance task started by `ma-server`
   (every 5 minutes while serving, stopping on shutdown), and expired `stopping` environment work is
   finalized by the background reaper every 5 seconds in workspace-scoped batches. Legacy
@@ -886,6 +941,7 @@ workspace defaults).
 | `s3_access_key_id` | `MA_S3_ACCESS_KEY_ID` |
 | `s3_secret_access_key` | `MA_S3_SECRET_ACCESS_KEY` |
 | `server_base_url` | `MA_SERVER_BASE_URL` (falls back to `MA_BASE_URL`) |
+| `enrollment_base_url` | `MA_ENROLLMENT_BASE_URL` (falls back to `server_base_url`) |
 | `model_provider` | `MA_MODEL_PROVIDER` |
 | `model_providers_json` | `MA_MODEL_PROVIDERS_JSON` |
 | `anthropic_api_key` | `MA_ANTHROPIC_API_KEY` (environment fallback `ANTHROPIC_API_KEY`) |
@@ -983,8 +1039,9 @@ the command exits nonzero when any check fails.
 | `MA_RETENTION_INTERVAL_SECONDS` | no | `300` | Retention/tombstone sweep interval in seconds |
 | `MA_BIND_ADDR` | no | `127.0.0.1:8080` | HTTP listen address |
 | `MA_SERVER_BASE_URL` | no | `http://127.0.0.1:8080` (or `MA_BASE_URL` fallback) | Public base URL for absolute server URLs (for example user-profile enrollment links); https required in production |
-| `MA_AUTH_RATE_LIMIT_PER_MINUTE` / `MA_AUTH_MAX_CONCURRENT` | no | `600` / `128` | Pre-authentication request budget per TCP peer IP per server replica for `/v1/**` routes (probes exempt; size for aggregate traffic behind ingress/SNAT) and global concurrent authentication-attempt budget |
-| `MA_DEPLOYMENT_PROFILE` | no | `production` | `production` requires Vault Transit KMS + S3 blobs (server) and container or kubernetes sandbox + https worker URL (worker) with a unique worker identity (`MA_WORKER_ID`/`--worker-id`, stable per worker for crash reconciliation), plus https for server base URL/OIDC/S3/OTLP, a separate background DB role, and `MA_AUTO_MIGRATE=false`; `development` allows local providers and loopback HTTP |
+| `MA_ENROLLMENT_BASE_URL` | no | resolved `MA_SERVER_BASE_URL` | Public base URL for user-profile enrollment links; falls back to the resolved server base URL when unset or blank; same http(s)/credentials/query/fragment rules and https required in production |
+| `MA_AUTH_RATE_LIMIT_PER_MINUTE` / `MA_AUTH_MAX_CONCURRENT` | no | `600` / `128` | Pre-authentication request budget per TCP peer IP per server replica for `/v1/**` routes and public user-profile enrollment routes (probes exempt; size for aggregate traffic behind ingress/SNAT) and global concurrent authentication-attempt budget |
+| `MA_DEPLOYMENT_PROFILE` | no | `production` | `production` requires Vault Transit KMS + S3 blobs (server) and container or kubernetes sandbox + https worker URL (worker) with a unique worker identity (`MA_WORKER_ID`/`--worker-id`, stable per worker for crash reconciliation), plus https for server and enrollment base URLs/OIDC/S3/OTLP, a separate background DB role, and `MA_AUTO_MIGRATE=false`; `development` allows local providers and loopback HTTP |
 | `MA_SANDBOX_PROVIDER` | no | `local` | Worker sandbox provider: `container` or `kubernetes` required in production, `local` allowed only with `development` |
 | `MA_SANDBOX_CONTAINER_IMAGE` / `MA_SANDBOX_CONTAINER_RUNTIME` / `MA_SANDBOX_CONTAINER_CPUS` / `MA_SANDBOX_CONTAINER_MEMORY_MB` / `MA_SANDBOX_CONTAINER_PIDS_LIMIT` / `MA_SANDBOX_CONTAINER_DISK_MB` / `MA_SANDBOX_CONTAINER_EGRESS` | container or kubernetes | — / `docker` / `1.0` / `512` / `256` / `1024` / `none` | Container sandbox image/runtime selector (`docker` uses the Docker API socket; `podman`/absolute path invokes the CLI) and shared resource limits (CPU, memory, PID, storage quota; also used by the Kubernetes provider). Egress mode (`none` or `proxied`; `proxied` is container-only) |
 | `MA_SANDBOX_CONTAINER_EGRESS_ALLOWLIST` / `MA_SANDBOX_CONTAINER_EGRESS_ALLOW_HTTP` / `MA_SANDBOX_CONTAINER_EGRESS_*_TIMEOUT_SECONDS` / `MA_SANDBOX_CONTAINER_EGRESS_MAX_*` / `MA_SANDBOX_CONTAINER_EGRESS_CA_VALIDITY_SECONDS` / `MA_SANDBOX_CONTAINER_EGRESS_PROXY_PORT` / `MA_SANDBOX_CONTAINER_EGRESS_HOST_GATEWAY_FIREWALL_ACKNOWLEDGED` | proxied | empty / `false` / `5` / `10` / `120` / `32` / `32768` / `16777216` / `67108864` / `86400` / `3128` / `false` | Proxied egress exact `host[:port]` allowlist, development-only plaintext HTTP opt-in, bounded proxy timeouts/concurrency/header and body sizes, ephemeral CA lifetime, fixed gateway listener port (`>= 1024`), and ADR 0042 host/network firewall acknowledgement required when `proxied`; validated at startup. Proxied containers receive `HTTPS_PROXY`/`https_proxy` (plus plaintext `HTTP_PROXY`/`http_proxy` only when `ALLOW_HTTP` is enabled) and the read-only public CA path via `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `PIP_CERT` (ADR 0051); `none` egress receives neither and the system trust store is unchanged |

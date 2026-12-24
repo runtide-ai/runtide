@@ -39,11 +39,11 @@ pub(super) fn router_for(store: &Store) -> Router {
     let state = AppState {
         store: store.clone(),
         blob: Arc::new(LocalBlobStore::new(
-            std::env::temp_dir().join(unique("p6-ops-blobs")),
+            std::env::temp_dir().join(unique("ops-blobs")),
         )),
-        kms: Arc::new(LocalKms::new("p6-operations-test-secret")),
+        kms: Arc::new(LocalKms::new("operations-test-secret")),
         max_body_bytes: 4 * 1024 * 1024,
-        server_base_url: "http://127.0.0.1:8080".to_owned(),
+        enrollment_base_url: "http://127.0.0.1:8080".to_owned(),
         session_fanout: Arc::new(SessionEventFanout::new(store.clone())),
         models: ma_server::default_models_client(),
         auth_limiter: Arc::new(ma_server::PreAuthLimiter::default()),
@@ -61,7 +61,7 @@ pub(super) async fn create_agent(router: &Router, key: &str) -> String {
         "POST",
         "/v1/agents",
         Auth::ApiKey(key),
-        Some(json!({"name": "p6-ops-agent", "model": "claude-sonnet-4-6"})),
+        Some(json!({"name": "ops-agent", "model": "claude-sonnet-4-6"})),
         &[],
     )
     .await;
@@ -76,7 +76,7 @@ pub(super) async fn create_environment(router: &Router, key: &str) -> String {
         "/v1/environments",
         Auth::ApiKey(key),
         Some(json!({
-            "name": unique("p6-ops-env"),
+            "name": unique("ops-env"),
             "config": {"type": "self_hosted"}
         })),
         &[],

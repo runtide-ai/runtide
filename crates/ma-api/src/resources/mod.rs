@@ -67,11 +67,12 @@ pub use tunnels::{
     parse_tunnel_certificate_pem, parse_tunnel_certificate_pem_at,
 };
 pub use user_profiles::{
-    CreateUserProfileRequest, EnrollmentUrlResponse, EnrollmentUrlType,
+    CreateUserProfileRequest, EnrollmentCompleteResponse, EnrollmentContextResponse,
+    EnrollmentProfileContext, EnrollmentUrlResponse, EnrollmentUrlType,
     MAX_USER_PROFILE_METADATA_KEY_CHARS, MAX_USER_PROFILE_METADATA_PAIRS,
     MAX_USER_PROFILE_METADATA_VALUE_CHARS, MAX_USER_PROFILE_TEXT_CHARS, TrustGrantStatus,
-    UpdateUserProfileRequest, UserProfileListOrder, UserProfileListResponse,
-    UserProfileRelationship, UserProfileResponse, UserProfileTrustGrant, UserProfileType,
-    ValidatedCreateUserProfile, ValidatedUpdateUserProfile,
+    UpdateUserProfileRequest, UserProfileEnrollmentStatus, UserProfileEnrollmentType,
+    UserProfileListOrder, UserProfileListResponse, UserProfileRelationship, UserProfileResponse,
+    UserProfileTrustGrant, UserProfileType, ValidatedCreateUserProfile, ValidatedUpdateUserProfile,
 };
 pub use vaults::{CreateVaultRequest, UpdateVaultRequest};

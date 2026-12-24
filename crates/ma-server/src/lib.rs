@@ -11,6 +11,7 @@ pub mod config;
 pub mod deployment_scheduler;
 pub mod deployments;
 pub mod doctor;
+pub mod dream_executor;
 pub(crate) mod error;
 pub(crate) mod extract;
 pub(crate) mod fence_monitor;

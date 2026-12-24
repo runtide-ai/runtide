@@ -13,10 +13,10 @@ async fn admin_members_invitations_and_archived_workspace_flow() {
     let router = &harness.router;
     let admin_key = &harness.context.admin_key;
     let workspace_id = harness.context.workspace_id.clone();
-    let alice_token = harness.token("m2-member-alice", "Alice Member");
-    let bob_token = harness.token("m2-member-bob", "Bob Member");
-    let carol_token = harness.token("m2-member-carol", "Carol Member");
-    let dave_token = harness.token("m2-member-dave", "Dave Member");
+    let alice_token = harness.token("identity-member-alice", "Alice Member");
+    let bob_token = harness.token("identity-member-bob", "Bob Member");
+    let carol_token = harness.token("identity-member-carol", "Carol Member");
+    let dave_token = harness.token("identity-member-dave", "Dave Member");
 
     // Admin invitation creation is secret issuance: coded idempotency rejection,
     // initial owner bootstrap, no token in list.
@@ -47,7 +47,7 @@ async fn admin_members_invitations_and_archived_workspace_flow() {
         "/v1/runtide/admin/invitations",
         Auth::ApiKey(admin_key),
         Some(json!({"role": "owner"})),
-        &[("idempotency-key", "m2-invite-1")],
+        &[("idempotency-key", "identity-invite-1")],
     )
     .await;
     assert_coded(
@@ -200,7 +200,7 @@ async fn admin_members_invitations_and_archived_workspace_flow() {
         "/v1/runtide/invitations/lookup",
         Auth::Bearer(&alice_token),
         Some(json!({"token": owner_token})),
-        &[("idempotency-key", "m2-lookup-1")],
+        &[("idempotency-key", "identity-lookup-1")],
     )
     .await;
     assert_coded(
@@ -215,7 +215,7 @@ async fn admin_members_invitations_and_archived_workspace_flow() {
         "/v1/runtide/invitations/accept",
         Auth::Bearer(&alice_token),
         Some(json!({"token": owner_token})),
-        &[("idempotency-key", "m2-accept-1")],
+        &[("idempotency-key", "identity-accept-1")],
     )
     .await;
     assert_coded(
@@ -463,7 +463,7 @@ async fn admin_members_invitations_and_archived_workspace_flow() {
     let (status, missing_member) = send(
         router,
         "DELETE",
-        "/v1/runtide/admin/members/prin_missing_m2",
+        "/v1/runtide/admin/members/prin_missing_identity",
         Auth::ApiKey(admin_key),
         None,
         &[],
@@ -473,7 +473,7 @@ async fn admin_members_invitations_and_archived_workspace_flow() {
     let (status, missing_invitation) = send(
         router,
         "DELETE",
-        "/v1/runtide/admin/invitations/invt_missing_m2",
+        "/v1/runtide/admin/invitations/invt_missing_identity",
         Auth::ApiKey(admin_key),
         None,
         &[],
@@ -638,7 +638,7 @@ async fn admin_members_invitations_and_archived_workspace_flow() {
             .iter()
             .any(|row| row["id"] == expired_id.as_str() && row["status"] == "expired")
     );
-    // Seed archived state directly; no archive endpoint is exposed.
+    // Seed archived state directly for this archived admin/invitation flow.
     sqlx::query("UPDATE workspaces SET archived_at = now() WHERE id = $1")
         .bind(&workspace_id)
         .execute(harness.context.store.pool())

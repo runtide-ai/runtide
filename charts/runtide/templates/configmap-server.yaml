@@ -7,6 +7,9 @@ metadata:
 data:
   MA_DEPLOYMENT_PROFILE: {{ .Values.deploymentProfile | quote }}
   MA_SERVER_BASE_URL: {{ .Values.server.publicBaseUrl | quote }}
+  {{- if .Values.server.enrollmentBaseUrl }}
+  MA_ENROLLMENT_BASE_URL: {{ .Values.server.enrollmentBaseUrl | quote }}
+  {{- end }}
   {{- $bindHost := printf "%v" .Values.server.bindHost }}
   {{- if and (contains ":" $bindHost) (not (hasPrefix "[" $bindHost)) }}
   {{- $bindHost = printf "[%s]" $bindHost }}

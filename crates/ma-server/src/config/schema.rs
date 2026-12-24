@@ -207,6 +207,11 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
         secret: false,
         description: "Public base URL for absolute server URLs; falls back to MA_BASE_URL.",
     },
+    plain(
+        "enrollment_base_url",
+        ENV_ENROLLMENT_BASE_URL,
+        "Public base URL for user-profile enrollment links; defaults to server_base_url.",
+    ),
     SettingSpec {
         key: "harness_lease_ttl_seconds",
         env: ENV_HARNESS_LEASE_TTL_SECONDS,

@@ -54,9 +54,13 @@ Migrations are append-only and have no automatic down migrations.
    (`scripts/upgrade-runtide.sh` enables it by default). Do not rely on `MA_AUTO_MIGRATE` in
    production; `MA_DATABASE_MIGRATE_URL` must be a privileged schema-owner/BYPASSRLS role while
    `MA_DATABASE_URL` stays the non-owner/non-BYPASSRLS application role. Migrations `0054`,
-   `0055`, and `0056` follow the same `0014` topology: their global identity/membership functions
-   and forced-RLS identity reconciliation require that privileged schema-owner/BYPASSRLS migration
-   role and fail loudly under a non-bypass role. Migration `0056` re-backfills mapped
+   `0055`, `0056`, and `0057` follow the same `0014` topology: their global identity/membership and
+   public enrollment security-definer functions and forced-RLS identity reconciliation require that
+   privileged schema-owner/BYPASSRLS migration role and fail loudly under a non-bypass role.
+   Migration `0057` adds `user_profile_enrollment_urls.consumed_at` (nullable, existing rows remain
+   pending until expiry) and grants the new enrollment lookup/completion functions to `runtide_app`
+   when present; a differently named application role needs explicit `EXECUTE` grants as listed in
+   [`production-validation.md`](production-validation.md). Migration `0056` re-backfills mapped
    `kind='user'` principals created by the retired OIDC JIT helper after 0054 into global users,
    identities, and memberships, then drops and revokes
    `runtide_oidc_principal(text,text,text,text,text)`. Complete the migration step before rolling
@@ -221,9 +225,21 @@ migration, restore the pre-upgrade database/blob backup and previous image toget
   OIDC; workspace API keys retain `404 not_found_error`). Configured OIDC issuers are normalized
   with ASCII-space trimming and trailing-`/` removal. Archived Workspaces reject human OIDC and
   Workspace API key data/admin requests with `403 workspace_archived` after membership/credential
-  checks, while active human members keep read-only workspace-list/context access; environment-key
-  and session-token in-flight behavior is unchanged and no archive endpoint is exposed in this
-  release. Coordinate migration `0056` and the server rollout; mixed-version servers are unsupported.
+  checks, while active human members keep read-only workspace-list/context access; the owner-only
+  `POST /v1/runtide/admin/workspaces/archive` route sets `archived_at` and writes a `workspace.archive`
+  audit record, repeated archive returns `403 workspace_archived` without a second transition, and
+  there is no unarchive or delete endpoint. Environment-key poll returns HTTP `200` JSON `null`
+  immediately for archived Workspaces (never `204` or long-poll); in-flight ack/heartbeat/stop and
+  session-token SSE/event/tool-result routes continue for already-claimed work, while new
+  sessions/turns/work/retries/harness claims/scheduled deployment runs are denied or skipped;
+  settlement, lease/stopping reaper, outbox/SSE delivery, audit, and retention continue. Archived
+  data stays retained under existing retention policies for operator export or backup/PITR restore;
+  operator owner recovery uses
+  `ma-server bootstrap --workspace-name '<exact existing Workspace name>' --admin` (verify the exact
+  name first; bootstrap creates a Workspace when absent) and, while zero active human owners exist,
+  the owner bootstrap invitation; see
+  [`Workspace archive and owner recovery`](#workspace-archive-and-owner-recovery). Coordinate
+  migration `0056` and the server rollout; mixed-version servers are unsupported.
   Do not deploy this OIDC cutover independently ahead of the matching client that supports the
   Workspace selector contract; release them together.
 - **Security hardening configuration.** Production startup rejects non-https values for
@@ -324,3 +340,73 @@ target deployment/upgrade/rollback validation, backup/PITR restore drills, and s
 using the bundled scripts ([`release-checklist.md`](release-checklist.md),
 [`production-validation.md`](production-validation.md),
 [`production-sandbox-validation.md`](production-sandbox-validation.md)).
+
+## Workspace archive and owner recovery
+
+### Archive operation
+
+1. Before archiving, confirm the owner credential and Workspace selector, inventory running
+   sessions/work that must drain, and capture a PostgreSQL/blob backup or PITR restore point.
+   Archive is one-way through the API: there is no unarchive or delete endpoint. Existing
+   retention/cleanup windows still apply to archived data, so retain the pre-archive backup/PITR
+   restore point for forensic or recovery use.
+2. As an owner human, call the endpoint with the non-authorizing Workspace selector header:
+   ```sh
+   curl -sS -X POST \
+     -H "Authorization: Bearer $HUMAN_OIDC_TOKEN" \
+     -H "anthropic-beta: managed-agents-2026-04-01" \
+     -H "x-runtide-workspace-id: $WORKSPACE_ID" \
+     https://runtide.example.internal/v1/runtide/admin/workspaces/archive
+   ```
+   An owner-role Workspace service principal/key with `workspace_admin` scope can call the same
+   route without `x-runtide-workspace-id`; the key's Workspace is implicit.
+3. Verify HTTP `200`, a non-null `archived_at`, and exactly one `workspace.archive` audit record.
+   Repeating the request returns `403 permission_error` with
+   `details.error_code = "workspace_archived"` and must not change `archived_at` or add audit rows.
+4. After commit, active human members retain read-only Workspace list/context visibility; Workspace
+   API key context and data/admin requests return `403 workspace_archived`; non-members still receive
+   `workspace_not_accessible`. Environment-key poll returns HTTP `200` with JSON `null` immediately;
+   already-claimed work can ack/heartbeat/stop and settle session-token tool results, while new
+   sessions, turns, work, retries, harness claims, and scheduled deployment runs are denied or
+   skipped. Lease/stopping reapers, outbox/SSE delivery, audit, and retention/cleanup continue under
+   their existing policies.
+
+### Retained data, export, and recovery
+
+- Archiving does not itself delete Workspace rows, memberships, audit, sessions, events, or blobs,
+  but existing retention and tombstone sweeps still run for archived Workspaces. If forensic or
+  export evidence may age out, capture a backup/PITR point before archiving. Use the backup/PITR and
+  blob-snapshot procedures in [`backup-restore.md`](backup-restore.md) for export or restore; restore
+  into an isolated environment before reusing data.
+- Because the API intentionally has no unarchive or delete operation, reopening an archived
+  Workspace is not a supported workflow. This repository does not provide a supported in-place
+  owner/data-repair procedure. The supported recovery path is a coordinated backup/PITR restore of
+  database, blob, and KMS material to an earlier restore point in an isolated environment; do not
+  directly overwrite `workspaces.archived_at` or owner membership rows as an unarchive substitute.
+
+### Owner recovery and first human owner bootstrap
+
+- Owner recovery and invitation creation require an active (non-archived) Workspace; archived
+  Workspaces reject admin/invitation routes with `403 workspace_archived`. If the Workspace is
+  archived and the owner is lost, use the isolated backup/PITR restore path above.
+- Human owner membership and role are immutable: an active human owner cannot be removed, disabled,
+  demoted, or replaced through the Admin API. Owner transfer and self-leave are not implemented.
+  Prefer restoring the owner's OIDC account at the identity provider when access is lost.
+- When an active legacy or migrated Workspace has zero active human owners:
+  1. Confirm the target Workspace's exact existing name via `GET /v1/runtide/workspaces` (or an
+     operator database read) before using the bootstrap CLI. `ma-server bootstrap --admin` looks up
+     by `--workspace-name` and creates a new Workspace when the name does not exist, so do not guess.
+  2. Run `ma-server bootstrap --workspace-name '<exact existing Workspace name>' --admin` and
+     retain the printed one-time owner-service credential securely.
+  3. With that admin-scoped owner-service credential, create an owner bootstrap invitation:
+     `POST /v1/runtide/admin/invitations` with `{"role":"owner"}`. Capture the one-time `token` from
+     the response; it is hashed server-side and cannot be retrieved again.
+  4. The intended human signs in with OIDC and calls
+     `POST /v1/runtide/invitations/lookup` and then `POST /v1/runtide/invitations/accept`, each with
+     the `anthropic-beta: managed-agents-2026-04-01` header and body `{"token":"<token>"}`. Lookup is
+     non-consuming and accept is single-use. Verify the resulting active human owner, then
+     rotate/revoke the bootstrap service key when it is no longer needed.
+- After an active human owner exists, owner bootstrap invitations return
+  `owner_invitation_not_allowed` and the human owner remains immutable. If the owner's IdP access
+  cannot be restored, the bootstrap credential can manage non-owner admin operations but does not
+  bypass owner immutability; use the backup/PITR restore path above. Owner transfer remains deferred.

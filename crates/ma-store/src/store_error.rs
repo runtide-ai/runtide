@@ -79,6 +79,9 @@ pub enum StoreError {
     /// A harness owner no longer holds the active run lease.
     #[error("harness lease is no longer active")]
     HarnessLeaseLost,
+    /// A dream executor no longer holds the active dream lease.
+    #[error("dream lease is no longer active")]
+    DreamLeaseLost,
     /// The request is invalid for current state.
     #[error("{0}")]
     Invalid(String),

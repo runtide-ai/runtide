@@ -111,7 +111,7 @@ async fn insert_legacy_member(
 
 #[tokio::test]
 async fn invitation_bootstrap_owner_lookup_used_and_precedence() {
-    with_temp_database("runtide_m2_invite_bootstrap", |url| async move {
+    with_temp_database("runtide_identity_invite_bootstrap", |url| async move {
         let store = connect_migrated(&url)
             .await
             .map_err(|error| error.to_string())?;
@@ -349,7 +349,7 @@ async fn invitation_bootstrap_owner_lookup_used_and_precedence() {
 
 #[tokio::test]
 async fn invitation_accept_already_member_reactivation_and_owner_promotion() {
-    with_temp_database("runtide_m2_invite_member", |url| async move {
+    with_temp_database("runtide_identity_invite_member", |url| async move {
         let store = connect_migrated(&url)
             .await
             .map_err(|error| error.to_string())?;

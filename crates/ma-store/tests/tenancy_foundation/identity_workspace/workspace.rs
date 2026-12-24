@@ -77,7 +77,7 @@ fn coded_code(error: &StoreError) -> Option<&'static str> {
 
 #[tokio::test]
 async fn workspace_create_list_and_context_store() {
-    with_temp_database("runtide_m2_workspaces", |url| async move {
+    with_temp_database("runtide_workspaces", |url| async move {
         let store = connect_migrated(&url)
             .await
             .map_err(|error| error.to_string())?;
@@ -89,8 +89,8 @@ async fn workspace_create_list_and_context_store() {
             .resolve_oidc_identity(FIXTURE_ISSUER, "ws-bob", "Bob Global")
             .await
             .map_err(|error| error.to_string())?;
-        let workspace_id = unique("ws_m2");
-        let name = unique("Workspace M2");
+        let workspace_id = unique("ws_identity");
+        let name = unique("Workspace");
         let workspace = store
             .create_workspace(
                 &workspace_id,
@@ -170,7 +170,7 @@ async fn workspace_create_list_and_context_store() {
         // A duplicate Workspace name maps to the coded conflict without leaking holder details.
         let duplicate = store
             .create_workspace(
-                &unique("ws_m2_dup"),
+                &unique("ws_identity_dup"),
                 &name,
                 &bob.user_id,
                 FIXTURE_ISSUER,
@@ -241,8 +241,8 @@ async fn workspace_create_and_accept_scope_writes_under_application_role() {
         .await
         .expect("base admin connect");
     rls::require_role_capability(&base_admin).await;
-    let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_m2_ws_app").await;
-    let (role_name, role_password) = rls::role_identity("runtide_m2_ws_app");
+    let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_identity_ws_app").await;
+    let (role_name, role_password) = rls::role_identity("runtide_identity_ws_app");
     let outcome: Result<(), String> = async {
         let admin = connect_migrated(&fresh_url)
             .await
@@ -341,7 +341,7 @@ async fn workspace_create_and_accept_scope_writes_under_application_role() {
 
 #[tokio::test]
 async fn member_removal_matrix_cleanup_and_authority() {
-    with_temp_database("runtide_m2_members", |url| async move {
+    with_temp_database("runtide_identity_members", |url| async move {
         let store = connect_migrated(&url)
             .await
             .map_err(|error| error.to_string())?;
@@ -349,7 +349,7 @@ async fn member_removal_matrix_cleanup_and_authority() {
             .resolve_oidc_identity(FIXTURE_ISSUER, "rm-alice", "Removal Alice")
             .await
             .map_err(|error| error.to_string())?;
-        let workspace_id = unique("ws_m2_members");
+        let workspace_id = unique("ws_identity_members");
         store
             .create_workspace(
                 &workspace_id,

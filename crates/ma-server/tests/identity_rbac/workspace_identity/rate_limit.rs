@@ -10,7 +10,7 @@ use super::{OidcHarness, assert_coded};
 async fn user_level_rate_limit_is_per_global_user() {
     let harness = OidcHarness::new(true).await;
     let router = &harness.router;
-    let token = harness.token("m2-rate", "Rate User");
+    let token = harness.token("identity-rate", "Rate User");
     // The limiter refills at 2 tokens/second, so a heavily instrumented
     // (coverage) run can spend a few extra tokens while driving the burst.
     // Keep the invariant: at least the 120-token burst is allowed before the
@@ -50,7 +50,7 @@ async fn user_level_rate_limit_is_per_global_user() {
         .and_then(|value| value.to_str().ok())
         .expect("Retry-After header");
     assert!(retry_after.parse::<u64>().expect("retry seconds") >= 1);
-    let other_token = harness.token("m2-rate-other", "Other Rate User");
+    let other_token = harness.token("identity-rate-other", "Other Rate User");
     let (status, body) = send(
         router,
         "GET",

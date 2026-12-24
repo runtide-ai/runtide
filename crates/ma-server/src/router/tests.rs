@@ -203,6 +203,92 @@ async fn malformed_credentials_skip_database_and_api_responses_disable_caching()
 }
 
 #[tokio::test]
+async fn public_enrollment_routes_skip_api_auth_and_disable_caching() {
+    let store = ma_store::Store::connect_lazy("postgres://runtide:runtide@127.0.0.1:1/runtide")
+        .expect("lazy store");
+    let router = build_router(test_state(store));
+    for (method, uri) in [
+        ("GET", "/user-profiles/enrollment/not-a-token"),
+        ("POST", "/user-profiles/enrollment/not-a-token/complete"),
+        ("GET", "/user-profiles/enrollment/%FF"),
+        ("POST", "/user-profiles/enrollment/%FF/complete"),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
+        assert_eq!(
+            response
+                .headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("pragma")
+                .and_then(|value| value.to_str().ok()),
+            Some("no-cache")
+        );
+        let body = body_json(response).await;
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["type"], "not_found_error");
+        assert_eq!(body["error"]["message"], "resource not found");
+    }
+}
+
+#[tokio::test]
+async fn public_enrollment_routes_use_preauth_rate_limit() {
+    let store = ma_store::Store::connect_lazy("postgres://runtide:runtide@127.0.0.1:1/runtide")
+        .expect("lazy store");
+    let mut state = test_state(store);
+    state.auth_limiter = std::sync::Arc::new(crate::PreAuthLimiter::new(1, 1));
+    let router = build_router(state);
+    let request = || {
+        Request::builder()
+            .uri("/user-profiles/enrollment/not-a-token")
+            .body(Body::empty())
+            .expect("request")
+    };
+    let first = router.clone().oneshot(request()).await.expect("first");
+    assert_eq!(first.status(), StatusCode::NOT_FOUND);
+    let limited = router.oneshot(request()).await.expect("limited");
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(limited.headers().contains_key("retry-after"));
+    assert_eq!(
+        limited
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+}
+
+#[test]
+fn enrollment_tokens_are_redacted_from_request_trace_paths() {
+    let token_uri: axum::http::Uri = "/user-profiles/enrollment/secret-token-value/complete"
+        .parse()
+        .expect("uri");
+    let redacted = redact_enrollment_path(&token_uri);
+    assert_eq!(redacted, "/user-profiles/enrollment/<redacted>");
+    assert!(!redacted.contains("secret-token-value"));
+    let other: axum::http::Uri = "/user-profiles/enrollmentx/other?x=1".parse().expect("uri");
+    assert_eq!(
+        redact_enrollment_path(&other),
+        "/user-profiles/enrollmentx/other?x=1"
+    );
+}
+
+#[tokio::test]
 async fn probes_and_metrics_are_exempt_from_preauth_rate_limit() {
     let store = ma_store::Store::connect_lazy("postgres://runtide:runtide@127.0.0.1:1/runtide")
         .expect("lazy store");

@@ -293,6 +293,10 @@ impl Store {
         actor: &str,
     ) -> Result<Vec<SessionEventRow>, StoreError> {
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        let workspace_archived =
+            crate::mutation_guard::lock_workspace_archived_share(&mut tx, workspace_id)
+                .await?
+                .ok_or(StoreError::NotFound)?;
         // Locked projection: only the columns append_events reads are fetched,
         // keeping agent_snapshot and other large fields off the wire.
         let row = sqlx::query(
@@ -324,6 +328,20 @@ impl Store {
         }
         let existing_events =
             Self::load_existing_events(&mut tx, workspace_id, session_id, events).await?;
+        if workspace_archived
+            && events.iter().any(|event| {
+                !existing_events.contains_key(&event.id)
+                    && !matches!(
+                        event.event_type.as_str(),
+                        "user.tool_result" | "user.custom_tool_result"
+                    )
+            })
+        {
+            return Err(StoreError::forbidden(
+                ma_domain::ErrorCode::WorkspaceArchived,
+                "workspace is archived",
+            ));
+        }
         if status == "idle"
             && let Some(stop) = &stop_reason
         {

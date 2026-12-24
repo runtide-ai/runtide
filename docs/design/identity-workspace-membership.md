@@ -1,9 +1,10 @@
 # Design: Identity, Workspace, membership, and invitations
 
 - **Status**: Accepted design. Global identity, membership, invitations, user-level/context routes,
-  and the workspace-selected OIDC cutover (including migration `0056` re-backfill and legacy JIT
-  helper removal) are implemented. The companion BFF/session contract and the archived-Workspace
-  endpoint/scheduling behavior remain planned; this document records the full target contract.
+  the workspace-selected OIDC cutover (including migration `0056` re-backfill and legacy JIT
+  helper removal), and the archived-Workspace lifecycle (owner-only archive endpoint, access gate,
+  worker/session/work/scheduler behavior, and no unarchive/delete) are implemented. The companion
+  BFF/session contract remains planned; this document records the full target contract.
 - **Scope**: Open-source backend contract for a global human identity, Workspace lifecycle,
   membership, invitations, current context, and non-human credential boundaries.
 - **Out of scope (this design)**: SAML/SCIM, IdP group sync, cross-organization governance,
@@ -57,7 +58,7 @@ The contract is:
 | Human identity | OIDC bearer verifies one issuer/audience/JWKS; token requires signed workspace claim; first login can create a workspace `user` principal as `viewer` | Global user + verified identity; active membership decides access; no silent workspace or viewer creation |
 | Membership | `principals` are workspace-scoped; same IdP subject in two Workspaces becomes unrelated principals | Global user, user identities, and explicit workspace memberships with a workspace principal |
 | Invitations | None | Token-hash invitations with lookup/preview, expiry, revocation, atomic single use, role rules |
-| Workspace lifecycle | Current-Workspace `GET/PATCH` admin routes; `bootstrap` CLI creates Workspaces | User-level list/create and current-Workspace rename are implemented; the archived-Workspace access gate applies, while the archive endpoint/scheduling remain deferred; bootstrap remains operator root |
+| Workspace lifecycle | Current-Workspace `GET/PATCH` admin routes; `bootstrap` CLI creates Workspaces | User-level list/create, current-Workspace rename, and owner-only archive are implemented with the archived-Workspace access gate and worker/session/work/scheduler behavior; no unarchive or delete; bootstrap remains operator root |
 | Context | No caller/workspace/principal/roles/auth-source endpoint | Add `GET /v1/runtide/context` |
 | Role source | `principal_roles` authoritative; OIDC roles claim does not grant roles | Keep `principal_roles`; OIDC claims still do not grant roles |
 | Admin API convention | Current-Workspace implicit, no `{workspace_id}` path, cross-Workspace resources return 404 | Preserve convention; member/invitation admin routes are current-Workspace; multi-Workspace list/create and invitation accept are user-level routes |
@@ -306,7 +307,7 @@ hold multiple identities later without changing membership semantics.
  workspace audit rows, not by a separate membership-period table in this design: after reactivation the
  membership row points only to the current principal, and the prior period is recovered from
  the old principal's audit trail/timestamps. Tests must assert old principal disabled + audit
- row retained; a membership-period table is an explicit P1 option if product later needs a
+ row retained; a membership-period table is a future option if product later needs a
  first-class timeline.
 
 **`workspace_invitations`** (Workspace-owned, FORCE RLS)

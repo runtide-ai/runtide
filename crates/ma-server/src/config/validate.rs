@@ -13,6 +13,17 @@ fn is_loopback_host(host: Option<url::Host<&str>>) -> bool {
     }
 }
 
+fn reject_non_loopback_http(name: &'static str, parsed: &url::Url) -> Result<(), ConfigError> {
+    if parsed.scheme() == "http" && !is_loopback_host(parsed.host()) {
+        return Err(ConfigError::Invalid {
+            name,
+            reason: "plaintext http is allowed only for loopback addresses outside production"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
 fn require_https(name: &'static str, value: &str) -> Result<(), ConfigError> {
     let parsed = url::Url::parse(value).map_err(|error| ConfigError::Invalid {
         name,
@@ -46,6 +57,11 @@ impl Config {
                 name: self.server_base_url_env,
                 reason: error.to_string(),
             })?;
+        let enrollment_base_url =
+            url::Url::parse(&self.enrollment_base_url).map_err(|error| ConfigError::Invalid {
+                name: self.enrollment_base_url_env,
+                reason: error.to_string(),
+            })?;
         let anthropic_base_url =
             url::Url::parse(&self.anthropic_base_url).map_err(|error| ConfigError::Invalid {
                 name: self.anthropic_base_url_env,
@@ -61,23 +77,9 @@ impl Config {
             });
         }
         if self.deployment_profile != "production" {
-            if base_url.scheme() == "http" && !is_loopback_host(base_url.host()) {
-                return Err(ConfigError::Invalid {
-                    name: self.server_base_url_env,
-                    reason:
-                        "plaintext http is allowed only for loopback addresses outside production"
-                            .to_owned(),
-                });
-            }
-            if anthropic_base_url.scheme() == "http" && !is_loopback_host(anthropic_base_url.host())
-            {
-                return Err(ConfigError::Invalid {
-                    name: self.anthropic_base_url_env,
-                    reason:
-                        "plaintext http is allowed only for loopback addresses outside production"
-                            .to_owned(),
-                });
-            }
+            reject_non_loopback_http(self.server_base_url_env, &base_url)?;
+            reject_non_loopback_http(self.enrollment_base_url_env, &enrollment_base_url)?;
+            reject_non_loopback_http(self.anthropic_base_url_env, &anthropic_base_url)?;
             return Ok(());
         }
         if self.database_background_url.is_none() {
@@ -109,6 +111,7 @@ impl Config {
             });
         }
         require_https(self.server_base_url_env, &self.server_base_url)?;
+        require_https(self.enrollment_base_url_env, &self.enrollment_base_url)?;
         require_https(self.anthropic_base_url_env, &self.anthropic_base_url)?;
         if self.kms_provider == "vault"
             && let Some(address) = self.vault_addr.as_deref()

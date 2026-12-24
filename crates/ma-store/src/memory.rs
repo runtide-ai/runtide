@@ -3,10 +3,13 @@
 //! Memory stores, memories, and immutable memory version history.
 
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 use time::OffsetDateTime;
 
+use crate::memory_tx::{
+    content_sha256, content_size, ensure_store_active, insert_memory, insert_memory_store,
+    map_path_conflict,
+};
 use crate::work::SessionFence;
 use crate::{Store, StoreError};
 
@@ -98,23 +101,6 @@ pub struct MemoryStoreUpdate {
     pub metadata: Option<Map<String, Value>>,
 }
 
-fn content_sha256(content: &str) -> String {
-    hex::encode(Sha256::digest(content.as_bytes()))
-}
-
-fn content_size(content: &str) -> Result<i32, StoreError> {
-    i32::try_from(content.len()).map_err(|_| StoreError::Invalid("content is too large".to_owned()))
-}
-
-fn map_path_conflict(error: sqlx::Error) -> StoreError {
-    if let sqlx::Error::Database(database_error) = &error
-        && database_error.code().as_deref() == Some("23505")
-    {
-        return StoreError::MemoryPathConflict;
-    }
-    StoreError::Database(error)
-}
-
 impl Store {
     /// Creates a memory store.
     #[allow(clippy::too_many_arguments)]
@@ -127,34 +113,16 @@ impl Store {
         metadata: &Value,
         actor: &str,
     ) -> Result<MemoryStoreRow, StoreError> {
-        if metadata.as_object().is_some_and(|object| object.len() > 16) {
-            return Err(StoreError::Invalid(
-                "metadata must contain at most 16 pairs".to_owned(),
-            ));
-        }
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        let row = sqlx::query_as::<_, MemoryStoreRow>(
-            "INSERT INTO memory_stores (id, workspace_id, name, description, metadata) \
-             VALUES ($1, $2, $3, $4, $5) \
-             RETURNING id, workspace_id, name, description, metadata, archived_at, \
-                       created_at, updated_at",
-        )
-        .bind(id)
-        .bind(workspace_id)
-        .bind(name)
-        .bind(description)
-        .bind(metadata)
-        .fetch_one(&mut *tx)
-        .await?;
-        self.append_audit(
+        let row = insert_memory_store(
+            self,
             &mut tx,
+            id,
             workspace_id,
+            name,
+            description,
+            metadata,
             actor,
-            "memory_store.create",
-            Some("memory_store"),
-            Some(id),
-            "success",
-            None,
         )
         .await?;
         tx.commit().await?;
@@ -355,69 +323,16 @@ impl Store {
     ) -> Result<MemoryRow, StoreError> {
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
         crate::work::check_session_memory_fence_tx(&mut tx, workspace_id, fence).await?;
-        self.ensure_store_active(&mut tx, workspace_id, store_id)
-            .await?;
-        let existing: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM memories \
-             WHERE memory_store_id = $1 \
-               AND (lower(path) = lower($2) \
-                    OR left(lower(path), length(lower($2)) + 1) = lower($2) || '/' \
-                    OR left(lower($2), length(lower(path)) + 1) = lower(path) || '/') \
-             LIMIT 1",
-        )
-        .bind(store_id)
-        .bind(path)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if existing.is_some() {
-            return Err(StoreError::MemoryPathConflict);
-        }
-        let sha = content_sha256(content);
-        let size = content_size(content)?;
-        let row = sqlx::query_as::<_, MemoryRow>(
-            "INSERT INTO memories \
-             (id, workspace_id, memory_store_id, path, content, content_sha256, \
-              content_size_bytes, version, memory_version_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8) \
-             RETURNING id, workspace_id, memory_store_id, path, content, content_sha256, \
-                       content_size_bytes, version, memory_version_id, created_at, updated_at",
-        )
-        .bind(id)
-        .bind(workspace_id)
-        .bind(store_id)
-        .bind(path)
-        .bind(content)
-        .bind(&sha)
-        .bind(size)
-        .bind(version_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_path_conflict)?;
-        sqlx::query(
-            "INSERT INTO memory_versions \
-             (id, workspace_id, memory_store_id, memory_id, version, path, operation, \
-              content, content_size_bytes, content_sha256) \
-             VALUES ($1, $2, $3, $4, 1, $5, 'created', $6, $7, $8)",
-        )
-        .bind(version_id)
-        .bind(workspace_id)
-        .bind(store_id)
-        .bind(id)
-        .bind(path)
-        .bind(content)
-        .bind(size)
-        .bind(&sha)
-        .execute(&mut *tx)
-        .await?;
-        self.append_audit(
+        let row = insert_memory(
+            self,
             &mut tx,
+            id,
+            version_id,
             workspace_id,
+            store_id,
+            path,
+            content,
             actor,
-            "memory.create",
-            Some("memory"),
-            Some(id),
-            "success",
-            None,
         )
         .await?;
         tx.commit().await?;
@@ -492,8 +407,7 @@ impl Store {
     ) -> Result<MemoryRow, StoreError> {
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
         crate::work::check_session_memory_fence_tx(&mut tx, workspace_id, fence).await?;
-        self.ensure_store_active(&mut tx, workspace_id, store_id)
-            .await?;
+        ensure_store_active(&mut tx, workspace_id, store_id).await?;
         let current = sqlx::query_as::<_, MemoryRow>(
             "SELECT id, workspace_id, memory_store_id, path, content, content_sha256, \
                     content_size_bytes, version, memory_version_id, created_at, updated_at \
@@ -608,8 +522,7 @@ impl Store {
     ) -> Result<String, StoreError> {
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
         crate::work::check_session_memory_fence_tx(&mut tx, workspace_id, fence).await?;
-        self.ensure_store_active(&mut tx, workspace_id, store_id)
-            .await?;
+        ensure_store_active(&mut tx, workspace_id, store_id).await?;
         let current = sqlx::query_as::<_, MemoryRow>(
             "SELECT id, workspace_id, memory_store_id, path, content, content_sha256, \
                     content_size_bytes, version, memory_version_id, created_at, updated_at \
@@ -778,26 +691,5 @@ impl Store {
         .fetch_optional(&mut **tx)
         .await?
         .ok_or(StoreError::NotFound)
-    }
-
-    async fn ensure_store_active(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        workspace_id: &str,
-        store_id: &str,
-    ) -> Result<(), StoreError> {
-        let archived_at: Option<Option<OffsetDateTime>> = sqlx::query_scalar(
-            "SELECT archived_at FROM memory_stores \
-             WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
-        )
-        .bind(workspace_id)
-        .bind(store_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-        match archived_at {
-            None => Err(StoreError::NotFound),
-            Some(Some(_)) => Err(StoreError::Conflict("memory store is archived".to_owned())),
-            Some(None) => Ok(()),
-        }
     }
 }

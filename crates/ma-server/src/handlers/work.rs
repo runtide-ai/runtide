@@ -213,6 +213,15 @@ async fn wait_for_environment_notification(
     }
 }
 
+async fn workspace_archived(state: &AppState, workspace_id: &str) -> ApiResult<bool> {
+    Ok(state
+        .store
+        .get_workspace(workspace_id)
+        .await?
+        .archived_at
+        .is_some())
+}
+
 /// `GET /v1/environments/{environment_id}/work/poll`
 pub(crate) async fn poll(
     State(state): State<AppState>,
@@ -222,6 +231,9 @@ pub(crate) async fn poll(
     ApiRawQuery(query): ApiRawQuery,
 ) -> ApiResult<Json<Value>> {
     require_work_write(&context)?;
+    if workspace_archived(&state, context.workspace_id.as_str()).await? {
+        return Ok(Json(Value::Null));
+    }
     let mut block_ms = 0i64;
     let mut reclaim_older_than_ms = 5000i64;
     for (key, value) in &query {
@@ -284,6 +296,9 @@ pub(crate) async fn poll(
         }
         let now = Instant::now();
         if block_ms == 0 || now >= deadline {
+            return Ok(Json(Value::Null));
+        }
+        if workspace_archived(&state, context.workspace_id.as_str()).await? {
             return Ok(Json(Value::Null));
         }
         let remaining = deadline.saturating_duration_since(now);

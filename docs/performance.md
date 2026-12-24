@@ -3,7 +3,8 @@
 Runtide keeps concurrency limits explicit and configurable so deployment sizing is driven by
 Postgres, CPU, memory, model-provider limits, and worker sandboxes rather than fixed constants.
 Release-build benchmark results with environment details, raw data, and limitations are recorded
-in [`benchmarks.md`](benchmarks.md).
+in [`benchmarks.md`](benchmarks.md); the capacity and failure acceptance matrix, including what
+still requires target-hardware measurement, is in [`capacity-and-failure.md`](capacity-and-failure.md).
 
 ## Server and Postgres connection pools
 
@@ -329,3 +330,5 @@ Capacity should be measured, not assumed:
 3. Size harness concurrency from model/MCP concurrency limits and memory for in-flight streams.
 4. Load-test event append, SSE replay/fan-out, worker claim/heartbeat contention, and harness
    concurrency separately. A single synthetic request rate hides which subsystem saturates first.
+5. Record target measurements against [`capacity-and-failure.md`](capacity-and-failure.md) instead
+   of treating the release benchmark or a single load run as a capacity guarantee.

@@ -11,23 +11,22 @@ mod failures;
 mod fixtures;
 #[path = "identity_workspace/guards.rs"]
 mod guards;
-#[path = "identity_workspace/m2_invitation_concurrency.rs"]
-mod m2_invitation_concurrency;
-#[path = "identity_workspace/m2_invitations.rs"]
-mod m2_invitations;
-#[path = "identity_workspace/m2_workspace.rs"]
-mod m2_workspace;
-#[path = "identity_workspace/m3_cutover.rs"]
-mod m3_cutover;
+#[path = "identity_workspace/invitation_concurrency.rs"]
+mod invitation_concurrency;
+#[path = "identity_workspace/invitations.rs"]
+mod invitations;
+#[path = "identity_workspace/oidc_cutover.rs"]
+mod oidc_cutover;
 #[path = "identity_workspace/resolution.rs"]
 mod resolution;
 #[path = "identity_workspace/security.rs"]
 mod security;
-
-use std::fmt::Debug;
+#[path = "identity_workspace/workspace.rs"]
+mod workspace;
 
 use ma_store::Store;
 use ma_store::identity_global::derive_user_id;
+use std::fmt::Debug;
 
 use crate::support::db::{connect_migrated, unique, with_temp_database};
 
@@ -440,6 +439,8 @@ async fn assert_identity_schema(store: &Store) -> Result<(), String> {
         ("runtide_derive_user_id(text,text)", false),
         ("runtide_identity_resolve(text,text,text)", true),
         ("runtide_workspace_member_list()", true),
+        ("runtide_user_profile_enrollment_lookup(bytea)", true),
+        ("runtide_user_profile_enrollment_complete(bytea,text)", true),
     ] {
         let metadata: Option<(bool, Vec<String>)> = sqlx::query_as(
             "SELECT prosecdef, COALESCE(proconfig, ARRAY[]::text[]) \

@@ -13,8 +13,8 @@
 #[path = "identity_rbac/canonical_admin.rs"]
 mod canonical_admin;
 mod common;
-#[path = "identity_rbac/workspace_m2.rs"]
-mod workspace_m2;
+#[path = "identity_rbac/workspace_identity.rs"]
+mod workspace_identity;
 
 #[path = "../../../tests/support/mod.rs"]
 mod support;

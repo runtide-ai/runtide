@@ -3,7 +3,9 @@
 This page records reproducible release-build measurements of Runtide's control-plane hot paths,
 SSE fan-out, reconnect/replay, and concurrent harness sessions, together with the raw tool output
 and `/metrics` snapshots that produced each table. All numbers are single-run local measurements
-on the environment below; they are not deployment capacity guarantees.
+on the environment below; they are not deployment capacity guarantees. The capacity and failure
+acceptance matrix that separates these measurements from functional test coverage and target-only
+measurement is in [`capacity-and-failure.md`](capacity-and-failure.md).
 
 Raw outputs live in [`docs/benchmarks/data/`](benchmarks/data/). Each result file is the direct JSON stdout of
 the benchmark script, the sampler summary JSON, or a before/after `/metrics` snapshot.

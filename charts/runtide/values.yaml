@@ -35,6 +35,9 @@ server:
   # Public https base URL used to build absolute server URLs such as enrollment
   # links. Required to use https in the production deployment profile.
   publicBaseUrl: "https://runtide.example.internal"
+  # Optional public https base URL for user-profile enrollment links; defaults
+  # to publicBaseUrl when empty. Must use https in production.
+  enrollmentBaseUrl: ""
   replicaCount: 2
   # Optional HorizontalPodAutoscaler. When enabled the Deployment omits
   # spec.replicas and replicaCount is ignored; at least one target metric must
@@ -74,7 +77,8 @@ server:
     maxBodyBytes: "10485760"
 
   auth:
-    # Per-TCP-peer-IP pre-auth request budget for /v1/** API routes
+    # Per-TCP-peer-IP pre-auth request budget for /v1/** API routes and public
+    # user-profile enrollment routes
     # (health/readiness/metrics probes are exempt; default 600/min) and global
     # concurrent auth attempts. Buckets key only on the TCP peer IP:
     # X-Forwarded-For is ignored, and PROXY protocol headers are not parsed or

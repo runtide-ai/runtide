@@ -45,6 +45,7 @@ const ENV_S3_REGION: &str = "MA_S3_REGION";
 const ENV_S3_ACCESS_KEY_ID: &str = "MA_S3_ACCESS_KEY_ID";
 const ENV_S3_SECRET_ACCESS_KEY: &str = "MA_S3_SECRET_ACCESS_KEY";
 const ENV_SERVER_BASE_URL: &str = "MA_SERVER_BASE_URL";
+const ENV_ENROLLMENT_BASE_URL: &str = "MA_ENROLLMENT_BASE_URL";
 const ENV_CLI_BASE_URL: &str = "MA_BASE_URL";
 const ENV_CLI_API_KEY: &str = "MA_API_KEY";
 const ENV_ANTHROPIC_BASE_URL: &str = "ANTHROPIC_BASE_URL";
@@ -228,6 +229,10 @@ pub struct Config {
     pub server_base_url: String,
     /// Environment variable that supplied `server_base_url` (canonical name for the default).
     pub server_base_url_env: &'static str,
+    /// Effective public base URL used to build user-profile enrollment links.
+    pub enrollment_base_url: String,
+    /// Environment variable that supplied `enrollment_base_url`.
+    pub enrollment_base_url_env: &'static str,
     /// Postgres connection string.
     pub database_url: SecretString,
     /// Optional Postgres connection string for background workers; falls back
@@ -351,6 +356,7 @@ impl fmt::Debug for Config {
             .debug_struct("Config")
             .field("bind_addr", &self.bind_addr)
             .field("server_base_url", &self.server_base_url)
+            .field("enrollment_base_url", &self.enrollment_base_url)
             .field("database_url", &"<redacted>")
             .field(
                 "database_background_url",
@@ -440,37 +446,10 @@ impl fmt::Debug for Config {
     }
 }
 
-impl Config {
-    /// Returns the connection string used by background workers.
-    ///
-    /// Falls back to `database_url` when `MA_DATABASE_BACKGROUND_URL` is unset.
-    #[must_use]
-    pub fn background_database_url(&self) -> &SecretString {
-        self.database_background_url
-            .as_ref()
-            .unwrap_or(&self.database_url)
-    }
-
-    /// Returns the connection string used by migrations and constraint checks.
-    #[must_use]
-    pub fn migration_database_url(&self) -> &SecretString {
-        self.database_migrate_url
-            .as_ref()
-            .unwrap_or(&self.database_url)
-    }
-
-    /// Returns the thinking-content extension policy snapshot for new attempts.
-    #[must_use]
-    pub fn thinking_content_policy(&self) -> ma_harness::ThinkingContentPolicy {
-        ma_harness::ThinkingContentPolicy {
-            enabled: self.thinking_content_enabled,
-            max_bytes: self.thinking_content_max_bytes,
-        }
-    }
-}
-
+mod accessors;
 mod acp;
 mod check;
+mod enrollment;
 mod env;
 mod file;
 mod limits;

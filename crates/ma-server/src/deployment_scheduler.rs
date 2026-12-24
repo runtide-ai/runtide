@@ -100,6 +100,14 @@ pub async fn run_deployment_scheduler_tick_for_workspace(
             summary.swept += store
                 .sweep_stale_deployment_runs(&workspace_id, stale_before)
                 .await?;
+            if store
+                .get_workspace(&workspace_id)
+                .await?
+                .archived_at
+                .is_some()
+            {
+                return Ok::<_, StoreError>(summary);
+            }
             let deployments = store
                 .list_active_scheduled_deployments(&workspace_id, SCHEDULER_DEPLOYMENT_BATCH)
                 .await?;
