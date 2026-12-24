@@ -13,9 +13,31 @@ still requires target-hardware measurement, is in [`capacity-and-failure.md`](ca
 | `MA_DATABASE_MAX_CONNECTIONS` | `10` | Primary pool shared by HTTP handlers, harness commits, and event reads/writes |
 | `MA_IDEMPOTENCY_LOCK_CONNECTIONS` | `4` | Separate pool for idempotency advisory locks |
 | `MA_DATABASE_ACQUIRE_TIMEOUT_MS` | `5000` | How long one operation waits for a pooled connection |
+| `MA_DATABASE_STATEMENT_TIMEOUT_MS` | `120000` | Per-statement Postgres timeout for primary and lock pools (`1..=3600000`); bounds one running SQL statement |
+| `MA_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS` | `300000` | Idle-in-transaction session timeout for primary and lock pools (`1..=3600000`); terminates a transaction left idle between statements |
+| `MA_DATABASE_MAX_LIFETIME_MS` | `1800000` | Maximum lifetime of pooled Postgres connections on both pools (`1..=86400000`); sessions are recycled after this lifetime |
 | `MA_DATABASE_POOL_MODE` | `direct` | `direct` for direct Postgres connections or `transaction_pooler` for PgBouncer transaction pooling (ADR 0034) |
 | `MA_DATABASE_LISTEN_URL` | primary/background URL | Direct Postgres URL for `LISTEN`/`NOTIFY` connections; required in `transaction_pooler` mode |
 | `MA_DEK_CACHE_TTL_SECONDS` | `120` | Bounded zeroizing DEK cache TTL in seconds (`0` disables caching; avoids per-request KMS roundtrips, ADR 0033) |
+
+The database timeouts nest by scope: waiting for a pooled connection is bounded by
+`MA_DATABASE_ACQUIRE_TIMEOUT_MS`; once a connection is held, `MA_DATABASE_STATEMENT_TIMEOUT_MS`
+bounds one running SQL statement; `MA_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS` terminates
+a session whose transaction is left idle between statements (the default keeps it above the
+statement timeout); and `MA_DATABASE_MAX_LIFETIME_MS` recycles pooled sessions (above both
+statement and idle-in-transaction defaults) so long-lived sessions cannot accumulate server-side
+state forever. The primary and advisory-lock pools receive identical statement and
+idle-in-transaction timeouts through PostgreSQL startup `options` on every new connection and the
+same sqlx pool `max_lifetime`; `transaction_pooler` deployments must pass or apply startup
+`options` through the pooler for these session defaults to reach PostgreSQL. Timeout failures
+surface as database errors (for example SQLSTATE `57014` for cancellation) rather than successful
+responses. The idle-in-transaction timeout must also exceed the slowest end-to-end idempotent
+write request because middleware holds its transaction and `pg_advisory_xact_lock` while the
+handler runs; set the statement timeout above the hardcoded five-second idempotency
+`lock_timeout` as well, otherwise lock waits surface as statement cancellation (`57014`) instead
+of the intended conflict response. Migration files execute as one simple query each under the
+migration role's statement timeout; long backfills should be split into bounded statements or
+`-- no-transaction` files with an explicitly validated migration timeout.
 
 Per server replica, the process opens two `Store` handles (primary request pool and background
 worker pool). The background store's advisory-lock pool is lazy and unused, so in `direct` mode

@@ -251,11 +251,10 @@ impl AgentRunner {
                 DriverStepOutcome::InterruptedBeforeAttempt => {
                     return Ok(RunOutcome::Interrupted);
                 }
-                DriverStepOutcome::InterruptedAttempt(attempt) => {
+                DriverStepOutcome::InterruptedAttempt(interrupted) => {
                     let ts = events::now_timestamp();
-                    let usage = model_usage_json(None);
-                    let end = events::model_request_end(&attempt.start_id, true, &usage, &ts);
-                    self.host.append_draft(end);
+                    self.host
+                        .close_attempt(&interrupted.attempt, interrupted.usage.as_ref(), &ts);
                     let idle = events::status_idle(events::stop_reason("end_turn"), &ts);
                     self.host.append_draft(idle);
                     return Ok(RunOutcome::Interrupted);
@@ -275,9 +274,7 @@ impl AgentRunner {
     fn close_failed_run(&self, failed: &DriverStepFailure) {
         let ts = events::now_timestamp();
         if let Some(attempt) = &failed.attempt {
-            let end =
-                events::model_request_end(&attempt.start_id, true, &model_usage_json(None), &ts);
-            self.host.append_draft(end);
+            self.host.close_attempt(attempt, failed.usage.as_ref(), &ts);
         }
         let idle = events::status_idle(events::stop_reason("retries_exhausted"), &ts);
         self.host.append_draft(idle);
@@ -437,7 +434,7 @@ fn plan_tool_call(
             call: call.clone(),
             family,
             action: CallAction::Deny {
-                message: error.clone(),
+                message: crate::truncation::truncate_tool_error_text(error),
             },
             draft,
         };

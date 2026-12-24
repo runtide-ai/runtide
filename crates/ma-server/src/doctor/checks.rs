@@ -289,6 +289,10 @@ fn doctor_store_config(config: &Config) -> StoreConfig {
     store_config.max_connections = 1;
     store_config.lock_connections = 1;
     store_config.acquire_timeout = Duration::from_millis(config.database_acquire_timeout_ms);
+    store_config.statement_timeout = Duration::from_millis(config.database_statement_timeout_ms);
+    store_config.idle_in_transaction_session_timeout =
+        Duration::from_millis(config.database_idle_in_transaction_session_timeout_ms);
+    store_config.max_lifetime = Duration::from_millis(config.database_max_lifetime_ms);
     store_config.dek_cache_ttl = Duration::ZERO;
     store_config
 }

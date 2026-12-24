@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0001](0001-official-worker-compatibility.md), [ADR 0004](0004-events-and-state.md), [ADR 0019](0019-event-log-outbox-and-cursor.md), [ADR 0036](0036-pluggable-harness-driver-and-acp-lane-a.md), [ADR 0045](0045-multiagent-coordinator-and-subagent-threads.md), [`docs/compatibility.md`](../compatibility.md), [`docs/design/ma-harness.md`](../design/ma-harness.md)
+- **Amended by**: [ADR 0063](0063-outcome-recovery-reevaluation.md) (execution-loss outcome recovery re-evaluates instead of writing an interrupted end; failed and interrupted attempts retain accumulated usage)
 
 ## Context
 

@@ -572,10 +572,12 @@ async fn invalid_tool_input_returns_error_result_and_continues() {
     let agent_id = create_agent(&router, &admin_key, builtin_toolset()).await;
     let env_id = create_environment(&router, &admin_key).await;
     let session_id = create_session(&router, &admin_key, &agent_id, &env_id).await;
+    let secret = "SENSITIVE-RAW-TOOL-ARGUMENTS";
+    let raw = format!("{{\"{secret}\":\"{}\"", "x".repeat(64 * 1024));
     let route = MockRoute::new(vec![
         MockReply::InvalidTool {
             name: "bash".to_owned(),
-            raw: "{not json".to_owned(),
+            raw,
         },
         MockReply::Text("fixed".to_owned()),
     ]);
@@ -587,15 +589,29 @@ async fn invalid_tool_input_returns_error_result_and_continues() {
         .find(|event| event["type"] == "agent.tool_result")
         .expect("error result");
     assert_eq!(result["is_error"], true);
+    let text = result["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(text.contains("Invalid tool arguments"), "{text}");
+    assert!(text.contains("bash"), "{text}");
+    assert!(text.contains("line 1 column"), "{text}");
+    assert!(!text.contains(secret), "{text}");
+    assert!(!text.contains(&"x".repeat(64)), "{text}");
     assert!(
-        result["content"][0]["text"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("Invalid tool arguments")
+        text.len() <= ma_harness::truncation::MAX_TOOL_ERROR_TEXT_BYTES,
+        "{text}"
+    );
+    let encoded = serde_json::to_string(result).expect("result payload");
+    assert!(
+        encoded.len() <= 4 * 1024,
+        "error event payload must stay bounded, got {} bytes",
+        encoded.len()
     );
     assert!(listing.iter().any(|event| event["type"] == "agent.message"
         && event["content"][0]["text"] == "fixed"));
-    assert_eq!(route.requests().len(), 2);
+    let requests = route.requests();
+    assert_eq!(requests.len(), 2);
+    let second_request = serde_json::to_string(&requests[1].messages).expect("messages");
+    assert!(second_request.contains("Invalid tool arguments"));
+    assert!(!second_request.contains(secret));
 }
 
 #[tokio::test]
@@ -2280,6 +2296,11 @@ async fn model_context_renders_attached_memory_store_metadata() {
     assert_eq!(
         manifest["system_sha256"], expected_manifest["system_sha256"],
         "request manifest must hash the rendered system prompt"
+    );
+    assert_eq!(
+        manifest["tools_sha256"],
+        json!(ma_harness::manifest::tools_sha256(&requests[0].tools)),
+        "request manifest must hash the exposed tool catalog"
     );
 }
 

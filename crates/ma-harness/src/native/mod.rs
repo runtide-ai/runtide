@@ -13,11 +13,13 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::driver::{
-    AttemptStartOutcome, DriverAttemptRef, DriverAttemptRetry, DriverAttemptStart, DriverError,
-    DriverStepFailure, DriverStepInput, DriverStepOutcome, DriverStepOutput, HarnessCapabilities,
-    HarnessDescriptor, HarnessDriver, HarnessHost, HarnessLane,
+    AttemptStartOutcome, DriverAttemptInterrupt, DriverAttemptRef, DriverAttemptRetry,
+    DriverAttemptStart, DriverError, DriverStepFailure, DriverStepInput, DriverStepOutcome,
+    DriverStepOutput, HarnessCapabilities, HarnessDescriptor, HarnessDriver, HarnessHost,
+    HarnessLane,
 };
 use crate::loop_guard::LoopGuardConfig;
+use crate::model::ModelUsage;
 use crate::provider::ProviderFailure;
 use crate::registry::{NATIVE_HARNESS_ID, NATIVE_HARNESS_VERSION};
 use crate::retry::retry_delay;
@@ -44,16 +46,6 @@ fn step_deadline(input: &DriverStepInput) -> tokio::time::Instant {
     now.checked_add(budget).unwrap_or(now)
 }
 
-fn model_timeout_failure() -> ProviderFailure {
-    ProviderFailure {
-        message: "model request timed out".to_owned(),
-        retryable: true,
-        retry_after: None,
-        error_type: "model_request_failed_error".to_owned(),
-        context_overflow: false,
-    }
-}
-
 /// Records and waits out a retry delay; returns `None` when the next attempt should start, or a
 /// terminal/interrupted outcome when the remaining step budget cannot cover the wait.
 async fn schedule_retry(
@@ -62,6 +54,7 @@ async fn schedule_retry(
     attempt_index: u32,
     attempt: DriverAttemptRef,
     failure: ProviderFailure,
+    usage: Option<ModelUsage>,
 ) -> Result<Option<DriverStepOutcome>, DriverError> {
     let delay = retry_delay(attempt_index, failure.retry_after);
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -71,16 +64,39 @@ async fn schedule_retry(
                 attempt: Some(attempt),
                 failure,
                 exhausted: true,
+                usage,
             },
         ))));
     }
     let delay = delay.min(remaining.saturating_sub(MIN_RETRY_ATTEMPT_BUDGET));
-    host.record_attempt_retry(DriverAttemptRetry { attempt, failure })
-        .await?;
+    host.record_attempt_retry(DriverAttemptRetry {
+        attempt,
+        failure,
+        usage,
+    })
+    .await?;
     if wait_for_retry(host, delay).await? {
         return Ok(Some(DriverStepOutcome::InterruptedBeforeAttempt));
     }
     Ok(None)
+}
+
+fn interrupted_attempt(attempt: DriverAttemptRef, usage: Option<ModelUsage>) -> DriverStepOutcome {
+    DriverStepOutcome::InterruptedAttempt(Box::new(DriverAttemptInterrupt { attempt, usage }))
+}
+
+fn failed_attempt(
+    attempt: DriverAttemptRef,
+    failure: ProviderFailure,
+    exhausted: bool,
+    usage: Option<ModelUsage>,
+) -> DriverStepOutcome {
+    DriverStepOutcome::Failed(Box::new(DriverStepFailure {
+        attempt: Some(attempt),
+        failure,
+        exhausted,
+        usage,
+    }))
 }
 
 /// Built-in deterministic server-loop harness driver (`native@1`).
@@ -169,6 +185,7 @@ impl HarnessDriver for NativeHarnessDriver {
                     system_prompt: prepared.system_prompt.clone(),
                     message_count: prepared.message_count,
                     tool_count: prepared.tool_count,
+                    tools_sha256: prepared.tools_sha256.clone(),
                 })
                 .await?
             {
@@ -180,30 +197,20 @@ impl HarnessDriver for NativeHarnessDriver {
 
             let thinking_policy = host.thinking_content_policy();
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let stream_result = match tokio::time::timeout(
-                input.step_timeout.min(remaining),
-                stream_model_output(
-                    host,
-                    route.as_ref(),
-                    Arc::clone(&prepared.request),
-                    thinking_policy,
-                ),
+            let attempt_timeout = input.step_timeout.min(remaining);
+            let stream_outcome = stream_model_output(
+                host,
+                route.as_ref(),
+                Arc::clone(&prepared.request),
+                thinking_policy,
+                attempt_timeout,
             )
-            .await
-            {
-                Ok(result) => result?,
-                Err(_) => Err(model_timeout_failure()),
-            };
-
-            if matches!(stream_result, Ok(NativeStreamOutcome::Interrupted)) {
-                return Ok(DriverStepOutcome::InterruptedAttempt(Box::new(attempt)));
-            }
-            if host.check_interrupt().await? {
-                return Ok(DriverStepOutcome::InterruptedAttempt(Box::new(attempt)));
-            }
-
-            match stream_result {
-                Ok(NativeStreamOutcome::Output(assembled)) => {
+            .await?;
+            let (failure, usage) = match stream_outcome {
+                NativeStreamOutcome::Output(assembled) => {
+                    if host.check_interrupt().await? {
+                        return Ok(interrupted_attempt(attempt, assembled.output.usage.clone()));
+                    }
                     return Ok(DriverStepOutcome::Completed(Box::new(DriverStepOutput {
                         attempt,
                         output: assembled.output,
@@ -213,67 +220,63 @@ impl HarnessDriver for NativeHarnessDriver {
                         invalid_tool_inputs: assembled.invalid_tool_inputs,
                     })));
                 }
-                Ok(NativeStreamOutcome::Interrupted) => {
-                    return Ok(DriverStepOutcome::InterruptedAttempt(Box::new(attempt)));
+                NativeStreamOutcome::Interrupted { usage } => {
+                    return Ok(interrupted_attempt(attempt, usage));
                 }
-                Err(failure) => {
-                    if failure.context_overflow && !compaction_used {
-                        match recover_context_overflow(
-                            host,
-                            input,
-                            route.as_ref(),
-                            self.loop_guard,
-                            &attempt,
-                            &failure,
-                            prepared.prompt_tokens,
-                            &resolved_files,
-                        )
-                        .await?
-                        {
-                            OverflowRecovery::Applied(next) => {
-                                compaction_used = true;
-                                prepared = next;
-                                active_status = "rescheduling".to_owned();
-                                attempt_index = attempt_index.saturating_add(1);
-                                continue;
-                            }
-                            OverflowRecovery::Interrupted => {
-                                return Ok(DriverStepOutcome::InterruptedAttempt(Box::new(
-                                    attempt,
-                                )));
-                            }
-                            OverflowRecovery::Failed(compaction_failure) => {
-                                return Ok(DriverStepOutcome::Failed(Box::new(
-                                    DriverStepFailure {
-                                        attempt: Some(attempt),
-                                        failure: compaction_failure,
-                                        exhausted: false,
-                                    },
-                                )));
-                            }
-                            OverflowRecovery::Outcome(outcome) => return Ok(outcome),
-                            OverflowRecovery::NotApplicable => {}
-                        }
+                NativeStreamOutcome::LeaseLost { stage, usage } => {
+                    return Err(DriverError::LeaseLost { stage, usage });
+                }
+                NativeStreamOutcome::Failed { failure, usage } => {
+                    if host.check_interrupt().await? {
+                        return Ok(interrupted_attempt(attempt, usage));
                     }
-                    let retryable = failure.retryable && !failure.context_overflow;
-                    let attempts_exhausted = retryable && attempt_index >= max_attempts;
-                    if retryable && !attempts_exhausted {
-                        if let Some(outcome) =
-                            schedule_retry(host, deadline, attempt_index, attempt, failure).await?
-                        {
-                            return Ok(outcome);
-                        }
+                    (failure, usage)
+                }
+            };
+            if failure.context_overflow && !compaction_used {
+                match recover_context_overflow(
+                    host,
+                    input,
+                    route.as_ref(),
+                    self.loop_guard,
+                    &attempt,
+                    &failure,
+                    usage.as_ref(),
+                    prepared.prompt_tokens,
+                    &resolved_files,
+                )
+                .await?
+                {
+                    OverflowRecovery::Applied(next) => {
+                        compaction_used = true;
+                        prepared = next;
                         active_status = "rescheduling".to_owned();
                         attempt_index = attempt_index.saturating_add(1);
                         continue;
                     }
-                    return Ok(DriverStepOutcome::Failed(Box::new(DriverStepFailure {
-                        attempt: Some(attempt),
-                        failure,
-                        exhausted: attempts_exhausted,
-                    })));
+                    OverflowRecovery::Interrupted => {
+                        return Ok(interrupted_attempt(attempt, usage));
+                    }
+                    OverflowRecovery::Failed(compaction_failure) => {
+                        return Ok(failed_attempt(attempt, compaction_failure, false, usage));
+                    }
+                    OverflowRecovery::Outcome(outcome) => return Ok(outcome),
+                    OverflowRecovery::NotApplicable => {}
                 }
             }
+            let retryable = failure.retryable && !failure.context_overflow;
+            let attempts_exhausted = retryable && attempt_index >= max_attempts;
+            if retryable && !attempts_exhausted {
+                if let Some(outcome) =
+                    schedule_retry(host, deadline, attempt_index, attempt, failure, usage).await?
+                {
+                    return Ok(outcome);
+                }
+                active_status = "rescheduling".to_owned();
+                attempt_index = attempt_index.saturating_add(1);
+                continue;
+            }
+            return Ok(failed_attempt(attempt, failure, attempts_exhausted, usage));
         }
     }
 }
@@ -308,6 +311,7 @@ async fn wait_for_retry(host: &dyn HarnessHost, delay: Duration) -> Result<bool,
                 if !host.renew_lease().await? {
                     return Err(DriverError::LeaseLost {
                         stage: "while waiting to retry model",
+                        usage: None,
                     });
                 }
                 continue;

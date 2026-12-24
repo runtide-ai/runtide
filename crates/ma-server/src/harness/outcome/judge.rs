@@ -170,7 +170,10 @@ pub(super) async fn evaluate_judge(
         )
         .await?
         {
-            AttemptOutcome::Interrupted => {
+            AttemptOutcome::Interrupted {
+                usage: attempt_usage,
+            } => {
+                usage.add(attempt_usage);
                 return Ok(JudgeReport::interrupted(
                     usage,
                     attempts,
@@ -178,7 +181,13 @@ pub(super) async fn evaluate_judge(
                     model_id,
                 ));
             }
-            AttemptOutcome::Failure(message) => last_error = message,
+            AttemptOutcome::Failure {
+                message,
+                usage: attempt_usage,
+            } => {
+                usage.add(attempt_usage);
+                last_error = message;
+            }
             AttemptOutcome::Success {
                 text,
                 usage: attempt_usage,

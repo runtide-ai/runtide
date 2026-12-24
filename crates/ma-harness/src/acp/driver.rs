@@ -17,9 +17,9 @@ use crate::acp::transport::{
     PooledStdioAcpTransport,
 };
 use crate::driver::{
-    AttemptStartOutcome, DriverAttemptRetry, DriverAttemptStart, DriverError, DriverStepFailure,
-    DriverStepInput, DriverStepOutcome, DriverStepOutput, HarnessCapabilities, HarnessDescriptor,
-    HarnessDriver, HarnessHost, HarnessLane,
+    AttemptStartOutcome, DriverAttemptInterrupt, DriverAttemptRetry, DriverAttemptStart,
+    DriverError, DriverStepFailure, DriverStepInput, DriverStepOutcome, DriverStepOutput,
+    HarnessCapabilities, HarnessDescriptor, HarnessDriver, HarnessHost, HarnessLane,
 };
 use crate::retry::retry_delay;
 
@@ -173,6 +173,7 @@ impl AcpBridgeDriver {
                     if !host.renew_lease().await? {
                         return Err(DriverError::LeaseLost {
                             stage: "while waiting to retry ACP transport",
+                            usage: None,
                         });
                     }
                     continue;
@@ -217,6 +218,7 @@ impl HarnessDriver for AcpBridgeDriver {
                     attempt: None,
                     failure: terminal_failure(error.to_string()),
                     exhausted: false,
+                    usage: None,
                 })));
             }
         };
@@ -244,6 +246,7 @@ impl HarnessDriver for AcpBridgeDriver {
                     system_prompt: String::new(),
                     message_count,
                     tool_count: 0,
+                    tools_sha256: crate::manifest::tools_sha256(&[]),
                 })
                 .await?
             {
@@ -277,7 +280,12 @@ impl HarnessDriver for AcpBridgeDriver {
                     })));
                 }
                 AttemptOutcome::Interrupted => {
-                    return Ok(DriverStepOutcome::InterruptedAttempt(Box::new(attempt)));
+                    return Ok(DriverStepOutcome::InterruptedAttempt(Box::new(
+                        DriverAttemptInterrupt {
+                            attempt,
+                            usage: None,
+                        },
+                    )));
                 }
                 AttemptOutcome::Failed(failure) => {
                     let retryable = failure.retryable;
@@ -287,6 +295,7 @@ impl HarnessDriver for AcpBridgeDriver {
                         host.record_attempt_retry(DriverAttemptRetry {
                             attempt: attempt.clone(),
                             failure,
+                            usage: None,
                         })
                         .await?;
                         active_status = "rescheduling".to_owned();
@@ -300,6 +309,7 @@ impl HarnessDriver for AcpBridgeDriver {
                         attempt: Some(attempt),
                         failure,
                         exhausted,
+                        usage: None,
                     })));
                 }
             }

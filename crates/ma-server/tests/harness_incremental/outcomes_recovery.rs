@@ -158,7 +158,7 @@ async fn persists_iteration_and_resumes_next_cycle() {
 }
 
 #[tokio::test]
-async fn orphan_start_span_recovers_deterministically_and_idempotently() {
+async fn orphan_start_spans_reevaluate_once_and_settle_satisfied() {
     let (router, store, workspace_id, admin_key) = setup().await;
     let agent_id = create_agent(&router, &admin_key).await;
     let env_id = create_environment(&router, &admin_key).await;
@@ -180,97 +180,102 @@ async fn orphan_start_span_recovers_deterministically_and_idempotently() {
         .expect("outcome id")
         .to_owned();
     let ts = "2026-01-01T00:00:00.000Z";
-    let start = outcome_evaluation_start(&outcome_id, 0, ts);
-    let start_id = start.id.clone();
-    let ongoing = outcome_evaluation_ongoing(&outcome_id, 0, ts);
+    let first_start = outcome_evaluation_start(&outcome_id, 0, ts);
+    let first_ongoing = outcome_evaluation_ongoing(&outcome_id, 0, ts);
+    let second_start = outcome_evaluation_start(&outcome_id, 0, ts);
+    let second_ongoing = outcome_evaluation_ongoing(&outcome_id, 0, ts);
+    let orphan_ids = vec![first_start.id.clone(), second_start.id.clone()];
     store
         .append_events(
             &workspace_id,
             &session_id,
-            &[new_event_from_draft(start), new_event_from_draft(ongoing)],
+            &[
+                new_event_from_draft(ma_harness::events::agent_message(
+                    &["work completed".to_owned()],
+                    ts,
+                )),
+                new_event_from_draft(first_start),
+                new_event_from_draft(first_ongoing),
+                new_event_from_draft(second_start),
+                new_event_from_draft(second_ongoing),
+            ],
             None,
             None,
             "test",
         )
         .await
-        .expect("seed orphan start");
+        .expect("seed orphan starts");
 
-    let route = ScriptedRoute::new(&store, &workspace_id, &session_id, Vec::new(), None);
+    let route = ScriptedRoute::new(
+        &store,
+        &workspace_id,
+        &session_id,
+        vec![judge_reply("satisfied", "recovered")],
+        None,
+    );
     let runtime = scripted_runtime(&store, &route);
     assert!(runtime.run_once(Some(&workspace_id)).await.expect("run"));
-    assert!(
-        route.requests().is_empty(),
-        "orphan recovery must not start a new model turn"
+    let requests = route.requests();
+    assert_eq!(
+        requests.len(),
+        1,
+        "recovery must re-enter evaluation without a model turn"
     );
+    assert!(requests[0].system.contains("You are an outcome evaluator."));
 
     let listing = events(&router, &admin_key, &session_id).await;
+    assert_span_schemas(&listing);
+    let starts = events_of_type(&listing, "span.outcome_evaluation_start");
+    let ongoing = events_of_type(&listing, "span.outcome_evaluation_ongoing");
     let ends = events_of_type(&listing, "span.outcome_evaluation_end");
-    assert_eq!(ends.len(), 1);
-    assert_eq!(ends[0]["result"], "interrupted");
+    assert_eq!((starts.len(), ongoing.len(), ends.len()), (3, 3, 1));
+    let new_start_id = starts[2]["id"].as_str().expect("new start id");
+    assert!(!orphan_ids.iter().any(|id| id == new_start_id));
+    assert_eq!(ends[0]["result"], "satisfied");
     assert_eq!(ends[0]["iteration"], 0);
-    assert_eq!(ends[0]["outcome_evaluation_start_id"], start_id);
-    assert_eq!(
-        ends[0]["explanation"],
-        "outcome evaluation interrupted by execution loss"
-    );
+    assert_eq!(ends[0]["explanation"], "recovered");
+    assert_eq!(ends[0]["outcome_evaluation_start_id"], json!(new_start_id));
     assert_eq!(
         ends[0]["usage"],
         json!({
-            "input_tokens": 0,
-            "output_tokens": 0,
+            "input_tokens": 10,
+            "output_tokens": 5,
             "cache_creation_input_tokens": 0,
             "cache_read_input_tokens": 0,
         })
     );
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(b"outcome-evaluation-interrupted:");
-    hasher.update(start_id.as_bytes());
-    let digest = hex::encode(hasher.finalize());
-    let expected_id: String = format!("sevt_{}", digest.chars().take(32).collect::<String>());
-    assert_eq!(ends[0]["id"], expected_id);
+    for orphan in &orphan_ids {
+        assert!(
+            !ends
+                .iter()
+                .any(|end| end["outcome_evaluation_start_id"] == json!(orphan)),
+            "old orphan starts must not receive duplicate end spans"
+        );
+    }
 
-    let idle = events_of_type(&listing, "session.status_idle");
-    assert_eq!(
-        idle.last().expect("idle")["stop_reason"],
-        json!({"type": "end_turn"})
-    );
     let session = get_session(&router, &admin_key, &session_id).await;
-    assert_eq!(session["outcome_evaluations"][0]["result"], "interrupted");
+    assert_eq!(session["outcome_evaluations"][0]["result"], "satisfied");
+    assert_eq!(session["outcome_evaluations"][0]["iteration"], 0);
+    assert_eq!(
+        session["outcome_evaluations"][0]["explanation"],
+        "recovered"
+    );
     assert_eq!(
         session["outcome_evaluations"][0]["completed_at"],
         ends[0]["processed_at"]
     );
 
-    let mut duplicate_end = ends[0].clone();
-    duplicate_end["processed_at"] = json!("2026-01-02T00:00:00.000Z");
-    let duplicate_id = duplicate_end["id"].as_str().expect("end id").to_owned();
-    store
-        .append_events(
-            &workspace_id,
-            &session_id,
-            &[NewSessionEvent {
-                id: duplicate_id.clone(),
-                event_type: "span.outcome_evaluation_end".to_owned(),
-                payload: duplicate_end,
-                thread_id: None,
-                outcome: None,
-            }],
-            None,
-            None,
-            "test",
-        )
-        .await
-        .expect("idempotent replay");
-    let listing = events(&router, &admin_key, &session_id).await;
-    assert_eq!(
-        events_of_type(&listing, "span.outcome_evaluation_end").len(),
-        1
-    );
     assert!(
         !runtime
             .run_once(Some(&workspace_id))
             .await
-            .expect("no more runs")
+            .expect("no more runs"),
+        "a satisfied evaluation must not be re-entered"
+    );
+    let listing = events(&router, &admin_key, &session_id).await;
+    assert_eq!(
+        events_of_type(&listing, "span.outcome_evaluation_end").len(),
+        1
     );
 }
 
@@ -694,6 +699,10 @@ async fn user_message_supersedes_active_outcome_without_spans() {
     assert!(events_of_type(&listing, "span.outcome_evaluation_start").is_empty());
     assert!(events_of_type(&listing, "span.outcome_evaluation_end").is_empty());
     let session = get_session(&router, &admin_key, &session_id).await;
-    assert_eq!(session["outcome_evaluations"][0]["result"], "pending");
-    assert!(session["outcome_evaluations"][0]["completed_at"].is_null());
+    assert_eq!(session["outcome_evaluations"][0]["result"], "interrupted");
+    assert_eq!(
+        session["outcome_evaluations"][0]["explanation"],
+        "outcome evaluation superseded by newer user input"
+    );
+    assert!(session["outcome_evaluations"][0]["completed_at"].is_string());
 }

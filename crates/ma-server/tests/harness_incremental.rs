@@ -12,6 +12,8 @@
 
 #[path = "harness_incremental/acp_bridge.rs"]
 mod acp_bridge;
+#[path = "harness_incremental/attempt_usage.rs"]
+mod attempt_usage;
 mod common;
 #[path = "harness_incremental/compaction_commit.rs"]
 mod compaction_commit;
@@ -43,6 +45,8 @@ mod outcomes;
 mod outcomes_multiagent;
 #[path = "harness_incremental/outcomes_recovery.rs"]
 mod outcomes_recovery;
+#[path = "harness_incremental/outcomes_reevaluation.rs"]
+mod outcomes_reevaluation;
 #[path = "harness_incremental/outcomes_states.rs"]
 mod outcomes_states;
 #[path = "harness_incremental/outcomes_stream.rs"]
@@ -77,14 +81,15 @@ use common::{Auth, SetupOptions, TestServer};
 use ma_api::ids::{IdPrefix, new_id};
 use ma_harness::model::{
     FinishDetails, FinishEvent, FinishReason, ModelEventStream as EventStream,
-    ModelStreamEvent as StreamEvent, ModelUsage as Usage, TextDeltaEvent, TextEndEvent,
-    TextStartEvent, ToolCallEvent, ToolInputErrorEvent,
+    ModelStreamEvent as StreamEvent, ModelUsage as Usage, StepFinishEvent, TextDeltaEvent,
+    TextEndEvent, TextStartEvent, ToolCallEvent, ToolInputErrorEvent,
 };
 use ma_harness::provider::{ModelProviderRoute, ModelRequest, ModelRouteResolver, ProviderFailure};
 use ma_server::harness::HarnessRuntime;
 use ma_store::Store;
 use ma_store::sessions::NewSessionEvent;
 use serde_json::{Value, json};
+use tokio_stream::StreamExt as _;
 
 async fn setup() -> (Router, Store, String, String) {
     let server = TestServer::connect(SetupOptions::new(true, 4 * 1024 * 1024)).await;
@@ -244,6 +249,8 @@ enum ScriptedReply {
     Tool { name: String, input: Value },
     InvalidTool { name: String, raw: String },
     Text(String),
+    StepFinishThenError { usage: Usage, message: String },
+    StepFinishThenStall { usage: Usage },
 }
 
 fn text_events(text: &str) -> Vec<Result<StreamEvent, ProviderFailure>> {
@@ -312,6 +319,29 @@ fn reply_stream(reply: ScriptedReply) -> Result<EventStream, ProviderFailure> {
                 finish_event(FinishReason::ToolCalls),
             ];
             Ok(EventStream::new(tokio_stream::iter(events)))
+        }
+        ScriptedReply::StepFinishThenError { usage, message } => {
+            let mut events = text_events("partial");
+            events.push(Ok(StreamEvent::StepFinish(StepFinishEvent {
+                usage: Some(usage),
+            })));
+            events.push(Err(ProviderFailure {
+                message,
+                retryable: true,
+                retry_after: None,
+                error_type: "model_request_failed_error".to_owned(),
+                context_overflow: false,
+            }));
+            Ok(EventStream::new(tokio_stream::iter(events)))
+        }
+        ScriptedReply::StepFinishThenStall { usage } => {
+            let mut events = text_events("partial");
+            events.push(Ok(StreamEvent::StepFinish(StepFinishEvent {
+                usage: Some(usage),
+            })));
+            Ok(EventStream::new(tokio_stream::iter(events).chain(
+                tokio_stream::pending::<Result<StreamEvent, ProviderFailure>>(),
+            )))
         }
     }
 }

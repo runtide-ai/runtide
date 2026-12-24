@@ -9,9 +9,79 @@ use serde_json::json;
 use super::event;
 use crate::model::{AssistantContentPart, Message, ToolResultValue};
 use crate::truncation::{
-    MAX_PROJECTED_TOOL_RESULT_BYTES, truncate_middle, truncate_tool_result, utf8_prefix,
-    utf8_suffix,
+    MAX_PROJECTED_TOOL_RESULT_BYTES, MAX_TOOL_ERROR_TEXT_BYTES, tool_input_error_message,
+    truncate_middle, truncate_tool_error_text, truncate_tool_result, utf8_prefix, utf8_suffix,
 };
+
+#[test]
+fn malformed_tool_argument_error_names_tool_and_parse_summary() {
+    let message = tool_input_error_message("bash", "{not json");
+    assert!(
+        message.starts_with("Invalid tool arguments for tool \"bash\":"),
+        "{message}"
+    );
+    assert!(message.contains("input is not valid JSON"), "{message}");
+    assert!(message.contains("line 1 column"), "{message}");
+    assert!(message.len() <= MAX_TOOL_ERROR_TEXT_BYTES);
+    assert!(std::str::from_utf8(message.as_bytes()).is_ok());
+}
+
+#[test]
+fn oversized_malformed_raw_arguments_stay_bounded_without_echoing_raw() {
+    let secret = "SECRET-RAW-ARGUMENT-MARKER";
+    let raw = format!("{{\"{secret}\":\"{}\"", "x".repeat(64 * 1024));
+    let first = tool_input_error_message("bash", &raw);
+    let second = tool_input_error_message("bash", &raw);
+    assert_eq!(first, second, "error diagnostics must be deterministic");
+    assert!(first.contains("Invalid tool arguments"), "{first}");
+    assert!(first.contains("bash"), "{first}");
+    assert!(first.contains("line 1 column"), "{first}");
+    assert!(!first.contains(secret), "{first}");
+    assert!(!first.contains(&"x".repeat(64)), "{first}");
+    assert!(first.len() <= MAX_TOOL_ERROR_TEXT_BYTES);
+    assert!(std::str::from_utf8(first.as_bytes()).is_ok());
+
+    let draft =
+        crate::events::agent_tool_result("toolu_1", &first, true, "2026-01-02T03:04:05.678Z");
+    assert_eq!(draft.payload["is_error"], true);
+    let payload = serde_json::to_string(&draft.payload).expect("payload json");
+    assert!(
+        payload.len() <= 4 * 1024,
+        "error event payload must stay bounded, got {} bytes",
+        payload.len()
+    );
+    assert!(!payload.contains(secret), "{payload}");
+}
+
+#[test]
+fn oversized_tool_name_keeps_parse_summary_inside_error_budget() {
+    let name = format!("{}{}", "工具😀".repeat(200), "TAIL-SECRET");
+    let message = tool_input_error_message(&name, "{");
+    assert!(message.contains("Invalid tool arguments"), "{message}");
+    assert!(message.contains("input is not valid JSON"), "{message}");
+    assert!(message.contains("line 1 column"), "{message}");
+    assert!(!message.contains("TAIL-SECRET"), "{message}");
+    assert!(message.len() <= MAX_TOOL_ERROR_TEXT_BYTES);
+    assert!(std::str::from_utf8(message.as_bytes()).is_ok());
+}
+
+#[test]
+fn tool_error_text_truncation_is_deterministic_middle_marker_and_utf8_safe() {
+    let mut text = String::from("HEAD-工具-");
+    text.push_str(&"😀".repeat(2_000));
+    text.push_str("-TAIL-工具");
+    let bounded = truncate_tool_error_text(&text);
+    assert_eq!(bounded, truncate_tool_error_text(&text));
+    assert!(bounded.len() <= MAX_TOOL_ERROR_TEXT_BYTES);
+    assert!(bounded.starts_with("HEAD-工具-"), "{bounded}");
+    assert!(bounded.ends_with("-TAIL-工具"), "{bounded}");
+    assert!(bounded.contains("[... truncated "), "{bounded}");
+    assert!(
+        bounded.contains(&format!("of {} bytes", text.len())),
+        "{bounded}"
+    );
+    assert!(std::str::from_utf8(bounded.as_bytes()).is_ok());
+}
 
 #[test]
 fn utf8_boundaries_never_split_multibyte_chars() {

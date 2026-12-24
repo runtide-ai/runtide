@@ -179,6 +179,21 @@ SECURITY` applies even to table owners, so a plain owner is not sufficient for b
 Keep `MA_DATABASE_MIGRATE_URL` privileged and distinct from the application URL; the server never
 auto-migrates in production and the migration hook Job uses that URL.
 
+Both application pools apply bounded connection timeouts: `MA_DATABASE_STATEMENT_TIMEOUT_MS`
+(default `120000`) bounds one running statement, `MA_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS`
+(default `300000`) terminates transactions left idle between statements, and
+`MA_DATABASE_MAX_LIFETIME_MS` (default `1800000`) recycles pooled sessions. Pool acquisition is
+bounded separately by `MA_DATABASE_ACQUIRE_TIMEOUT_MS` (default `5000`). Keep the statement
+timeout below the idle-in-transaction timeout and the idle-in-transaction timeout below the
+connection lifetime; confirm the effective values on new connections with
+`SHOW statement_timeout` and `SHOW idle_in_transaction_session_timeout` during target validation.
+When routing through PgBouncer `transaction_pooler`, allow the startup `options` parameter so the
+session timeouts reach PostgreSQL. The idle-in-transaction timeout must exceed the slowest
+end-to-end idempotent write request because that request holds a transaction and
+`pg_advisory_xact_lock` for its full handler lifetime; keep statement timeout above the
+five-second idempotency lock wait, and account for the statement timeout when migrating long
+backfills.
+
 `ma-server migrate` applies pending migrations first and then, only when OIDC is configured,
 compares distinct stored `user_identities.issuer` values with `MA_OIDC_ISSUER` after ASCII-space
 trimming and trailing-`/` removal. A mismatch fails with `OIDC issuer preflight failed`. Because

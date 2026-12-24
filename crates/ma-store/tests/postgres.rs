@@ -13,6 +13,12 @@
 
 use ma_store::Store;
 
+#[path = "../../../tests/support/mod.rs"]
+mod support;
+
+#[path = "postgres/pool_timeouts.rs"]
+mod pool_timeouts;
+
 #[tokio::test]
 async fn connects_applies_migrations_and_pings() {
     let database_url = std::env::var("MA_DATABASE_URL")

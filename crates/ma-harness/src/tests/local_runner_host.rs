@@ -64,6 +64,7 @@ async fn poisoned_locks_preserve_state_across_read_and_write_paths() {
             system_prompt: String::new(),
             message_count: 1,
             tool_count: 0,
+            tools_sha256: crate::manifest::tools_sha256(&[]),
         })
         .await
         .expect("begin attempt");
@@ -119,6 +120,7 @@ async fn poisoned_locks_preserve_state_across_read_and_write_paths() {
             system_prompt: String::new(),
             message_count: 1,
             tool_count: 0,
+            tools_sha256: crate::manifest::tools_sha256(&[]),
         })
         .await
         .expect("begin attempt after poison");

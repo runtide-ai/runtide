@@ -17,6 +17,7 @@ mod mcp_state;
 mod multiagent;
 mod multiagent_queries;
 mod outcome;
+mod wake;
 
 pub(crate) use self::aggregate::recompute_session_aggregate_tx;
 pub use self::claims::CLAIM_BATCH_MAX;
@@ -26,6 +27,7 @@ pub use self::multiagent::{
 };
 pub use self::multiagent_queries::ChildDelegationState;
 pub use self::outcome::HarnessUsageWrite;
+pub use self::wake::{WAKE_RUN_BATCH_LIMIT, WAKE_RUN_MAX_BATCHES_PER_WORKSPACE};
 
 const RUN_COLUMNS: &str = "id, workspace_id, session_id, thread_id, turn_start_seq, state, \
     runnable, wake_reason, cursor_seq, lease_owner, lease_epoch, lease_expires_at, \
@@ -413,63 +415,6 @@ impl Store {
         .execute(&mut **tx)
         .await?;
         Ok(())
-    }
-
-    /// Wakes harness runs waiting on a worker claim that stopped, was reclaimed,
-    /// or whose heartbeat lease expired.
-    pub async fn wake_expired_worker_runs(
-        &self,
-        workspace_id: Option<&str>,
-    ) -> Result<u64, StoreError> {
-        const WAKE_EXPIRED_SQL: &str = "UPDATE harness_runs hr \
-             SET runnable = true, wake_reason = 'work_expired', updated_at = now() \
-             FROM sessions s \
-             WHERE s.workspace_id = hr.workspace_id AND s.id = hr.session_id \
-               AND hr.state = 'waiting_worker' \
-               AND hr.runnable = false \
-               AND ($1::text IS NULL OR hr.workspace_id = $1) \
-               AND EXISTS ( \
-                   SELECT 1 FROM workspaces w \
-                   WHERE w.id = hr.workspace_id AND w.archived_at IS NULL \
-               ) \
-               AND EXISTS ( \
-                   SELECT 1 FROM harness_tool_calls c \
-                   LEFT JOIN environment_work w \
-                     ON w.workspace_id = c.workspace_id \
-                    AND w.environment_id = s.environment_id \
-                    AND w.id = c.work_id \
-                   WHERE c.workspace_id = hr.workspace_id \
-                     AND c.session_id = hr.session_id \
-                     AND c.thread_id = hr.thread_id \
-                     AND c.state = 'dispatched' \
-                     AND ( \
-                         w.id IS NULL \
-                         OR w.state IN ('stopped', 'stopping') \
-                         OR (c.claim_generation IS NOT NULL \
-                             AND w.claim_generation <> c.claim_generation \
-                             AND NOT (c.claim_generation = 0 \
-                                      AND w.claim_generation = 1)) \
-                         OR (w.state IN ('starting', 'active') \
-                             AND COALESCE(w.latest_heartbeat_at, w.acknowledged_at, w.claimed_at) IS NOT NULL \
-                             AND COALESCE(w.latest_heartbeat_at, w.acknowledged_at, w.claimed_at) \
-                                 + (w.heartbeat_ttl_seconds * interval '1 second') <= now()) \
-                     ) \
-               )";
-        let result = if let Some(ws) = workspace_id {
-            let mut conn = self.scoped_conn(ws).await?;
-            let result = sqlx::query(WAKE_EXPIRED_SQL)
-                .bind(workspace_id)
-                .execute(&mut *conn)
-                .await?;
-            conn.finish().await?;
-            result
-        } else {
-            sqlx::query(WAKE_EXPIRED_SQL)
-                .bind(workspace_id)
-                .execute(self.pool())
-                .await?
-        };
-        Ok(result.rows_affected())
     }
 
     /// Renews an active harness lease. Returns false if ownership was lost.

@@ -100,6 +100,17 @@ impl HarnessRuntime {
             {
                 RecoveryAction::Continue => continue,
                 RecoveryAction::Done => return Ok(()),
+                RecoveryAction::ReevaluateOutcome => {
+                    let runtime_settings =
+                        self.resolve_workspace_settings(&lease.workspace_id).await?;
+                    if self
+                        .reevaluate_lost_outcome_evaluation(&lease, &ctx, runtime_settings)
+                        .await?
+                    {
+                        continue;
+                    }
+                    return Ok(());
+                }
                 RecoveryAction::NoChanges => {}
             }
             let idle_requires_action = ctx.idle_requires_action();
@@ -115,7 +126,7 @@ impl HarnessRuntime {
             match settle_result {
                 Ok(RecoveryAction::Continue) => continue,
                 Ok(RecoveryAction::Done) => return Ok(()),
-                Ok(RecoveryAction::NoChanges) => {}
+                Ok(RecoveryAction::NoChanges | RecoveryAction::ReevaluateOutcome) => {}
                 Err(HarnessError::Store(StoreError::Conflict(message)))
                     if message == INTERRUPT_PENDING_CONFLICT =>
                 {
@@ -425,7 +436,8 @@ impl HarnessRuntime {
                     .await?;
                 Ok(false)
             }
-            DriverStepOutcome::InterruptedAttempt(attempt) => {
+            DriverStepOutcome::InterruptedAttempt(interrupted) => {
+                let attempt = &interrupted.attempt;
                 self.abort_interrupted_stream(
                     lease,
                     ctx,
@@ -435,6 +447,7 @@ impl HarnessRuntime {
                     &attempt.provider_id,
                     &attempt.wire_model,
                     &attempt.manifest,
+                    interrupted.usage.as_ref(),
                 )
                 .await?;
                 Ok(false)

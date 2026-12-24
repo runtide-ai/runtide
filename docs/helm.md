@@ -288,6 +288,9 @@ the required production overrides.
 | `database.maxConnections` | `10` | `MA_DATABASE_MAX_CONNECTIONS` |
 | `database.lockConnections` | `4` | `MA_IDEMPOTENCY_LOCK_CONNECTIONS` |
 | `database.acquireTimeoutMs` | `5000` | `MA_DATABASE_ACQUIRE_TIMEOUT_MS` |
+| `database.statementTimeoutMs` | `120000` | `MA_DATABASE_STATEMENT_TIMEOUT_MS` |
+| `database.idleInTransactionSessionTimeoutMs` | `300000` | `MA_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS` |
+| `database.maxLifetimeMs` | `1800000` | `MA_DATABASE_MAX_LIFETIME_MS` |
 | `request.maxBodyBytes` | `10485760` | `MA_MAX_BODY_BYTES` |
 | `kms.provider` | `vault` | `MA_KMS_PROVIDER` (`vault` required in production; `local` development-only) |
 | `kms.vault.address` | `https://vault.example.internal` | `MA_VAULT_ADDR`; must use `https` in production and rejects embedded credentials/query/fragment (default port 443 matches the HTTPS egress rule; add `networkPolicy.server.extraEgress` for other ports such as 8200) |

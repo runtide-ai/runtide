@@ -40,6 +40,15 @@ mod usage_ledger;
 #[path = "operations/retention_sweep.rs"]
 mod retention_sweep;
 
+#[path = "operations/work_retention.rs"]
+mod work_retention;
+
+#[path = "operations/work_retention_plan.rs"]
+mod work_retention_plan;
+
+#[path = "operations/work_retention_rls.rs"]
+mod work_retention_rls;
+
 #[path = "operations/runtime_settings.rs"]
 mod runtime_settings;
 

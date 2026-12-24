@@ -176,7 +176,12 @@ impl Store {
             } else {
                 None
             };
-            super::outcome::apply_projection(outcomes, event, projection_target);
+            super::outcome::apply_projection(
+                outcomes,
+                event,
+                projection_target,
+                belongs_to_primary,
+            );
         }
         let mut results: Vec<SessionEventRow> = Vec::new();
         if !pending.is_empty() {

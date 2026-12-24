@@ -603,6 +603,7 @@ async fn tool_observations_do_not_break_context_or_pooled_reuse() {
             provider_id: "acp-obs".to_owned(),
             wire_model: "acp-obs@1".to_owned(),
             message: None,
+            manifest: None,
         },
     );
     let context = derive_model_context_with_resources(

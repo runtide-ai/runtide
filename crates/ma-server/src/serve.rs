@@ -35,6 +35,14 @@ const OUTBOX_MAX_BATCHES: usize = 20;
 const RETENTION_MAX_BATCHES: usize = 10;
 const DEPLOYMENT_SCHEDULER_INTERVAL: Duration = Duration::from_secs(15);
 
+fn apply_pool_timeouts(store_config: &mut StoreConfig, config: &Config) {
+    store_config.acquire_timeout = Duration::from_millis(config.database_acquire_timeout_ms);
+    store_config.statement_timeout = Duration::from_millis(config.database_statement_timeout_ms);
+    store_config.idle_in_transaction_session_timeout =
+        Duration::from_millis(config.database_idle_in_transaction_session_timeout_ms);
+    store_config.max_lifetime = Duration::from_millis(config.database_max_lifetime_ms);
+}
+
 pub(crate) fn store_config(config: &Config) -> StoreConfig {
     let mut store_config = StoreConfig::new(config.database_url.expose_secret().to_owned());
     store_config.listen_database_url = config
@@ -45,7 +53,7 @@ pub(crate) fn store_config(config: &Config) -> StoreConfig {
     store_config.rls_pool_hooks = true;
     store_config.max_connections = config.max_connections;
     store_config.lock_connections = config.lock_connections;
-    store_config.acquire_timeout = Duration::from_millis(config.database_acquire_timeout_ms);
+    apply_pool_timeouts(&mut store_config, config);
     store_config.dek_cache_ttl = Duration::from_secs(config.dek_cache_ttl_seconds);
     store_config
 }
@@ -57,7 +65,7 @@ pub(crate) fn migration_store_config(config: &Config) -> StoreConfig {
     store_config.rls_pool_hooks = false;
     store_config.max_connections = 2;
     store_config.lock_connections = 1;
-    store_config.acquire_timeout = Duration::from_millis(config.database_acquire_timeout_ms);
+    apply_pool_timeouts(&mut store_config, config);
     store_config.dek_cache_ttl = Duration::ZERO;
     store_config
 }
@@ -73,7 +81,7 @@ pub(crate) fn background_store_config(config: &Config) -> StoreConfig {
     store_config.rls_pool_hooks = config.database_background_url.is_none();
     store_config.max_connections = config.max_connections;
     store_config.lock_connections = 1;
-    store_config.acquire_timeout = Duration::from_millis(config.database_acquire_timeout_ms);
+    apply_pool_timeouts(&mut store_config, config);
     store_config.dek_cache_ttl = Duration::from_secs(config.dek_cache_ttl_seconds);
     store_config
 }

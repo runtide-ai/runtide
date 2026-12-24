@@ -19,6 +19,9 @@ data:
   MA_DATABASE_MAX_CONNECTIONS: {{ .Values.server.database.maxConnections | quote }}
   MA_IDEMPOTENCY_LOCK_CONNECTIONS: {{ .Values.server.database.lockConnections | quote }}
   MA_DATABASE_ACQUIRE_TIMEOUT_MS: {{ .Values.server.database.acquireTimeoutMs | quote }}
+  MA_DATABASE_STATEMENT_TIMEOUT_MS: {{ .Values.server.database.statementTimeoutMs | quote }}
+  MA_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS: {{ .Values.server.database.idleInTransactionSessionTimeoutMs | quote }}
+  MA_DATABASE_MAX_LIFETIME_MS: {{ .Values.server.database.maxLifetimeMs | quote }}
   MA_MAX_BODY_BYTES: {{ .Values.server.request.maxBodyBytes | quote }}
   MA_AUTH_RATE_LIMIT_PER_MINUTE: {{ .Values.server.auth.rateLimitPerMinute | quote }}
   MA_AUTH_MAX_CONCURRENT: {{ .Values.server.auth.maxConcurrent | quote }}

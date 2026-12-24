@@ -5,6 +5,7 @@
 use super::*;
 
 mod provider;
+mod timeouts;
 
 /// One supported configuration-file key and its environment mapping.
 #[derive(Debug, Clone, Copy)]
@@ -483,6 +484,7 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
 pub(crate) fn settings() -> impl Iterator<Item = &'static SettingSpec> {
     SETTINGS
         .iter()
+        .chain(timeouts::SETTINGS)
         .chain(provider::SETTINGS)
         .chain(mcp::EXPOSURE_SETTINGS)
 }

@@ -428,6 +428,7 @@ async fn stream_summary(
                     if !host.renew_lease().await? {
                         return Err(DriverError::LeaseLost {
                             stage: "while connecting compaction request",
+                            usage: None,
                         });
                     }
                 }
@@ -449,6 +450,7 @@ async fn stream_summary(
                 if !host.renew_lease().await? {
                     return Err(DriverError::LeaseLost {
                         stage: "while summarizing context",
+                        usage: None,
                     });
                 }
                 continue;

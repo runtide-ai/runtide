@@ -12,6 +12,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::mcp_types::McpDiscoveredTool;
+use crate::model::ModelUsage;
 use crate::policy::{
     EvaluatedPermission, PermissionPolicy, ToolCatalog, active_mcp_server_names,
     is_delegation_tool_name, is_mcp_meta_tool_name,
@@ -282,6 +283,8 @@ pub struct DriverAttemptStart {
     pub message_count: usize,
     /// Number of exposed tools in this step.
     pub tool_count: usize,
+    /// Deterministic SHA-256 fingerprint of the exposed tool catalog for this step.
+    pub tools_sha256: String,
 }
 
 /// Identifiers assigned by the control plane when an attempt starts.
@@ -315,6 +318,8 @@ pub struct DriverAttemptRetry {
     pub attempt: DriverAttemptRef,
     /// Classified failure details.
     pub failure: ProviderFailure,
+    /// Usage reported by the provider before the attempt failed, if any.
+    pub usage: Option<ModelUsage>,
 }
 
 /// Successful step output handed back to the control plane's single writer.
@@ -347,6 +352,17 @@ pub struct DriverStepFailure {
     pub failure: ProviderFailure,
     /// Whether retry budget was exhausted (maps to `idle(retries_exhausted)` vs `terminated`).
     pub exhausted: bool,
+    /// Usage reported by the provider before the attempt failed, if any.
+    pub usage: Option<ModelUsage>,
+}
+
+/// Interrupted attempt details handed back to the control plane's single writer.
+#[derive(Debug, Clone)]
+pub struct DriverAttemptInterrupt {
+    /// Attempt identifiers assigned when the attempt began.
+    pub attempt: DriverAttemptRef,
+    /// Usage reported by the provider before the interrupt was observed, if any.
+    pub usage: Option<ModelUsage>,
 }
 
 /// Outcome returned by [`HarnessDriver::execute_step`].
@@ -357,7 +373,7 @@ pub enum DriverStepOutcome {
     /// Step was interrupted before an attempt was committed.
     InterruptedBeforeAttempt,
     /// Step was interrupted after an attempt was committed and needs abort cleanup.
-    InterruptedAttempt(Box<DriverAttemptRef>),
+    InterruptedAttempt(Box<DriverAttemptInterrupt>),
     /// Step failed terminally or exhausted retries.
     Failed(Box<DriverStepFailure>),
 }
@@ -370,6 +386,11 @@ pub enum DriverError {
     LeaseLost {
         /// Stage during which lease loss was observed.
         stage: &'static str,
+        /// Usage reported by the provider before lease loss was observed, if any.
+        ///
+        /// The stale owner cannot bill it (writes are lease-fenced); it is surfaced so callers
+        /// that do not fence writes can still account for the consumed request.
+        usage: Option<ModelUsage>,
     },
     /// Internal host persistence or coordination error.
     #[error("harness host error: {0}")]

@@ -3,7 +3,7 @@
 SHELL := /usr/bin/env bash
 CARGO ?= cargo
 
-.PHONY: help fmt fmt-check lint test doc deny coverage license env-check spec-check hygiene-check check local-ci hooks db-up db-down migrate run-server quickstart doctor
+.PHONY: help fmt fmt-check lint test doc deny coverage license env-check spec-check hygiene-check check local-ci hooks db-up db-down migrate run-server quickstart doctor smoke-default-stack smoke-acp
 
 help:
 	@echo "runtide development targets:"
@@ -24,6 +24,8 @@ help:
 	@echo "  make run-server run the ma-server binary"
 	@echo "  make quickstart start local stack (Postgres/server/worker) and bootstrap it"
 	@echo "  make doctor     run ma-server configuration/connectivity diagnostics"
+	@echo "  make smoke-default-stack run post-deploy default-stack session acceptance smoke"
+	@echo "  make smoke-acp   run post-deploy registered ACP harness acceptance smoke"
 
 fmt:
 	$(CARGO) fmt --all
@@ -108,3 +110,9 @@ quickstart:
 
 doctor:
 	$(CARGO) run -p ma-server -- doctor
+
+smoke-default-stack:
+	bash scripts/smoke-default-stack.sh
+
+smoke-acp:
+	bash scripts/smoke-acp.sh

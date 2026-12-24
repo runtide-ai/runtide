@@ -87,6 +87,7 @@ impl HarnessDriver for CompactingDriver {
                 system_prompt: String::new(),
                 message_count: input.events.len(),
                 tool_count: 0,
+                tools_sha256: ma_harness::manifest::tools_sha256(&[]),
             })
             .await?
         {

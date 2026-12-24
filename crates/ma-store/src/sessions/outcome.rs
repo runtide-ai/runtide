@@ -43,14 +43,40 @@ const TERMINAL_RESULTS: [&str; 4] = [
     "interrupted",
 ];
 
+/// Explanation recorded when newer user input supersedes an unfinished outcome.
+const SUPERSEDED_EXPLANATION: &str = "outcome evaluation superseded by newer user input";
+
+fn is_terminal_outcome(entry: &Value) -> bool {
+    entry
+        .get("result")
+        .and_then(Value::as_str)
+        .is_some_and(|result| TERMINAL_RESULTS.contains(&result))
+}
+
 /// Returns whether any aggregate row is still non-terminal.
 pub(super) fn has_open_outcome(outcomes: &[Value]) -> bool {
-    outcomes.iter().any(|entry| {
-        !entry
-            .get("result")
-            .and_then(Value::as_str)
-            .is_some_and(|result| TERMINAL_RESULTS.contains(&result))
-    })
+    outcomes.iter().any(|entry| !is_terminal_outcome(entry))
+}
+
+/// Converges every non-terminal outcome row except `keep` to the terminal `interrupted` result.
+///
+/// Superseded outcomes emit no synthetic end span; the aggregate row settles at the superseding
+/// event timestamp so `has_open_outcome` and later model-request projection stop treating it as
+/// active.
+fn converge_superseded(outcomes: &mut [Value], keep: Option<&str>, at: Value) {
+    for entry in outcomes.iter_mut() {
+        if entry.get("type").and_then(Value::as_str) != Some("outcome_evaluation")
+            || is_terminal_outcome(entry)
+        {
+            continue;
+        }
+        if keep.is_some_and(|keep| entry.get("outcome_id").and_then(Value::as_str) == Some(keep)) {
+            continue;
+        }
+        entry["result"] = json!("interrupted");
+        entry["explanation"] = json!(SUPERSEDED_EXPLANATION);
+        entry["completed_at"] = at.clone();
+    }
 }
 
 /// Loads the active outcome id from committed state events inside the caller's transaction.
@@ -125,11 +151,14 @@ fn find_outcome<'a>(outcomes: &'a mut [Value], outcome_id: &str) -> Option<&'a m
 /// `user.define_outcome` rows are created by the caller. A primary model request for the active
 /// outcome marks `running` while the agent produces or revises work; evaluation start/ongoing
 /// mark `evaluating`; end stores the verdict and sets `completed_at` only for terminal results
-/// (`needs_revision` stays non-terminal).
+/// (`needs_revision` stays non-terminal). Superseding `user.message`/`user.define_outcome` events
+/// converge older non-terminal rows only when `belongs_to_primary` (the same primary-thread
+/// predicate used for active-outcome derivation); child-thread events never close a primary row.
 pub(super) fn apply_projection(
     outcomes: &mut [Value],
     event: &NewSessionEvent,
     active_outcome_id: Option<&str>,
+    belongs_to_primary: bool,
 ) {
     let payload = &event.payload;
     match event.event_type.as_str() {
@@ -184,6 +213,15 @@ pub(super) fn apply_projection(
             } else {
                 Value::Null
             };
+        }
+        "user.message" if belongs_to_primary && !is_outcome_feedback_message(payload) => {
+            let at = payload.get("processed_at").cloned().unwrap_or(Value::Null);
+            converge_superseded(outcomes, None, at);
+        }
+        "user.define_outcome" if belongs_to_primary => {
+            let keep = payload.get("outcome_id").and_then(Value::as_str);
+            let at = payload.get("processed_at").cloned().unwrap_or(Value::Null);
+            converge_superseded(outcomes, keep, at);
         }
         _ => {}
     }

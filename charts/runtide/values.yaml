@@ -72,6 +72,9 @@ server:
     maxConnections: 10
     lockConnections: 4
     acquireTimeoutMs: 5000
+    statementTimeoutMs: 120000
+    idleInTransactionSessionTimeoutMs: 300000
+    maxLifetimeMs: 1800000
 
   request:
     maxBodyBytes: "10485760"

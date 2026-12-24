@@ -6,6 +6,7 @@ use ma_harness::EventDraft;
 use ma_harness::StoredEvent;
 use ma_harness::context::AttemptState;
 use ma_harness::events;
+use ma_harness::manifest::AttemptManifest;
 use ma_harness::model::{AssistantMessage, ModelUsage};
 use ma_store::harness::{HarnessToolCallRow, HarnessToolCallWrite};
 use ma_store::sessions::NewSessionEvent;
@@ -255,18 +256,20 @@ pub(super) fn attempt_map(
 ) -> HashMap<String, AttemptState> {
     let mut map = HashMap::new();
     for row in rows {
-        if let Some(message) = row.provider_state.get("message")
-            && let Ok(message) = serde_json::from_value::<AssistantMessage>(message.clone())
-        {
-            map.insert(
-                row.start_event_id.clone(),
-                AttemptState {
-                    provider_id: row.provider_id.clone(),
-                    wire_model: row.wire_model.clone(),
-                    message: Some(message),
-                },
-            );
-        }
+        let message = row
+            .provider_state
+            .get("message")
+            .cloned()
+            .and_then(|message| serde_json::from_value::<AssistantMessage>(message).ok());
+        map.insert(
+            row.start_event_id.clone(),
+            AttemptState {
+                provider_id: row.provider_id.clone(),
+                wire_model: row.wire_model.clone(),
+                message,
+                manifest: Some(AttemptManifest::from_value(&row.request_manifest)),
+            },
+        );
     }
     map
 }
@@ -277,14 +280,16 @@ pub(super) fn request_manifest(
     system: &str,
     message_count: usize,
     tool_count: usize,
+    tools_sha256: &str,
 ) -> Value {
-    let system_hash = hex::encode(Sha256::digest(system.as_bytes()));
+    let system_hash = ma_harness::manifest::system_sha256(system);
     let mut manifest = Map::new();
     manifest.insert("provider_id".to_owned(), json!(provider_id));
     manifest.insert("wire_model".to_owned(), json!(wire_model));
     manifest.insert("system_sha256".to_owned(), json!(system_hash));
     manifest.insert("message_count".to_owned(), json!(message_count));
     manifest.insert("tool_count".to_owned(), json!(tool_count));
+    manifest.insert("tools_sha256".to_owned(), json!(tools_sha256));
     Value::Object(manifest)
 }
 

@@ -9,12 +9,14 @@ use ma_store::harness::{
 use serde_json::{Value, json};
 
 use super::history::HarnessHistory;
+use super::outcome::current_lost_outcome_evaluation;
 use super::subagent::ThreadContext;
 use super::support::{
     completed_call, has_unhandled_interrupt_for_thread, model_usage, new_event, tool_result_event,
 };
 use super::{HarnessError, HarnessRuntime, INTERRUPTED_RESULT};
 
+pub(super) mod child_wake;
 pub(super) mod confirmations;
 pub(super) mod open_calls;
 
@@ -22,6 +24,7 @@ pub(super) enum RecoveryAction {
     Continue,
     Done,
     NoChanges,
+    ReevaluateOutcome,
 }
 
 impl HarnessRuntime {
@@ -36,11 +39,23 @@ impl HarnessRuntime {
             return Ok(RecoveryAction::Continue);
         }
         if !ctx.is_child
-            && self
-                .recover_orphan_outcome_span(lease, ctx, history.events())
-                .await?
+            && let Some(lost) =
+                current_lost_outcome_evaluation(history.events(), &ctx.primary_thread_id)
         {
-            return Ok(RecoveryAction::Done);
+            let interrupt_pending = has_unhandled_interrupt_for_thread(
+                history.events(),
+                &lease.thread_id,
+                &ctx.primary_thread_id,
+                lease.turn_start_seq,
+            );
+            let active_matches =
+                ma_harness::outcome::find_active_outcome(history.events(), &ctx.primary_thread_id)
+                    .is_some_and(|active| {
+                        active.outcome_id == lost.outcome_id && active.iteration == lost.iteration
+                    });
+            if interrupt_pending || active_matches {
+                return Ok(RecoveryAction::ReevaluateOutcome);
+            }
         }
         let idle_requires_action = ctx.idle_requires_action();
         let interrupt_applies =
@@ -70,9 +85,12 @@ impl HarnessRuntime {
         provider_id: &str,
         wire_model: &str,
         manifest: &Value,
+        usage: Option<&ma_harness::model::ModelUsage>,
     ) -> Result<(), HarnessError> {
         let ts_end = events::now_timestamp();
-        let end = events::model_request_end(start_id, true, &model_usage(None), &ts_end);
+        let usage_value = model_usage(usage);
+        let usage_delta = usage.map(|_| usage_value.clone());
+        let end = events::model_request_end(start_id, true, &usage_value, &ts_end);
         let mut end_events = vec![new_event(end)];
         let attempt = HarnessAttemptWrite {
             id: attempt_id.to_owned(),
@@ -82,7 +100,7 @@ impl HarnessRuntime {
             request_manifest: manifest.clone(),
             state: "aborted".to_owned(),
             provider_state: json!({}),
-            usage: model_usage(None),
+            usage: usage_value,
             error: Some(json!({
                 "type": "model_request_failed_error",
                 "message": "interrupted while streaming",
@@ -112,6 +130,7 @@ impl HarnessRuntime {
         end_events.push(ctx.status_event(next_status, stop_reason.clone(), &ts_end));
         let mut commit = HarnessCommit {
             events: end_events,
+            usage_delta,
             run: HarnessRunUpdate {
                 state: Some("cancelled".to_owned()),
                 release_lease: true,

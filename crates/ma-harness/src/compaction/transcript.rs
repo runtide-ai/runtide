@@ -88,14 +88,17 @@ pub fn is_complete_turn_boundary(prefix: &[&StoredEvent]) -> bool {
 
 /// Finds the latest safe split index: prefix is summarized, suffix stays verbatim.
 ///
-/// The split always starts a new turn at a `user.message` or a model request span, and the
-/// prefix is verified balanced so no span or tool-call pair is cut.
+/// The split always starts a new turn at a `user.message`, `user.define_outcome`, or a model
+/// request span, and the prefix is verified balanced so no span or tool-call pair is cut.
 #[must_use]
 pub fn latest_safe_boundary(effective: &[&StoredEvent]) -> Option<usize> {
     let mut chosen = None;
     for index in 1..effective.len() {
         let event_type = effective[index].event_type.as_str();
-        if !matches!(event_type, "user.message" | "span.model_request_start") {
+        if !matches!(
+            event_type,
+            "user.message" | "user.define_outcome" | "span.model_request_start"
+        ) {
             continue;
         }
         if is_complete_turn_boundary(&effective[..index]) {
@@ -160,6 +163,19 @@ fn serialize_event(event: &StoredEvent, parts: &mut Vec<String>) {
         "user.message" => {
             let text = content_text(event.data.get("content"));
             push_part(parts, "User", &text);
+        }
+        "user.define_outcome" => {
+            if let Some(text) = crate::outcome::render_outcome_message(&event.data) {
+                push_part(parts, "Outcome", &text);
+            }
+        }
+        "agent.thread_message_received" => {
+            // Parent delegation prompts arrive without `from_agent_name`; child results carry
+            // `from_agent_name` and mirror the primary-thread delegation tool result.
+            if event.data.get("from_agent_name").is_none() {
+                let text = content_text(event.data.get("content"));
+                push_part(parts, "Delegated Task", &text);
+            }
         }
         "system.message" => {
             let text = content_text(event.data.get("content"));

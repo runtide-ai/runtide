@@ -68,12 +68,8 @@ impl HarnessRuntime {
             )
             .await?;
         }
-        for child_id in &settlement.active_child_ids {
-            let _ = self
-                .store
-                .ensure_child_run_runnable(&lease.workspace_id, &lease.session_id, child_id)
-                .await;
-        }
+        self.ensure_child_runs_runnable(lease, &settlement.active_child_ids)
+            .await?;
         if !settlement.confirmed_web.is_empty() || !settlement.confirmed_mcp.is_empty() {
             return self
                 .execute_confirmed_server_calls(

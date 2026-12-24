@@ -24,6 +24,7 @@ mod recovery;
 mod rubric;
 use self::commit::{OutcomeEnd, outcome_usage_ledger};
 use self::judge::{JudgeReport, JudgeResult, JudgeUsage, evaluate_judge};
+pub(super) use self::recovery::current_lost_outcome_evaluation;
 
 impl HarnessRuntime {
     /// Reports whether the session currently has a non-terminal, non-superseded outcome.

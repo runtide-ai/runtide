@@ -5,15 +5,25 @@
 //! [`DriverError::LeaseLost`] stage reported for each point where the run lease can go
 //! away. Reuses the step doubles in [`super::native_retry`].
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::stream::{self, StreamExt};
 
 use super::compaction::user_event;
 use super::native_retry::{
     HookedHost, Scripted, ScriptedRoute, completed, count_event, drive, failed, only,
     retryable_failure, step_input, types,
 };
-use crate::driver::{DriverError, DriverStepInput};
+use crate::driver::{DriverError, DriverStepInput, DriverStepOutcome};
+use crate::model::{
+    FinishDetails, FinishEvent, FinishReason, ModelEventStream, ModelStreamEvent, ModelUsage,
+    StepFinishEvent, TextDeltaEvent, TextEndEvent, TextStartEvent,
+};
+use crate::provider::{ModelProviderRoute, ModelRequest, ProviderFailure};
 
 #[tokio::test]
 async fn lease_loss_during_retry_backoff_aborts_the_step() {
@@ -34,7 +44,8 @@ async fn lease_loss_during_retry_backoff_aborts_the_step() {
         matches!(
             error,
             DriverError::LeaseLost {
-                stage: "while waiting to retry model"
+                stage: "while waiting to retry model",
+                ..
             }
         ),
         "{error:?}"
@@ -122,7 +133,8 @@ async fn lease_loss_while_connecting_reports_the_connect_stage() {
         matches!(
             error,
             DriverError::LeaseLost {
-                stage: "while connecting to provider"
+                stage: "while connecting to provider",
+                usage: None,
             }
         ),
         "{error:?}"
@@ -147,7 +159,8 @@ async fn lease_loss_while_streaming_reports_the_stream_stage() {
         matches!(
             error,
             DriverError::LeaseLost {
-                stage: "while streaming"
+                stage: "while streaming",
+                usage: None,
             }
         ),
         "{error:?}"
@@ -201,4 +214,263 @@ async fn overflowing_step_budget_falls_back_to_immediate_timeout_without_panicki
     let failure = failed(drive(&host, &input).await.expect("step"));
     assert_eq!(failure.failure.message, "model request timed out");
     assert!(failure.exhausted);
+}
+
+enum UsageReply {
+    EndAfterUsage,
+    ErrorAfterUsage,
+    StallAfterUsage,
+    Text(&'static str),
+}
+
+struct UsageRoute {
+    replies: Mutex<VecDeque<UsageReply>>,
+    calls: AtomicUsize,
+}
+
+impl UsageRoute {
+    fn new(replies: Vec<UsageReply>) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.into()),
+            calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+fn partial_usage() -> ModelUsage {
+    ModelUsage {
+        input_tokens: Some(12),
+        output_tokens: Some(7),
+        ..Default::default()
+    }
+}
+
+fn final_usage() -> ModelUsage {
+    ModelUsage {
+        input_tokens: Some(20),
+        output_tokens: Some(5),
+        ..Default::default()
+    }
+}
+
+fn usage_stream_events() -> Vec<ModelStreamEvent> {
+    vec![
+        ModelStreamEvent::TextStart(TextStartEvent {
+            id: "t1".to_owned(),
+            native: None,
+        }),
+        ModelStreamEvent::TextDelta(TextDeltaEvent {
+            id: "t1".to_owned(),
+            text: "partial".to_owned(),
+            native: None,
+        }),
+        ModelStreamEvent::TextEnd(TextEndEvent {
+            id: "t1".to_owned(),
+            text: None,
+            native: None,
+        }),
+        ModelStreamEvent::StepFinish(StepFinishEvent {
+            usage: Some(partial_usage()),
+        }),
+    ]
+}
+
+#[async_trait]
+impl ModelProviderRoute for UsageRoute {
+    fn provider_id(&self) -> &str {
+        "mock"
+    }
+
+    fn route(&self) -> &str {
+        "mock://native-usage"
+    }
+
+    fn wire_model(&self) -> &str {
+        "mock-model"
+    }
+
+    async fn stream(
+        &self,
+        _request: Arc<ModelRequest>,
+    ) -> Result<ModelEventStream, ProviderFailure> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let reply = self
+            .replies
+            .lock()
+            .expect("replies lock")
+            .pop_front()
+            .ok_or_else(|| retryable_failure("no scripted reply left", Duration::from_millis(1)))?;
+        match reply {
+            UsageReply::EndAfterUsage => Ok(ModelEventStream::new(stream::iter(
+                usage_stream_events().into_iter().map(Ok),
+            ))),
+            UsageReply::ErrorAfterUsage => {
+                let mut events: Vec<Result<ModelStreamEvent, ProviderFailure>> =
+                    usage_stream_events().into_iter().map(Ok).collect();
+                events.push(Err(retryable_failure(
+                    "stream broke after usage",
+                    Duration::from_millis(1),
+                )));
+                Ok(ModelEventStream::new(stream::iter(events)))
+            }
+            UsageReply::StallAfterUsage => {
+                let items = usage_stream_events().into_iter().map(Ok);
+                Ok(ModelEventStream::new(
+                    stream::iter(items).chain(stream::pending()),
+                ))
+            }
+            UsageReply::Text(text) => {
+                let events = vec![
+                    Ok(ModelStreamEvent::TextStart(TextStartEvent {
+                        id: "t1".to_owned(),
+                        native: None,
+                    })),
+                    Ok(ModelStreamEvent::TextDelta(TextDeltaEvent {
+                        id: "t1".to_owned(),
+                        text: text.to_owned(),
+                        native: None,
+                    })),
+                    Ok(ModelStreamEvent::TextEnd(TextEndEvent {
+                        id: "t1".to_owned(),
+                        text: None,
+                        native: None,
+                    })),
+                    Ok(ModelStreamEvent::Finish(FinishEvent {
+                        finish: FinishDetails::new(FinishReason::Stop),
+                        usage: Some(final_usage()),
+                        message: None,
+                        native: None,
+                    })),
+                ];
+                Ok(ModelEventStream::new(stream::iter(events)))
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn stream_error_after_step_finish_keeps_attempt_usage() {
+    let route = UsageRoute::new(vec![UsageReply::ErrorAfterUsage]);
+    let host = HookedHost::new(Arc::clone(&route));
+    let input = DriverStepInput {
+        max_attempts: 1,
+        ..step_input(vec![user_event(1, "u1", "hello")])
+    };
+
+    let failure = failed(drive(&host, &input).await.expect("step"));
+    assert_eq!(failure.failure.message, "stream broke after usage");
+    assert!(failure.failure.retryable);
+    assert!(failure.attempt.is_some());
+    assert_eq!(failure.usage, Some(partial_usage()));
+    assert_eq!(route.calls(), 1);
+    assert_eq!(
+        types(&host.events()),
+        vec!["session.status_running", "span.model_request_start"]
+    );
+}
+
+#[tokio::test]
+async fn stream_ending_after_step_finish_keeps_attempt_usage() {
+    let route = UsageRoute::new(vec![UsageReply::EndAfterUsage]);
+    let host = HookedHost::new(Arc::clone(&route));
+    let input = DriverStepInput {
+        max_attempts: 1,
+        ..step_input(vec![user_event(1, "u1", "hello")])
+    };
+
+    let failure = failed(drive(&host, &input).await.expect("step"));
+    assert_eq!(
+        failure.failure.message,
+        "stream ended without terminal finish event"
+    );
+    assert_eq!(failure.usage, Some(partial_usage()));
+}
+
+#[tokio::test]
+async fn retry_after_usage_bills_the_failed_attempt_and_reports_the_success_usage() {
+    let route = UsageRoute::new(vec![
+        UsageReply::ErrorAfterUsage,
+        UsageReply::Text("recovered"),
+    ]);
+    let host = HookedHost::new(Arc::clone(&route));
+    let input = DriverStepInput {
+        max_attempts: 2,
+        ..step_input(vec![user_event(1, "u1", "hello")])
+    };
+
+    let step = completed(drive(&host, &input).await.expect("step"));
+    assert_eq!(step.output.texts, vec!["recovered".to_owned()]);
+    assert_eq!(step.output.usage, Some(final_usage()));
+    assert_eq!(route.calls(), 2);
+    let events = host.events();
+    let failed_end = only(&events, "span.model_request_end");
+    assert_eq!(failed_end.data["model_usage"]["input_tokens"], 12);
+    assert_eq!(failed_end.data["model_usage"]["output_tokens"], 7);
+    let ledger = host.usage_ledger();
+    assert_eq!(
+        ledger.len(),
+        1,
+        "only the failed attempt is settled by the host"
+    );
+    assert_eq!(ledger[0].usage, partial_usage());
+}
+
+#[tokio::test]
+async fn timeout_after_step_finish_keeps_attempt_usage() {
+    let route = UsageRoute::new(vec![UsageReply::StallAfterUsage]);
+    let host = HookedHost::new(Arc::clone(&route));
+    let input = DriverStepInput {
+        max_attempts: 1,
+        step_timeout: Duration::from_millis(20),
+        ..step_input(vec![user_event(1, "u1", "hello")])
+    };
+
+    let failure = failed(drive(&host, &input).await.expect("step"));
+    assert_eq!(failure.failure.message, "model request timed out");
+    assert!(failure.exhausted);
+    assert_eq!(failure.usage, Some(partial_usage()));
+}
+
+#[tokio::test]
+async fn interrupt_after_step_finish_keeps_attempt_usage() {
+    let route = UsageRoute::new(vec![UsageReply::StallAfterUsage]);
+    let host = HookedHost::new(Arc::clone(&route)).interrupt_after_preview();
+    let input = DriverStepInput {
+        max_attempts: 1,
+        ..step_input(vec![user_event(1, "u1", "hello")])
+    };
+
+    let outcome = drive(&host, &input).await.expect("step");
+    match outcome {
+        DriverStepOutcome::InterruptedAttempt(interrupted) => {
+            assert_eq!(interrupted.usage, Some(partial_usage()));
+            assert!(!interrupted.attempt.attempt_id.is_empty());
+        }
+        other => panic!("expected interrupted-attempt outcome, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn lease_loss_after_step_finish_surfaces_attempt_usage() {
+    let route = UsageRoute::new(vec![UsageReply::StallAfterUsage]);
+    let host = HookedHost::new(Arc::clone(&route))
+        .lose_lease_after_preview()
+        .with_lease_interval(Duration::from_millis(10));
+    let input = DriverStepInput {
+        max_attempts: 1,
+        ..step_input(vec![user_event(1, "u1", "hello")])
+    };
+
+    let error = drive(&host, &input).await.expect_err("lease loss aborts");
+    match error {
+        DriverError::LeaseLost { stage, usage } => {
+            assert_eq!(stage, "while streaming");
+            assert_eq!(usage, Some(partial_usage()));
+        }
+        other => panic!("expected lease loss, got {other:?}"),
+    }
 }

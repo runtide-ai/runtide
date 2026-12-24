@@ -17,11 +17,12 @@ use crate::compaction::{
     plan_compaction, serialize_transcript,
 };
 use crate::context::{
-    CompactionCheckpoint, ModelContext, derive_model_context,
+    AttemptState, CompactionCheckpoint, ModelContext, derive_model_context,
     derive_model_context_with_resources_and_checkpoint, latest_compaction_checkpoint,
 };
 use crate::driver::CompactionTrigger;
 use crate::events;
+use crate::manifest::AttemptManifest;
 use crate::model::{Message, UserContentPart};
 use crate::policy::ToolCatalog;
 use crate::provider::CacheBreakpoints;
@@ -139,9 +140,40 @@ pub(super) fn rendered(messages: &[Message]) -> Vec<String> {
     messages.iter().map(text_of).collect()
 }
 
+/// Builds attempt replay state whose request manifest matches `snapshot`'s rendered request.
+pub(super) fn matching_attempts(
+    events: &[StoredEvent],
+    snapshot: &Value,
+    provider_id: &str,
+    wire_model: &str,
+) -> HashMap<String, AttemptState> {
+    let catalog = ToolCatalog::from_snapshot(snapshot);
+    let system = snapshot.get("system").and_then(Value::as_str).unwrap_or("");
+    let manifest = AttemptManifest {
+        system_sha256: Some(crate::manifest::system_sha256(system)),
+        tool_count: Some(catalog.tools.len()),
+        tools_sha256: Some(crate::manifest::tools_sha256(&catalog.tools)),
+    };
+    events
+        .iter()
+        .filter(|event| event.event_type == "span.model_request_start")
+        .map(|event| {
+            (
+                event.id.clone(),
+                AttemptState {
+                    provider_id: provider_id.to_owned(),
+                    wire_model: wire_model.to_owned(),
+                    message: None,
+                    manifest: Some(manifest.clone()),
+                },
+            )
+        })
+        .collect()
+}
+
 pub(super) fn project(events: &[StoredEvent]) -> ModelContext {
     let snapshot = snapshot();
-    let attempts = HashMap::new();
+    let attempts = matching_attempts(events, &snapshot, "mock", "model");
     derive_model_context(events, &snapshot, "thread_1", &attempts, "mock", "model")
         .expect("project")
 }
