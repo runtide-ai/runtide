@@ -9,6 +9,6 @@
     <InvariantGlobalization>true</InvariantGlobalization>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Anthropic" Version="13.22.0" />
+    <PackageReference Include="Anthropic" Version="13.25.0" />
   </ItemGroup>
 </Project>
