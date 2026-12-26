@@ -20,11 +20,11 @@ use super::super::support::{
     requires_action_reason, tool_result_event, tool_result_event_from_content,
     work_generation_matches,
 };
+use super::super::transitions::{build_requires_action_park_commit, build_running_resume_commit};
 use super::super::{
     ConfirmedMcpCall, ConfirmedWebCall, HarnessError, HarnessRuntime, UNKNOWN_TOOL_RESULT,
 };
 use super::RecoveryAction;
-use crate::runtime_settings::RuntimeSettingsOverrides;
 
 #[derive(Default)]
 pub(in crate::harness) struct OpenCallSettlement {
@@ -265,7 +265,14 @@ impl HarnessRuntime {
         let overrides = self.load_runtime_overrides(&lease.workspace_id).await?;
         for confirmed in confirmed_web {
             if !self
-                .execute_confirmed_web(lease, ctx, confirmed, overrides)
+                .execute_and_commit_web_call(
+                    lease,
+                    ctx,
+                    &confirmed.tool_use_id,
+                    &confirmed.name,
+                    confirmed.input,
+                    overrides,
+                )
                 .await?
             {
                 return Ok(RecoveryAction::Done);
@@ -273,7 +280,16 @@ impl HarnessRuntime {
         }
         for confirmed in confirmed_mcp {
             if !self
-                .execute_confirmed_mcp(lease, ctx, confirmed, overrides)
+                .execute_and_commit_mcp_call(
+                    lease,
+                    ctx,
+                    &confirmed.tool_use_id,
+                    &confirmed.composed_name,
+                    &confirmed.server_name,
+                    &confirmed.tool_name,
+                    confirmed.input,
+                    overrides,
+                )
                 .await?
             {
                 return Ok(RecoveryAction::Done);
@@ -285,105 +301,10 @@ impl HarnessRuntime {
                 .await;
         }
         if idle_requires_action {
-            let mut commit = HarnessCommit {
-                events: vec![ctx.status_event("running", None, ts)],
-                run: HarnessRunUpdate {
-                    state: Some("running".to_owned()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            ctx.apply_status_to_commit(&mut commit, "running", Some(Value::Null), false);
+            let commit = build_running_resume_commit(ctx, ts);
             self.commit(lease, commit).await?;
         }
         Ok(RecoveryAction::Continue)
-    }
-
-    async fn execute_confirmed_web(
-        &self,
-        lease: &HarnessLease,
-        ctx: &ThreadContext,
-        confirmed: ConfirmedWebCall,
-        overrides: RuntimeSettingsOverrides,
-    ) -> Result<bool, HarnessError> {
-        let outcome = Box::pin(self.execute_web_call_fenced(
-            lease,
-            &confirmed.name,
-            confirmed.input,
-            overrides,
-        ))
-        .await?;
-        let Some(execution) = outcome else {
-            self.cancel_after_interrupt(lease, ctx).await?;
-            return Ok(false);
-        };
-        let result = events::agent_tool_result_blocks(
-            &confirmed.tool_use_id,
-            &execution.content,
-            execution.is_error,
-            &events::now_timestamp(),
-        );
-        let result_id = result.id.clone();
-        self.commit(
-            lease,
-            HarnessCommit {
-                events: vec![new_event(result)],
-                tool_calls: vec![completed_call(
-                    &confirmed.tool_use_id,
-                    "web",
-                    &confirmed.name,
-                    result_id,
-                )],
-                ..Default::default()
-            },
-        )
-        .await?;
-        Ok(true)
-    }
-
-    async fn execute_confirmed_mcp(
-        &self,
-        lease: &HarnessLease,
-        ctx: &ThreadContext,
-        confirmed: ConfirmedMcpCall,
-        overrides: RuntimeSettingsOverrides,
-    ) -> Result<bool, HarnessError> {
-        let effective = ctx.effective_session_for_thread();
-        let outcome = Box::pin(self.execute_mcp_call_fenced(
-            lease,
-            &effective,
-            &confirmed.server_name,
-            &confirmed.tool_name,
-            confirmed.input,
-            overrides,
-        ))
-        .await?;
-        let Some((content, is_error)) = outcome else {
-            self.cancel_after_interrupt(lease, ctx).await?;
-            return Ok(false);
-        };
-        let result = events::agent_mcp_tool_result(
-            &confirmed.tool_use_id,
-            &content,
-            is_error,
-            &events::now_timestamp(),
-        );
-        let result_id = result.id.clone();
-        self.commit(
-            lease,
-            HarnessCommit {
-                events: vec![new_event(result)],
-                tool_calls: vec![completed_call(
-                    &confirmed.tool_use_id,
-                    "mcp",
-                    &confirmed.composed_name,
-                    result_id,
-                )],
-                ..Default::default()
-            },
-        )
-        .await?;
-        Ok(true)
     }
 
     async fn commit_remaining_open_calls(
@@ -448,17 +369,7 @@ impl HarnessRuntime {
         } else {
             "waiting_custom_tool"
         };
-        let reason = requires_action_reason(blocking_remaining);
-        let mut commit = HarnessCommit {
-            events: vec![ctx.status_event("idle", Some(reason.clone()), ts)],
-            run: HarnessRunUpdate {
-                state: Some(state.to_owned()),
-                release_lease: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        ctx.apply_status_to_commit(&mut commit, "idle", Some(reason), true);
+        let commit = build_requires_action_park_commit(ctx, blocking_remaining, state, ts);
         self.commit(lease, commit).await?;
         Ok(RecoveryAction::Done)
     }

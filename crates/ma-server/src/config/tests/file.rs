@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use super::super::file::ConfigFile;
 use super::super::*;
+use super::env_consts::*;
 
 fn parse(contents: &str) -> Result<ConfigFile, ConfigError> {
     ConfigFile::parse(PathBuf::from("runtide.toml"), contents)

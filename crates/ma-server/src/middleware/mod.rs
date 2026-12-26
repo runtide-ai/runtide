@@ -11,7 +11,7 @@ use axum::body::{Body, to_bytes};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::HeaderValue;
 use axum::http::StatusCode;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, PRAGMA, RETRY_AFTER};
+use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -23,6 +23,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::{Stream, StreamExt};
 
 use crate::error::{error_response, store_error};
+use crate::isolation::IsolationGuard;
 use crate::state::{AppState, ShutdownSignal};
 use crate::{metrics, observability};
 
@@ -32,36 +33,22 @@ use self::auth::{
 };
 
 mod auth;
+mod churn;
 pub(crate) mod human_auth;
 mod identity_lane;
+pub(crate) mod launcher;
 mod oidc;
 mod rate_limit;
+mod response;
 #[cfg(test)]
 mod tests;
+
+use self::response::{apply_no_store, rate_limited_response};
 
 pub(crate) use self::auth::{authorize_rbac, decode_cursor, encode_page_cursor};
 pub(crate) use self::identity_lane::ContextAuth;
 pub use self::oidc::{OidcClaims, OidcError, OidcVerifier};
 pub use self::rate_limit::PreAuthLimiter;
-
-fn rate_limited_response(retry_after_seconds: u32) -> Response {
-    let mut response = error_response(&ApiError::RateLimit(
-        "request rate limit exceeded".to_owned(),
-    ));
-    if let Ok(value) = HeaderValue::from_str(&retry_after_seconds.to_string()) {
-        response.headers_mut().insert(RETRY_AFTER, value);
-    }
-    response
-}
-
-fn apply_no_store(response: &mut Response) {
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-        .headers_mut()
-        .insert(PRAGMA, HeaderValue::from_static("no-cache"));
-}
 
 fn preauth_client(request: &Request) -> String {
     request
@@ -281,6 +268,11 @@ async fn api_pipeline_inner(
             Err(error) => return error_response(&error),
         }
     };
+    if !IsolationGuard::principal_exempt(&auth.principal)
+        && let Some(error) = state.isolation_guard.protected_request_error()
+    {
+        return error_response(&error);
+    }
     if matches!(auth.principal, ma_domain::Principal::ApiKey { .. })
         && let Err(error) =
             human_auth::ensure_workspace_not_archived(&state, auth.workspace_id.as_str()).await
@@ -322,6 +314,16 @@ async fn authenticated_pipeline(
         }
         Err(error) => return error_response(&store_error(error)),
     }
+    if let Some(response) = churn::enforce(
+        &state,
+        auth.workspace_id.as_str(),
+        parts.method.as_str(),
+        parts.uri.path(),
+    )
+    .await
+    {
+        return response;
+    }
     if let Err(error) = identity_lane::reject_unsupported_idempotency(
         &parts.headers,
         parts.method.as_str(),
@@ -350,6 +352,17 @@ async fn authenticated_pipeline(
         }
         return error_response(&error);
     }
+    let request_access = match crate::authz::for_request(
+        &state,
+        &auth,
+        &parts.headers,
+        is_admin_path(&path),
+    )
+    .await
+    {
+        Ok(access) => access,
+        Err(error) => return error_response(&error),
+    };
     let mut request = Request::from_parts(parts, Body::from(bytes.clone()));
     let is_write = matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
     if idempotency_key.is_some() && is_secret_issuance_path(&path, &method) {
@@ -400,6 +413,7 @@ async fn authenticated_pipeline(
             Err(error) => return error_response(&store_error(error)),
         }
         request.extensions_mut().insert(auth.clone());
+        request.extensions_mut().insert(request_access);
         let response = next.run(request).await;
         let status = response.status();
         if is_admin_path(&path) && !status.is_success() {
@@ -461,6 +475,7 @@ async fn authenticated_pipeline(
 
     let audit_auth = auth.clone();
     request.extensions_mut().insert(auth);
+    request.extensions_mut().insert(request_access);
     let response = next.run(request).await;
     if is_admin_path(&path) && !response.status().is_success() {
         audit_admin_failure(&state, &audit_auth, &method, &path).await;

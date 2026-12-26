@@ -13,6 +13,7 @@ use crate::policy::{McpExposurePlan, ToolCatalog};
 use crate::{HarnessError, StoredEvent};
 
 mod anchor;
+mod mount;
 mod projection;
 mod reinjection;
 mod skills;
@@ -43,7 +44,7 @@ pub struct MemoryStoreResource {
     pub name: String,
     /// Store description snapshotted at attach time.
     pub description: Option<String>,
-    /// Filesystem mount path inside the session container.
+    /// Mount path as declared by the session resource (rendered under `/workspace` for the model).
     pub mount_path: String,
     /// Access mode (`read_only` or `read_write`).
     pub access: String,
@@ -161,7 +162,7 @@ fn render_memory_stores(memory_stores: &[MemoryStoreResource]) -> Option<String>
             section.push('\n');
         }
         section.push_str("Mount path: ");
-        section.push_str(&store.mount_path);
+        section.push_str(&mount::display_mount_path(&store.mount_path));
         section.push('\n');
         section.push_str("Access: ");
         section.push_str(&store.access);

@@ -51,6 +51,8 @@ pub(super) fn router_for(store: &Store) -> Router {
         oauth_runtime: ma_server::mcp_oauth::OAuthRuntimeConfig::default(),
         harnesses: Arc::new(ma_harness::registry::HarnessRegistry::new()),
         runtime_settings_defaults: ma_server::runtime_settings::RuntimeSettings::default(),
+        isolation_guard: Arc::new(ma_server::isolation::IsolationGuard::default()),
+        worker_launch: ma_server::config::WorkerLaunchConfig::default(),
     };
     build_router(state)
 }

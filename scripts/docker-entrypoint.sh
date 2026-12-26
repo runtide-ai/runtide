@@ -12,6 +12,10 @@ if [ "$#" -gt 0 ]; then
       shift
       exec /usr/local/bin/ma-worker "$@"
       ;;
+    ma-worker-launcher)
+      shift
+      exec /usr/local/bin/ma-worker-launcher "$@"
+      ;;
   esac
 fi
 

@@ -1,0 +1,65 @@
+{{- if .Values.launcher.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "runtide.fullname" . }}-launcher
+  labels:
+    {{- include "runtide.labels" . | nindent 4 }}
+    app.kubernetes.io/component: launcher
+data:
+  # Non-secret launcher configuration only. The launcher credential lives in a
+  # Secret mounted as a file (MA_LAUNCHER_CREDENTIAL_FILE), never here.
+  runtide-launcher.toml: |
+    api_url = {{ include "runtide.launcherApiUrl" . | toJson }}
+    credential_file = {{ .Values.launcher.credentialFile | toJson }}
+    worker_binary = {{ .Values.launcher.workerBinary | toJson }}
+    work_root = {{ .Values.launcher.workRoot | toJson }}
+    default_profile = {{ .Values.launcher.defaultProfile | toJson }}
+    reconcile_seconds = {{ .Values.launcher.reconcileSeconds }}
+    claim_batch = {{ .Values.launcher.claimBatch }}
+    max_concurrent = {{ .Values.launcher.maxConcurrent }}
+    online_timeout_seconds = {{ .Values.launcher.onlineTimeoutSeconds }}
+    reaper_batch = {{ .Values.launcher.reaperBatch }}
+    shutdown_grace_seconds = {{ .Values.launcher.shutdownGraceSeconds }}
+    {{- if .Values.launcher.probe.enabled }}
+    probe_addr = {{ include "runtide.launcherProbeAddr" . | toJson }}
+    {{- end }}
+    {{- range .Values.launcher.profiles }}
+    [[profiles]]
+    name = {{ .name | toJson }}
+    provider = {{ .provider | toJson }}
+    {{- with .worker_args }}
+    worker_args = {{ toJson . }}
+    {{- end }}
+    {{- with .worker_env }}
+    worker_env = {{ include "runtide.tomlInlineTable" . }}
+    {{- end }}
+    {{- if .command }}
+    command = {{ .command | toJson }}
+    {{- end }}
+    {{- with .run_args }}
+    run_args = {{ toJson . }}
+    {{- end }}
+    {{- with .inspect_args }}
+    inspect_args = {{ toJson . }}
+    {{- end }}
+    {{- with .remove_args }}
+    remove_args = {{ toJson . }}
+    {{- end }}
+    {{- with .list_args }}
+    list_args = {{ toJson . }}
+    {{- end }}
+    {{- if .image }}
+    image = {{ .image | toJson }}
+    {{- end }}
+    {{- if .sandbox_provider }}
+    sandbox_provider = {{ .sandbox_provider | toJson }}
+    {{- end }}
+    {{- if .deployment_profile }}
+    deployment_profile = {{ .deployment_profile | toJson }}
+    {{- end }}
+    {{- if hasKey . "stop_on_release" }}
+    stop_on_release = {{ .stop_on_release }}
+    {{- end }}
+    {{- end }}
+{{- end }}

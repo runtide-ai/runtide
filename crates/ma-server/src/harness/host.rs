@@ -20,8 +20,7 @@ use ma_harness::thinking::ThinkingContentPolicy;
 use ma_store::blob::BlobStore;
 use ma_store::files::FileRow;
 use ma_store::harness::{
-    CancelChildrenMode, HarnessAttemptWrite, HarnessCommit, HarnessLease, HarnessRunUpdate,
-    HarnessSessionUpdate, INTERRUPT_PENDING_CONFLICT,
+    HarnessAttemptWrite, HarnessCommit, HarnessLease, HarnessRunUpdate, INTERRUPT_PENDING_CONFLICT,
 };
 use ma_store::{SessionPreview, StoreError};
 use serde_json::{Value, json};
@@ -29,6 +28,7 @@ use serde_json::{Value, json};
 use super::interrupt_hub::InterruptSubscription;
 use super::subagent::ThreadContext;
 use super::support::{add_usage, model_usage, new_event, request_manifest};
+use super::transitions::build_terminal_failure_commit;
 use super::{HarnessError, HarnessRuntime};
 
 pub(super) struct ServerHarnessHost<'a> {
@@ -443,37 +443,14 @@ impl HarnessRuntime {
                 "retryable": failed.failure.retryable,
             })),
         };
-        let (next_status, stop_reason) = if ctx.is_child || failed.exhausted {
-            ("idle", Some(events::stop_reason("retries_exhausted")))
-        } else {
-            ("terminated", Some(Value::Null))
-        };
-        let terminal_event = ctx.status_event(next_status, stop_reason.clone(), &ts_err);
-        let mut commit = HarnessCommit {
-            events: vec![new_event(end), new_event(error_event), terminal_event],
+        let commit = build_terminal_failure_commit(
+            ctx,
+            error_event,
+            Some((end, attempt_write)),
             usage_delta,
-            run: HarnessRunUpdate {
-                state: Some("failed".to_owned()),
-                release_lease: true,
-                ..Default::default()
-            },
-            attempts: vec![attempt_write],
-            wake_parent_run: ctx.is_child,
-            cancel_children: if !ctx.is_child && ctx.is_multiagent {
-                CancelChildrenMode::AllActive
-            } else {
-                CancelChildrenMode::None
-            },
-            ..Default::default()
-        };
-        ctx.apply_status_to_commit(&mut commit, next_status, stop_reason, next_status == "idle");
-        if !ctx.is_child && next_status == "terminated" && ctx.is_multiagent {
-            commit.session = Some(HarnessSessionUpdate {
-                status: Some("terminated".to_owned()),
-                stop_reason: Some(Value::Null),
-                usage: None,
-            });
-        }
+            failed.exhausted,
+            &ts_err,
+        );
         self.commit(lease, commit).await?;
         Ok(())
     }

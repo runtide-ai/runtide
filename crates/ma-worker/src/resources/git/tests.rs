@@ -150,11 +150,11 @@ async fn clone_repository_uses_ephemeral_header_and_checks_out_branch() {
     )
     .await
     .expect("clone");
-    let copied = tokio::fs::read_to_string(sandbox.workdir().join("workspace/repo/hello.txt"))
+    let copied = tokio::fs::read_to_string(sandbox.workdir().join("repo/hello.txt"))
         .await
         .expect("read");
     assert_eq!(copied, "from fixture\n");
-    let config = tokio::fs::read_to_string(sandbox.workdir().join("workspace/repo/.git/config"))
+    let config = tokio::fs::read_to_string(sandbox.workdir().join("repo/.git/config"))
         .await
         .expect("config");
     assert!(!config.contains("test-secret"));
@@ -188,7 +188,7 @@ async fn clone_repository_uses_ephemeral_header_and_checks_out_branch() {
     let error = result.expect_err("wrong credential should fail");
     assert!(!error.to_string().contains("wrong-super-secret-token"));
     assert!(
-        tokio::fs::metadata(sandbox.workdir().join("workspace/wrong"))
+        tokio::fs::metadata(sandbox.workdir().join("wrong"))
             .await
             .is_err()
     );
@@ -350,7 +350,7 @@ async fn finish_checkout_rejects_tag_masquerade_and_commit_mismatch() {
     let sandbox = LocalSandbox::create(root, LocalSandboxOptions::default())
         .await
         .expect("sandbox");
-    let target = sandbox.workdir().join("workspace/repo");
+    let target = sandbox.workdir().join("repo");
     std::fs::create_dir_all(&target).expect("repo dir");
     run_git(&target, &["init", "--quiet"]);
     run_git(&target, &["config", "user.email", "agent@example.invalid"]);
@@ -375,7 +375,7 @@ async fn finish_checkout_rejects_tag_masquerade_and_commit_mismatch() {
         password: "test-secret".into(),
     };
     let (_stop_tx, mut stop_rx) = watch::channel(false);
-    let relative = "workspace/repo";
+    let relative = "repo";
     let branch_ok = finish_checkout(
         &sandbox,
         relative,
@@ -476,7 +476,7 @@ async fn clone_repository_stop_cancels_and_cleans_up_target() {
     let error = result.expect_err("clone should be cancelled");
     assert!(error.to_string().contains("cancelled"), "{error}");
     assert!(
-        tokio::fs::metadata(sandbox.workdir().join("workspace/cancelled"))
+        tokio::fs::metadata(sandbox.workdir().join("cancelled"))
             .await
             .is_err()
     );

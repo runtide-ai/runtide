@@ -21,6 +21,7 @@ use serde_json::json;
 #[path = "../../../tests/support/mod.rs"]
 mod support;
 
+use support::access::SharedAccessFixture;
 use support::db::{create_temp_database, database_url, drop_temp_database, unique};
 use support::rls;
 
@@ -479,8 +480,7 @@ async fn retention_sweep_and_tombstones_respect_policy_and_active_sessions() {
 
         let archived =
             create_session(&store, &workspace_id, &agent_id, &env_id, &["user.message"]).await;
-        store
-            .archive_session(&workspace_id, &archived, "test")
+        SharedAccessFixture::archive_session(&store, &workspace_id, &archived)
             .await
             .map_err(|error| error.to_string())?;
         sqlx::query(
@@ -687,8 +687,7 @@ async fn workspace_retention_overrides_apply_and_invalid_values_fall_back() {
             .map_err(|error| error.to_string())?;
         let archived =
             create_session(&store, &workspace_id, &agent_id, &env_id, &["user.message"]).await;
-        store
-            .archive_session(&workspace_id, &archived, "test")
+        SharedAccessFixture::archive_session(&store, &workspace_id, &archived)
             .await
             .map_err(|error| error.to_string())?;
         sqlx::query(
@@ -766,8 +765,7 @@ async fn explicit_delete_records_tombstone_and_replay_removes_restored_rows() {
         let (agent_id, env_id) = seed_workspace(&store, &workspace_id).await;
         let session_id =
             create_session(&store, &workspace_id, &agent_id, &env_id, &["user.message"]).await;
-        let deleted = store
-            .delete_session(&workspace_id, &session_id, "test")
+        let deleted = SharedAccessFixture::delete_session(&store, &workspace_id, &session_id)
             .await
             .map_err(|error| error.to_string())?;
         if deleted != session_id {

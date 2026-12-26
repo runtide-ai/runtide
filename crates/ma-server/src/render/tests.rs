@@ -95,6 +95,11 @@ fn live_running_delta_accumulates_and_clamps_to_archived_at() {
             .expect("session object")
             .contains_key("active_since")
     );
+    assert_eq!(value["async_tools"]["type"], "disabled");
+    assert_eq!(
+        value["agent"]["execution_identity"]["type"],
+        "service_account"
+    );
 }
 
 #[test]

@@ -7,6 +7,7 @@ use super::super::file::ConfigFile;
 use super::super::load::build_loaded_config;
 use super::super::schema;
 use super::super::*;
+use super::env_consts::*;
 use super::lookup;
 
 fn file(contents: &str) -> ConfigFile {

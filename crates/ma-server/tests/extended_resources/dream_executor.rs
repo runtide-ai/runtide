@@ -337,9 +337,10 @@ async fn dream_executor_fails_missing_or_archived_inputs() {
         None,
     )
     .await;
+    let access = support::access::SharedAccessFixture::new(&server.workspace_id, "test");
     server
         .store
-        .delete_session(&server.workspace_id, &deleted_session, "test")
+        .authorized_delete_session(&access.as_access(), &deleted_session)
         .await
         .expect("delete session");
     let summary = executor

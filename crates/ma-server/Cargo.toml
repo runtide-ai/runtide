@@ -20,6 +20,7 @@ clap.workspace = true
 hex.workspace = true
 jsonwebtoken.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 ma-api = { path = "../ma-api", version = "0.1.0" }
 ma-domain = { path = "../ma-domain", version = "0.1.0" }
 ma-harness = { path = "../ma-harness", version = "0.1.0" }
@@ -41,8 +42,9 @@ tracing-subscriber.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
-ring.workspace = true
 ma-worker = { path = "../ma-worker", version = "0.1.0" }
+# Real launcher client for the server/launcher internal-API contract test.
+ma-worker-launcher = { path = "../ma-worker-launcher", version = "0.1.0" }
 sqlx.workspace = true
 tower.workspace = true
 

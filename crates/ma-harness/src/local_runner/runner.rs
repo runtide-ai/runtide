@@ -12,17 +12,20 @@ use thiserror::Error;
 
 use crate::driver::{
     DriverError, DriverStepFailure, DriverStepInput, DriverStepOutcome, DriverStepOutput,
-    HarnessCapabilities, HarnessDriver,
+    HarnessCapabilities, HarnessDriver, HarnessHost,
 };
 use crate::events;
 use crate::mcp_types::McpDiscoveredTool;
 use crate::native::NativeHarnessDriver;
 use crate::policy::{EvaluatedPermission, ToolCatalog};
 use crate::provider::ToolCallOutput;
+use crate::step_commit::{
+    DEFAULT_DENY_MESSAGE, ToolFamily, classify_tool_family, model_usage_json, output_event_drafts,
+    revalidate_confirmed_tool, tool_not_enabled_message,
+};
 use crate::{EventDraft, HarnessError};
 
-use super::confirmation::{ToolFamily, revalidate_confirmed_tool, tool_family};
-use super::host::{InMemoryHost, model_usage_json};
+use super::host::InMemoryHost;
 
 /// Result returned by a local [`ToolExecutor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -300,22 +303,14 @@ impl AgentRunner {
         } else {
             Some(step.output.texts.join("\n"))
         };
-        let mut drafts = Vec::new();
-        if step.output.has_reasoning {
-            let mut draft = events::agent_thinking(&ts);
-            if let Some(id) = &step.thinking_event_id {
-                apply_event_id(&mut draft, id);
-            }
-            drafts.push(draft);
-        }
-        super::thinking::append_drafts(&mut drafts, &step, &self.host, &ts);
-        if !step.output.texts.is_empty() {
-            let mut draft = events::agent_message(&step.output.texts, &ts);
-            if let Some(id) = &step.message_event_id {
-                apply_event_id(&mut draft, id);
-            }
-            drafts.push(draft);
-        }
+        let mut drafts = output_event_drafts(
+            &step.output,
+            step.thinking_event_id.as_deref(),
+            &step.thinking_blocks,
+            self.host.thinking_content_policy(),
+            step.message_event_id.as_deref(),
+            &ts,
+        );
         let planned = plan_tool_calls(&step, catalog, &ts);
         for call in &planned {
             drafts.push(call.draft.clone());
@@ -332,7 +327,7 @@ impl AgentRunner {
         if has_calls {
             return None;
         }
-        let idle = events::status_idle(events::stop_reason("end_turn"), &ts);
+        let idle = events::status_idle(events::stop_reason_for_finish(&step.output.finish), &ts);
         self.host.append_draft(idle);
         Some(RunOutcome::Completed { final_message })
     }
@@ -354,7 +349,7 @@ impl AgentRunner {
         agent_snapshot: &Value,
     ) -> ToolExecutionResult {
         let Some(handler) = &self.confirmation else {
-            return ToolExecutionResult::error("Tool use was denied by the user.");
+            return ToolExecutionResult::error(DEFAULT_DENY_MESSAGE);
         };
         let request = ToolConfirmationRequest {
             tool_use_id: call.tool_use_id.clone(),
@@ -374,7 +369,7 @@ impl AgentRunner {
                 }
             }
             ConfirmationDecision::Deny { message } => ToolExecutionResult::error(
-                message.unwrap_or_else(|| "Tool use was denied by the user.".to_owned()),
+                message.unwrap_or_else(|| DEFAULT_DENY_MESSAGE.to_owned()),
             ),
         }
     }
@@ -415,7 +410,9 @@ fn tool_use_draft(
             tool_name,
         } => events::agent_mcp_tool_use(tool_name, server_name, input, permission, ts),
         ToolFamily::Custom => events::agent_custom_tool_use(name, input, ts),
-        ToolFamily::Builtin => events::agent_tool_use(name, input, permission, ts),
+        ToolFamily::Builtin | ToolFamily::Web | ToolFamily::Delegation => {
+            events::agent_tool_use(name, input, permission, ts)
+        }
     }
 }
 
@@ -425,7 +422,7 @@ fn plan_tool_call(
     call: &ToolCallOutput,
     ts: &str,
 ) -> PlannedCall {
-    let family = tool_family(catalog, &call.name);
+    let family = classify_tool_family(catalog, &call.name);
     if let Some(error) = step.invalid_tool_inputs.get(&call.raw_id) {
         let draft = tool_use_draft(&family, &call.name, &call.input, Some("deny"), ts);
         let tool_use_id = draft.id.clone();
@@ -452,7 +449,7 @@ fn plan_tool_call(
         EvaluatedPermission::Allow => CallAction::Allow,
         EvaluatedPermission::Ask => CallAction::Ask,
         EvaluatedPermission::Deny => CallAction::Deny {
-            message: format!("Tool {:?} is not enabled for this agent.", call.name),
+            message: tool_not_enabled_message(&call.name),
         },
     };
     PlannedCall {
@@ -480,15 +477,8 @@ fn result_draft(
         ToolFamily::Custom => {
             events::user_custom_tool_result(tool_use_id, &result.content, result.is_error, ts)
         }
-        ToolFamily::Builtin => {
+        ToolFamily::Builtin | ToolFamily::Web | ToolFamily::Delegation => {
             events::agent_tool_result(tool_use_id, &result.content, result.is_error, ts)
         }
-    }
-}
-
-pub(super) fn apply_event_id(draft: &mut EventDraft, id: &str) {
-    draft.id = id.to_owned();
-    if let Some(payload) = draft.payload.as_object_mut() {
-        payload.insert("id".to_owned(), Value::String(id.to_owned()));
     }
 }

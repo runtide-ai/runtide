@@ -6,8 +6,13 @@ use serde_json::{Value, json};
 use sqlx::FromRow;
 use time::{Duration, OffsetDateTime};
 
+use crate::attribution::{InheritedOwnership, ResourceAttribution};
 use crate::memory_tx::{insert_memory, insert_memory_store};
 use crate::{Store, StoreError};
+
+mod recheck;
+
+pub use recheck::{DreamCreatorDenial, DreamRecheckCause};
 
 /// Maximum claim attempts before an expired running dream fails closed.
 pub const MAX_DREAM_CLAIM_ATTEMPTS: i32 = 3;
@@ -15,6 +20,11 @@ pub const MAX_DREAM_CLAIM_ATTEMPTS: i32 = 3;
 pub const DREAM_EXECUTOR_ACTOR: &str = "system:dream_executor";
 /// Stable error type for a dream that exhausted claim attempts.
 pub const DREAM_EXECUTION_EXHAUSTED: &str = "dream_execution_exhausted";
+/// Stable error type for a dream whose recorded creator lost access to its inputs.
+pub const DREAM_AUTHORIZATION_FAILED: &str = "dream_authorization_failed";
+/// Stable error message paired with [`DREAM_AUTHORIZATION_FAILED`].
+pub const DREAM_AUTHORIZATION_REVOKED_MESSAGE: &str =
+    "dream creator no longer has access to its inputs";
 /// Memory path written inside a dream output store.
 pub const DREAM_OUTPUT_MEMORY_PATH: &str = "/dream.md";
 
@@ -37,6 +47,8 @@ pub struct DreamLease {
     pub model: Value,
     /// Optional steering instructions captured at claim time.
     pub instructions: Option<String>,
+    /// Recorded creator used for the execution-time re-check.
+    pub created_by_principal_id: Option<String>,
 }
 
 /// Identifiers for a dream's new output memory store, memory, and initial version.
@@ -59,6 +71,7 @@ struct ClaimedDreamRow {
     instructions: Option<String>,
     claim_generation: i64,
     attempt_count: i32,
+    created_by_principal_id: Option<String>,
 }
 
 fn dream_error_value(kind: &str, message: &str) -> Value {
@@ -183,7 +196,7 @@ impl Store {
              FROM candidates c \
              WHERE d.workspace_id = $1 AND d.id = c.id \
              RETURNING d.id, d.workspace_id, d.inputs, d.model, d.instructions, \
-                       d.claim_generation, d.attempt_count",
+                       d.claim_generation, d.attempt_count, d.created_by_principal_id",
         )
         .bind(workspace_id)
         .bind(now)
@@ -205,6 +218,7 @@ impl Store {
                 inputs: row.inputs,
                 model: row.model,
                 instructions: row.instructions,
+                created_by_principal_id: row.created_by_principal_id,
             })
             .collect())
     }
@@ -265,10 +279,36 @@ impl Store {
         usage: &Value,
     ) -> Result<(), StoreError> {
         let mut tx = self.begin_scoped_tx(&lease.workspace_id).await?;
-        self.lock_dream_lease_tx(&mut tx, lease).await?;
+        // Lock the fenced dream row and read its current ownership so the output
+        // store follows the Dream owner at completion, even after a transfer.
+        let ownership: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT owner_subject_type, owner_subject_id, created_by_principal_id \
+             FROM dreams \
+             WHERE workspace_id = $1 AND id = $2 AND status = 'running' \
+               AND lease_owner = $3 AND claim_generation = $4 \
+             FOR UPDATE",
+        )
+        .bind(&lease.workspace_id)
+        .bind(&lease.dream_id)
+        .bind(&lease.owner)
+        .bind(lease.generation)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((owner_subject_type, owner_subject_id, created_by_principal_id)) = ownership
+        else {
+            return Err(StoreError::DreamLeaseLost);
+        };
         let metadata = json!({"dream_id": lease.dream_id});
         let name = format!("Dream {}", lease.dream_id);
         let description = format!("Consolidated output of dream {}", lease.dream_id);
+        let executor_attribution = ResourceAttribution::inherited(
+            DREAM_EXECUTOR_ACTOR,
+            InheritedOwnership {
+                owner_subject_type,
+                owner_subject_id,
+                created_by_principal_id,
+            },
+        );
         insert_memory_store(
             self,
             &mut tx,
@@ -277,7 +317,7 @@ impl Store {
             &name,
             &description,
             &metadata,
-            DREAM_EXECUTOR_ACTOR,
+            &executor_attribution,
         )
         .await?;
         insert_memory(
@@ -336,6 +376,37 @@ impl Store {
         message: &str,
         usage: &Value,
     ) -> Result<(), StoreError> {
+        self.fail_dream_inner(lease, error_type, message, usage, None)
+            .await
+    }
+
+    /// Fenced failure for a failed creator re-check: the dream records the stable
+    /// authorization error with zero usage and the mandatory `authorization_revoked`
+    /// denial audit in the same fenced transaction. No input content, output, or
+    /// usage is written.
+    pub async fn fail_dream_authorization_revoked(
+        &self,
+        lease: &DreamLease,
+        denial: &DreamCreatorDenial,
+    ) -> Result<(), StoreError> {
+        self.fail_dream_inner(
+            lease,
+            DREAM_AUTHORIZATION_FAILED,
+            DREAM_AUTHORIZATION_REVOKED_MESSAGE,
+            &crate::dreams::initial_usage(),
+            Some(denial),
+        )
+        .await
+    }
+
+    async fn fail_dream_inner(
+        &self,
+        lease: &DreamLease,
+        error_type: &str,
+        message: &str,
+        usage: &Value,
+        denial: Option<&DreamCreatorDenial>,
+    ) -> Result<(), StoreError> {
         let mut tx = self.begin_scoped_tx(&lease.workspace_id).await?;
         self.lock_dream_lease_tx(&mut tx, lease).await?;
         let error = dream_error_value(error_type, message);
@@ -355,6 +426,10 @@ impl Store {
         .await?;
         if result.rows_affected() != 1 {
             return Err(StoreError::DreamLeaseLost);
+        }
+        if let Some(denial) = denial {
+            self.append_dream_revoked_audit(&mut tx, lease, denial)
+                .await?;
         }
         self.append_audit(
             &mut tx,

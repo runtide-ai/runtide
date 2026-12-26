@@ -30,7 +30,10 @@ fn read_only_mount_blocks_write_and_edit_only() {
     };
     assert!(
         hydrated
-            .check_tool("write", &json!({"file_path": "/mnt/memory/ro/notes.md"}))
+            .check_tool(
+                "write",
+                &json!({"file_path": "/workspace/mnt/memory/ro/notes.md"})
+            )
             .is_err()
     );
     assert!(
@@ -40,12 +43,20 @@ fn read_only_mount_blocks_write_and_edit_only() {
     );
     assert!(
         hydrated
-            .check_tool("read", &json!({"file_path": "/mnt/memory/ro/notes.md"}))
+            .check_tool(
+                "read",
+                &json!({"file_path": "/workspace/mnt/memory/ro/notes.md"})
+            )
             .is_ok()
     );
     assert!(
         hydrated
             .check_tool("write", &json!({"file_path": "/workspace/notes.md"}))
+            .is_ok()
+    );
+    assert!(
+        hydrated
+            .check_tool("write", &json!({"file_path": "/tmp/outside.md"}))
             .is_ok()
     );
     assert!(is_safe_relative_memory_path(r"dir/file\with\slashes.md"));

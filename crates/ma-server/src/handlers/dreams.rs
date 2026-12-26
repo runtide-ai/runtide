@@ -3,7 +3,7 @@
 //! Dream create/list/get/cancel/archive endpoints.
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Path, State};
 use ma_api::ApiError;
 use ma_api::format_timestamp;
 use ma_api::ids::{IdPrefix, new_id};
@@ -11,14 +11,16 @@ use ma_api::resources::{
     CreateDreamRequest, DreamError, DreamInput, DreamListResponse, DreamModelConfig, DreamOutput,
     DreamResponse, DreamStatus, DreamType, DreamUsage,
 };
-use ma_domain::AuthContext;
+use ma_domain::authorization::ResourceType;
 use ma_store::dreams::{DreamListFilters, DreamRow, NewDream};
+use serde_json::json;
 
+use crate::authz::{PrivacyRead, PrivacyWrite};
 use crate::error::{ApiFailure, ApiResult};
 use crate::extract::{ApiJson, ApiRawQuery};
 use crate::handlers::{
-    actor, decode_composite_cursor, page_limit, parse_bool_param, parse_timestamp_param,
-    require_read, require_write, split_composite_page,
+    decode_composite_cursor, page_limit, parse_bool_param, parse_timestamp_param,
+    split_composite_page,
 };
 use crate::state::AppState;
 
@@ -63,44 +65,36 @@ fn render_dream(row: &DreamRow) -> ApiResult<DreamResponse> {
     })
 }
 
-async fn validate_dream_references(
-    state: &AppState,
-    workspace_id: &str,
-    inputs: &[DreamInput],
-) -> ApiResult<()> {
+/// Collects the resource references a Dream request points at, in request order.
+pub(crate) fn dream_input_references(inputs: &[DreamInput]) -> Vec<(ResourceType, String)> {
+    let mut references = Vec::new();
     for input in inputs {
         match input {
             DreamInput::MemoryStore { memory_store_id } => {
-                let row = state
-                    .store
-                    .get_memory_store(workspace_id, memory_store_id)
-                    .await?;
-                if row.archived_at.is_some() {
-                    return Err(invalid(format!(
-                        "memory store {memory_store_id} is archived"
-                    )));
-                }
+                references.push((ResourceType::MemoryStore, memory_store_id.clone()));
             }
-            DreamInput::Sessions { session_ids } => {
-                for session_id in session_ids {
-                    let _ = state.store.get_session(workspace_id, session_id).await?;
-                }
-            }
+            DreamInput::Sessions { session_ids } => references.extend(
+                session_ids
+                    .iter()
+                    .map(|session_id| (ResourceType::Session, session_id.clone())),
+            ),
         }
     }
-    Ok(())
+    references
 }
 
 /// `POST /v1/dreams`
 pub(crate) async fn create(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyWrite(caller): PrivacyWrite,
     ApiJson(request): ApiJson<CreateDreamRequest>,
 ) -> ApiResult<Json<DreamResponse>> {
-    require_write(&context)?;
     let validated = request.validate()?;
-    let workspace_id = context.workspace_id.as_str();
-    validate_dream_references(&state, workspace_id, &validated.inputs).await?;
+    let references = dream_input_references(&validated.inputs);
+    let references: Vec<(ResourceType, &str)> = references
+        .iter()
+        .map(|(resource_type, id)| (*resource_type, id.as_str()))
+        .collect();
     let inputs = serde_json::to_value(&validated.inputs)
         .map_err(|_| ApiFailure(ApiError::Api("failed to encode dream inputs".to_owned())))?;
     let model = serde_json::to_value(&validated.model)
@@ -110,13 +104,15 @@ pub(crate) async fn create(
         model,
         instructions: validated.instructions,
     };
+    let access = caller.access();
     let row = state
         .store
-        .create_dream(
+        .authorized_create_dream(
+            &access,
             &new_id(IdPrefix::Dream),
-            workspace_id,
             &input,
-            &actor(&context),
+            &references,
+            caller.attribution(),
         )
         .await?;
     Ok(Json(render_dream(&row)?))
@@ -125,10 +121,9 @@ pub(crate) async fn create(
 /// `GET /v1/dreams`
 pub(crate) async fn list(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyRead(caller): PrivacyRead,
     ApiRawQuery(query): ApiRawQuery,
 ) -> ApiResult<Json<DreamListResponse>> {
-    require_read(&context)?;
     let mut limit = None;
     let mut page = None;
     let mut filters = DreamListFilters::default();
@@ -164,9 +159,22 @@ pub(crate) async fn list(
     let (after_created_at, after_id) = decode_composite_cursor(page.as_deref())?;
     filters.after_created_at = after_created_at;
     filters.after_id = after_id;
+    let audit_details = caller.is_owner_scoped().then(|| {
+        json!({
+            "operation": "list",
+            "include_archived": filters.include_archived,
+            "statuses": filters.statuses,
+            "created_gt": filters.created_gt.map(format_timestamp),
+            "created_lt": filters.created_lt.map(format_timestamp),
+            "after_created_at": filters.after_created_at.map(format_timestamp),
+            "after_id": filters.after_id,
+            "limit": limit,
+        })
+    });
+    let access = caller.access();
     let rows = state
         .store
-        .list_dreams(context.workspace_id.as_str(), &filters, limit + 1)
+        .authorized_list_dreams(&access, &filters, limit + 1, audit_details.as_ref())
         .await?;
     let (rows, next_page) =
         split_composite_page(rows, limit, |row| (row.created_at, row.id.as_str()));
@@ -180,27 +188,24 @@ pub(crate) async fn list(
 /// `GET /v1/dreams/{dream_id}`
 pub(crate) async fn get(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyRead(caller): PrivacyRead,
     Path(dream_id): Path<String>,
 ) -> ApiResult<Json<DreamResponse>> {
-    require_read(&context)?;
-    let row = state
-        .store
-        .get_dream(context.workspace_id.as_str(), &dream_id)
-        .await?;
+    let access = caller.access();
+    let row = state.store.authorized_get_dream(&access, &dream_id).await?;
     Ok(Json(render_dream(&row)?))
 }
 
 /// `POST /v1/dreams/{dream_id}/cancel`
 pub(crate) async fn cancel(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyWrite(caller): PrivacyWrite,
     Path(dream_id): Path<String>,
 ) -> ApiResult<Json<DreamResponse>> {
-    require_write(&context)?;
+    let access = caller.access();
     let row = state
         .store
-        .cancel_dream(context.workspace_id.as_str(), &dream_id, &actor(&context))
+        .authorized_cancel_dream(&access, &dream_id)
         .await?;
     Ok(Json(render_dream(&row)?))
 }
@@ -208,13 +213,13 @@ pub(crate) async fn cancel(
 /// `POST /v1/dreams/{dream_id}/archive`
 pub(crate) async fn archive(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyWrite(caller): PrivacyWrite,
     Path(dream_id): Path<String>,
 ) -> ApiResult<Json<DreamResponse>> {
-    require_write(&context)?;
+    let access = caller.access();
     let row = state
         .store
-        .archive_dream(context.workspace_id.as_str(), &dream_id, &actor(&context))
+        .authorized_archive_dream(&access, &dream_id)
         .await?;
     Ok(Json(render_dream(&row)?))
 }

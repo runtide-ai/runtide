@@ -28,32 +28,28 @@ impl PreparedUpdate {
 }
 
 impl Store {
-    /// Updates a session's title, metadata patch, or agent tool configuration.
-    ///
-    /// A change to any updatable field appends one `session.updated` event in the
-    /// same transaction, carrying only the changed fields. No-op updates and
-    /// rejected updates emit no event.
-    pub async fn update_session(
+    /// Updates a session inside the caller's locked transaction.
+    pub(crate) async fn update_session_tx(
         &self,
+        tx: &mut Transaction<'_, Postgres>,
         workspace_id: &str,
         session_id: &str,
         update: &SessionUpdate,
         actor: &str,
     ) -> Result<SessionRow, StoreError> {
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let current = sqlx::query_as::<_, SessionRow>(&format!(
             "SELECT {SESSION_COLUMNS} FROM sessions \
              WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
         ))
         .bind(workspace_id)
         .bind(session_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(StoreError::NotFound)?;
         if current.archived_at.is_some() {
             return Err(StoreError::Conflict("session is archived".to_owned()));
         }
-        let prepared = prepare_update(&mut tx, workspace_id, session_id, &current, update).await?;
+        let prepared = prepare_update(tx, workspace_id, session_id, &current, update).await?;
         if prepared.agent_changed {
             sqlx::query(
                 "DELETE FROM harness_mcp_tool_state \
@@ -61,7 +57,7 @@ impl Store {
             )
             .bind(workspace_id)
             .bind(session_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
         let row = sqlx::query_as::<_, SessionRow>(&format!(
@@ -74,11 +70,11 @@ impl Store {
         .bind(&prepared.title)
         .bind(&prepared.metadata)
         .bind(&prepared.agent_snapshot)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
-        append_updated_event(&mut tx, workspace_id, session_id, &prepared).await?;
+        append_updated_event(tx, workspace_id, session_id, &prepared).await?;
         self.append_audit(
-            &mut tx,
+            tx,
             workspace_id,
             actor,
             "session.update",
@@ -88,7 +84,6 @@ impl Store {
             None,
         )
         .await?;
-        tx.commit().await?;
         Ok(row)
     }
 }

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# Multi-stage image for the Runtide control plane (ma-server) and reference
-# environment worker (ma-worker). Build from a tagged/committed tree with:
+# Multi-stage image for the Runtide control plane (ma-server), reference
+# environment worker (ma-worker), and worker launcher (ma-worker-launcher).
+# Build from a tagged/committed tree with:
 #
 #   docker build \
 #     --build-arg VERSION=0.1.0 \
@@ -12,6 +13,7 @@
 # The image entrypoint defaults to ma-server. Commands can be selected with:
 #   docker run runtide:0.1.0 migrate
 #   docker run runtide:0.1.0 ma-worker --base-url ... --environment-id ...
+#   docker run runtide:0.1.0 ma-worker-launcher --config /etc/runtide/launcher.toml
 #   docker run --entrypoint /usr/local/bin/ma-worker runtide:0.1.0 ...
 
 ARG RUST_IMAGE_TAG=1.100.1-bookworm
@@ -40,7 +42,7 @@ COPY .cargo ./.cargo
 COPY crates ./crates
 COPY migrations ./migrations
 
-RUN cargo build --locked --release --bin ma-server --bin ma-worker
+RUN cargo build --locked --release --bin ma-server --bin ma-worker --bin ma-worker-launcher
 
 FROM debian:${RUNTIME_IMAGE_TAG} AS runtime
 
@@ -50,7 +52,7 @@ ARG SOURCE=https://github.com/runtide-ai/runtide
 ARG CREATED=1970-01-01T00:00:00Z
 
 LABEL org.opencontainers.image.title="runtide" \
-      org.opencontainers.image.description="Runtide Managed Agents API control plane and reference environment worker" \
+      org.opencontainers.image.description="Runtide Managed Agents API control plane, reference environment worker, and worker launcher" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.source="${SOURCE}" \
@@ -71,10 +73,17 @@ RUN apt-get update \
 
 COPY --from=builder --chown=10001:10001 /build/target/release/ma-server /usr/local/bin/ma-server
 COPY --from=builder --chown=10001:10001 /build/target/release/ma-worker /usr/local/bin/ma-worker
+COPY --from=builder --chown=10001:10001 /build/target/release/ma-worker-launcher /usr/local/bin/ma-worker-launcher
 COPY --chown=10001:10001 scripts/docker-entrypoint.sh /usr/local/bin/runtide-entrypoint
 RUN chmod 0755 /usr/local/bin/runtide-entrypoint \
     && mkdir -p /app/data/blobs \
-    && chown -R 10001:10001 /app
+    && mkdir -p /var/lib/runtide/launcher \
+    && chown -R 10001:10001 /app /var/lib/runtide
+# The worker launcher's default work root is /var/lib/runtide/launcher. Its
+# per-launch credential/provider/state files must be writable by UID 10001;
+# mount an emptyDir/PVC at the configured work root when readOnlyRootFilesystem
+# is enabled (the Helm chart does this). The worker work root is mounted by the
+# deployment at /var/lib/runtide/work.
 
 WORKDIR /app
 USER 10001:10001

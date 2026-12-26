@@ -17,8 +17,9 @@
 
 Runtide is a self-hosted Rust implementation of the [Claude Managed Agents API](https://platform.claude.com/docs/en/api/http/beta/agents):
 a stateless control plane, durable append-only event log, pluggable harness runtime, and official
-Environment Work queue. Two static binaries (`ma-server`, `ma-worker`) backed by **PostgreSQL** and
-**S3-compatible object storage** — no Kafka, no Redis, and no separate AI gateway required.
+Environment Work queue. Three static binaries (`ma-server`, `ma-worker`, and the optional
+`ma-worker-launcher`) backed by **PostgreSQL** and **S3-compatible object storage** — no Kafka, no
+Redis, and no separate AI gateway required.
 
 > **Drop-in SDK compatibility:** point an official Anthropic SDK's `base_url` at Runtide, pass a
 > workspace API key and the `managed-agents-2026-04-01` beta header, and run without proxies or
@@ -60,6 +61,7 @@ agent = client.beta.agents.create(
 | **Multi-tenancy & security** | Forced PostgreSQL Row-Level Security (RLS) with request workspace scoping, composite tenant foreign keys, PgBouncer transaction pooling, Vault Transit KMS envelope encryption with multi-version DEK rotation, global OIDC users with workspace memberships, invitations, and current-context endpoints, non-authorizing `x-runtide-workspace-id` selector/claim/assertion semantics, owner-role guards, narrow security-definer identity helpers with retired OIDC JIT provisioning, RBAC principals/service accounts, audit logs, and zero `unsafe` / `panic` production Rust lints. |
 | **Dual-track harness** | Built-in durable `native@1` server loop (append-only context compaction checkpoints, prompt caching, loop guard, HITL `always_ask`, custom tools, retries, lease fencing) — also embeddable standalone via [`ma-harness`](crates/ma-harness/README.md) (`--no-default-features --features local-runner`) — plus a multiplexed standard **Zed ACP v1** stdio/HTTP process pool for external harnesses (Codex, Claude Code, OpenCode, and others). |
 | **Isolated execution** | Official Environment Work queue (`queued` → `starting` → `active` → `stopping` → `stopped`) with claim-bound session tokens, resource hydration (files, skills, memory write-back with CAS, GitHub clone/checkout), persistent session containers via Docker API (`bollard`) with a credential-injecting egress proxy, and a Kubernetes Pod sandbox provider. Local subprocess sandbox is development-only and refused in `production`. |
+| **Worker auto-launch** | Optional server-owned desired-state and launch reconciliation for self-hosted Environment workers (ADR 0067): Workspace extension routes (`PUT .../worker-desired-state`, `GET .../worker-status`, `POST .../worker-retry`), an internal `/internal/launcher/**` API with `ma_lau_...` credential digests, launch-bound environment credentials, lease/fencing, presence-backed `online` attribution, crash-loop backoff, and the `ma-worker-launcher` binary (`local-process`/`external-spec` profiles, work root, orphan reaper, `/healthz`/`/metrics` probes) with opt-in Helm wiring. Disabled by default (`MA_WORKER_LAUNCH_ENABLED=false`, `launcher.enabled=false`); pinned `/v1/**` shapes are unchanged. |
 | **Operations** | `make quickstart`, `ma-server doctor`, declarative `runtide.toml`, Prometheus `/metrics`, OTLP traces, per-workspace rate limits/quotas/token budgets/cost reports, retention & tombstone sweeps, backup/PITR/restore-drill tooling (`deploy/backup/`), and a hardened Helm chart (`charts/runtide/` with HPA, PDB, NetworkPolicy, ServiceMonitor/PodMonitor, and pre-upgrade migration hook). |
 
 Workspace archiving is available through the owner-only
@@ -163,6 +165,7 @@ and [`docs/roadmap.md`](docs/roadmap.md).
 | `crates/ma-store` | Postgres pools, forced RLS, migrations, `object_store` blobs (local + S3), KMS envelopes, idempotency, audit, harness persistence/leases |
 | `crates/ma-server` | axum HTTP/SSE server, handlers, MCP runtime, deployment scheduler, harness dispatcher, CLI (`bootstrap`, `migrate`, `doctor`, `config`) |
 | `crates/ma-worker` | Official-protocol environment worker, resource hydration, session containers, egress proxy, Kubernetes Pod & local sandbox providers |
+| `crates/ma-worker-launcher` | Optional environment worker auto-launch reconciler: TOML profiles, `local-process`/`external-spec` providers, per-launch work root, reaper, and probe/metrics listener |
 
 ## Development & validation
 

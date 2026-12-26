@@ -253,7 +253,29 @@ impl Store {
 
     /// Marks a batch of fenced claims processed and publishes their notifications
     /// in one transaction. Returns the number of rows whose claim still matched.
-    async fn mark_event_outbox_processed_batch(
+    ///
+    /// Target rows are locked in ascending `id` order before the fenced update
+    /// so concurrent session deletion, retention deletion, and batch marking
+    /// share one lock order. Rows whose `claimed_by`, `attempts`, or
+    /// `processed_at` no longer match are left untouched.
+    pub async fn mark_event_outbox_processed_batch(
+        &self,
+        rows: &[&EventOutboxRow],
+        worker_id: &str,
+    ) -> Result<u64, StoreError> {
+        validate_worker_id(worker_id)?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let payloads: Vec<String> = rows
+            .iter()
+            .map(|row| outbox_notification_payload(row))
+            .collect::<Result<_, _>>()?;
+        self.mark_event_outbox_processed_batch_with_payloads(rows, &payloads, worker_id)
+            .await
+    }
+
+    async fn mark_event_outbox_processed_batch_with_payloads(
         &self,
         rows: &[&EventOutboxRow],
         payloads: &[String],
@@ -266,6 +288,11 @@ impl Store {
         let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
         let attempts: Vec<i32> = rows.iter().map(|row| row.attempts).collect();
         let mut tx = self.pool().begin().await?;
+        crate::outbox_lock::lock_event_outbox_rows_tx(
+            &mut tx,
+            crate::outbox_lock::OutboxRowsLock::Ids(&ids),
+        )
+        .await?;
         let updated: Vec<i64> = sqlx::query_scalar(
             "UPDATE event_outbox AS outbox \
              SET processed_at = now(), claimed_by = NULL, claimed_at = NULL, last_error = NULL \
@@ -400,7 +427,7 @@ impl Store {
         }
         if !mark_rows.is_empty() {
             match self
-                .mark_event_outbox_processed_batch(&mark_rows, &payloads, worker_id)
+                .mark_event_outbox_processed_batch_with_payloads(&mark_rows, &payloads, worker_id)
                 .await
             {
                 Ok(count) => processed += count,
@@ -469,57 +496,4 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn retry_delay_is_bounded_exponential() {
-        assert_eq!(retry_delay_seconds(1), 10);
-        assert_eq!(retry_delay_seconds(2), 20);
-        assert_eq!(retry_delay_seconds(6), 300);
-        assert_eq!(retry_delay_seconds(100), 300);
-    }
-
-    #[test]
-    fn error_truncation_is_bounded() {
-        let long = "x".repeat(5000);
-        assert_eq!(truncate_error(&long).chars().count(), MAX_ERROR_BYTES);
-    }
-
-    #[test]
-    fn notification_payload_preserves_contract_and_limit() {
-        let row = EventOutboxRow {
-            id: 7,
-            workspace_id: "ws".to_owned(),
-            session_id: "sess".to_owned(),
-            event_id: "evt".to_owned(),
-            event_seq: 3,
-            event_type: "user.message".to_owned(),
-            created_at: OffsetDateTime::UNIX_EPOCH,
-            available_at: OffsetDateTime::UNIX_EPOCH,
-            attempts: 1,
-            claimed_by: None,
-            claimed_at: None,
-            processed_at: None,
-            last_error: None,
-        };
-        let payload: serde_json::Value =
-            serde_json::from_str(&outbox_notification_payload(&row).expect("payload"))
-                .expect("json");
-        assert_eq!(payload["outbox_id"], 7);
-        assert_eq!(payload["workspace_id"], "ws");
-        assert_eq!(payload["session_id"], "sess");
-        assert_eq!(payload["event_id"], "evt");
-        assert_eq!(payload["event_seq"], 3);
-        assert_eq!(payload["event_type"], "user.message");
-
-        let oversized = EventOutboxRow {
-            event_type: "x".repeat(8000),
-            ..row
-        };
-        assert!(matches!(
-            outbox_notification_payload(&oversized),
-            Err(StoreError::Invalid(_))
-        ));
-    }
-}
+mod tests;

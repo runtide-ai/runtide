@@ -13,7 +13,10 @@ use tokio::sync::watch;
 
 use crate::client::{WorkerClient, WorkerError};
 use crate::config::DeploymentProfile;
-use crate::sandbox::{Sandbox, basic_authorization_secret, git_resource_credential_id};
+use crate::sandbox::{
+    Sandbox, basic_authorization_secret, git_resource_credential_id, normalize_logical_path,
+    normalize_tool_path,
+};
 use memory::MemoryMount;
 
 #[derive(Debug, Default)]
@@ -31,7 +34,9 @@ impl HydratedResources {
         let Some(raw) = input.get("file_path").and_then(Value::as_str) else {
             return Ok(());
         };
-        let path = normalize_tool_path(raw);
+        let Ok((_, path)) = normalize_tool_path(raw) else {
+            return Ok(());
+        };
         for read_only in &self.read_only_paths {
             if path == *read_only || path.starts_with(&format!("{read_only}/")) {
                 return Err(format!(
@@ -77,33 +82,12 @@ where
     }
 }
 
-fn normalize_tool_path(raw: &str) -> String {
-    raw.trim_start_matches('/')
-        .split('/')
-        .filter(|part| !part.is_empty() && *part != ".")
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
 fn normalize_mount_root(raw: &str) -> Result<String, WorkerError> {
-    if raw.contains('\0') {
-        return Err(WorkerError::InvalidResponse(
-            "resource mount path contains NUL".to_owned(),
-        ));
-    }
-    let mut parts = Vec::new();
-    for segment in raw.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                return Err(WorkerError::InvalidResponse(
-                    "resource mount path escapes sandbox root".to_owned(),
-                ));
-            }
-            other => parts.push(other),
-        }
-    }
-    Ok(parts.join("/"))
+    normalize_logical_path(raw)
+        .map(|(_, display)| display)
+        .map_err(|error| {
+            WorkerError::InvalidResponse(format!("invalid resource mount path {raw}: {error}"))
+        })
 }
 
 fn mount_roots_overlap(left: &str, right: &str) -> bool {
@@ -284,6 +268,9 @@ async fn hydrate_file(
         .ok_or_else(|| {
             WorkerError::InvalidResponse("file resource missing mount_path".to_owned())
         })?;
+    let (_, display) = sandbox
+        .resolve_logical_path(mount_path)
+        .map_err(WorkerError::Sandbox)?;
     let bytes = match run_unless_stopped(stop_rx, client.download_file(file_id, token)).await {
         Some(result) => result?,
         None => return Ok(()),
@@ -291,95 +278,9 @@ async fn hydrate_file(
     if *stop_rx.borrow() {
         return Ok(());
     }
-    sandbox
-        .write_file(mount_path.trim_start_matches('/'), &bytes)
-        .await?;
+    sandbox.write_file(&display, &bytes).await?;
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    fn mount(path: &str) -> Value {
-        json!({"type": "file", "mount_path": path})
-    }
-
-    #[test]
-    fn resource_mounts_reject_reserved_internal_paths() {
-        for path in [
-            "skills",
-            "skills/my-skill",
-            "/SKILLS/demo",
-            ".tmp",
-            ".TMP/cache",
-        ] {
-            assert!(
-                validate_resource_mounts(&[mount(path)]).is_err(),
-                "{path} should be rejected"
-            );
-        }
-        assert!(validate_resource_mounts(&[mount("/workspace/skills")]).is_ok());
-        assert!(validate_resource_mounts(&[mount("/mnt/.tmp-data")]).is_ok());
-    }
-
-    #[tokio::test]
-    async fn hydrate_file_cancels_inflight_download_on_stop() {
-        use tokio::io::AsyncReadExt;
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let accepted = std::sync::Arc::new(tokio::sync::Notify::new());
-        let accepted_clone = accepted.clone();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            let mut buffer = [0u8; 1024];
-            let _ = stream.read(&mut buffer).await;
-            accepted_clone.notify_one();
-            std::future::pending::<()>().await;
-        });
-        let root =
-            std::env::temp_dir().join(format!("ma-worker-file-cancel-{}", uuid::Uuid::now_v7()));
-        let sandbox = crate::sandbox::LocalSandbox::create(
-            root,
-            crate::sandbox::LocalSandboxOptions::default(),
-        )
-        .await
-        .expect("sandbox");
-        let client = WorkerClient::new(&format!("http://{addr}")).expect("client");
-        let resource = json!({"type": "file", "file_id": "file_1", "mount_path": "/file.txt"});
-        let (stop_tx, mut stop_rx) = watch::channel(false);
-        let stopper = tokio::spawn(async move {
-            accepted.notified().await;
-            stop_tx.send(true).expect("stop");
-        });
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            hydrate_file(&client, &resource, "token", &sandbox, &mut stop_rx),
-        )
-        .await
-        .expect("hydration should observe stop");
-        assert!(result.is_ok(), "{result:?}");
-        stopper.await.expect("stopper");
-        assert!(
-            tokio::fs::metadata(sandbox.workdir().join("file.txt"))
-                .await
-                .is_err()
-        );
-        server.abort();
-        let _ = sandbox.cleanup().await;
-    }
-
-    #[test]
-    fn resource_mounts_detect_case_insensitive_overlap() {
-        assert!(
-            validate_resource_mounts(&[mount("/Workspace"), mount("/workspace/file")]).is_err()
-        );
-        assert!(validate_resource_mounts(&[mount("/A/B"), mount("/a/b")]).is_err());
-        assert!(validate_resource_mounts(&[mount("/A"), mount("/B")]).is_ok());
-        assert!(validate_resource_mounts(&[mount("/workspace-one"), mount("/workspace")]).is_ok());
-    }
-}
+mod tests;

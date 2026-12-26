@@ -5,15 +5,18 @@
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
-use sqlx::{Postgres, QueryBuilder, Transaction};
+use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 
 use super::{
-    NewSession, NewSessionEvent, SESSION_COLUMNS, SessionFilters, SessionRow, SessionStatusWrite,
-    SessionThreadRow, StoreError, THREAD_COLUMNS, archive_session_row_tx, format_rfc3339,
-    parse_domain_status, resolve_session_agent, resource_id_for, transition_session_status_tx,
+    NewSession, NewSessionEvent, SESSION_COLUMNS, SessionRow, SessionStatusWrite, SessionThreadRow,
+    StoreError, THREAD_COLUMNS, archive_session_row_tx, format_rfc3339, parse_domain_status,
+    resolve_session_agent, resource_id_for, resource_targets::ResourceTargetAuth,
+    transition_session_status_tx,
 };
+use crate::attribution::{ResourceAttribution, resolve_privacy_attribution};
 use crate::kms::Kms;
+use crate::resource_access::ResourceAccess;
 use crate::{Store, map_session_write_error};
 
 impl Store {
@@ -36,24 +39,41 @@ impl Store {
         &self,
         input: &NewSession,
         kms: &dyn Kms,
-        actor: &str,
+        actor: impl Into<ResourceAttribution>,
     ) -> Result<SessionRow, StoreError> {
         self.create_session_with_admission(input, kms, actor, |_, _, _| Ok(()))
             .await
     }
 
     /// Creates a session after validating resolved multiagent snapshots for admission.
-    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
     pub async fn create_session_with_admission<F>(
         &self,
         input: &NewSession,
         kms: &dyn Kms,
-        actor: &str,
+        actor: impl Into<ResourceAttribution>,
         validate_multiagent: F,
     ) -> Result<SessionRow, StoreError>
     where
         F: Fn(&str, i32, &Value) -> Result<(), String>,
     {
+        self.create_session_with_admission_inner(input, kms, actor, &validate_multiagent, None)
+            .await
+    }
+
+    /// Creates a session after validating resolved multiagent snapshots for admission.
+    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
+    pub(super) async fn create_session_with_admission_inner<F>(
+        &self,
+        input: &NewSession,
+        kms: &dyn Kms,
+        actor: impl Into<ResourceAttribution>,
+        validate_multiagent: &F,
+        access: Option<&ResourceAccess<'_>>,
+    ) -> Result<SessionRow, StoreError>
+    where
+        F: Fn(&str, i32, &Value) -> Result<(), String>,
+    {
+        let attribution = actor.into();
         let needs_dek = input
             .resources
             .iter()
@@ -68,6 +88,8 @@ impl Store {
         };
         let mut tx = self.begin_scoped_tx(&input.workspace_id).await?;
         crate::mutation_guard::lock_workspace_for_new_work(&mut tx, &input.workspace_id).await?;
+        let resolved_attribution =
+            resolve_privacy_attribution(&mut tx, &input.workspace_id, &attribution).await?;
         // Serialize session creation on the workspace limits row so concurrent
         // requests cannot both pass a max_active_sessions check.
         let configured_limit: Option<Option<i32>> = sqlx::query_scalar(
@@ -148,12 +170,25 @@ impl Store {
                 Some(None) => {}
             }
         }
+        if let Some(access) = access {
+            match self
+                .authorize_session_resource_targets_tx(&mut tx, access, &input.resources)
+                .await?
+            {
+                ResourceTargetAuth::Allow => {}
+                ResourceTargetAuth::NotFound => return Err(StoreError::NotFound),
+                ResourceTargetAuth::Denied(error) => {
+                    tx.commit().await?;
+                    return Err(error);
+                }
+            }
+        }
         let session_sql = format!(
             "INSERT INTO sessions \
              (id, workspace_id, environment_id, deployment_id, agent_id, agent_version, \
               agent_snapshot, title, metadata, status, vault_ids, revision, harness_id, \
-              harness_version) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'idle', $10, 1, $11, $12) \
+              harness_version, owner_subject_type, owner_subject_id, created_by_principal_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'idle', $10, 1, $11, $12, $13, $14, $15) \
              RETURNING {SESSION_COLUMNS}"
         );
         let mut session = sqlx::query_as::<_, SessionRow>(&session_sql)
@@ -169,6 +204,9 @@ impl Store {
             .bind(&input.vault_ids)
             .bind(&harness_id)
             .bind(harness_version)
+            .bind(resolved_attribution.owner_subject_type)
+            .bind(resolved_attribution.owner_subject_id)
+            .bind(resolved_attribution.created_by_principal_id)
             .fetch_one(&mut *tx)
             .await
             .map_err(|error| map_session_write_error(error, "session already exists"))?;
@@ -267,7 +305,7 @@ impl Store {
         self.append_audit(
             &mut tx,
             &input.workspace_id,
-            actor,
+            &attribution.audit_actor,
             "session.create",
             Some("session"),
             Some(&input.id),
@@ -294,85 +332,6 @@ impl Store {
         .fetch_optional(&mut *conn)
         .await?
         .ok_or(StoreError::NotFound)
-    }
-
-    /// Lists sessions with filters and cursor pagination.
-    pub async fn list_sessions(
-        &self,
-        workspace_id: &str,
-        filters: &SessionFilters,
-        limit: i64,
-    ) -> Result<Vec<SessionRow>, StoreError> {
-        let mut conn = self.scoped_conn(workspace_id).await?;
-        let descending = filters.order == "desc";
-        let mut builder = QueryBuilder::<Postgres>::new(format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions WHERE workspace_id = "
-        ));
-        builder.push_bind(workspace_id);
-        if !filters.include_archived {
-            builder.push(" AND archived_at IS NULL");
-        }
-        if let Some(agent_id) = &filters.agent_id {
-            builder.push(" AND agent_id = ");
-            builder.push_bind(agent_id);
-        }
-        if let Some(agent_version) = filters.agent_version {
-            builder.push(" AND agent_version = ");
-            builder.push_bind(agent_version);
-        }
-        if let Some(deployment_id) = &filters.deployment_id {
-            builder.push(" AND deployment_id = ");
-            builder.push_bind(deployment_id);
-        }
-        if !filters.statuses.is_empty() {
-            builder.push(" AND status = ANY(");
-            builder.push_bind(filters.statuses.clone());
-            builder.push(")");
-        }
-        if let Some(memory_store_id) = &filters.memory_store_id {
-            builder.push(
-                " AND EXISTS (SELECT 1 FROM session_resources sr \
-                 WHERE sr.session_id = sessions.id AND sr.memory_store_id = ",
-            );
-            builder.push_bind(memory_store_id);
-            builder.push(")");
-        }
-        if let Some(value) = filters.created_gte {
-            builder.push(" AND created_at >= ");
-            builder.push_bind(value);
-        }
-        if let Some(value) = filters.created_gt {
-            builder.push(" AND created_at > ");
-            builder.push_bind(value);
-        }
-        if let Some(value) = filters.created_lte {
-            builder.push(" AND created_at <= ");
-            builder.push_bind(value);
-        }
-        if let Some(value) = filters.created_lt {
-            builder.push(" AND created_at < ");
-            builder.push_bind(value);
-        }
-        if let Some(after) = &filters.after_id {
-            if descending {
-                builder.push(" AND id < ");
-            } else {
-                builder.push(" AND id > ");
-            }
-            builder.push_bind(after);
-        }
-        if descending {
-            builder.push(" ORDER BY id DESC");
-        } else {
-            builder.push(" ORDER BY id ASC");
-        }
-        builder.push(" LIMIT ");
-        builder.push_bind(limit);
-        builder
-            .build_query_as::<SessionRow>()
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(Into::into)
     }
 
     pub(crate) async fn stop_session_work_and_revoke_tokens(
@@ -421,21 +380,30 @@ impl Store {
         Ok(())
     }
 
-    /// Archives a session.
-    pub async fn archive_session(
+    /// Archives a session and revokes its active grants in the caller's transaction.
+    pub(crate) async fn archive_session_tx(
         &self,
+        tx: &mut Transaction<'_, Postgres>,
         workspace_id: &str,
         session_id: &str,
         actor: &str,
+        revoked_by_principal_id: Option<&str>,
     ) -> Result<SessionRow, StoreError> {
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let now = OffsetDateTime::now_utc();
-        let row = archive_session_row_tx(&mut tx, workspace_id, session_id, now)
+        let row = archive_session_row_tx(tx, workspace_id, session_id, now)
             .await?
             .ok_or(StoreError::NotFound)?;
-        Self::stop_session_work_and_revoke_tokens(&mut tx, workspace_id, session_id, now).await?;
+        Self::stop_session_work_and_revoke_tokens(tx, workspace_id, session_id, now).await?;
+        crate::resource_access::revoke_resource_grants_tx(
+            tx,
+            workspace_id,
+            ma_domain::authorization::ResourceType::Session,
+            session_id,
+            revoked_by_principal_id,
+        )
+        .await?;
         self.append_audit(
-            &mut tx,
+            tx,
             workspace_id,
             actor,
             "session.archive",
@@ -445,48 +413,27 @@ impl Store {
             None,
         )
         .await?;
-        tx.commit().await?;
         Ok(row)
     }
 
-    /// Permanently deletes a session and its children while recording one
-    /// canonical `session.deleted` sentinel for live event streams.
-    pub async fn delete_session(
+    /// Permanently deletes a session and revokes its active grants in the
+    /// caller's transaction.
+    pub(crate) async fn delete_session_with_event_tx(
         &self,
-        workspace_id: &str,
-        session_id: &str,
-        actor: &str,
-    ) -> Result<String, StoreError> {
-        let event = super::deleted::deleted_event(
-            format!("sevt_{}", uuid::Uuid::now_v7().simple()),
-            super::deleted::format_event_timestamp(OffsetDateTime::now_utc())?,
-        );
-        self.delete_session_with_event(workspace_id, session_id, &event, actor)
-            .await
-    }
-
-    /// Permanently deletes a session using the supplied canonical
-    /// `session.deleted` event envelope.
-    ///
-    /// The session row lock serializes deletion against event appends and
-    /// status transitions; the sentinel side table survives the session
-    /// cascade so live session and thread streams emit `session.deleted` and
-    /// close. Soft-deleted or restored sessions keep the existing 404 contract.
-    pub async fn delete_session_with_event(
-        &self,
+        tx: &mut Transaction<'_, Postgres>,
         workspace_id: &str,
         session_id: &str,
         event: &NewSessionEvent,
         actor: &str,
+        revoked_by_principal_id: Option<&str>,
     ) -> Result<String, StoreError> {
         let processed_at = super::deleted::validate_deleted_event(event)?;
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let id: String = sqlx::query_scalar(
             "SELECT id FROM sessions WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
         )
         .bind(workspace_id)
         .bind(session_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(StoreError::NotFound)?;
         let next_seq: i64 = sqlx::query_scalar(
@@ -499,7 +446,7 @@ impl Store {
         )
         .bind(workspace_id)
         .bind(session_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         sqlx::query(
             "INSERT INTO session_deleted_events \
@@ -511,18 +458,34 @@ impl Store {
         .bind(next_seq)
         .bind(&event.id)
         .bind(processed_at)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        Self::notify_session(&mut tx, workspace_id, session_id).await?;
+        Self::notify_session(tx, workspace_id, session_id).await?;
+        crate::resource_access::revoke_resource_grants_tx(
+            tx,
+            workspace_id,
+            ma_domain::authorization::ResourceType::Session,
+            session_id,
+            revoked_by_principal_id,
+        )
+        .await?;
         sqlx::query("DELETE FROM sessions WHERE workspace_id = $1 AND id = $2")
             .bind(workspace_id)
             .bind(session_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
+        crate::outbox_lock::lock_event_outbox_rows_tx(
+            tx,
+            crate::outbox_lock::OutboxRowsLock::Session {
+                workspace_id,
+                session_id,
+            },
+        )
+        .await?;
         sqlx::query("DELETE FROM event_outbox WHERE workspace_id = $1 AND session_id = $2")
             .bind(workspace_id)
             .bind(session_id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         sqlx::query(
             "INSERT INTO deletion_tombstones \
@@ -536,10 +499,10 @@ impl Store {
         )
         .bind(workspace_id)
         .bind(session_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         self.append_audit(
-            &mut tx,
+            tx,
             workspace_id,
             actor,
             "session.delete",
@@ -549,7 +512,6 @@ impl Store {
             None,
         )
         .await?;
-        tx.commit().await?;
         Ok(id)
     }
 

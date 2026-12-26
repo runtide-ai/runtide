@@ -152,6 +152,16 @@ pub struct TestContext {
 impl TestContext {
     pub async fn connect(options: SetupOptions) -> Self {
         let store = connect_store().await;
+        Self::bootstrap(store, options).await
+    }
+
+    pub async fn connect_at(database_url: &str, options: SetupOptions) -> Self {
+        let store = Store::connect(database_url).await.expect("connect");
+        store.migrate().await.expect("migrate");
+        Self::bootstrap(store, options).await
+    }
+
+    async fn bootstrap(store: Store, options: SetupOptions) -> Self {
         let workspace_id = new_id(IdPrefix::Workspace);
         let (workspace, issued) = store
             .bootstrap_workspace(
@@ -195,7 +205,18 @@ impl TestContext {
             oauth_runtime: ma_server::mcp_oauth::OAuthRuntimeConfig::default(),
             harnesses: Arc::new(ma_harness::registry::HarnessRegistry::new()),
             runtime_settings_defaults,
+            isolation_guard: Arc::new(ma_server::isolation::IsolationGuard::default()),
+            worker_launch: ma_server::config::WorkerLaunchConfig::default(),
         }
+    }
+
+    pub fn state_with_worker_launch(
+        &self,
+        configure: impl FnOnce(&mut ma_server::config::WorkerLaunchConfig),
+    ) -> AppState {
+        let mut state = self.state();
+        configure(&mut state.worker_launch);
+        state
     }
 }
 

@@ -7,6 +7,7 @@ use ma_provider::ProviderProtocol;
 
 use super::super::load::build_loaded_config;
 use super::super::*;
+use super::env_consts::*;
 use super::lookup;
 
 fn base_pairs<'a>(extra: &'a [(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
@@ -29,10 +30,10 @@ fn legacy_provider_variables_build_one_anthropic_profile() {
         (ENV_MA_ANTHROPIC_API_KEY, "sk-ant-legacy-secret"),
         (ENV_MA_ANTHROPIC_BASE_URL, "https://gateway.example.test"),
     ]);
-    assert_eq!(config.model_provider, "anthropic");
-    assert!(!config.model_providers_explicit);
-    assert_eq!(config.model_providers.len(), 1);
-    let profile = &config.model_providers[0];
+    assert_eq!(config.providers.default_provider, "anthropic");
+    assert!(!config.providers.profiles_explicit);
+    assert_eq!(config.providers.profiles.len(), 1);
+    let profile = &config.providers.profiles[0];
     assert_eq!(profile.id, "anthropic");
     assert_eq!(profile.protocol, ProviderProtocol::Anthropic);
     assert_eq!(profile.base_url, "https://gateway.example.test");
@@ -56,18 +57,18 @@ fn legacy_provider_variables_build_one_anthropic_profile() {
 fn legacy_alias_fallback_and_anonymous_profile() {
     let config = config(&[(ENV_ANTHROPIC_API_KEY, "sk-ant-alias")]);
     assert_eq!(
-        config.model_providers[0]
+        config.providers.profiles[0]
             .api_key
             .as_ref()
             .map(|key| key.expose_secret()),
         Some("sk-ant-alias")
     );
     assert_eq!(
-        config.model_providers[0].base_url,
+        config.providers.profiles[0].base_url,
         DEFAULT_ANTHROPIC_BASE_URL
     );
     let anonymous = config_no_key();
-    assert!(anonymous.model_providers[0].api_key.is_none());
+    assert!(anonymous.providers.profiles[0].api_key.is_none());
 }
 
 fn config_no_key() -> Config {
@@ -114,11 +115,11 @@ fn parses_multiple_profiles_with_defaults_and_explicit_fields() {
         ("TEST_ANTHROPIC_KEY", "anthropic-profile-secret"),
     ]))
     .expect("profiles");
-    assert!(config.model_providers_explicit);
-    assert_eq!(config.model_provider, "openai");
-    assert_eq!(config.model_providers.len(), 3);
+    assert!(config.providers.profiles_explicit);
+    assert_eq!(config.providers.default_provider, "openai");
+    assert_eq!(config.providers.profiles.len(), 3);
 
-    let anthropic = &config.model_providers[0];
+    let anthropic = &config.providers.profiles[0];
     assert_eq!(anthropic.protocol, ProviderProtocol::Anthropic);
     assert_eq!(anthropic.base_url, DEFAULT_ANTHROPIC_BASE_URL);
     assert_eq!(
@@ -127,7 +128,7 @@ fn parses_multiple_profiles_with_defaults_and_explicit_fields() {
     );
     assert!(anthropic.list_models);
 
-    let openai = &config.model_providers[1];
+    let openai = &config.providers.profiles[1];
     assert_eq!(openai.protocol, ProviderProtocol::OpenAiCompatible);
     assert_eq!(openai.base_url, "https://gateway.example.test/v1");
     assert_eq!(
@@ -137,7 +138,7 @@ fn parses_multiple_profiles_with_defaults_and_explicit_fields() {
     assert!(!openai.list_models);
     assert_eq!(openai.models, vec!["gpt-5", "gpt-4.1"]);
 
-    let local = &config.model_providers[2];
+    let local = &config.providers.profiles[2];
     assert_eq!(local.protocol, ProviderProtocol::OpenAiCompatible);
     assert_eq!(local.base_url, "http://127.0.0.1:18080");
     assert!(local.api_key.is_none());
@@ -254,7 +255,7 @@ fn rejects_invalid_profile_base_urls() {
         ),
     ]);
     assert_eq!(
-        production.model_providers[0].base_url,
+        production.providers.profiles[0].base_url,
         "https://api.anthropic.com"
     );
 }
@@ -362,9 +363,9 @@ fn parses_catalog_block_inherits_profile_defaults_and_keeps_inference_protocol()
         ("CATALOG_KEY", "catalog-key-value"),
     ]))
     .expect("catalog profiles");
-    assert_eq!(config.model_providers.len(), 2);
+    assert_eq!(config.providers.profiles.len(), 2);
 
-    let gateway = &config.model_providers[0];
+    let gateway = &config.providers.profiles[0];
     assert_eq!(gateway.protocol, ProviderProtocol::Anthropic);
     assert_eq!(gateway.base_url, "https://inference.example.test/anthropic");
     assert_eq!(gateway.models, vec!["fallback-b", "fallback-a"]);
@@ -386,7 +387,7 @@ fn parses_catalog_block_inherits_profile_defaults_and_keeps_inference_protocol()
         "https://inference.example.test/anthropic"
     );
 
-    let local = &config.model_providers[1];
+    let local = &config.providers.profiles[1];
     assert_eq!(local.protocol, ProviderProtocol::OpenAiCompatible);
     assert!(!local.list_models);
     assert!(local.models.is_empty());
@@ -423,9 +424,12 @@ fn catalog_list_models_false_inherits_profile_flag_and_requires_models() {
         (ENV_MODEL_PROVIDER, "gateway"),
         (ENV_MODEL_PROVIDERS_JSON, json),
     ]);
-    let catalog = config.model_providers[0].catalog.as_ref().expect("catalog");
+    let catalog = config.providers.profiles[0]
+        .catalog
+        .as_ref()
+        .expect("catalog");
     assert!(!catalog.list_models);
-    assert_eq!(config.model_providers[0].models, vec!["model-a"]);
+    assert_eq!(config.providers.profiles[0].models, vec!["model-a"]);
 
     let json = r#"[
         {

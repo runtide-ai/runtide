@@ -5,6 +5,7 @@
 use sqlx::{FromRow, PgConnection};
 use time::OffsetDateTime;
 
+use crate::attribution::ResourceAttribution;
 use crate::{Store, StoreError};
 
 async fn fetch_skill_version(
@@ -116,18 +117,22 @@ impl Store {
         bundle_key: &str,
         size_bytes: i64,
         content_sha256: &str,
-        actor: &str,
+        actor: impl Into<ResourceAttribution>,
     ) -> Result<(SkillRow, SkillVersionRow), StoreError> {
+        let attribution = actor.into();
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let skill = sqlx::query_as::<_, SkillRow>(
-            "INSERT INTO skills (id, workspace_id, display_title, source, latest_version, next_version) \
-             VALUES ($1, $2, $3, 'custom', '1', 1) \
+            "INSERT INTO skills \
+             (id, workspace_id, display_title, source, latest_version, next_version, \
+              created_by_principal_id) \
+             VALUES ($1, $2, $3, 'custom', '1', 1, $4) \
              RETURNING id, workspace_id, display_title, source, latest_version, \
                        created_at, updated_at",
         )
         .bind(id)
         .bind(workspace_id)
         .bind(display_title)
+        .bind(attribution.created_by_principal_id())
         .fetch_one(&mut *tx)
         .await?;
         let version = sqlx::query_as::<_, SkillVersionRow>(
@@ -152,7 +157,7 @@ impl Store {
         self.append_audit(
             &mut tx,
             workspace_id,
-            actor,
+            &attribution.audit_actor,
             "skill.create",
             Some("skill"),
             Some(id),

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use super::super::file::ConfigFile;
 use super::super::load::{ValueSource, build_loaded_config};
 use super::super::*;
+use super::env_consts::*;
 use super::lookup;
 
 const DB: (&str, &str) = (ENV_DATABASE_URL, "postgres://localhost/runtide");
@@ -17,21 +18,24 @@ fn file(contents: &str) -> ConfigFile {
 #[test]
 fn enrollment_base_url_falls_back_to_server_base_url_sources() {
     let default = Config::from_source(lookup(&[DB])).expect("config");
-    assert_eq!(default.enrollment_base_url, "http://127.0.0.1:8080");
-    assert_eq!(default.enrollment_base_url_env, ENV_SERVER_BASE_URL);
+    assert_eq!(default.http.enrollment_base_url, "http://127.0.0.1:8080");
+    assert_eq!(default.http.enrollment_base_url_env, ENV_SERVER_BASE_URL);
 
     let dedicated = Config::from_source(lookup(&[
         DB,
         (ENV_SERVER_BASE_URL, "https://api.example.test/"),
     ]))
     .expect("config");
-    assert_eq!(dedicated.enrollment_base_url, "https://api.example.test");
-    assert_eq!(dedicated.enrollment_base_url_env, ENV_SERVER_BASE_URL);
+    assert_eq!(
+        dedicated.http.enrollment_base_url,
+        "https://api.example.test"
+    );
+    assert_eq!(dedicated.http.enrollment_base_url_env, ENV_SERVER_BASE_URL);
 
     let alias = Config::from_source(lookup(&[DB, (ENV_CLI_BASE_URL, "http://127.0.0.1:9090/")]))
         .expect("config");
-    assert_eq!(alias.enrollment_base_url, "http://127.0.0.1:9090");
-    assert_eq!(alias.enrollment_base_url_env, ENV_CLI_BASE_URL);
+    assert_eq!(alias.http.enrollment_base_url, "http://127.0.0.1:9090");
+    assert_eq!(alias.http.enrollment_base_url_env, ENV_CLI_BASE_URL);
 }
 
 #[test]
@@ -42,9 +46,12 @@ fn enrollment_base_url_overrides_server_base_url() {
         (ENV_ENROLLMENT_BASE_URL, "https://enroll.example.test/"),
     ]))
     .expect("config");
-    assert_eq!(config.server_base_url, "https://api.example.test");
-    assert_eq!(config.enrollment_base_url, "https://enroll.example.test");
-    assert_eq!(config.enrollment_base_url_env, ENV_ENROLLMENT_BASE_URL);
+    assert_eq!(config.http.server_base_url, "https://api.example.test");
+    assert_eq!(
+        config.http.enrollment_base_url,
+        "https://enroll.example.test"
+    );
+    assert_eq!(config.http.enrollment_base_url_env, ENV_ENROLLMENT_BASE_URL);
 }
 
 #[test]
@@ -139,7 +146,7 @@ enrollment_base_url = "https://file-enroll.example.test"
     )
     .expect("loaded config");
     assert_eq!(
-        loaded.config.enrollment_base_url,
+        loaded.config.http.enrollment_base_url,
         "https://file-enroll.example.test"
     );
     assert_eq!(loaded.source("enrollment_base_url"), ValueSource::File);
@@ -162,7 +169,7 @@ server_base_url = "https://server.example.test"
     )
     .expect("loaded config");
     assert_eq!(
-        loaded.config.enrollment_base_url,
+        loaded.config.http.enrollment_base_url,
         "https://env-enroll.example.test"
     );
     assert_eq!(loaded.source("enrollment_base_url"), ValueSource::Env);
@@ -185,7 +192,7 @@ server_base_url = "https://server.example.test"
     )
     .expect("loaded config");
     assert_eq!(
-        loaded.config.enrollment_base_url,
+        loaded.config.http.enrollment_base_url,
         "https://server.example.test"
     );
     assert_eq!(loaded.source("enrollment_base_url"), ValueSource::Default);

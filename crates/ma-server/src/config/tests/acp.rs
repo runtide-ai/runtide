@@ -5,6 +5,7 @@ use ma_harness::acp::{AcpPermissionMode, MAX_ACP_TURN_TIMEOUT_SECONDS};
 use ma_harness::driver::HarnessCapabilities;
 
 use super::super::*;
+use super::env_consts::*;
 use super::{lookup, production_config_pairs};
 
 #[test]
@@ -42,10 +43,10 @@ fn acp_harnesses_parse_standard_transports_defaults_and_redact() {
         ("ACP_BEARER", "acp-bearer-secret"),
     ]))
     .expect("ACP config");
-    assert_eq!(config.acp_harnesses.len(), 2);
-    let first = &config.acp_harnesses[0];
+    assert_eq!(config.harness.acp_harnesses.len(), 2);
+    let first = &config.harness.acp_harnesses[0];
     assert_eq!(first.turn_timeout_seconds, 45);
-    assert_eq!(config.acp_harnesses[1].turn_timeout_seconds, 300);
+    assert_eq!(config.harness.acp_harnesses[1].turn_timeout_seconds, 300);
     assert_eq!(
         first.capabilities,
         HarnessCapabilities {
@@ -78,7 +79,7 @@ fn acp_harnesses_parse_standard_transports_defaults_and_redact() {
         }
         other => panic!("unexpected transport: {other:?}"),
     }
-    match &config.acp_harnesses[1].transport {
+    match &config.harness.acp_harnesses[1].transport {
         AcpHarnessTransportConfig::Http {
             cwd,
             permission_mode,
@@ -118,7 +119,7 @@ fn acp_stdio_pool_defaults_apply_when_json_omits_pool_fields() {
         (ENV_ACP_HARNESSES_JSON, json),
     ]))
     .expect("pool defaults config");
-    match &config.acp_harnesses[0].transport {
+    match &config.harness.acp_harnesses[0].transport {
         AcpHarnessTransportConfig::Stdio {
             max_processes,
             max_sessions_per_process,
@@ -135,7 +136,7 @@ fn acp_stdio_pool_defaults_apply_when_json_omits_pool_fields() {
         }
         other => panic!("unexpected transport: {other:?}"),
     }
-    let debug = format!("{:?}", config.acp_harnesses[0].transport);
+    let debug = format!("{:?}", config.harness.acp_harnesses[0].transport);
     assert!(debug.contains("max_processes: 1"), "{debug}");
     assert!(debug.contains("max_sessions_per_process: 16"), "{debug}");
     assert!(debug.contains("idle_ttl_seconds: 300"), "{debug}");
@@ -175,7 +176,7 @@ fn acp_stdio_pool_overrides_parse_and_debug_never_leaks_env_values() {
         (ENV_ACP_HARNESSES_JSON, json),
     ]))
     .expect("pool overrides config");
-    match &config.acp_harnesses[0].transport {
+    match &config.harness.acp_harnesses[0].transport {
         AcpHarnessTransportConfig::Stdio {
             max_processes,
             max_sessions_per_process,
@@ -258,7 +259,7 @@ fn acp_stdio_pool_allows_one_shot_zero_ttl_combinations() {
             (ENV_ACP_HARNESSES_JSON, json.as_str()),
         ]))
         .unwrap_or_else(|error| panic!("valid stdio pool combination {fields}: {error:?}"));
-        match &config.acp_harnesses[0].transport {
+        match &config.harness.acp_harnesses[0].transport {
             AcpHarnessTransportConfig::Stdio {
                 max_processes,
                 ephemeral,

@@ -11,6 +11,7 @@ use time::OffsetDateTime;
 use tokio::sync::watch;
 
 use super::{DreamExecutor, DreamExecutorSettings};
+use crate::isolation::IsolationGuard;
 
 const DREAM_EXECUTOR_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -19,10 +20,11 @@ pub async fn run_worker(
     store: Store,
     resolver: Arc<dyn ModelRouteResolver>,
     settings: DreamExecutorSettings,
+    isolation: Arc<IsolationGuard>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let owner = format!("dream-executor-{}", uuid::Uuid::now_v7().simple());
-    let executor = DreamExecutor::new(store, resolver, owner, settings);
+    let executor = DreamExecutor::new(store, resolver, owner, settings, isolation);
     let mut interval = tokio::time::interval(DREAM_EXECUTOR_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {

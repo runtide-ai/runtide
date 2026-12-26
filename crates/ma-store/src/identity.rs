@@ -454,6 +454,14 @@ impl Store {
             )
             .await?;
         }
+        crate::worker_launch::archive_workspace_worker_state_tx(
+            self,
+            &mut tx,
+            workspace_id,
+            actor,
+            OffsetDateTime::now_utc(),
+        )
+        .await?;
         tx.commit().await?;
         Ok(row)
     }

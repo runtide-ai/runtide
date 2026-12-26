@@ -4,6 +4,7 @@
 use secrecy::ExposeSecret;
 
 use super::super::*;
+use super::env_consts::*;
 use super::{lookup, production_config_pairs};
 
 #[test]

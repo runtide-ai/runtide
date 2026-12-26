@@ -2,6 +2,7 @@
 
 //! Background dream execution: claiming, bounded prompting, model calls, and fenced results.
 
+mod authz;
 mod input;
 mod model;
 mod worker;
@@ -21,8 +22,10 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use tokio::task::JoinSet;
 
+use self::authz::CreatorRecheck;
 use self::model::ModelRunOutcome;
 use crate::config::Config;
+use crate::isolation::IsolationGuard;
 
 pub use self::worker::run_worker;
 
@@ -65,10 +68,10 @@ impl DreamExecutorSettings {
     #[must_use]
     pub fn from_config(config: &Config) -> Self {
         Self::new(
-            config.harness_lease_ttl_seconds,
-            Duration::from_secs(config.harness_model_timeout_seconds.max(1)),
-            config.harness_max_model_attempts,
-            usize::try_from(config.harness_concurrency).unwrap_or(usize::MAX),
+            config.harness.lease_ttl_seconds,
+            Duration::from_secs(config.harness.model_timeout_seconds.max(1)),
+            config.harness.max_model_attempts,
+            usize::try_from(config.harness.concurrency).unwrap_or(usize::MAX),
         )
     }
 
@@ -196,6 +199,7 @@ pub struct DreamExecutor {
     resolver: Arc<dyn ModelRouteResolver>,
     owner_id: String,
     settings: DreamExecutorSettings,
+    isolation: Arc<IsolationGuard>,
 }
 
 impl std::fmt::Debug for DreamExecutor {
@@ -216,17 +220,38 @@ impl DreamExecutor {
         resolver: Arc<dyn ModelRouteResolver>,
         owner_id: impl Into<String>,
         settings: DreamExecutorSettings,
+        isolation: Arc<IsolationGuard>,
     ) -> Self {
         Self {
             store,
             resolver,
             owner_id: owner_id.into(),
             settings,
+            isolation,
         }
+    }
+
+    /// Reports whether the process isolation guard confirms the database marker
+    /// still matches the local profile, logging skipped work at debug level.
+    fn isolation_allows_execution(&self, stage: &'static str) -> bool {
+        if self.isolation.matches_marker() {
+            return true;
+        }
+        let snapshot = self.isolation.snapshot();
+        tracing::debug!(
+            stage,
+            state = ?snapshot.state,
+            local_profile = %snapshot.local_profile,
+            "dream executor skipped work while the isolation profile marker is not matched"
+        );
+        false
     }
 
     /// Claims and executes a bounded batch of runnable dreams across all workspaces.
     pub async fn run_tick(&self, now: OffsetDateTime) -> Result<DreamExecutorSummary, StoreError> {
+        if !self.isolation_allows_execution("claim") {
+            return Ok(DreamExecutorSummary::default());
+        }
         let leases = self
             .store
             .claim_dreams(
@@ -245,6 +270,9 @@ impl DreamExecutor {
         workspace_id: &str,
         now: OffsetDateTime,
     ) -> Result<DreamExecutorSummary, StoreError> {
+        if !self.isolation_allows_execution("claim") {
+            return Ok(DreamExecutorSummary::default());
+        }
         let leases = self
             .store
             .claim_dreams_for_workspace(
@@ -263,6 +291,9 @@ impl DreamExecutor {
         &self,
         lease: DreamLease,
     ) -> Result<DreamExecutionOutcome, StoreError> {
+        if !self.isolation_allows_execution("execute") {
+            return Ok(DreamExecutionOutcome::Abandoned);
+        }
         let now = OffsetDateTime::now_utc();
         if !self
             .store
@@ -270,6 +301,10 @@ impl DreamExecutor {
             .await?
         {
             return Ok(DreamExecutionOutcome::Abandoned);
+        }
+        match self.recheck_creator_access(&lease).await? {
+            CreatorRecheck::Stopped(outcome) => return Ok(outcome),
+            CreatorRecheck::Proceed => {}
         }
         let zero = DreamUsageTotals::default();
         if self.store.token_budget_reached(&lease.workspace_id).await? {

@@ -1,10 +1,11 @@
 # Helm chart
 
-`charts/runtide` deploys the Runtide control plane (`ma-server`) and reference environment worker
-(`ma-worker`) to Kubernetes. The chart is the production-like deployment artifact described in
-ADR 0018; it wires the environment variables read by the current binaries and does not bundle
-Postgres, S3/blob storage, Vault Transit KMS, or an ingress controller. The recommended production
-topology, supported/unsupported combinations, and first-run path are in
+`charts/runtide` deploys the Runtide control plane (`ma-server`), reference environment worker
+(`ma-worker`), and the optional environment worker auto-launch reconciler (`ma-worker-launcher`) to
+Kubernetes. The chart is the production-like deployment artifact described in ADR 0018; it wires
+the environment variables read by the current binaries and does not bundle Postgres, S3/blob
+storage, Vault Transit KMS, or an ingress controller. The recommended production topology,
+supported/unsupported combinations, and first-run path are in
 [`deployment-topology.md`](deployment-topology.md).
 
 ## Status and scope
@@ -24,8 +25,12 @@ topology, supported/unsupported combinations, and first-run path are in
   `worker.runtimeSocket.enabled=true` and a `hostPath` work root matching `worker.workRoot`, an
   invalid Kubernetes sandbox provider combination (missing namespace/image/work volume, `proxied`
   egress, missing quota/NetworkPolicy acknowledgement, non-`https` API URL in production, or a
-  work volume that does not match `worker.workRootVolume`), or an invalid
-  `server.service.externalTrafficPolicy`.
+  work volume that does not match `worker.workRootVolume`), an invalid
+  `server.service.externalTrafficPolicy`, invalid/non-numeric worker-launch and launcher
+  caps/lease/timeout/probe/boolean values, a launcher enabled without the server plane, profiles,
+  credential Secret, explicit production `launcher.apiUrl`, or production profile requirements, or
+  an Ingress path that would expose `/internal/launcher/**` or `/metrics` (including normalized
+  dot-segment paths).
 - Server and worker Deployments default to `maxUnavailable: 0` rolling updates with PodDisruptionBudgets
   and HTTP probes; the worker exposes an optional probe/metrics listener on port 9090
   (`MA_WORKER_PROBE_ADDR`) that the chart enables by default, and the server adds a preStop sleep so
@@ -41,18 +46,29 @@ topology, supported/unsupported combinations, and first-run path are in
 - Optional `migrations.enabled=true` renders a `pre-install,pre-upgrade` Helm hook Job that runs
   `ma-server migrate` with `MA_DATABASE_MIGRATE_URL` before Deployments roll (the default remains
   `false`; a manual pre-deploy Job is documented below).
+- Environment worker auto-launch is opt-in and disabled by default (`server.workerLaunch.enabled=false`,
+  `launcher.enabled=false`). When enabled, the server ConfigMap carries `MA_WORKER_LAUNCH_*`
+  settings, the server mounts the launcher credential Secret as a read-only `0400` file (an init
+  container copies it into an `emptyDir` so kubelet `fsGroup` group-read bits cannot violate the
+  `0600`-or-stricter file check), and `deployment-launcher.yaml` renders the
+  `ma-worker-launcher` Deployment with `runtide-launcher.toml` from `configmap-launcher.yaml`,
+  its own probes on `MA_LAUNCHER_PROBE_ADDR`, work-root volume, and a restricted NetworkPolicy. The
+  chart requires `server.workerLaunch.enabled=true` when `launcher.enabled=true`; every launcher
+  replica is homogeneous and must carry the server's default profile.
 - The chart wires the implemented production configuration: Vault KMS, S3 blobs, container or
   Kubernetes Pod sandbox, forced RLS with a separate background database role, retention, structured
-  logs, metrics, quotas, and OIDC. Before serving production traffic, operators should run the
+  logs, metrics, quotas, optional worker auto-launch, and OIDC. Before serving production traffic, operators should run the
   target-cluster verification scripts in [`release-checklist.md`](release-checklist.md) (deployment
   validation, upgrade/rollback rehearsal, restore drill, and sandbox validation) against their own
   cluster topology.
-- The default image includes `ma-server`, `ma-worker`, and `git` (for repository hydration) but no
-  container runtime CLI. With the default `docker` runtime the container sandbox provider talks to
-  the Docker API over a mounted
-  socket (via `bollard`) and does not need a runtime CLI. The `podman` and absolute-path runtimes
-  still invoke the configured CLI, so those deployments must provide it in the worker image. The
-  chart can mount the socket with `worker.runtimeSocket.enabled=true`.
+- The default image includes `ma-server`, `ma-worker`, `ma-worker-launcher`, and `git` (for
+  repository hydration) but no container runtime CLI. With the default `docker` runtime the
+  container sandbox provider talks to the Docker API over a mounted socket (via `bollard`) and
+  does not need a runtime CLI. The `podman` and absolute-path runtimes still invoke the configured
+  CLI, so those deployments must provide it in the worker image. The chart can mount the socket
+  with `worker.runtimeSocket.enabled=true`. Launcher `external-spec` profiles likewise invoke an
+  operator-configured absolute runtime command; the default image has no `docker`/`kubectl` CLI, so
+  use a custom image, an existing on-image path, or a mounted/extra volume binary.
 - OIDC settings are wired for `ma-server` (`server.oidc.*` -> `MA_OIDC_*`). Leave issuer, audience,
   and JWKS URI empty to keep OIDC disabled; when enabled, all three are required and partial
   configuration fails server startup. The configured issuer is normalized with ASCII-space trimming
@@ -77,6 +93,11 @@ topology, supported/unsupported combinations, and first-run path are in
   kubelet/volume policy enforces per-Pod PID and disk quotas.
 - An environment (`env_...`) and environment service key (`ma_env_...`) for the worker, created
   through the server admin API/CLI.
+- For the optional launcher: one plaintext launcher credential (`ma_lau_...`) in the Secret key
+  referenced by `server.workerLaunch.credentialSecret`/`launcher.credentialSecret` (default
+  `MA_WORKER_LAUNCH_CREDENTIAL`), a launcher API URL reachable over `https` (defaults to
+  `server.publicBaseUrl`), and at least one `launcher.profiles` entry containing
+  `server.workerLaunch.defaultProfile`.
 - An `https` public server URL (`server.publicBaseUrl` / `MA_SERVER_BASE_URL`) when enrollment links
   or other absolute URLs are needed, and optionally a separate `https` enrollment base URL
   (`server.enrollmentBaseUrl` / `MA_ENROLLMENT_BASE_URL`) when enrollment links use a different
@@ -128,6 +149,15 @@ sees the same claim at the same path, never with the node socket.
 `secrets.create: true` renders the Secret directly from `secrets.values` instead of referencing an
 existing Secret. The keys in `secrets.values` are the exact environment variable names; populate
 the values required by your deployment profile.
+
+For environment worker auto-launch, add the launcher credential under the Secret key consumed as a
+file (default `MA_WORKER_LAUNCH_CREDENTIAL`). The chart mounts that key read-only and copies it to a
+`0400` file; the server accepts plaintext `ma_lau_...` values or SHA-256 digests per line, while the
+chart's launcher accepts exactly one plaintext `ma_lau_...` line (43 url-safe characters after the
+prefix). The credential is never rendered into a ConfigMap; rotate it by updating the Secret and
+rolling the server and launcher Deployments. The default Ingress values route only `/v1` and
+`/user-profiles`; never route `/internal/launcher/**` through an ingress or edge (see the network
+policy note below).
 
 ## Pre-deploy migrations
 
@@ -277,6 +307,7 @@ the required production overrides.
 | `enrollmentBaseUrl` | `""` | Optional `MA_ENROLLMENT_BASE_URL`; public base URL for user-profile enrollment links, defaulting to `publicBaseUrl` when empty; must be `https` in production |
 | `bindHost`, `port` | `0.0.0.0`, `8080` | `MA_BIND_ADDR`; container/service/probe port; IPv6 hosts are bracketed automatically |
 | `autoMigrate` | `false` | `MA_AUTO_MIGRATE` |
+| `isolationProfile` | `workspace_shared` | `MA_ISOLATION_PROFILE` (`workspace_shared`, `owner_scoped`, or `owner_scoped_strict`); startup compares it with the deployment-global database marker and refuses a weaker profile without the explicit `--allow-isolation-profile-relaxation` serve flag |
 | `auth.rateLimitPerMinute` | `600` | `MA_AUTH_RATE_LIMIT_PER_MINUTE`; pre-authentication request budget per TCP peer IP for `/v1/**` routes and public user-profile enrollment routes (`/healthz`, `/readyz`, `/metrics` exempt; see the L4/`externalTrafficPolicy` caveat in the pre-authentication rate limiting paragraph below; size for aggregate traffic behind ingress/SNAT) |
 | `auth.maxConcurrent` | `128` | `MA_AUTH_MAX_CONCURRENT`; global concurrent authentication-attempt budget |
 | `logFilter` | `info,ma_server=info` | `RUST_LOG` |
@@ -322,6 +353,7 @@ the required production overrides.
 | `oidc.rolesClaim` | `roles` | `MA_OIDC_ROLES_CLAIM` |
 | `oidc.subjectClaim` | `sub` | `MA_OIDC_SUBJECT_CLAIM` |
 | `extraEnv` | `[]` | Additional server container env entries (only documented variables are supported); use it to supply `MA_MODEL_PROVIDERS_JSON` (ADR 0057) and map any `api_key_env` variables (for example `MA_OPENAI_API_KEY`) from the Secret |
+| `extraArgs` | `[]` | Extra container args passed to the `ma-server` entrypoint; use `["--allow-isolation-profile-relaxation"]` for one explicit isolation-profile relaxation rollout, then remove it |
 | `resources`, `topologySpreadConstraints`, `nodeSelector`, `tolerations`, `affinity` | see `values.yaml` | Scheduling and limits |
 | `probes.*` | `/healthz`, `/readyz` | Startup/liveness use `/healthz`; readiness uses `/readyz` |
 | `service.type`, `service.port`, `service.annotations`, `service.externalTrafficPolicy` | `ClusterIP`, `8080`, `{}`, `""` | Server Service; set `externalTrafficPolicy: Local` with `NodePort`/`LoadBalancer` to preserve client source IPs; see the L4 caveat in the pre-authentication rate limiting paragraph below |
@@ -366,7 +398,10 @@ development), `MA_VAULT_TOKEN` (required in production), `MA_S3_ACCESS_KEY_ID` a
 `MA_S3_SECRET_ACCESS_KEY` (required in production), `MA_ANTHROPIC_API_KEY` (optional),
 `MA_WEB_SEARCH_API_KEY` (optional, for server-side `web_search`), plus any deployment-defined
 provider `api_key_env` variable referenced from `MA_MODEL_PROVIDERS_JSON` (for example
-`MA_OPENAI_API_KEY`, supplied through `server.extraEnv`). Non-secret
+`MA_OPENAI_API_KEY`, supplied through `server.extraEnv`). When worker auto-launch is enabled,
+`MA_WORKER_LAUNCH_CREDENTIAL` (or the key named by `server.workerLaunch.credentialSecret.key` /
+`launcher.credentialSecret.key`) holds the launcher credential and is mounted as a file, never
+injected as inline environment or rendered into the ConfigMap. Non-secret
 settings are rendered into the `<fullname>-server` ConfigMap. In the production profile the
 Secret references for `MA_VAULT_TOKEN`, `MA_S3_ACCESS_KEY_ID`, `MA_S3_SECRET_ACCESS_KEY`, and
 `MA_DATABASE_BACKGROUND_URL` are `optional: false`; in the development profile they remain
@@ -619,6 +654,203 @@ mounted into the Pod read-only by `subPath` at their workspace paths.
   target-topology checks recorded with the production validation evidence (see
   [`production-sandbox-validation.md`](production-sandbox-validation.md)).
 
+### Environment worker auto-launch (`server.workerLaunch.*`, `launcher.*`)
+
+Disabled by default. `server.workerLaunch.enabled=true` wires the server ConfigMap
+`MA_WORKER_LAUNCH_*` settings and mounts the launcher credential file; `launcher.enabled=true`
+renders the launcher Deployment, ConfigMap, and NetworkPolicy and requires the server plane. All
+launch thresholds, lease/backoff values, caps, and retention live on the server; launcher values
+only configure the launcher process, profiles, and volumes.
+
+`server.workerLaunch.*` (each maps to `MA_WORKER_LAUNCH_*` in the server ConfigMap only when
+enabled):
+
+| Value | Default | Env / effect |
+| --- | --- | --- |
+| `enabled` | `false` | `MA_WORKER_LAUNCH_ENABLED`; enables extension write routes and `/internal/launcher/**` |
+| `defaultProfile` | `default` | `MA_WORKER_LAUNCH_DEFAULT_PROFILE`; must exist in `launcher.profiles` |
+| `maxActivePerWorkspace` | `8` | `MA_WORKER_LAUNCH_MAX_ACTIVE_PER_WORKSPACE` (`>= 0`; per-Workspace limits override) |
+| `globalCap` | `32` | `MA_WORKER_LAUNCH_GLOBAL_CAP`; deployment-wide active launch cap |
+| `queueCap` | `128` | `MA_WORKER_LAUNCH_QUEUE_CAP`; global requested backlog bound |
+| `failureThreshold` | `5` | `MA_WORKER_LAUNCH_FAILURE_THRESHOLD` (`>= 1`) |
+| `backoffInitialMs`, `backoffMaxMs` | `1000`, `600000` | `MA_WORKER_LAUNCH_BACKOFF_INITIAL_MS` / `MA_WORKER_LAUNCH_BACKOFF_MAX_MS` (`max >= initial`) |
+| `leaseSeconds`, `presenceTimeoutSeconds` | `60`, `30` | `MA_WORKER_LAUNCH_LEASE_SECONDS` (`15..=900`) and `MA_WORKER_LAUNCH_PRESENCE_TIMEOUT_SECONDS`; requires `leaseSeconds >= 2 * presenceTimeoutSeconds` |
+| `sweepSeconds`, `sweepBatch` | `15`, `200` | `MA_WORKER_LAUNCH_SWEEP_SECONDS` / `MA_WORKER_LAUNCH_SWEEP_BATCH` |
+| `changeLimitPerMinute` | `20` | `MA_WORKER_LAUNCH_CHANGE_LIMIT_PER_MINUTE`; per-Workspace churn lane |
+| `historyRetentionDays` | `30` | `MA_WORKER_LAUNCH_HISTORY_RETENTION_DAYS`; terminal launch history and revoked credential retention |
+| `credentialFile` | `/etc/runtide/worker-launch/credential` | `MA_WORKER_LAUNCH_CREDENTIAL_FILE`; mounted from `credentialSecret` as a read-only `0400` file |
+| `credentialSecret.name`, `key` | `""` (chart Secret), `MA_WORKER_LAUNCH_CREDENTIAL` | Secret holding the server credential file; accepts one plaintext `ma_lau_...` or `sha256:<64 hex>` value per line; never rendered into the ConfigMap |
+
+`launcher.*`:
+
+| Value | Default | Effect |
+| --- | --- | --- |
+| `enabled` | `false` | Render the launcher Deployment/ConfigMap/NetworkPolicy; requires `server.workerLaunch.enabled=true` |
+| `replicaCount` | `1` | Launcher replicas; one is the documented default topology, multiple replicas must be homogeneous |
+| `image.repository`, `image.tag`, `image.digest`, `image.pullPolicy` | `""` | Per-component override; empty fields inherit top-level `image.*` |
+| `apiUrl` | `""` only outside production; **required explicitly in production** | `MA_LAUNCHER_API_URL`; production requires an explicit reachable private `https` route/gateway forwarding only `/internal/launcher/**` to the server Service (not the public Ingress; chart does not create it). Outside production an empty value falls back to `server.publicBaseUrl` (loopback `http` allowed only there). |
+| `launcherId` | `""` | `MA_LAUNCHER_ID`; empty injects the pod name via the Downward API |
+| `configFile` | `/etc/runtide/launcher/runtide-launcher.toml` | Mounted `runtide-launcher.toml` path and `MA_LAUNCHER_CONFIG_FILE`/`--config` |
+| `credentialFile` | `/etc/runtide/launcher-credential/credential` | `MA_LAUNCHER_CREDENTIAL_FILE`; read-only `0400` copy of the Secret key |
+| `credentialSecret.name`, `key` | `""` (chart Secret), `MA_WORKER_LAUNCH_CREDENTIAL` | Secret/key read by the launcher; the launcher requires exactly one plaintext `ma_lau_...` line (no `sha256:` digest, no multi-line file). The default key is shared with the server; see the rotation limitation below. |
+| `workerBinary` | `/usr/local/bin/ma-worker` | `MA_LAUNCHER_WORKER_BINARY`; executable for `local-process` profiles |
+| `workRoot` | `/var/lib/runtide/launcher` | `MA_LAUNCHER_WORK_ROOT`; per-launch credential/provider/state directory |
+| `workRootVolume.type` | `emptyDir` | `emptyDir`, `hostPath`, or `pvc`; `hostPath` must equal `workRoot` with `hostPathType=Directory` owned by UID/GID 10001; `pvc` requires `claimName` and one writer per replica |
+| `workRootVolume.hostPath`, `hostPathType`, `claimName` | `""`, `Directory`, `""` | Work-root volume source fields |
+| `defaultProfile` | `default` | Informational `default_profile` in the TOML; must exist in `profiles` |
+| `reconcileSeconds`, `claimBatch`, `maxConcurrent` | `5`, `4`, `8` | Reconcile period, claims per iteration (`1..=8`), local concurrent-launch cap |
+| `onlineTimeoutSeconds`, `reaperBatch`, `shutdownGraceSeconds` | `120`, `32`, `30` | Presence wait, reaper bound, and shutdown release window |
+| `probeAddr` | `""` | Optional explicit `MA_LAUNCHER_PROBE_ADDR`; otherwise derives from `probe.bindHost`/`probe.port` |
+| `probe.enabled`, `probe.bindHost`, `probe.port` | `true`, `0.0.0.0`, `9090` | Enables `/healthz` and `/metrics` on the `metrics` port; `probe.enabled=false` sets an explicit empty `MA_LAUNCHER_PROBE_ADDR`; only `/healthz` and `/metrics` are served |
+| `probe.startup.*` | enabled, 30 failures every 2s | Startup probe on `/healthz` |
+| `probe.liveness.*`, `probe.readiness.*` | `/healthz` | Probe timings; paths must be `/healthz` (the launcher has no `/readyz`) |
+| `logFilter` | `info,ma_worker_launcher=info` | `RUST_LOG` |
+| `profiles` | `[]` | `[[profiles]]` entries; required when `launcher.enabled=true` |
+| `strategy` | `Recreate` | Launcher Deployment rollout strategy; use `RollingUpdate` only with homogeneous replicas whose providers are discoverable across pods |
+| `progressDeadlineSeconds` | `600` | Deployment progress deadline |
+| `podSecurityContext`, `securityContext` | non-root 10001, `fsGroup: 10001`, read-only rootfs, drop ALL | Pod/container security; `fsGroup` is required for the init-copied credential file |
+| `terminationGracePeriodSeconds` | `60` | Shutdown grace for `release` reports and `stop_on_release` stops |
+| `resources`, `topologySpreadConstraints`, `nodeSelector`, `tolerations`, `affinity` | see `values.yaml` | Scheduling and limits |
+| `podAnnotations` | `{}` | Launcher pod annotations merged with `podAnnotations`; the ConfigMap checksum annotation is always added |
+| `extraEnv`, `extraArgs`, `extraVolumes`, `extraVolumeMounts` | `[]` | Escape hatches; `extraArgs` appends after `--config <path>` |
+
+`launcher.profiles[]` fields map to the launcher TOML `[[profiles]]` tables; the deployed set must
+be identical on every replica and include `server.workerLaunch.defaultProfile` and
+`launcher.defaultProfile`:
+
+| Field | Required | Effect |
+| --- | --- | --- |
+| `name` | yes | Profile name matching `^[a-z0-9][a-z0-9._-]{0,63}$` |
+| `provider` | yes | `local-process` (spawns `workerBinary`) or `external-spec` (runs `command` with templates) |
+| `worker_args` | local-process only | Extra worker argv; placeholders `{launch_request_id}`, `{environment_id}`, `{workspace_id}`, `{worker_id}`, `{credential_file}`, `{api_url}` |
+| `worker_env` | optional | Map applied to `local-process` child env only; `external-spec` templates must pass environment flags themselves |
+| `command` | external-spec only | Absolute runtime executable path (no shell, no placeholders) |
+| `run_args`, `inspect_args`, `remove_args` | external-spec only | Non-empty templates for start/inspect/stop; placeholders include `{image}`, `{provider_ref}`, `{credential_file}`, `{api_url}`, and the id placeholders |
+| `list_args` | optional (external-spec) | Lists owned resources as `launch_request_id<TAB>provider_ref`; absent disables provider orphan discovery |
+| `image` | optional | Value substituted for `{image}` |
+| `sandbox_provider` | optional | `local`, `container`, or `kubernetes`; defaults to `local` for `local-process` and `container` for `external-spec` |
+| `deployment_profile` | optional | `development` or `production`; defaults to `development` for `local-process` and `production` for `external-spec`; production requires container/kubernetes sandbox |
+| `stop_on_release` | optional | Stop the provider resource on launcher shutdown for a non-terminal launch; defaults to `false` for `local-process`, `true` for `external-spec` |
+
+The launcher credential exists only as a Secret file: the chart runs an init container in the server
+and launcher pods that copies the Secret into an `emptyDir` as a `0400` file owned by UID 10001,
+then mounts that directory read-only. This avoids Kubernetes `fsGroup` adding group-read bits to a
+directly mounted Secret file (which would fail the launcher/server `0600`-or-stricter check). The
+server and launcher read the credential at startup; Secret updates do not restart pods
+automatically, so roll both Deployments after rotation.
+
+**Production launcher route (`launcher.apiUrl`).** The launcher calls the internal
+`/internal/launcher/**` API directly; that API is not served by the public Ingress (the chart's
+default public Ingress routes only `/v1`, `/user-profiles`, `/healthz`, `/readyz`, and rejects
+covering internal/metrics paths). In production `launcher.apiUrl` must be set explicitly to a
+reachable **private HTTPS route or gateway** (VPN-only load balancer, private ingress controller, or
+in-cluster TLS proxy) that forwards **only** `/internal/launcher/**` to the server Service
+(`<fullname>` port `server.service.port`, default 8080) and rejects all other paths. The chart does
+not create this route. `server.publicBaseUrl` is the public Ingress URL and must not be used unless
+a separate private listener on that hostname serves only `/internal/launcher/**` (split DNS/VPN);
+prefer a distinct private hostname. For example, if `launcher.apiUrl` is set to
+`https://runtide.example.internal` (the public `server.publicBaseUrl` host), that hostname must
+have a private HTTPS listener/route forwarding only `/internal/launcher/**` to the server Service,
+and the public Ingress behind `https://runtide.example.internal` must not route that path. The
+server `/healthz` endpoint behind the public Ingress does not prove launcher reachability or
+authentication.
+
+Example private nginx route (TLS terminated on a VPN/private listener):
+
+```nginx
+server {
+  listen 443 ssl;
+  server_name launcher.runtide.example.internal;
+  ssl_certificate     /etc/nginx/tls/tls.crt;
+  ssl_certificate_key /etc/nginx/tls/tls.key;
+
+  location /internal/launcher/ {
+    proxy_pass http://runtide.runtide.svc.cluster.local:8080;
+    proxy_set_header Host $host;
+    proxy_set_header Authorization $http_authorization;
+  }
+  location / { return 404; }
+}
+```
+
+If you use a second Kubernetes Ingress, use a **private/internal ingress controller**
+(`ingressClassName`) reachable only from the launcher pods/operator VPN and route only
+`/internal/launcher`:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: runtide-launcher-internal
+  annotations:
+    nginx.ingress.kubernetes.io/whitelist-source-range: "10.0.0.0/8"
+spec:
+  ingressClassName: nginx-private
+  tls:
+    - hosts: [launcher.runtide.example.internal]
+      secretName: runtide-launcher-tls
+  rules:
+    - host: launcher.runtide.example.internal
+      http:
+        paths:
+          - path: /internal/launcher
+            pathType: Prefix
+            backend:
+              service:
+                name: runtide   # <fullname>
+                port:
+                  number: 8080 # server.service.port
+```
+
+Admit that private route/gateway to the server port (for example through
+`networkPolicy.server.ingressFrom`) and from launcher pods to the route's port/CIDR (the default
+`networkPolicy.launcher.externalHttpsCidr` covers HTTPS 443; use
+`networkPolicy.launcher.extraEgress` for another port or namespace). Do not add this path to the
+public `ingress.*` values; the chart rejects it whenever `ingress.enabled=true`.
+
+Verify the route from the launcher/private network with the mounted credential (a 200 JSON snapshot
+proves DNS, TLS, NetworkPolicy, path forwarding, and credential auth all work):
+
+```sh
+TOKEN=$(kubectl -n runtide get secret runtide-secrets \
+  -o jsonpath='{.data.MA_WORKER_LAUNCH_CREDENTIAL}' | base64 -d) # adjust secret/key if overridden
+curl -fsS -H "Authorization: Bearer ${TOKEN}" \
+  https://launcher.runtide.example.internal/internal/launcher/snapshot?limit=1
+# 200 {"launches":[...],"next_cursor":null,"server_time":"..."} = route and auth OK
+# 404 = /internal/launcher/** not routed; 401 = credential mismatch;
+# 409 launch_disabled = server.workerLaunch.enabled is false;
+# connection/TLS error = DNS, private route, or NetworkPolicy problem.
+curl -fsS https://runtide.example.internal/healthz  # only proves public server health, not launcher route
+```
+
+Then set `worker-desired-state` running and confirm the launcher claims it (launcher `/metrics`
+`runtide_launcher_claims_total{outcome="claimed"}`, `kubectl logs deploy/runtide-launcher`, or the
+snapshot above showing `state: "provisioning"`/`"online"`).
+
+**Credential rotation limitation (shared default key).** The default Secret key
+`MA_WORKER_LAUNCH_CREDENTIAL` is shared by `server.workerLaunch.credentialSecret.key` and
+`launcher.credentialSecret.key`, but the server accepts multi-line plaintext/`sha256` credential
+files while the launcher accepts exactly one plaintext `ma_lau_...` line. The minimal
+`append-then-roll` procedure (append new line, roll server, switch launcher, remove old line, roll
+server) cannot use that shared key directly because the launcher would reject the two-line file
+during the overlap. Options:
+
+- **Zero-downtime with separate keys/Secrets (recommended):** install with distinct keys, for example
+  `server.workerLaunch.credentialSecret.key=MA_WORKER_LAUNCH_CREDENTIAL` (server file, may contain
+  old and new lines) and `launcher.credentialSecret.key=MA_LAUNCHER_CREDENTIAL` (launcher file,
+  exactly one plaintext line); both can live in the same Secret or separate Secrets. Rotate by
+  appending the new line to the server key, rolling the server, replacing the launcher key with the
+  single new plaintext line, rolling the launcher, then removing the old line from the server key
+  and rolling the server again.
+- **Brief interruption with the shared default key:** scale the launcher to zero, replace the
+  shared key with the single new plaintext credential, roll the server (and update the secret for
+  the launcher), then start/roll the launcher. Launch-bound worker credentials already issued keep
+  working; only new launcher API requests are unavailable during the window. Do not restart the
+  launcher while the shared key contains two lines.
+
+For server-only deployments (`launcher.enabled=false`) the server file can hold multiple lines and
+the backend-only append-then-roll procedure works as described in [`upgrade.md`](upgrade.md).
+
 ### Autoscaling and monitoring
 
 HorizontalPodAutoscaler and Prometheus Operator monitor settings are optional and disabled by
@@ -666,20 +898,22 @@ enforcement applies; the chart rejects `monitoring.podMonitor.enabled=true` with
 `networkPolicy.server.metricsIngressFrom` (for example a `namespaceSelector` for the Prometheus
 namespace). The chart rejects that combination when `metricsIngressFrom` is empty. Depending on
 the CNI, kubelet probe traffic may also need an explicit ingress allowance; verify probes on the
-target cluster.
+target cluster. The launcher probe port follows the same pattern through
+`networkPolicy.launcher.probeIngressFrom`; the launcher probe is unauthenticated and serves only
+`/healthz` and `/metrics`.
 
 ### Secrets, ingress, and network policy
 
 | Value | Default | Effect |
 | --- | --- | --- |
 | `secrets.create` | `false` | Render a Secret from `secrets.values` |
-| `secrets.existingSecret` | `runtide-secrets` | Secret referenced by both Deployments when `create=false` |
-| `secrets.values.MA_*` | empty strings | Secret values; keys are environment variable names |
+| `secrets.existingSecret` | `runtide-secrets` | Secret referenced by the server, worker, and (when enabled) launcher Deployments when `create=false` |
+| `secrets.values.MA_*` | empty strings | Secret values; keys are environment variable names plus `MA_WORKER_LAUNCH_CREDENTIAL` (exactly one plaintext `ma_lau_...` line when `launcher.enabled=true`; one plaintext `ma_lau_...` or `sha256:<64 hex>` per line for server-only; never put it in a ConfigMap) |
 | `ingress.enabled` | `false` | Render a `networking.k8s.io/v1` Ingress for the server Service |
-| `ingress.className`, `annotations`, `hosts`, `tls` | see `values.yaml` | Ingress configuration |
-| `networkPolicy.enabled` | `true` | Render server and worker NetworkPolicies |
+| `ingress.className`, `annotations`, `hosts`, `tls` | see `values.yaml` | Ingress configuration; default host paths are `/v1`, `/user-profiles`, `/healthz`, and `/readyz` (tightened from catch-all `/`; see the migration note below) |
+| `networkPolicy.enabled` | `true` | Render server, worker, and (when `launcher.enabled=true`) launcher NetworkPolicies |
 | `networkPolicy.dns.namespaceSelector` | `kubernetes.io/metadata.name: kube-system` | DNS egress target (ports 53 UDP/TCP) |
-| `networkPolicy.server.ingressFrom` | `ingress-nginx` namespace | Extra server ingress sources besides worker pods; required to admit direct L4 clients when `networkPolicy.enabled` is true (see the L4 caveat in the pre-authentication rate limiting paragraph under Server (`server.*`) above) |
+| `networkPolicy.server.ingressFrom` | `ingress-nginx` namespace | Extra server ingress sources besides worker pods (and launcher pods when `launcher.enabled=true`); required to admit direct L4 clients when `networkPolicy.enabled` is true (see the L4 caveat in the pre-authentication rate limiting paragraph under Server (`server.*`) above) |
 | `networkPolicy.server.metricsIngressFrom` | `[]` | Raw ingress source rules admitted to the server HTTP/metrics port; required when `monitoring.serviceMonitor.enabled=true` and `networkPolicy.enabled=true` |
 | `networkPolicy.server.databaseCidr`, `databasePort` | `0.0.0.0/0`, `5432` | Server Postgres egress; restrict to your database CIDR |
 | `networkPolicy.server.externalHttpsCidr` | `0.0.0.0/0` | Server HTTPS egress (S3, Vault, model provider); restrict as needed |
@@ -687,15 +921,45 @@ target cluster.
 | `networkPolicy.worker.externalHttpsCidr` | `0.0.0.0/0` | Worker HTTPS egress (server via ingress, GitHub); restrict as needed |
 | `networkPolicy.worker.probeIngressFrom` | `[]` | Raw ingress source rules admitted to the worker probe/metrics port when `worker.probe.enabled=true`; required when `monitoring.podMonitor.enabled=true` and `networkPolicy.enabled=true` |
 | `networkPolicy.worker.extraEgress` | `[]` | Raw egress rules appended to the worker policy |
+| `networkPolicy.launcher.externalHttpsCidr` | `0.0.0.0/0` | Launcher HTTPS egress (private `launcher.apiUrl` route and external-spec runtime endpoints); restrict as needed; use `extraEgress` for non-443 private gateway ports/namespaces |
+| `networkPolicy.launcher.probeIngressFrom` | `[]` | Raw ingress source rules admitted to the launcher probe/metrics port when `launcher.probe.enabled=true` |
+| `networkPolicy.launcher.extraEgress` | `[]` | Raw egress rules appended to the launcher policy |
 
-Worker pods deny all ingress by default (unless `networkPolicy.worker.probeIngressFrom` admits
-sources on the probe port) and allow egress only to DNS, the server pods on the server port, and
-HTTPS (plus `worker.extraEgress`). Server pods allow ingress on the server port from worker pods
-and `ingressFrom`, and egress to DNS, Postgres (5432), and HTTPS (443) plus
-`server.extraEgress`. The default Vault and S3 endpoints use HTTPS port 443; if Vault listens on
+Worker and launcher pods deny all ingress by default (unless their optional `probeIngressFrom`
+admits sources on the probe port) and allow egress only to DNS, the server pods on the server port,
+and HTTPS (plus component `extraEgress`). Server pods allow ingress on the server port from worker
+pods, launcher pods when `launcher.enabled=true`, and `ingressFrom`, and egress to DNS, Postgres
+(5432), and HTTPS (443) plus `server.extraEgress`. The default Vault and S3 endpoints use HTTPS port 443; if Vault listens on
 8200 or S3 on another port, add a matching `extraEgress` rule (for example `- to: [{ipBlock: {cidr:
 10.0.0.0/8}}]` with `ports: [{protocol: TCP, port: 8200}]`). Tighten the default `0.0.0.0/0`
 CIDRs for your network before production use.
+
+The server also serves the internal launcher API at `/internal/launcher/**` on the same server port.
+Enable it with `server.workerLaunch.enabled=true` (which injects `MA_WORKER_LAUNCH_*` and
+`MA_WORKER_LAUNCH_CREDENTIAL_FILE` into the server ConfigMap and mounts the credential Secret as a
+read-only `0400` file) and, for in-cluster reconciliation, `launcher.enabled=true`. The chart
+NetworkPolicy admits launcher pods to the server port and admits DNS, the server port, and HTTPS
+from launcher pods, but **Kubernetes NetworkPolicy is L3/L4 only and cannot filter by
+`/internal/launcher/**` path**. The launcher credential is the application-layer boundary on that
+route (`ma_lau_...` bearer only, `no-store` responses). Do not expose `/internal/launcher/**` or
+`/metrics` through the public Ingress or an edge proxy: the chart rejects any
+`ingress.hosts[].paths` entry covering `/internal/launcher`, `/internal`, `/metrics`, or a catch-all
+`/`, including paths normalized by `path.Clean` (for example `/v1/../internal/launcher`), whenever
+`ingress.enabled=true`.
+The chart does not create the private route required by production `launcher.apiUrl`; see the
+production launcher route section above. Outside production only, an empty `launcher.apiUrl` falls
+back to `server.publicBaseUrl` (loopback `http` allowed only there).
+
+**Public Ingress default tightening and migration.** The chart's default `ingress.hosts[]` paths
+changed from a catch-all `/` to explicit `/v1`, `/user-profiles`, `/healthz`, and `/readyz` so the
+public Ingress keeps serving API/SSE traffic and the validation/upgrade script probes without
+exposing `/metrics` or `/internal/launcher/**`. If a custom values file still sets `path: /` (or any
+path covering `/internal/launcher/**` or `/metrics`), rendering fails with a clear error. Migrate to
+the explicit public paths; keep `/healthz` and `/readyz`
+routed on the ingress host for `scripts/validate-production-deployment.sh` and
+`scripts/upgrade-runtide.sh` (or run those checks through a `kubectl port-forward` loopback URL, which
+needs no public exposure). Do not add the private launcher route to `ingress.*`; configure it through
+a separate private gateway/ingress controller as described above.
 
 ## Production validation and upgrades
 
@@ -726,6 +990,23 @@ The repository includes operator scripts for the 1.0 acceptance gates:
   templated by the chart; supply it and its `api_key_env` secrets through `server.extraEnv`
   references to the Secret. The legacy `model.provider`/`model.anthropicBaseUrl` values remain
   wired for single-provider deployments.
+- Launcher provider runtimes and multi-replica launcher storage topology. The chart mounts
+  `launcher.extraVolumes`/`extraVolumeMounts` and a single `workRootVolume`, but does not install
+  container runtimes, host sockets, privileged tools, or per-replica PVCs/StatefulSets for
+  `local-process`/`external-spec` profiles. Launcher HPA, PDB, and PodMonitor resources are not
+  templated; multi-replica launchers must keep identical profiles and discoverable provider
+  resources (for example `external-spec` `list_args`), and must not share a single-writer PVC.
+- Private HTTPS route/gateway for `launcher.apiUrl` (`/internal/launcher/**` to the server Service).
+  The chart does not create or template this route; it must be provided by a VPN/private listener
+  or private ingress controller and must not be the public Ingress. See the production launcher
+  route section above for an nginx/second-Ingress example and verification commands.
+- Launcher-specific checks in `scripts/validate-production-deployment.sh`. The script validates
+  the server and worker Deployments/probes; launcher probes, profiles, and rollout readiness are
+  operator-run (for example `kubectl rollout status deployment/<fullname>-launcher` and the
+  launcher `/healthz`/`/metrics` port) until those checks are added. The chart also does not
+  generate `ma_lau_...` credentials; supply the Secret key(s), rotate with separate server/launcher
+  keys for zero-downtime (or stop/rotate with the shared key), and roll both Deployments after
+  rotation.
 - Multi-region or cross-cluster replication (ADR 0018 defines a single-region first target).
 - Automatic migrations on server startup. Run `ma-server migrate` as a pre-deploy Job or set
   `migrations.enabled=true` for the pre-install/pre-upgrade hook Job (see above).

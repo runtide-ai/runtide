@@ -2,8 +2,13 @@
 
 //! Dream lease renewal, reclaim fencing, cancellation, archive, and isolation.
 
+use std::sync::Arc;
+use std::time::Instant;
+
 use ma_api::ids::{IdPrefix, new_id};
-use ma_server::dream_executor::DreamExecutionOutcome;
+use ma_domain::authorization::IsolationProfile;
+use ma_server::dream_executor::{DreamExecutionOutcome, DreamExecutor, DreamExecutorSummary};
+use ma_server::isolation::{IsolationGuard, IsolationObservation};
 use ma_store::StoreError;
 use ma_store::dream_execution::{DreamOutputIds, MAX_DREAM_CLAIM_ATTEMPTS};
 use ma_store::dreams::NewDream;
@@ -492,5 +497,132 @@ async fn dream_execution_is_workspace_isolated() {
     assert_eq!(
         fetch_dream(&server_b, &pending_b).await["status"],
         "completed"
+    );
+}
+
+/// A replica that has not yet observed a stricter marker skips claiming and
+/// executing Dreams, leaving them pending until the guard observes a match.
+#[tokio::test]
+async fn dream_claims_wait_for_a_matched_isolation_marker() {
+    let server = setup().await;
+    let workspace_id = server.workspace_id.clone();
+    let dream_id = create_dream(&server, json!([]), json!("dream-model"), None).await;
+    let guard = Arc::new(IsolationGuard::new(IsolationProfile::OwnerScoped));
+    let provider = MockProvider::scripted(successful_events("# recovered output"));
+    let executor = DreamExecutor::new(
+        server.store.clone(),
+        provider.resolver(),
+        "test-dream-executor",
+        dream_settings(1),
+        guard.clone(),
+    );
+
+    guard.observe(
+        IsolationObservation::Stale {
+            db_marker: IsolationProfile::OwnerScopedStrict,
+        },
+        Instant::now(),
+    );
+    let now = OffsetDateTime::now_utc();
+    let stale_tick = executor.run_tick(now).await.expect("stale tick");
+    assert_eq!(stale_tick, DreamExecutorSummary::default());
+    let stale_workspace = executor
+        .run_workspace_tick(&workspace_id, now)
+        .await
+        .expect("stale workspace tick");
+    assert_eq!(stale_workspace, DreamExecutorSummary::default());
+    assert_eq!(provider.resolutions(), 0);
+    assert_eq!(provider.calls(), 0);
+    let state = dream_state(&server, &workspace_id, &dream_id).await;
+    assert_eq!(state.status, "pending");
+    assert_eq!(state.lease_owner, None);
+    assert_eq!(state.claim_generation, 0);
+    assert_eq!(state.attempt_count, 0);
+    assert!(state.started_at.is_none());
+
+    guard.observe(
+        IsolationObservation::MarkerWeaker {
+            db_marker: IsolationProfile::WorkspaceShared,
+        },
+        Instant::now(),
+    );
+    let unavailable = executor
+        .run_workspace_tick(&workspace_id, now)
+        .await
+        .expect("unavailable tick");
+    assert_eq!(unavailable, DreamExecutorSummary::default());
+    assert_eq!(provider.resolutions(), 0);
+    assert_eq!(provider.calls(), 0);
+    let state = dream_state(&server, &workspace_id, &dream_id).await;
+    assert_eq!(state.status, "pending");
+    assert_eq!(state.claim_generation, 0);
+    assert_eq!(state.attempt_count, 0);
+    assert_eq!(memory_store_count(&server, &workspace_id).await, 0);
+    assert_eq!(ledger_count(&server, &workspace_id).await, 0);
+    for action in ["dream.fail", "dream.complete", "dream.use"] {
+        assert_eq!(
+            audit_count(&server, &workspace_id, action, Some(&dream_id)).await,
+            0,
+            "no {action} audit while the marker is not matched"
+        );
+    }
+
+    guard.observe(IsolationObservation::Matched, Instant::now());
+    let recovered = executor
+        .run_workspace_tick(&workspace_id, now)
+        .await
+        .expect("recovered tick");
+    assert_eq!(recovered.claimed, 1, "{recovered:?}");
+    assert_eq!(recovered.completed, 1, "{recovered:?}");
+    assert_eq!(provider.resolutions(), 1);
+    assert_eq!(provider.calls(), 1);
+    let dream = fetch_dream(&server, &dream_id).await;
+    assert_eq!(dream["status"], "completed", "{dream}");
+    assert_eq!(memory_store_count(&server, &workspace_id).await, 1);
+}
+
+/// A lease that was already claimed before the guard observed a stricter marker
+/// is abandoned without reading inputs, calling the model, or writing a result.
+#[tokio::test]
+async fn stale_guard_abandons_a_claimed_dream_without_reading_inputs() {
+    let server = setup().await;
+    let workspace_id = server.workspace_id.clone();
+    let dream_id = create_dream(&server, json!([]), json!("dream-model"), None).await;
+    let leases = server
+        .store
+        .claim_dreams_for_workspace(&workspace_id, "owner-a", 30, OffsetDateTime::now_utc(), 10)
+        .await
+        .expect("claim");
+    assert_eq!(leases.len(), 1);
+    let guard = Arc::new(IsolationGuard::new(IsolationProfile::OwnerScoped));
+    guard.observe(
+        IsolationObservation::Stale {
+            db_marker: IsolationProfile::OwnerScopedStrict,
+        },
+        Instant::now(),
+    );
+    let provider = MockProvider::scripted(successful_events("unused"));
+    let executor = DreamExecutor::new(
+        server.store.clone(),
+        provider.resolver(),
+        "test-dream-executor",
+        dream_settings(1),
+        guard,
+    );
+    let outcome = executor
+        .execute_lease(leases[0].clone())
+        .await
+        .expect("execute stale lease");
+    assert_eq!(outcome, DreamExecutionOutcome::Abandoned);
+    assert_eq!(provider.resolutions(), 0);
+    assert_eq!(provider.calls(), 0);
+    let state = dream_state(&server, &workspace_id, &dream_id).await;
+    assert_eq!(state.status, "running");
+    assert_eq!(state.lease_owner.as_deref(), Some("owner-a"));
+    assert_eq!(state.claim_generation, 1);
+    assert_eq!(memory_store_count(&server, &workspace_id).await, 0);
+    assert_eq!(
+        audit_count(&server, &workspace_id, "dream.fail", Some(&dream_id)).await,
+        0
     );
 }

@@ -2,9 +2,12 @@
 
 //! JSON projections for stored resources matching the Anthropic wire shapes.
 
+mod agent;
+
+pub(crate) use agent::agent;
+
 use ma_api::format_timestamp;
 use ma_api::schedule::CronSchedule;
-use ma_store::agents::AgentRecord;
 use ma_store::deployments::{DeploymentRow, DeploymentRunRow};
 use ma_store::environments::EnvironmentRow;
 use ma_store::files::FileRow;
@@ -16,33 +19,6 @@ use ma_store::vaults::{CredentialRow, VaultRow};
 use ma_store::work::{EnvironmentWorkRow, WorkHeartbeat};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
-
-/// Renders an agent or agent version snapshot.
-pub(crate) fn agent(record: &AgentRecord) -> Value {
-    let config = &record.config;
-    let name = if record.name.is_empty() {
-        config.get("name").cloned().unwrap_or(Value::Null)
-    } else {
-        Value::String(record.name.clone())
-    };
-    json!({
-        "type": "agent",
-        "id": record.id,
-        "version": record.version,
-        "name": name,
-        "description": config.get("description").cloned().unwrap_or(json!("")),
-        "model": config.get("model").cloned().unwrap_or(Value::Null),
-        "system": config.get("system").cloned().unwrap_or(json!("")),
-        "tools": config.get("tools").cloned().unwrap_or(json!([])),
-        "mcp_servers": config.get("mcp_servers").cloned().unwrap_or(json!([])),
-        "skills": config.get("skills").cloned().unwrap_or(json!([])),
-        "metadata": config.get("metadata").cloned().unwrap_or(json!({})),
-        "multiagent": config.get("multiagent").cloned().unwrap_or(Value::Null),
-        "created_at": format_timestamp(record.created_at),
-        "updated_at": format_timestamp(record.updated_at),
-        "archived_at": record.archived_at.map(format_timestamp),
-    })
-}
 
 /// Renders an environment.
 pub(crate) fn environment(row: &EnvironmentRow) -> Value {
@@ -261,6 +237,12 @@ pub(crate) fn session_at(
     let active_end = row.archived_at.map_or(now, |archived| now.min(archived));
     let live = row.active_since.filter(|_| row.status == "running");
     let live = live.map_or(0.0, |since| (active_end - since).as_seconds_f64().max(0.0));
+    let mut agent = row.agent_snapshot.clone();
+    if let Some(object) = agent.as_object_mut() {
+        object
+            .entry("execution_identity".to_owned())
+            .or_insert_with(|| json!({"type": "service_account"}));
+    }
     json!({
         "type": "session",
         "id": row.id,
@@ -271,7 +253,8 @@ pub(crate) fn session_at(
         "deployment_id": row.deployment_id,
         "title": row.title,
         "metadata": row.metadata,
-        "agent": row.agent_snapshot,
+        "agent": agent,
+        "async_tools": {"type": "disabled"},
         "resources": resources.iter().map(session_resource).collect::<Vec<_>>(),
         "vault_ids": row.vault_ids,
         "outcome_evaluations": row.outcome_evaluations,
@@ -328,6 +311,7 @@ pub(crate) fn deployment(row: &DeploymentRow) -> Value {
         },
         "environment_id": row.environment_id,
         "vault_ids": row.vault_ids,
+        "async_tools": {"type": "disabled"},
         "initial_events": row.initial_events,
         "resources": row.resources,
         "metadata": row.metadata,

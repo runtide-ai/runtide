@@ -25,6 +25,9 @@ use tokio::time::timeout;
 #[path = "../../../tests/support/mod.rs"]
 mod support;
 
+#[path = "outbox_batch_failure/locking.rs"]
+mod locking;
+
 use support::db::{unique, with_temp_database};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;

@@ -422,15 +422,15 @@ async fn expired_stopping_work_does_not_block_new_work_before_reaper() {
 
         // While the grace window is still open, stopping work blocks both a
         // tool update and admission of fresh work for the session.
+        let access = support::access::SharedAccessFixture::new(workspace_id, "test");
         let blocked_update = store
-            .update_session(
-                workspace_id,
+            .authorized_update_session(
+                &access.as_access(),
                 &session_id,
                 &SessionUpdate {
                     tools: Some(Vec::new()),
                     ..SessionUpdate::default()
                 },
-                "test",
             )
             .await;
         ensure!(
@@ -457,14 +457,13 @@ async fn expired_stopping_work_does_not_block_new_work_before_reaper() {
         .await?;
 
         store
-            .update_session(
-                workspace_id,
+            .authorized_update_session(
+                &access.as_access(),
                 &session_id,
                 &SessionUpdate {
                     tools: Some(Vec::new()),
                     ..SessionUpdate::default()
                 },
-                "test",
             )
             .await
             .expect("expired stopping work must not block session updates");

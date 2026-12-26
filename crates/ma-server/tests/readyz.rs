@@ -38,6 +38,8 @@ fn app_state(store: ma_store::Store) -> AppState {
         oauth_runtime: ma_server::mcp_oauth::OAuthRuntimeConfig::default(),
         harnesses: Arc::new(ma_harness::registry::HarnessRegistry::new()),
         runtime_settings_defaults: ma_server::runtime_settings::RuntimeSettings::default(),
+        isolation_guard: Arc::new(ma_server::isolation::IsolationGuard::default()),
+        worker_launch: ma_server::config::WorkerLaunchConfig::default(),
     }
 }
 
@@ -80,7 +82,10 @@ async fn readyz_returns_200_after_migrations() {
         Some("application/json"),
         "{headers:?}"
     );
-    assert_eq!(body, serde_json::json!({"status": "ready"}));
+    assert_eq!(
+        body,
+        serde_json::json!({"status": "ready", "isolation_profile": "workspace_shared"})
+    );
 }
 
 #[tokio::test]

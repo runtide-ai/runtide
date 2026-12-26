@@ -10,11 +10,13 @@
 
 pub mod error;
 pub mod ids;
+pub mod launcher;
 pub mod media;
 pub mod pagination;
 pub mod resources;
 pub mod schedule;
 pub mod sessions;
+pub mod sharing;
 pub mod work;
 
 pub use error::{ApiError, EnvelopeKind, ErrorBody, ErrorDetails, ErrorEnvelope, ErrorKind};
@@ -24,4 +26,9 @@ pub use resources::{
     AGENT_MEMORY_BETA, DREAMING_BETA, ListParams, MANAGED_AGENTS_BETA, MCP_TUNNELS_BETA,
     PINNED_SDK_ANTHROPIC_VERSION, SUPPORTED_ANTHROPIC_VERSION, format_timestamp,
     is_supported_anthropic_version,
+};
+pub use sharing::{
+    ClaimResourceRequest, CreateShareRequest, ResourceOwnerResponse, ResourceOwnerView,
+    ShareCapabilitiesView, ShareGrantView, ShareListResponse, SharingCapabilities,
+    TransferResourceRequest,
 };

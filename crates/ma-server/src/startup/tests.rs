@@ -39,6 +39,31 @@ fn cli_parses_operational_subcommands_and_serve_default() {
 }
 
 #[test]
+fn cli_parses_global_isolation_profile_relaxation_flag_for_serve_only_dispatch() {
+    let serve = cli_from(&["--allow-isolation-profile-relaxation"]).expect("serve relaxation flag");
+    assert!(serve.allow_isolation_profile_relaxation);
+    assert!(serve.command.is_none());
+
+    let absent = cli_from(&[]).expect("serve default");
+    assert!(!absent.allow_isolation_profile_relaxation);
+
+    let after_command = cli_from(&["doctor", "--allow-isolation-profile-relaxation"])
+        .expect("global flag after subcommand");
+    assert!(after_command.allow_isolation_profile_relaxation);
+    assert!(matches!(
+        after_command.command,
+        Some(startup::Command::Doctor(_))
+    ));
+    assert_eq!(
+        after_command.validate(),
+        Err(startup::CliError::ServeOnlyFlag(
+            "--allow-isolation-profile-relaxation"
+        ))
+    );
+    assert!(serve.validate().is_ok());
+}
+
+#[test]
 fn cli_parses_config_check_and_doctor_with_global_config_flag() {
     let serve = cli_from(&["--config", "/etc/runtide/runtide.toml"]).expect("serve config");
     assert_eq!(serve.config.as_deref(), Some("/etc/runtide/runtide.toml"));

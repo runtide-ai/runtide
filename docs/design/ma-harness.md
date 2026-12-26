@@ -545,7 +545,10 @@ Rules:
 - `render_system` starts with the frozen agent `system` prompt and appends deterministic sections
   in order: the thread's skill catalog (`# Skills` + `<available_skills>`), then attached memory
   stores (`# Memory Stores`). Empty sections are omitted and section bytes are stable across turns
-  for the same inputs so prompt caches keep their prefix.
+  for the same inputs so prompt caches keep their prefix. Each memory store's model-facing
+  `Mount path` renders under the canonical `/workspace` logical root (API `/mnt/notes` renders as
+  `/workspace/mnt/notes`; `/workspace/repo` stays `/workspace/repo`); stored session-resource JSON
+  keeps the API mount path unchanged.
 - `native@1` resolves the executing thread's own declared custom skills per step from the skill
   store: `latest`/absent versions resolve to the latest version alias, numeric versions match the
   worker's request formatting, and version labels or version record ids resolve normally. Built-in
@@ -782,9 +785,12 @@ Rules:
   executed by the server harness with typed error results, and are never dispatched to workers.
 - The `agent_toolset_20260401` built-in tool definitions exposed to the model describe `bash` as
   a persistent shell with optional `restart: boolean` (and `command` required only for a normal
-  non-restart call), matching the pinned SDK/OpenAPI input shape (ADR 0050). The server passes
-  canonical `agent.tool_use` input through unchanged to the worker; shell state, Gone handling,
-  and `restart` belong to the worker sandbox/claim.
+  non-restart call), matching the pinned SDK/OpenAPI input shape (ADR 0050); the bash description
+  states that cwd is the workspace root and that commands use workspace-relative paths or
+  `/workspace/...`, and the `read`/`write`/`edit` `file_path` and `glob`/`grep` `path` properties
+  document the same accepted path forms. The server passes canonical `agent.tool_use` input
+  through unchanged to the worker; shell state, Gone handling, `restart`, and path interpretation
+  belong to the worker sandbox/claim.
 
 ### Multiagent coordinator threads (ADR 0045)
 

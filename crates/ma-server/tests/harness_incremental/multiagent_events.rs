@@ -474,6 +474,15 @@ async fn budget_exhaustion_terminates_child_and_pauses_parent_with_budget_error(
     assert_eq!(list.len(), 2);
     assert_eq!(list[0]["status"], "idle");
     assert_eq!(list[1]["status"], "terminated");
+    let primary_id = list[0]["id"].as_str().expect("primary id");
+    let primary_events = thread_events(&router, &admin_key, &session_id, primary_id).await;
+    assert!(
+        primary_events.iter().any(|event| {
+            event["type"] == "session.thread_status_idle"
+                && event["stop_reason"]["type"] == "budget_reached"
+        }),
+        "budget exhaustion must settle the primary thread through the canonical thread event: {primary_events:?}"
+    );
     let child_id = list[1]["id"].as_str().expect("child id");
     let child_events = thread_events(&router, &admin_key, &session_id, child_id).await;
     assert!(
@@ -499,6 +508,14 @@ async fn budget_exhaustion_terminates_child_and_pauses_parent_with_budget_error(
             .as_str()
             .is_some_and(|text| text.contains("token budget")),
         "{budget_error}"
+    );
+    let usage_event = primary_events
+        .iter()
+        .find(|event| event["type"] == "session.usage")
+        .expect("budget pause emits a session.usage snapshot");
+    assert!(
+        usage_event["usage"]["input_tokens"].as_i64().is_some(),
+        "{usage_event}"
     );
     assert!(primary_events.iter().any(|event| {
         event["type"] == "session.status_idle" && event["stop_reason"]["type"] == "budget_reached"

@@ -4,14 +4,12 @@
 
 use std::collections::HashMap;
 
+use ma_domain::authorization::{AccessScope, ResourceType};
 use serde_json::{Value, json};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 use time::OffsetDateTime;
 
-use super::{
-    NewSessionEvent, SessionStatusWrite, SessionThreadRow, StoreError, THREAD_COLUMNS,
-    format_rfc3339, transition_session_status_tx,
-};
+use super::{NewSessionEvent, SessionThreadRow, StoreError, THREAD_COLUMNS, format_rfc3339};
 use crate::Store;
 
 /// Builds the opaque position key used for `GET /v1/sessions/{id}/threads` pagination.
@@ -82,7 +80,11 @@ pub(crate) fn compute_frozen_thread_stats(
     (active_seconds, stats)
 }
 
-fn thread_terminated_event(thread_id: &str, agent_name: &str, timestamp: &str) -> NewSessionEvent {
+pub(super) fn thread_terminated_event(
+    thread_id: &str,
+    agent_name: &str,
+    timestamp: &str,
+) -> NewSessionEvent {
     let id = format!("sevt_{}", uuid::Uuid::now_v7().simple());
     NewSessionEvent {
         id: id.clone(),
@@ -178,86 +180,27 @@ pub(crate) async fn terminate_child_threads_tx(
     Ok(count)
 }
 
-async fn cancel_thread_execution_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    workspace_id: &str,
-    session_id: &str,
-    thread_id: &str,
-) -> Result<(), StoreError> {
-    sqlx::query(
-        "UPDATE harness_runs \
-         SET state = 'cancelled', runnable = false, wake_reason = NULL, \
-             lease_owner = NULL, lease_expires_at = NULL, \
-             completed_at = COALESCE(completed_at, now()), updated_at = now() \
-         WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 \
-           AND state NOT IN ('completed', 'cancelled', 'failed')",
-    )
-    .bind(workspace_id)
-    .bind(session_id)
-    .bind(thread_id)
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query(
-        "UPDATE harness_tool_calls \
-         SET state = 'cancelled', updated_at = now() \
-         WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 \
-           AND state IN ('pending_confirmation', 'dispatched', 'waiting_custom_result', 'waiting_thread')",
-    )
-    .bind(workspace_id)
-    .bind(session_id)
-    .bind(thread_id)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
 impl Store {
     /// Lists threads for a session: primary first, then children in ascending `spawn_seq`, then id.
     pub async fn list_session_threads(
         &self,
         workspace_id: &str,
         session_id: &str,
+        statuses: &[String],
         after_cursor: Option<&str>,
         limit: i64,
     ) -> Result<Vec<SessionThreadRow>, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        let exists: Option<String> =
-            sqlx::query_scalar("SELECT id FROM sessions WHERE workspace_id = $1 AND id = $2")
-                .bind(workspace_id)
-                .bind(session_id)
-                .fetch_optional(&mut *conn)
-                .await?;
-        if exists.is_none() {
-            return Err(StoreError::NotFound);
-        }
-        let parsed = match after_cursor {
-            Some(cursor) => Some(parse_thread_cursor(cursor)?),
-            None => None,
-        };
-        let (rank, seq, id) = match parsed {
-            Some((rank, seq, id)) => (Some(rank), Some(seq), Some(id)),
-            None => (None, None, None),
-        };
-        sqlx::query_as::<_, SessionThreadRow>(&format!(
-            "SELECT {THREAD_COLUMNS} FROM session_threads \
-             WHERE workspace_id = $1 AND session_id = $2 \
-               AND ($3::int IS NULL OR \
-                    (CASE WHEN parent_thread_id IS NULL THEN 0 ELSE 1 END, \
-                     COALESCE(spawn_seq, 0), id) > ($3, $4, $5)) \
-             ORDER BY (CASE WHEN parent_thread_id IS NULL THEN 0 ELSE 1 END) ASC, \
-                      COALESCE(spawn_seq, 0) ASC, \
-                      id ASC \
-             LIMIT $6"
-        ))
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(rank)
-        .bind(seq)
-        .bind(id)
-        .bind(limit)
-        .fetch_all(&mut *conn)
+        list_session_threads_conn(
+            &mut conn,
+            &AccessScope::All,
+            workspace_id,
+            session_id,
+            statuses,
+            after_cursor,
+            limit,
+        )
         .await
-        .map_err(Into::into)
     }
 
     /// Fetches one session thread.
@@ -268,16 +211,14 @@ impl Store {
         thread_id: &str,
     ) -> Result<SessionThreadRow, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        sqlx::query_as::<_, SessionThreadRow>(&format!(
-            "SELECT {THREAD_COLUMNS} FROM session_threads \
-             WHERE workspace_id = $1 AND session_id = $2 AND id = $3"
-        ))
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(thread_id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or(StoreError::NotFound)
+        get_session_thread_conn(
+            &mut conn,
+            &AccessScope::All,
+            workspace_id,
+            session_id,
+            thread_id,
+        )
+        .await
     }
 
     /// Fetches the primary thread id of a session.
@@ -325,157 +266,86 @@ impl Store {
         .await
         .map_err(Into::into)
     }
+}
 
-    /// Archives a child session thread, cancelling active execution and waking any waiting parent.
-    pub async fn archive_session_thread(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-        thread_id: &str,
-        actor: &str,
-    ) -> Result<SessionThreadRow, StoreError> {
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        let session: Option<(Option<OffsetDateTime>, String, Option<Value>)> = sqlx::query_as(
-            "SELECT archived_at, status, stop_reason FROM sessions \
-             WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let (session_status, session_stop_reason) = match session {
-            None => return Err(StoreError::NotFound),
-            Some((Some(_), _, _)) => {
-                return Err(StoreError::Conflict("session is archived".to_owned()));
-            }
-            Some((None, status, stop_reason)) => (status, stop_reason),
-        };
-        let thread = sqlx::query_as::<_, SessionThreadRow>(&format!(
-            "SELECT {THREAD_COLUMNS} FROM session_threads \
-             WHERE workspace_id = $1 AND session_id = $2 AND id = $3 FOR UPDATE"
-        ))
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(thread_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(StoreError::NotFound)?;
-        if thread.parent_thread_id.is_none() {
-            return Err(StoreError::Conflict(
-                "cannot archive primary thread; archive the session instead".to_owned(),
-            ));
-        }
-        if thread.archived_at.is_some() {
-            tx.commit().await?;
-            return Ok(thread);
-        }
-
-        cancel_thread_execution_tx(&mut tx, workspace_id, session_id, thread_id).await?;
-
-        let now = OffsetDateTime::now_utc();
-        let (active_seconds, stats) = compute_frozen_thread_stats(&thread, now);
-        let row = sqlx::query_as::<_, SessionThreadRow>(&format!(
-            "UPDATE session_threads \
-             SET status = 'terminated', archived_at = $6::timestamptz, stop_reason = NULL, \
-                 active_since = NULL, active_seconds = $4, stats = $5, updated_at = now() \
-             WHERE workspace_id = $1 AND session_id = $2 AND id = $3 \
-             RETURNING {THREAD_COLUMNS}"
-        ))
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(thread_id)
-        .bind(active_seconds)
-        .bind(&stats)
-        .bind(now)
-        .fetch_one(&mut *tx)
-        .await?;
-
-        let primary = Self::primary_thread_id(&mut tx, session_id).await?;
-        let mut next_seq: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE session_id = $1",
-        )
-        .bind(session_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        let ts = format_rfc3339(now);
-        let agent_name = thread_agent_name(&thread.agent_snapshot);
-        let terminated_ev = thread_terminated_event(thread_id, &agent_name, &ts);
-        let mut outcomes = Vec::new();
-        Self::append_event_rows(
-            &mut tx,
-            workspace_id,
-            session_id,
-            &primary,
-            thread_id,
-            &[terminated_ev],
-            &HashMap::new(),
-            &mut next_seq,
-            &mut outcomes,
-        )
-        .await?;
-
-        // Wake the parent run if it has an open delegation waiting on this archived child.
-        sqlx::query(
-            "UPDATE harness_runs hr \
-             SET runnable = true, wake_reason = 'child_thread_archived', updated_at = now() \
-             WHERE hr.workspace_id = $1 AND hr.session_id = $2 \
-               AND hr.state NOT IN ('completed', 'cancelled', 'failed') \
-               AND EXISTS ( \
-                   SELECT 1 FROM harness_tool_calls c \
-                   WHERE c.workspace_id = hr.workspace_id \
-                     AND c.session_id = hr.session_id \
-                     AND c.run_id = hr.id \
-                     AND c.family = 'subagent' \
-                     AND c.state = 'waiting_thread' \
-                     AND c.child_thread_id = $3 \
-               )",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(thread_id)
-        .execute(&mut *tx)
-        .await?;
-
-        let (agg_status, agg_stop, _) = crate::harness::recompute_session_aggregate_tx(
-            &mut tx,
-            workspace_id,
-            session_id,
-            &primary,
-            &session_status,
-            session_stop_reason.as_ref(),
-            None,
-            None,
-            &mut next_seq,
-            &mut outcomes,
-            now,
-        )
-        .await?;
-        let _ = transition_session_status_tx(
-            &mut tx,
-            workspace_id,
-            session_id,
-            &SessionStatusWrite {
-                status: &agg_status,
-                stop_reason: agg_stop.as_ref(),
-                usage: None,
-                outcome_evaluations: None,
-                at: now,
-            },
-        )
-        .await?;
-        Self::notify_session(&mut tx, workspace_id, session_id).await?;
-        self.append_audit(
-            &mut tx,
-            workspace_id,
-            actor,
-            "session_thread.archive",
-            Some("session_thread"),
-            Some(thread_id),
-            "success",
-            None,
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(row)
+pub(super) async fn list_session_threads_conn(
+    conn: &mut PgConnection,
+    scope: &AccessScope,
+    workspace_id: &str,
+    session_id: &str,
+    statuses: &[String],
+    after_cursor: Option<&str>,
+    limit: i64,
+) -> Result<Vec<SessionThreadRow>, StoreError> {
+    if !crate::resource_gate::resource_access_exists(
+        conn,
+        scope,
+        workspace_id,
+        ResourceType::Session,
+        session_id,
+    )
+    .await?
+    {
+        return Err(StoreError::NotFound);
     }
+    let parsed = match after_cursor {
+        Some(cursor) => Some(parse_thread_cursor(cursor)?),
+        None => None,
+    };
+    let (rank, seq, id) = match parsed {
+        Some((rank, seq, id)) => (Some(rank), Some(seq), Some(id)),
+        None => (None, None, None),
+    };
+    sqlx::query_as::<_, SessionThreadRow>(&format!(
+        "SELECT {THREAD_COLUMNS} FROM session_threads \
+         WHERE workspace_id = $1 AND session_id = $2 \
+           AND (cardinality($6::text[]) = 0 OR status = ANY($6)) \
+           AND ($3::int IS NULL OR \
+                (CASE WHEN parent_thread_id IS NULL THEN 0 ELSE 1 END, \
+                 COALESCE(spawn_seq, 0), id) > ($3, $4, $5)) \
+         ORDER BY (CASE WHEN parent_thread_id IS NULL THEN 0 ELSE 1 END) ASC, \
+                  COALESCE(spawn_seq, 0) ASC, \
+                  id ASC \
+         LIMIT $7"
+    ))
+    .bind(workspace_id)
+    .bind(session_id)
+    .bind(rank)
+    .bind(seq)
+    .bind(id)
+    .bind(statuses)
+    .bind(limit)
+    .fetch_all(conn)
+    .await
+    .map_err(Into::into)
+}
+
+pub(super) async fn get_session_thread_conn(
+    conn: &mut PgConnection,
+    scope: &AccessScope,
+    workspace_id: &str,
+    session_id: &str,
+    thread_id: &str,
+) -> Result<SessionThreadRow, StoreError> {
+    if !crate::resource_gate::resource_access_exists(
+        conn,
+        scope,
+        workspace_id,
+        ResourceType::Session,
+        session_id,
+    )
+    .await?
+    {
+        return Err(StoreError::NotFound);
+    }
+    sqlx::query_as::<_, SessionThreadRow>(&format!(
+        "SELECT {THREAD_COLUMNS} FROM session_threads \
+         WHERE workspace_id = $1 AND session_id = $2 AND id = $3"
+    ))
+    .bind(workspace_id)
+    .bind(session_id)
+    .bind(thread_id)
+    .fetch_optional(conn)
+    .await?
+    .ok_or(StoreError::NotFound)
 }

@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! MCP tunnels, encrypted connector tokens, and CA certificate persistence.
-
-use std::fmt;
-
 use serde_json::json;
 use sqlx::{FromRow, Postgres, QueryBuilder};
+use std::fmt;
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
@@ -155,8 +153,9 @@ impl Store {
         token_id: &str,
         token_plaintext: &str,
         kms: &dyn Kms,
-        actor: &str,
+        actor: impl Into<crate::attribution::ResourceAttribution>,
     ) -> Result<TunnelRow, StoreError> {
+        let attribution: crate::attribution::ResourceAttribution = actor.into();
         let active = self.get_or_create_active_dek(workspace_id, kms).await?;
         let aad = Self::tunnel_token_aad(workspace_id, id);
         let (nonce, ciphertext) = seal(&active.key, &aad, token_plaintext.as_bytes())?;
@@ -165,8 +164,8 @@ impl Store {
             "INSERT INTO tunnels \
              (id, workspace_id, domain, display_name, token_id, token_nonce, \
               token_ciphertext, token_encryption_version, token_dek_version, created_at, \
-              updated_at, archived_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, now(), now(), NULL) \
+              updated_at, archived_at, created_by_principal_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, now(), now(), NULL, $9) \
              RETURNING {TUNNEL_COLUMNS}"
         ))
         .bind(id)
@@ -177,13 +176,14 @@ impl Store {
         .bind(&nonce)
         .bind(&ciphertext)
         .bind(active.version)
+        .bind(attribution.created_by_principal_id())
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| map_unique_conflict(error, "tunnel domain is already allocated"))?;
         self.append_audit(
             &mut tx,
             workspace_id,
-            actor,
+            &attribution.audit_actor,
             "tunnel.create",
             Some("tunnel"),
             Some(id),

@@ -6,6 +6,7 @@ metadata:
     {{- include "runtide.labels" . | nindent 4 }}
 data:
   MA_DEPLOYMENT_PROFILE: {{ .Values.deploymentProfile | quote }}
+  MA_ISOLATION_PROFILE: {{ .Values.server.isolationProfile | quote }}
   MA_SERVER_BASE_URL: {{ .Values.server.publicBaseUrl | quote }}
   {{- if .Values.server.enrollmentBaseUrl }}
   MA_ENROLLMENT_BASE_URL: {{ .Values.server.enrollmentBaseUrl | quote }}
@@ -59,4 +60,21 @@ data:
   MA_OTEL_EXPORTER_OTLP_ENDPOINT: {{ .Values.server.observability.otelExporterOtlpEndpoint | quote }}
   MA_OTEL_SERVICE_NAME: {{ .Values.server.observability.otelServiceName | quote }}
   MA_OTEL_SAMPLE_RATE: {{ .Values.server.observability.otelSampleRate | quote }}
+  {{- if .Values.server.workerLaunch.enabled }}
+  MA_WORKER_LAUNCH_ENABLED: "true"
+  MA_WORKER_LAUNCH_CREDENTIAL_FILE: {{ .Values.server.workerLaunch.credentialFile | quote }}
+  MA_WORKER_LAUNCH_DEFAULT_PROFILE: {{ .Values.server.workerLaunch.defaultProfile | quote }}
+  MA_WORKER_LAUNCH_MAX_ACTIVE_PER_WORKSPACE: {{ .Values.server.workerLaunch.maxActivePerWorkspace | quote }}
+  MA_WORKER_LAUNCH_GLOBAL_CAP: {{ .Values.server.workerLaunch.globalCap | quote }}
+  MA_WORKER_LAUNCH_QUEUE_CAP: {{ .Values.server.workerLaunch.queueCap | quote }}
+  MA_WORKER_LAUNCH_FAILURE_THRESHOLD: {{ .Values.server.workerLaunch.failureThreshold | quote }}
+  MA_WORKER_LAUNCH_BACKOFF_INITIAL_MS: {{ .Values.server.workerLaunch.backoffInitialMs | quote }}
+  MA_WORKER_LAUNCH_BACKOFF_MAX_MS: {{ .Values.server.workerLaunch.backoffMaxMs | quote }}
+  MA_WORKER_LAUNCH_LEASE_SECONDS: {{ .Values.server.workerLaunch.leaseSeconds | quote }}
+  MA_WORKER_LAUNCH_PRESENCE_TIMEOUT_SECONDS: {{ .Values.server.workerLaunch.presenceTimeoutSeconds | quote }}
+  MA_WORKER_LAUNCH_SWEEP_SECONDS: {{ .Values.server.workerLaunch.sweepSeconds | quote }}
+  MA_WORKER_LAUNCH_SWEEP_BATCH: {{ .Values.server.workerLaunch.sweepBatch | quote }}
+  MA_WORKER_LAUNCH_CHANGE_LIMIT_PER_MINUTE: {{ .Values.server.workerLaunch.changeLimitPerMinute | quote }}
+  MA_WORKER_LAUNCH_HISTORY_RETENTION_DAYS: {{ .Values.server.workerLaunch.historyRetentionDays | quote }}
+  {{- end }}
   RUST_LOG: {{ .Values.server.logFilter | quote }}

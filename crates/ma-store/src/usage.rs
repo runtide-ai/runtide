@@ -11,6 +11,7 @@ use crate::{Store, StoreError};
 
 mod ledger;
 mod limits;
+mod validate;
 /// Token counts for one model attempt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TokenUsage {
@@ -105,6 +106,9 @@ pub struct WorkspaceLimits {
     pub monthly_token_budget: Option<i64>,
     /// Maximum concurrently active (non-archived, non-terminated) sessions.
     pub max_active_sessions: Option<i32>,
+    /// Maximum concurrently active auto-launched workers; `None` uses the
+    /// deployment default.
+    pub max_active_workers: Option<i32>,
     /// Last update timestamp.
     pub updated_at: OffsetDateTime,
 }
@@ -118,6 +122,8 @@ pub struct WorkspaceLimitsUpdate {
     pub monthly_token_budget: Option<i64>,
     /// Maximum active sessions.
     pub max_active_sessions: Option<i32>,
+    /// Maximum active auto-launched workers.
+    pub max_active_workers: Option<i32>,
 }
 
 /// Result of checking the workspace fixed-window rate limiter.
@@ -385,24 +391,7 @@ impl DailyUsageRaw {
     }
 }
 
-fn validate_limits(update: &WorkspaceLimitsUpdate) -> Result<(), StoreError> {
-    if update.requests_per_minute.is_some_and(|value| value < 0) {
-        return Err(StoreError::Invalid(
-            "requests_per_minute must be zero or greater".to_owned(),
-        ));
-    }
-    if update.monthly_token_budget.is_some_and(|value| value < 0) {
-        return Err(StoreError::Invalid(
-            "monthly_token_budget must be zero or greater".to_owned(),
-        ));
-    }
-    if update.max_active_sessions.is_some_and(|value| value < 0) {
-        return Err(StoreError::Invalid(
-            "max_active_sessions must be zero or greater".to_owned(),
-        ));
-    }
-    Ok(())
-}
+use validate::validate_limits;
 
 fn validate_model_price(price: &ModelPriceUpsert) -> Result<(), StoreError> {
     if price.provider_id.trim().is_empty() {

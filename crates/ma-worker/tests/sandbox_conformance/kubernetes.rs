@@ -137,19 +137,19 @@ async fn kubernetes_sandbox_bash_uses_pod_hardening_and_read_only_mounts() {
         .await
         .expect("write");
     sandbox
-        .register_read_only_root("mnt/memory/ro")
+        .register_read_only_root("/workspace/mnt/memory/ro")
         .await
         .expect("register read-only");
     let (_stop_tx, mut stop) = watch::channel(false);
     let result = sandbox
         .execute(
             "bash",
-            &json!({"command": "touch ran && printf ok"}),
+            &json!({"command": "touch ran && printf ok && printf ' %s' /workspace/native"}),
             &mut stop,
         )
         .await;
     assert!(!result.is_error, "{}", result.content);
-    assert_eq!(result.content, "ok");
+    assert_eq!(result.content, "ok /workspace/native");
     assert!(root.join("ran").exists());
     let specs = runtime.specs();
     assert_eq!(specs.len(), 1, "one persistent Pod created");
@@ -187,6 +187,12 @@ async fn kubernetes_sandbox_bash_uses_pod_hardening_and_read_only_mounts() {
     assert_eq!(
         spec.read_only_mounts[0].mount_path,
         "/workspace/mnt/memory/ro"
+    );
+    assert!(
+        !spec
+            .read_only_mounts
+            .iter()
+            .any(|mount| mount.mount_path.contains("/workspace/workspace"))
     );
     assert!(
         spec.read_only_mounts[0]

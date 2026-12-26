@@ -390,6 +390,24 @@ impl ToolCatalog {
         self.custom.get(name).copied().unwrap_or(false)
     }
 
+    /// Returns the effective non-MCP tool names exposed by this catalog.
+    ///
+    /// Built-in, custom, and coordinator delegation tools are included; MCP tools
+    /// and internal MCP meta-tools are omitted because they depend on runtime
+    /// discovery. Names are deduplicated and sorted deterministically.
+    #[must_use]
+    pub fn effective_tool_names(&self) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        for entry in &self.tools {
+            let name = entry.name();
+            if self.is_mcp(name) || is_mcp_meta_tool_name(name) {
+                continue;
+            }
+            names.insert(name);
+        }
+        names.into_iter().map(str::to_owned).collect()
+    }
+
     /// Evaluates the permission for a built-in tool call.
     ///
     /// Unknown or disabled tools fail closed with [`EvaluatedPermission::Deny`].

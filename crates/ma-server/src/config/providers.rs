@@ -1,16 +1,185 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Typed parsing for `MA_MODEL_PROVIDERS_JSON` and legacy provider fallbacks.
+//! Typed model-provider profiles (`MA_MODEL_PROVIDERS_JSON`) and legacy Anthropic fallbacks.
 
 use std::collections::HashSet;
+use std::fmt;
 
 use ma_provider::{CatalogConfig, ModelProviderProfile, ProviderConfig, ProviderProtocol};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 
-use super::{
-    Config, ConfigError, DEFAULT_MODEL_PROVIDER, ENV_MODEL_PROVIDER, ENV_MODEL_PROVIDERS_JSON,
-};
+use super::ConfigError;
+use super::check::rows::{SettingRow, optional_secret, push_plain, push_secret};
+use super::env::{optional, validate_public_url};
+use super::load::LoadedConfig;
+use super::schema::{SettingSpec, plain};
+use super::validate::{reject_non_loopback_http, require_https};
+
+pub(crate) const ENV_MODEL_PROVIDER: &str = "MA_MODEL_PROVIDER";
+pub(crate) const ENV_MODEL_PROVIDERS_JSON: &str = "MA_MODEL_PROVIDERS_JSON";
+pub(crate) const ENV_MA_ANTHROPIC_API_KEY: &str = "MA_ANTHROPIC_API_KEY";
+pub(crate) const ENV_MA_ANTHROPIC_BASE_URL: &str = "MA_ANTHROPIC_BASE_URL";
+pub(crate) const ENV_ANTHROPIC_API_KEY: &str = "ANTHROPIC_API_KEY";
+pub(crate) const ENV_ANTHROPIC_BASE_URL: &str = "ANTHROPIC_BASE_URL";
+
+const DEFAULT_MODEL_PROVIDER: &str = "anthropic";
+pub(super) const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
+
+/// Model provider routing, profile catalog, and legacy Anthropic settings.
+#[derive(Clone)]
+pub struct ProvidersConfig {
+    /// Default model provider id.
+    pub default_provider: String,
+    /// Effective model provider profiles (ADR 0057).
+    pub profiles: Vec<ModelProviderProfile>,
+    /// Whether `profiles` came from explicit `MA_MODEL_PROVIDERS_JSON`.
+    pub profiles_explicit: bool,
+    /// Anthropic API key (server-side only).
+    pub anthropic_api_key: Option<SecretString>,
+    /// Anthropic Messages base URL.
+    pub anthropic_base_url: String,
+    /// Environment variable that supplied `anthropic_base_url`.
+    pub anthropic_base_url_env: &'static str,
+}
+
+impl fmt::Debug for ProvidersConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProvidersConfig")
+            .field("default_provider", &self.default_provider)
+            .field("profiles", &self.profiles)
+            .field("profiles_explicit", &self.profiles_explicit)
+            .field(
+                "anthropic_api_key",
+                &self.anthropic_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("anthropic_base_url", &self.anthropic_base_url)
+            .finish()
+    }
+}
+
+impl ProvidersConfig {
+    /// Builds the shared provider configuration for inference routing and Models API clients.
+    #[must_use]
+    pub fn provider_config(&self) -> ProviderConfig {
+        if self.profiles_explicit {
+            ProviderConfig::from_profiles(self.default_provider.clone(), self.profiles.clone())
+        } else {
+            ProviderConfig::new(
+                Some(self.default_provider.clone()),
+                self.anthropic_api_key
+                    .as_ref()
+                    .map(|key| key.expose_secret().to_owned()),
+                Some(self.anthropic_base_url.clone()),
+            )
+            .with_providers(self.profiles.clone())
+        }
+    }
+
+    pub(super) fn parse<F>(lookup: &F, deployment_profile: &str) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let (anthropic_base_url, anthropic_base_url_env) =
+            match optional(lookup, ENV_MA_ANTHROPIC_BASE_URL) {
+                Some(value) => (value, ENV_MA_ANTHROPIC_BASE_URL),
+                None => (
+                    optional(lookup, ENV_ANTHROPIC_BASE_URL)
+                        .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.to_owned()),
+                    ENV_ANTHROPIC_BASE_URL,
+                ),
+            };
+        validate_public_url(anthropic_base_url_env, &anthropic_base_url)?;
+        let default_provider = optional(lookup, ENV_MODEL_PROVIDER)
+            .unwrap_or_else(|| DEFAULT_MODEL_PROVIDER.to_owned());
+        let anthropic_api_key = optional(lookup, ENV_MA_ANTHROPIC_API_KEY)
+            .or_else(|| optional(lookup, ENV_ANTHROPIC_API_KEY));
+        let (profiles, profiles_explicit) = parse_profiles(
+            optional(lookup, ENV_MODEL_PROVIDERS_JSON),
+            lookup,
+            deployment_profile,
+            &default_provider,
+            anthropic_api_key.as_deref(),
+            &anthropic_base_url,
+        )?;
+        Ok(Self {
+            default_provider,
+            profiles,
+            profiles_explicit,
+            anthropic_api_key: anthropic_api_key.map(SecretString::from),
+            anthropic_base_url,
+            anthropic_base_url_env,
+        })
+    }
+
+    pub(super) fn validate_runtime(&self, production: bool) -> Result<(), ConfigError> {
+        let parsed =
+            url::Url::parse(&self.anthropic_base_url).map_err(|error| ConfigError::Invalid {
+                name: self.anthropic_base_url_env,
+                reason: error.to_string(),
+            })?;
+        if production {
+            require_https(self.anthropic_base_url_env, &self.anthropic_base_url)
+        } else {
+            reject_non_loopback_http(self.anthropic_base_url_env, &parsed)
+        }
+    }
+
+    pub(super) fn push_rows(&self, rows: &mut Vec<SettingRow>, loaded: &LoadedConfig) {
+        push_plain(
+            rows,
+            loaded,
+            "model_provider",
+            self.default_provider.clone(),
+        );
+        push_plain(
+            rows,
+            loaded,
+            "model_providers_json",
+            format!("{:?}", self.profiles),
+        );
+        push_secret(
+            rows,
+            loaded,
+            "anthropic_api_key",
+            optional_secret(&self.anthropic_api_key),
+        );
+        push_plain(
+            rows,
+            loaded,
+            "anthropic_base_url",
+            self.anthropic_base_url.clone(),
+        );
+    }
+}
+
+pub(crate) const SETTINGS: &[SettingSpec] = &[
+    plain(
+        "model_provider",
+        ENV_MODEL_PROVIDER,
+        "Default model provider id for bare model ids.",
+    ),
+    plain(
+        "model_providers_json",
+        ENV_MODEL_PROVIDERS_JSON,
+        "Provider profiles JSON, including optional catalog discovery blocks decoupled from the inference protocol.",
+    ),
+    SettingSpec {
+        key: "anthropic_api_key",
+        env: ENV_MA_ANTHROPIC_API_KEY,
+        aliases: &[ENV_ANTHROPIC_API_KEY],
+        secret: true,
+        description: "Server-side Anthropic API key; falls back to ANTHROPIC_API_KEY.",
+    },
+    SettingSpec {
+        key: "anthropic_base_url",
+        env: ENV_MA_ANTHROPIC_BASE_URL,
+        aliases: &[ENV_ANTHROPIC_BASE_URL],
+        secret: false,
+        description: "Anthropic Messages base URL; falls back to ANTHROPIC_BASE_URL.",
+    },
+];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,8 +216,7 @@ struct RawCatalog {
     path: Option<String>,
 }
 
-/// Parses provider profiles, returning the effective profiles and whether JSON was explicit.
-pub(super) fn parse<F>(
+fn parse_profiles<F>(
     raw: Option<String>,
     lookup: &F,
     deployment_profile: &str,
@@ -321,24 +489,5 @@ fn invalid(reason: impl Into<String>) -> ConfigError {
     ConfigError::Invalid {
         name: ENV_MODEL_PROVIDERS_JSON,
         reason: reason.into(),
-    }
-}
-
-impl Config {
-    /// Builds the shared provider configuration for inference routing and Models API clients.
-    #[must_use]
-    pub fn provider_config(&self) -> ProviderConfig {
-        if self.model_providers_explicit {
-            ProviderConfig::from_profiles(self.model_provider.clone(), self.model_providers.clone())
-        } else {
-            ProviderConfig::new(
-                Some(self.model_provider.clone()),
-                self.anthropic_api_key
-                    .as_ref()
-                    .map(|key| key.expose_secret().to_owned()),
-                Some(self.anthropic_base_url.clone()),
-            )
-            .with_providers(self.model_providers.clone())
-        }
     }
 }

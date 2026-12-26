@@ -11,6 +11,7 @@ use super::*;
 use crate::sandbox::{HYDRATION_MARKER_PATH, SandboxBindingState};
 
 mod binding;
+mod paths;
 mod shell;
 #[path = "../../../../tests/support/wait.rs"]
 pub(super) mod wait;
@@ -43,7 +44,7 @@ async fn file_tools_round_trip_and_enforce_unique_edit() {
     let result = sandbox
         .execute(
             "write",
-            &json!({"file_path": "/src/a.txt", "content": "hello world\n"}),
+            &json!({"file_path": "/workspace/src/a.txt", "content": "hello world\n"}),
             &mut rx,
         )
         .await;
@@ -56,7 +57,7 @@ async fn file_tools_round_trip_and_enforce_unique_edit() {
     let ranged = sandbox
         .execute(
             "read",
-            &json!({"file_path": "/src/a.txt", "view_range": [1, 1]}),
+            &json!({"file_path": "/workspace/src/a.txt", "view_range": [1, 1]}),
             &mut rx,
         )
         .await;
@@ -496,7 +497,7 @@ async fn read_only_mounts_block_file_tools_and_symlink_targets_but_allow_reads()
     let write = sandbox
         .execute(
             "write",
-            &json!({"file_path": "/mnt/memory/ro/new.md", "content": "nope"}),
+            &json!({"file_path": "/workspace/mnt/memory/ro/new.md", "content": "nope"}),
             &mut rx,
         )
         .await;

@@ -119,6 +119,8 @@ async fn http_lifecycle_outbox_tombstone_and_retention() {
             oauth_runtime: ma_server::mcp_oauth::OAuthRuntimeConfig::default(),
             harnesses: Arc::new(ma_harness::registry::HarnessRegistry::new()),
             runtime_settings_defaults: ma_server::runtime_settings::RuntimeSettings::default(),
+            isolation_guard: Arc::new(ma_server::isolation::IsolationGuard::default()),
+            worker_launch: ma_server::config::WorkerLaunchConfig::default(),
         };
         let router = build_router(state);
         let key = issued.key.clone();

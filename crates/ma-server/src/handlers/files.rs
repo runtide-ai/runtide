@@ -5,20 +5,19 @@
 use axum::Json;
 use axum::body::Body;
 use axum::extract::multipart::{Multipart, MultipartRejection};
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Path, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, Response};
 use bytes::Bytes;
 use ma_api::ApiError;
 use ma_api::ids::{IdPrefix, new_id};
-use ma_domain::AuthContext;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::authz::{PrivacyRead, PrivacyWrite, ScopedRead};
 use crate::error::{ApiFailure, ApiResult};
 use crate::extract::ApiQuery;
-use crate::handlers::{actor, require_read, require_write};
 use crate::render;
 use crate::state::AppState;
 
@@ -50,10 +49,9 @@ async fn content_sha256(bytes: Bytes) -> ApiResult<String> {
 /// `POST /v1/files`
 pub(crate) async fn upload(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyWrite(caller): PrivacyWrite,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> ApiResult<Json<Value>> {
-    require_write(&context)?;
     let mut multipart = multipart
         .map_err(|rejection| ApiFailure(ApiError::InvalidRequest(rejection.body_text())))?;
     let mut uploaded: Option<(String, String, Bytes)> = None;
@@ -83,20 +81,20 @@ pub(crate) async fn upload(
     })?;
     let sha256 = content_sha256(bytes.clone()).await?;
     let file_id = new_id(IdPrefix::File);
-    let blob_key = format!("{}/{}/{}", context.workspace_id.as_str(), sha256, file_id);
+    let blob_key = format!("{}/{}/{}", caller.workspace_id(), sha256, file_id);
     let size_bytes = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
     state.blob.put(&blob_key, bytes).await?;
     let row = match state
         .store
         .create_file(
             &file_id,
-            context.workspace_id.as_str(),
+            caller.workspace_id(),
             &filename,
             &mime_type,
             size_bytes,
             &sha256,
             &blob_key,
-            &actor(&context),
+            caller.attribution(),
         )
         .await
     {
@@ -114,10 +112,9 @@ pub(crate) async fn upload(
 /// `GET /v1/files`
 pub(crate) async fn list(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyRead(caller): PrivacyRead,
     ApiQuery(params): ApiQuery<FileListParams>,
 ) -> ApiResult<Json<Value>> {
-    require_read(&context)?;
     if params.after_id.is_some() && params.before_id.is_some() {
         return Err(ApiFailure(ApiError::InvalidRequest(
             "cannot combine `after_id` and `before_id`".to_owned(),
@@ -138,14 +135,25 @@ pub(crate) async fn list(
         }
         Some(limit) => i64::from(limit),
     };
+    let audit_details = caller.is_owner_scoped().then(|| {
+        json!({
+            "operation": "list",
+            "scope_id": params.scope_id,
+            "after_id": params.after_id,
+            "before_id": params.before_id,
+            "limit": limit,
+        })
+    });
+    let access = caller.access();
     let mut rows = state
         .store
-        .list_files(
-            context.workspace_id.as_str(),
+        .authorized_list_files(
+            &access,
             params.scope_id.as_deref(),
             params.after_id.as_deref(),
             params.before_id.as_deref(),
             limit + 1,
+            audit_details.as_ref(),
         )
         .await?;
     let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -170,28 +178,42 @@ pub(crate) async fn list(
 /// `GET /v1/files/{file_id}`
 pub(crate) async fn get(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    ScopedRead(caller): ScopedRead,
     Path(file_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_read(&context)?;
-    let row = state
-        .store
-        .get_file(context.workspace_id.as_str(), &file_id)
-        .await?;
+    let row = match caller.privacy() {
+        Some(privacy) => {
+            let access = privacy.resource_access();
+            state.store.authorized_get_file(&access, &file_id).await?
+        }
+        None => {
+            state
+                .store
+                .get_file(caller.workspace_id(), &file_id)
+                .await?
+        }
+    };
     Ok(Json(render::file(&row)))
 }
 
 /// `GET /v1/files/{file_id}/content`
 pub(crate) async fn content(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    ScopedRead(caller): ScopedRead,
     Path(file_id): Path<String>,
 ) -> ApiResult<Response<Body>> {
-    require_read(&context)?;
-    let row = state
-        .store
-        .get_file(context.workspace_id.as_str(), &file_id)
-        .await?;
+    let row = match caller.privacy() {
+        Some(privacy) => {
+            let access = privacy.resource_access();
+            state.store.authorized_get_file(&access, &file_id).await?
+        }
+        None => {
+            state
+                .store
+                .get_file(caller.workspace_id(), &file_id)
+                .await?
+        }
+    };
     let bytes = state.blob.get(&row.blob_key).await?;
     super::verify_blob(&bytes, row.size_bytes, &row.sha256)?;
     let mut response = Response::new(Body::from(bytes));
@@ -204,13 +226,13 @@ pub(crate) async fn content(
 /// `DELETE /v1/files/{file_id}`
 pub(crate) async fn delete(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyWrite(caller): PrivacyWrite,
     Path(file_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_write(&context)?;
+    let access = caller.access();
     let row = state
         .store
-        .delete_file(context.workspace_id.as_str(), &file_id, &actor(&context))
+        .authorized_delete_file(&access, &file_id)
         .await?;
     if let Err(error) = state.blob.delete(&row.blob_key).await {
         tracing::warn!(%error, blob_key = %row.blob_key, "failed to delete file blob after record removal");

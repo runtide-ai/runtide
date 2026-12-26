@@ -7,6 +7,7 @@ mod auth;
 mod fence;
 mod heartbeat;
 mod manage;
+mod poll;
 mod queue;
 mod reaper;
 mod types;

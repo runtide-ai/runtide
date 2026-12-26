@@ -1,0 +1,208 @@
+{{- if .Values.launcher.enabled }}
+{{- include "runtide.validateValues" . }}
+{{- $launcher := .Values.launcher }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "runtide.fullname" . }}-launcher
+  labels:
+    {{- include "runtide.labels" . | nindent 4 }}
+    app.kubernetes.io/component: launcher
+spec:
+  replicas: {{ $launcher.replicaCount }}
+  {{- with $launcher.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  {{- if $launcher.progressDeadlineSeconds }}
+  progressDeadlineSeconds: {{ $launcher.progressDeadlineSeconds }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "runtide.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: launcher
+  template:
+    metadata:
+      labels:
+        {{- include "runtide.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: launcher
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- $annotations := merge (dict "checksum/config" (include (print $.Template.BasePath "/configmap-launcher.yaml") . | sha256sum)) $launcher.podAnnotations .Values.podAnnotations }}
+      {{- with $annotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- include "runtide.imagePullSecrets" . | nindent 6 }}
+      serviceAccountName: {{ include "runtide.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      terminationGracePeriodSeconds: {{ $launcher.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml $launcher.podSecurityContext | nindent 8 }}
+      # Directly mounted Secret files receive group read bits when fsGroup is
+      # set, which would fail the launcher's 0600-or-stricter credential check.
+      # Copy the Secret into an emptyDir as a 0400 file owned by the non-root
+      # UID; the launcher container mounts it read-only.
+      initContainers:
+        - name: launcher-credential
+          image: {{ include "runtide.launcherImage" . }}
+          imagePullPolicy: {{ include "runtide.launcherImagePullPolicy" . }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              cp /run/runtide/launcher-secret/credential {{ $launcher.credentialFile | quote }}
+              chmod 0400 {{ $launcher.credentialFile | quote }}
+          securityContext:
+            {{- toYaml $launcher.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: launcher-credential
+              mountPath: {{ dir $launcher.credentialFile | quote }}
+            - name: launcher-credential-source
+              mountPath: /run/runtide/launcher-secret
+              readOnly: true
+      containers:
+        - name: ma-worker-launcher
+          image: {{ include "runtide.launcherImage" . }}
+          imagePullPolicy: {{ include "runtide.launcherImagePullPolicy" . }}
+          args:
+            - ma-worker-launcher
+            - --config
+            - {{ $launcher.configFile | quote }}
+            {{- with $launcher.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if $launcher.probe.enabled }}
+          ports:
+            - name: metrics
+              containerPort: {{ $launcher.probe.port }}
+              protocol: TCP
+          {{- end }}
+          env:
+            - name: MA_LAUNCHER_CONFIG_FILE
+              value: {{ $launcher.configFile | quote }}
+            - name: MA_LAUNCHER_API_URL
+              value: {{ include "runtide.launcherApiUrl" . | quote }}
+            {{- if $launcher.launcherId }}
+            - name: MA_LAUNCHER_ID
+              value: {{ $launcher.launcherId | quote }}
+            {{- else }}
+            - name: MA_LAUNCHER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- end }}
+            - name: MA_LAUNCHER_WORKER_BINARY
+              value: {{ $launcher.workerBinary | quote }}
+            - name: MA_LAUNCHER_CREDENTIAL_FILE
+              value: {{ $launcher.credentialFile | quote }}
+            - name: MA_LAUNCHER_WORK_ROOT
+              value: {{ $launcher.workRoot | quote }}
+            {{- if $launcher.probe.enabled }}
+            - name: MA_LAUNCHER_PROBE_ADDR
+              value: {{ include "runtide.launcherProbeAddr" . | quote }}
+            {{- else }}
+            - name: MA_LAUNCHER_PROBE_ADDR
+              value: ""
+            {{- end }}
+            - name: RUST_LOG
+              value: {{ $launcher.logFilter | quote }}
+            {{- with $launcher.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if $launcher.probe.enabled }}
+          {{- if $launcher.probe.startup.enabled }}
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            failureThreshold: {{ $launcher.probe.startup.failureThreshold }}
+            periodSeconds: {{ $launcher.probe.startup.periodSeconds }}
+          {{- end }}
+          livenessProbe:
+            httpGet:
+              path: {{ $launcher.probe.liveness.path }}
+              port: metrics
+            initialDelaySeconds: {{ $launcher.probe.liveness.initialDelaySeconds }}
+            periodSeconds: {{ $launcher.probe.liveness.periodSeconds }}
+            timeoutSeconds: {{ $launcher.probe.liveness.timeoutSeconds }}
+            failureThreshold: {{ $launcher.probe.liveness.failureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: {{ $launcher.probe.readiness.path }}
+              port: metrics
+            initialDelaySeconds: {{ $launcher.probe.readiness.initialDelaySeconds }}
+            periodSeconds: {{ $launcher.probe.readiness.periodSeconds }}
+            timeoutSeconds: {{ $launcher.probe.readiness.timeoutSeconds }}
+            failureThreshold: {{ $launcher.probe.readiness.failureThreshold }}
+          {{- end }}
+          resources:
+            {{- toYaml $launcher.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml $launcher.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: launcher-config
+              mountPath: {{ dir $launcher.configFile | quote }}
+              readOnly: true
+            - name: launcher-credential
+              mountPath: {{ dir $launcher.credentialFile | quote }}
+              readOnly: true
+            - name: work
+              mountPath: {{ $launcher.workRoot | quote }}
+            {{- with $launcher.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: launcher-config
+          configMap:
+            name: {{ include "runtide.fullname" . }}-launcher
+            items:
+              - key: runtide-launcher.toml
+                path: {{ base $launcher.configFile | quote }}
+        - name: launcher-credential
+          emptyDir: {}
+        - name: launcher-credential-source
+          secret:
+            secretName: {{ default (include "runtide.secretName" .) $launcher.credentialSecret.name | quote }}
+            defaultMode: 0440
+            items:
+              - key: {{ $launcher.credentialSecret.key | quote }}
+                path: credential
+        {{- if eq $launcher.workRootVolume.type "hostPath" }}
+        - name: work
+          hostPath:
+            path: {{ $launcher.workRootVolume.hostPath | quote }}
+            type: {{ $launcher.workRootVolume.hostPathType | quote }}
+        {{- else if eq $launcher.workRootVolume.type "pvc" }}
+        - name: work
+          persistentVolumeClaim:
+            claimName: {{ $launcher.workRootVolume.claimName | quote }}
+        {{- else }}
+        - name: work
+          emptyDir: {}
+        {{- end }}
+        {{- with $launcher.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with $launcher.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $launcher.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $launcher.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $launcher.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

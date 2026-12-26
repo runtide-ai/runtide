@@ -3,6 +3,7 @@
 //! Typed persistence errors and SQL error mapping helpers.
 
 use ma_domain::ErrorCode;
+use ma_domain::authorization::IsolationProfile;
 use thiserror::Error;
 
 use crate::blob::BlobError;
@@ -91,6 +92,21 @@ pub enum StoreError {
     /// Blob store operation failed.
     #[error("blob error: {0}")]
     Blob(String),
+    /// The local isolation profile is weaker than the database marker and the
+    /// explicit startup relaxation flag was not supplied.
+    #[error(
+        "local isolation profile {local} is weaker than the database marker {marker}; \
+         refusing to start without --allow-isolation-profile-relaxation"
+    )]
+    IsolationProfileRegression {
+        /// Profile configured for this process.
+        local: IsolationProfile,
+        /// Profile recorded in the database marker.
+        marker: IsolationProfile,
+    },
+    /// The deployment isolation profile marker row is absent.
+    #[error("deployment isolation profile marker is missing")]
+    IsolationProfileMarkerMissing,
 }
 
 impl StoreError {

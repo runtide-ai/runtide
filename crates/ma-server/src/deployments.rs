@@ -9,6 +9,7 @@ use ma_api::ids::{IdPrefix, new_id};
 use ma_api::resources::run_error_json;
 use ma_api::sessions::parse_deployment_initial_events;
 use ma_store::StoreError;
+use ma_store::attribution::{InheritedOwnership, ResourceAttribution};
 use ma_store::deployments::{DeploymentErrorType, DeploymentRow, DeploymentRunRow};
 use ma_store::kms::Kms;
 use ma_store::sessions::{AgentSelection, NewSession, SessionResourceInput};
@@ -63,11 +64,22 @@ pub async fn execute_deployment_run(
         }
     };
     let registry = ma_harness::registry::HarnessRegistry::new();
+    // The run session belongs to the deployment: the scheduler or triggering actor
+    // records the audit actor, while ownership and creator are inherited so the
+    // background actor never owns what the run creates.
+    let attribution = ResourceAttribution::inherited(
+        actor,
+        InheritedOwnership {
+            owner_subject_type: deployment.owner_subject_type.clone(),
+            owner_subject_id: deployment.owner_subject_id.clone(),
+            created_by_principal_id: deployment.created_by_principal_id.clone(),
+        },
+    );
     match store
         .create_session_with_admission(
             &input,
             kms,
-            actor,
+            attribution,
             |harness_id, harness_version, snapshot| {
                 let driver = registry
                     .resolve(harness_id, harness_version)
@@ -301,18 +313,19 @@ mod tests {
             paused_reason: None,
             revision: 1,
             archived_at: None,
+            owner_subject_type: None,
+            owner_subject_id: None,
+            created_by_principal_id: None,
             created_at: now,
             updated_at: now,
         }
     }
-
     fn event() -> Value {
         json!([{
             "type": "user.message",
             "content": [{"type": "text", "text": "run"}]
         }])
     }
-
     #[test]
     fn maps_session_creation_errors_to_run_error_types() {
         for (error, expected) in [
@@ -382,7 +395,6 @@ mod tests {
         let (kind, _) = build_session_input("ws_test", &invalid_events, &HashMap::new())
             .expect_err("invalid events");
         assert_eq!(kind, DeploymentErrorType::Unknown);
-
         let missing_token = deployment(
             event(),
             json!([{"type": "github_repository", "url": "https://github.com/example/repo.git"}]),

@@ -18,10 +18,12 @@ pub mod registry_loader;
 mod resources;
 mod subagent;
 mod support;
+mod transitions;
 mod web;
 pub mod web_runtime;
 
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -93,9 +95,8 @@ impl From<DriverError> for HarnessError {
     }
 }
 
+pub(super) use ma_harness::step_commit::{DEFAULT_DENY_MESSAGE, UNKNOWN_TOOL_RESULT};
 pub(super) const INTERRUPTED_RESULT: &str = "interrupted: the execution was lost before this tool finished; it was not re-run automatically";
-pub(super) const UNKNOWN_TOOL_RESULT: &str = "Tool outcome unknown: operation may have committed; another attempt requires explicit authorization.";
-pub(super) const DEFAULT_DENY_MESSAGE: &str = "Tool use was denied by the user.";
 pub(super) const ENVIRONMENT_UNAVAILABLE: &str = "Tool execution environment is not available.";
 
 pub(super) enum FencedOutcome<T> {
@@ -321,34 +322,36 @@ impl HarnessRuntime {
         &self.interrupt_hub
     }
 
-    /// Starts pumping session notifications into the interrupt hub.
+    /// Builds the session-notification listener that pumps events into the
+    /// interrupt hub until shutdown.
     ///
-    /// When the listener cannot be established the hub stays not-ready and interrupt
-    /// checks fall back to direct database queries.
-    pub async fn start_interrupt_notifications(
+    /// Returns `None` when subscriptions cannot be established; the hub stays
+    /// not-ready and interrupt checks fall back to direct database queries.
+    /// Callers own the returned future so server shutdown can supervise and join it.
+    pub async fn interrupt_notification_listener(
         &self,
         shutdown: tokio::sync::watch::Receiver<bool>,
-    ) {
+    ) -> Option<impl Future<Output = ()> + Send + 'static> {
         let events = match self.store.subscribe_session_events().await {
             Ok(events) => events,
             Err(error) => {
                 tracing::warn!(%error, "failed to subscribe interrupt notifications; using DB fallback");
-                return;
+                return None;
             }
         };
         let readiness = match self.store.subscribe_listener_readiness().await {
             Ok(readiness) => readiness,
             Err(error) => {
                 tracing::warn!(%error, "failed to subscribe notification readiness; using DB fallback");
-                return;
+                return None;
             }
         };
-        tokio::spawn(interrupt_hub::run_listener(
+        Some(interrupt_hub::run_listener(
             Arc::clone(&self.interrupt_hub),
             events,
             readiness,
             shutdown,
-        ));
+        ))
     }
 
     /// Subscribes to the store's session event wakeups.

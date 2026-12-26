@@ -42,10 +42,37 @@ spec:
       terminationGracePeriodSeconds: {{ .Values.server.terminationGracePeriodSeconds }}
       securityContext:
         {{- toYaml .Values.server.podSecurityContext | nindent 8 }}
+      {{- if .Values.server.workerLaunch.enabled }}
+      # Kubernetes ORs group read onto directly mounted Secret files when
+      # fsGroup is set, which would violate the credential check (mode 0600 or
+      # stricter). Copy the Secret into an emptyDir as a 0400 file owned by the
+      # non-root UID; the server mounts that file read-only.
+      initContainers:
+        - name: launcher-credential
+          image: {{ include "runtide.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              cp /run/runtide/worker-launch-secret/credential {{ .Values.server.workerLaunch.credentialFile | quote }}
+              chmod 0400 {{ .Values.server.workerLaunch.credentialFile | quote }}
+          securityContext:
+            {{- toYaml .Values.server.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: launcher-credential
+              mountPath: {{ dir .Values.server.workerLaunch.credentialFile | quote }}
+            - name: launcher-credential-source
+              mountPath: /run/runtide/worker-launch-secret
+              readOnly: true
+      {{- end }}
       containers:
         - name: ma-server
           image: {{ include "runtide.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.server.extraArgs }}
+          args:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.server.port }}
@@ -148,12 +175,28 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.server.workerLaunch.enabled }}
+            - name: launcher-credential
+              mountPath: {{ dir .Values.server.workerLaunch.credentialFile | quote }}
+              readOnly: true
+            {{- end }}
             {{- with .Values.server.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if .Values.server.workerLaunch.enabled }}
+        - name: launcher-credential
+          emptyDir: {}
+        - name: launcher-credential-source
+          secret:
+            secretName: {{ default (include "runtide.secretName" .) .Values.server.workerLaunch.credentialSecret.name | quote }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.server.workerLaunch.credentialSecret.key | quote }}
+                path: credential
+        {{- end }}
         {{- with .Values.server.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

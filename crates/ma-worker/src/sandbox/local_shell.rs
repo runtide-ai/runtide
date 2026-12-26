@@ -13,6 +13,7 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use super::contract::ToolExecution;
 use super::local::LocalSandbox;
+use super::paths::rewrite_workspace_paths;
 use super::shell::{
     ShellChunk, ShellExitFuture, ShellKiller, ShellOutput, ShellProcess, ShellSpawned, ShellSpawner,
 };
@@ -37,6 +38,20 @@ impl LocalSandbox {
         input: &Value,
         stop: &mut watch::Receiver<bool>,
     ) -> ToolExecution {
+        if let Some(command) = input.get("command").and_then(Value::as_str) {
+            match rewrite_workspace_paths(command, &self.root) {
+                Ok(Some(rewritten)) => {
+                    let mut rewritten_input = input.clone();
+                    rewritten_input["command"] = Value::String(rewritten);
+                    return self
+                        .shell
+                        .bash(self, &rewritten_input, self.options.bash_timeout_ms, stop)
+                        .await;
+                }
+                Ok(None) => {}
+                Err(error) => return ToolExecution::error(error),
+            }
+        }
         self.shell
             .bash(self, input, self.options.bash_timeout_ms, stop)
             .await

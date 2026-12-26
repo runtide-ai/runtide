@@ -19,7 +19,7 @@ impl Store {
         let mut conn = self.scoped_conn(workspace_id).await?;
         let row = sqlx::query_as::<_, WorkspaceLimits>(
             "SELECT workspace_id, requests_per_minute, monthly_token_budget, \
-                    max_active_sessions, updated_at \
+                    max_active_sessions, max_active_workers, updated_at \
              FROM workspace_limits WHERE workspace_id = $1",
         )
         .bind(workspace_id)
@@ -40,20 +40,23 @@ impl Store {
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let row = sqlx::query_as::<_, WorkspaceLimits>(
             "INSERT INTO workspace_limits \
-             (workspace_id, requests_per_minute, monthly_token_budget, max_active_sessions, updated_at) \
-             VALUES ($1, $2, $3, $4, now()) \
+             (workspace_id, requests_per_minute, monthly_token_budget, max_active_sessions, \
+              max_active_workers, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, now()) \
              ON CONFLICT (workspace_id) DO UPDATE SET \
                 requests_per_minute = EXCLUDED.requests_per_minute, \
                 monthly_token_budget = EXCLUDED.monthly_token_budget, \
                 max_active_sessions = EXCLUDED.max_active_sessions, \
+                max_active_workers = EXCLUDED.max_active_workers, \
                 updated_at = now() \
              RETURNING workspace_id, requests_per_minute, monthly_token_budget, \
-                       max_active_sessions, updated_at",
+                       max_active_sessions, max_active_workers, updated_at",
         )
         .bind(workspace_id)
         .bind(update.requests_per_minute)
         .bind(update.monthly_token_budget)
         .bind(update.max_active_sessions)
+        .bind(update.max_active_workers)
         .fetch_one(&mut *tx)
         .await?;
         self.append_audit(

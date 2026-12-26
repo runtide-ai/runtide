@@ -183,6 +183,37 @@ async fn attached_file_is_written_to_its_mount() {
 }
 
 #[tokio::test]
+async fn attached_file_mount_under_workspace_prefix_is_written_once() {
+    let extra = vec![route(
+        "GET",
+        "/v1/files/file_1/content",
+        vec![Reply::Body(200, b"workspace bytes".to_vec())],
+    )];
+    let (_server, outcome, sandbox) = hydrate(
+        "workspace-file",
+        session(
+            json!([{
+                "type": "file",
+                "file_id": "file_1",
+                "mount_path": "/workspace/repo/a.txt"
+            }]),
+            None,
+        ),
+        extra,
+    )
+    .await;
+    assert_eq!(outcome.expect("hydrated"), "terminated");
+    assert_eq!(
+        std::fs::read(sandbox.workdir().join("repo/a.txt")).expect("canonical attachment"),
+        b"workspace bytes"
+    );
+    assert!(
+        !sandbox.workdir().join("workspace").exists(),
+        "/workspace/repo must not become workspace/repo under the root"
+    );
+}
+
+#[tokio::test]
 async fn unknown_resource_type_is_skipped_without_failing_the_session() {
     let (server, outcome, _sandbox) = hydrate(
         "unknown-resource",

@@ -9,6 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Upstream drift fail-closed wire slice: `list_threads` `statuses[]` filtering, `refusal` session
+  and thread stop reasons, `session.usage` budget-pause snapshots, default
+  `execution_identity`/`async_tools` response fields with explicit `aws_role`/enabled-async-tools
+  `400` rejections, and typed web-tool config validation for matching `type`, domain lists,
+  `max_content_tokens`, and `user_location` with runtime domain enforcement. Unsupported newer
+  upstream variants (`permission_policy: auto`, `aws_agentcore_gateway`, S3 skills/resources,
+  `max_uses`) return named `400 invalid_request_error` responses; the pinned OpenAPI snapshot and
+  core `/v1/**` operations are unchanged.
+
+- Environment worker auto-launch (ADR 0067): server-owned desired state and launch history with
+  migrations `0062`–`0064`, launch-bound environment credentials, presence attribution, per-Workspace
+  active worker caps and churn rate lane; Workspace extension routes
+  `PUT /v1/runtide/environments/{id}/worker-desired-state`,
+  `GET /v1/runtide/environments/{id}/worker-status`, and
+  `POST /v1/runtide/environments/{id}/worker-retry` plus `capabilities.worker_launch`; an internal
+  non-Workspace `/internal/launcher/**` API with `ma_lau_...` credential digests, server-issued
+  leases, `no-store` responses, and metrics/doctor diagnostics; the `ma-worker-launcher` reconciler
+  binary (`runtide-launcher.toml`/`MA_LAUNCHER_*`, `local-process` and `external-spec` profiles,
+  per-launch `0600` credential files, work root at `/var/lib/runtide/launcher`, orphan reaper, and
+  `/healthz`/`/metrics` probes); and opt-in Helm `server.workerLaunch.*`/`launcher.*` wiring with a
+  launcher ConfigMap/Deployment, read-only credential Secret mount, work-root volume, and
+  NetworkPolicy. Disabled by default (`MA_WORKER_LAUNCH_ENABLED=false`, `launcher.enabled=false`);
+  pinned `/v1/**` shapes and the official worker protocol are unchanged.
+
 - User-profile enrollment consumption (ADR 0061): public `GET /user-profiles/enrollment/{token}`
   returns the pending minimal profile context without consuming the token, and
   `POST /user-profiles/enrollment/{token}/complete` atomically consumes it once with a
@@ -177,6 +201,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transitions settle intervals atomically, multiagent sessions count the session-running union
   rather than summing threads, archive closes the interval without changing status, and historical
   sessions default to `0.0` with no backfill.
+
+### Changed
+
+- Helm chart default Ingress paths tightened from catch-all `/` to explicit `/v1`,
+  `/user-profiles`, `/healthz`, and `/readyz`: `/healthz`/`/readyz` stay routed so
+  `scripts/validate-production-deployment.sh` and `scripts/upgrade-runtide.sh` probes keep working
+  through the ingress host (or use a `kubectl port-forward` loopback URL), while `/metrics` and
+  `/internal/launcher/**` are not exposed through the public Ingress. Update custom values that
+  relied on `/` before upgrading.
+- Environment worker auto-launch Helm deployment: production `launcher.enabled=true` now requires an
+  explicit HTTPS `launcher.apiUrl` pointing at a reachable private route/gateway that forwards only
+  `/internal/launcher/**` to the server Service (not the public Ingress; the chart does not create
+  it). The launcher credential file must contain exactly one plaintext `ma_lau_...` line, so the
+  shared default Secret key cannot be rotated with append-then-roll; use separate server/launcher
+  keys/Secrets for zero-downtime rotation or accept a brief stop/rotation window. Numeric and
+  boolean launcher values are validated at chart render time.
+
+### Security
+
+- Helm chart Ingress validation now rejects any path covering `/internal/launcher/**` or `/metrics`
+  (including catch-all `/` and paths normalized by `path.Clean` such as `/v1/../internal/launcher`)
+  whenever `ingress.enabled=true`, keeping the internal launcher API and unauthenticated metrics off
+  the public Ingress; NetworkPolicy remains L3/L4 only and does not provide path filtering.
 
 ### Fixed
 

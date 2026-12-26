@@ -18,7 +18,8 @@ This file is for coding agents and contributors. `CLAUDE.md` is a symlink to `AG
 | `crates/ma-provider/`     | Model provider adapter and routing; the only crate that depends on `opencode-ai`.                  |
 | `crates/ma-store/`        | Postgres pool, RLS scoping, migrations under `migrations/`, and persistence modules.              |
 | `crates/ma-server/`       | axum HTTP server: config, routing, middleware, probes, harness runtime, error mapping.             |
-| `crates/ma-worker/`       | Reference environment worker: polling, SSE, resource hydration, and sandbox providers.            |
+| `crates/ma-worker/`       | Reference environment worker: polling, SSE, resource hydration, and sandbox providers.             |
+| `crates/ma-worker-launcher/` | Environment worker auto-launch reconciler: profiles, providers, work root, reaper, probes.      |
 | `docs/`                   | Reference docs describing current behavior.                                                        |
 | `docs/adr/`               | Architecture Decision Records for contracts, schemas, auth, execution.                            |
 | `docs/roadmap.md`         | The only forward-looking document: planned work and its acceptance bar.                            |
@@ -28,7 +29,9 @@ Dependency direction: `ma-tls`, `ma-api`, and `ma-domain` are leaves; `ma-harnes
 `ma-api`, `ma-domain`, `ma-tls`, and `rmcp`; `ma-provider` depends on `ma-harness`; `ma-store`
 depends on `ma-domain` and `ma-tls`; `ma-server` depends on `ma-api`, `ma-domain`, `ma-tls`,
 `ma-store`, `ma-harness`, and `ma-provider`; `ma-worker` depends on `ma-api`, `ma-domain`, and
-`ma-tls` plus transport/OS crates. Never add a dependency that points back toward `ma-server` or
+`ma-tls` plus transport/OS crates; `ma-worker-launcher` depends on `ma-api`, `ma-domain`, and
+`ma-tls` plus transport/OS crates and does not depend on `ma-server`, `ma-store`, `ma-worker`, or
+provider crates. Never add a dependency that points back toward `ma-server` or
 `ma-worker`. Keep `opencode-ai` confined to `ma-provider` behind the ACL described in ADR 0035.
 
 ## Commands
@@ -79,10 +82,10 @@ make run-server   # run ma-server (requires MA_DATABASE_URL)
    it, and never hold a `MutexGuard` across `.await` (denied by lint).
 
 6. **Configuration goes through typed config modules.** Production code reads `std::env::var`
-   only in `ma-server::config` and the `ma-worker` config/CLI boundary; tests may read their
-   required test variables with a file-level `clippy::disallowed_methods` allow. Every env
-   variable read by code must be documented in `.env.example` (`scripts/check-env-example.sh`
-   enforces this).
+   only in `ma-server::config`, the `ma-worker` config/CLI boundary, and
+   `ma-worker-launcher::config` (`env_lookup`); tests may read their required test variables with
+   a file-level `clippy::disallowed_methods` allow. Every env variable read by code must be
+   documented in `.env.example` (`scripts/check-env-example.sh` enforces this).
 
 7. **Never commit secrets.** `.env` is gitignored. Test fixtures use synthetic values and are
    allowlisted narrowly in `.gitleaks.toml` with a reason.

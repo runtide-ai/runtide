@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use sqlx::{FromRow, Postgres, QueryBuilder};
 use time::OffsetDateTime;
 
+use crate::attribution::ResourceAttribution;
 use crate::identity_global::map_identity_function_error;
 use crate::pagination::push_composite_cursor;
 use crate::{Store, StoreError, map_unique_conflict};
@@ -108,13 +109,15 @@ impl Store {
         id: &str,
         workspace_id: &str,
         input: &NewUserProfile,
-        actor: &str,
+        actor: impl Into<ResourceAttribution>,
     ) -> Result<UserProfileRow, StoreError> {
+        let attribution = actor.into();
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let row = sqlx::query_as::<_, UserProfileRow>(&format!(
             "INSERT INTO user_profiles \
-             (id, workspace_id, external_id, name, relationship, trust_grants, metadata) \
-             VALUES ($1, $2, $3, $4, $5, '{{}}'::jsonb, $6) \
+             (id, workspace_id, external_id, name, relationship, trust_grants, metadata, \
+              created_by_principal_id) \
+             VALUES ($1, $2, $3, $4, $5, '{{}}'::jsonb, $6, $7) \
              RETURNING {USER_PROFILE_COLUMNS}"
         ))
         .bind(id)
@@ -123,13 +126,14 @@ impl Store {
         .bind(&input.name)
         .bind(&input.relationship)
         .bind(&input.metadata)
+        .bind(attribution.created_by_principal_id())
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| map_unique_conflict(error, "user profile already exists"))?;
         self.append_audit(
             &mut tx,
             workspace_id,
-            actor,
+            &attribution.audit_actor,
             "user_profile.create",
             Some("user_profile"),
             Some(id),

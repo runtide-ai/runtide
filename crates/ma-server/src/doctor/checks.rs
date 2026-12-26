@@ -4,26 +4,24 @@
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use ma_store::Store;
-use ma_store::StoreConfig;
-use ma_store::StoreError;
-use ma_store::blob::{S3BlobStore, S3Config};
-use ma_store::kms::{LocalKms, VaultTransitConfig, VaultTransitKms};
-use secrecy::ExposeSecret;
+use ma_store::worker_launch::WorkerLaunchStats;
+use ma_store::{Store, StoreError};
 
 use super::DoctorCheck;
 use crate::config::Config;
+use crate::wiring::{
+    BackendConfigError, StoreRole, build_blob_store, build_kms, build_store_config,
+};
 
 pub(crate) async fn check_local_paths(config: &Config) -> DoctorCheck {
-    if config.blob_backend != "local" {
+    if config.storage.blob_backend != "local" {
         return DoctorCheck::pass(
             "local_paths",
             "no local blob directory is required for the configured blob backend",
         );
     }
-    let dir = Path::new(&config.blob_dir);
+    let dir = Path::new(&config.storage.blob_dir);
     let display = dir.display();
     match tokio::fs::metadata(dir).await {
         Ok(metadata) => existing_path_check(dir, &metadata).await,
@@ -145,156 +143,116 @@ async fn find_existing_ancestor(path: &Path) -> Option<(PathBuf, std::fs::Metada
 }
 
 pub(crate) fn check_blob(config: &Config) -> DoctorCheck {
-    match config.blob_backend.as_str() {
-        "local" => DoctorCheck::pass(
+    match build_blob_store(&config.storage) {
+        Ok(_) if config.storage.blob_backend == "local" => DoctorCheck::pass(
             "blob",
-            format!("local blob backend configured for {}", config.blob_dir),
+            format!(
+                "local blob backend configured for {}",
+                config.storage.blob_dir
+            ),
         ),
-        "s3" => check_s3_blob(config),
-        other => DoctorCheck::fail(
+        Ok(_) => DoctorCheck::pass("blob", "s3 blob backend configuration is valid"),
+        Err(BackendConfigError::MissingSettings { backend, env_vars }) => DoctorCheck::fail(
             "blob",
-            format!("unsupported blob backend {other:?}"),
+            format!("{backend} is missing {}", env_vars.join(", ")),
+            "set the missing MA_S3_* variables or `s3_*` config keys, then re-run `ma-server doctor`",
+        ),
+        Err(BackendConfigError::UnsupportedBackend { value, .. }) => DoctorCheck::fail(
+            "blob",
+            format!("unsupported blob backend {value:?}"),
             "set MA_BLOB_BACKEND to local or s3",
         ),
-    }
-}
-
-fn check_s3_blob(config: &Config) -> DoctorCheck {
-    let missing = missing_names(&[
-        ("MA_S3_ENDPOINT", config.s3_endpoint.is_some()),
-        ("MA_S3_BUCKET", config.s3_bucket.is_some()),
-        ("MA_S3_ACCESS_KEY_ID", config.s3_access_key_id.is_some()),
-        (
-            "MA_S3_SECRET_ACCESS_KEY",
-            config.s3_secret_access_key.is_some(),
-        ),
-    ]);
-    if !missing.is_empty() {
-        return DoctorCheck::fail(
-            "blob",
-            format!("s3 blob backend is missing {}", missing.join(", ")),
-            "set the missing MA_S3_* variables or `s3_*` config keys, then re-run `ma-server doctor`",
-        );
-    }
-    let (Some(endpoint), Some(bucket), Some(access_key_id), Some(secret_access_key)) = (
-        &config.s3_endpoint,
-        &config.s3_bucket,
-        &config.s3_access_key_id,
-        &config.s3_secret_access_key,
-    ) else {
-        return DoctorCheck::fail(
-            "blob",
-            "s3 blob backend configuration is incomplete",
-            "set MA_S3_ENDPOINT, MA_S3_BUCKET, MA_S3_ACCESS_KEY_ID, and MA_S3_SECRET_ACCESS_KEY",
-        );
-    };
-    let s3 = S3Config {
-        endpoint: endpoint.clone(),
-        bucket: bucket.clone(),
-        region: config.s3_region.clone(),
-        access_key_id: access_key_id.clone(),
-        secret_access_key: secret_access_key.clone(),
-    };
-    match S3BlobStore::new(s3) {
-        Ok(_) => DoctorCheck::pass("blob", "s3 blob backend configuration is valid"),
-        Err(error) => DoctorCheck::fail(
+        Err(BackendConfigError::BlobInit(error)) => DoctorCheck::fail(
             "blob",
             format!("s3 blob backend configuration was rejected: {error}"),
             "verify MA_S3_ENDPOINT uses https in production (http only for loopback development), and that bucket, region, and credentials are set",
         ),
-    }
-}
-
-pub(crate) fn check_kms(config: &Config) -> DoctorCheck {
-    match config.kms_provider.as_str() {
-        "local" => match &config.kms_master_key {
-            Some(master_key) => {
-                let _kms = LocalKms::new(master_key.expose_secret());
-                DoctorCheck::pass(
-                    "kms",
-                    "local KMS configuration is valid (development only; production requires MA_KMS_PROVIDER=vault)",
-                )
-            }
-            None => DoctorCheck::fail(
-                "kms",
-                "MA_KMS_MASTER_KEY is required when MA_KMS_PROVIDER=local",
-                "set MA_KMS_MASTER_KEY or `kms_master_key` in the config file, or switch to MA_KMS_PROVIDER=vault",
-            ),
-        },
-        "vault" => check_vault_kms(config),
-        other => DoctorCheck::fail(
-            "kms",
-            format!("unsupported KMS provider {other:?}"),
-            "set MA_KMS_PROVIDER to local or vault",
+        Err(error) => DoctorCheck::fail(
+            "blob",
+            format!("blob backend configuration was rejected: {error}"),
+            "verify MA_BLOB_BACKEND and storage settings",
         ),
     }
 }
 
-fn check_vault_kms(config: &Config) -> DoctorCheck {
-    let missing = missing_names(&[
-        ("MA_VAULT_ADDR", config.vault_addr.is_some()),
-        ("MA_VAULT_TOKEN", config.vault_token.is_some()),
-        ("MA_VAULT_TRANSIT_KEY", config.vault_transit_key.is_some()),
-    ]);
-    if !missing.is_empty() {
-        return DoctorCheck::fail(
-            "kms",
-            format!("vault KMS is missing {}", missing.join(", ")),
-            "set the missing MA_VAULT_* variables or `vault_*` config keys, then re-run `ma-server doctor`",
-        );
-    }
-    let (Some(address), Some(token), Some(transit_key)) = (
-        &config.vault_addr,
-        &config.vault_token,
-        &config.vault_transit_key,
-    ) else {
-        return DoctorCheck::fail(
-            "kms",
-            "vault KMS configuration is incomplete",
-            "set MA_VAULT_ADDR, MA_VAULT_TOKEN, and MA_VAULT_TRANSIT_KEY",
-        );
+pub(crate) fn check_worker_launch(config: &Config) -> DoctorCheck {
+    let worker_launch = &config.worker_launch;
+    let state = if worker_launch.enabled {
+        "enabled"
+    } else {
+        "disabled (manual-worker mode)"
     };
-    let vault_config = VaultTransitConfig {
-        address: address.clone(),
-        token: token.clone(),
-        transit_key: transit_key.clone(),
-        namespace: config.vault_namespace.clone(),
+    let message = format!(
+        "worker auto-launch plane is {state} (accepted launcher credentials: {}, default profile: {}, per-workspace cap: {}, global cap: {}, queue cap: {}, lease: {}s, presence timeout: {}s)",
+        worker_launch.accepted_credential_count(),
+        worker_launch.default_profile,
+        worker_launch.max_active_per_workspace,
+        worker_launch.global_cap,
+        worker_launch.queue_cap,
+        worker_launch.lease_seconds,
+        worker_launch.presence_timeout_seconds,
+    );
+    DoctorCheck::pass("worker_launch", message)
+}
+
+pub(crate) fn append_worker_launch_stats(
+    check: &mut DoctorCheck,
+    stats: Option<&WorkerLaunchStats>,
+) {
+    let Some(stats) = stats else {
+        check.message.push_str("; launch statistics unavailable");
+        return;
     };
-    match VaultTransitKms::new(vault_config) {
+    check.message.push_str(&format!(
+        "; launches: requested={}, provisioning={}, online={}, failed={}, stopped={}; stuck requested: {}; stuck cleanup: {}",
+        stats.counts.requested,
+        stats.counts.provisioning,
+        stats.counts.online,
+        stats.counts.failed,
+        stats.counts.stopped,
+        stats.stuck_requested,
+        stats.stuck_cleanup,
+    ));
+}
+
+pub(crate) fn check_kms(config: &Config) -> DoctorCheck {
+    match build_kms(&config.storage) {
+        Ok(_) if config.storage.kms_provider == "local" => DoctorCheck::pass(
+            "kms",
+            "local KMS configuration is valid (development only; production requires MA_KMS_PROVIDER=vault)",
+        ),
         Ok(_) => DoctorCheck::pass("kms", "vault transit KMS configuration is valid"),
-        Err(error) => DoctorCheck::fail(
+        Err(BackendConfigError::MissingSettings { backend, env_vars }) => {
+            if config.storage.kms_provider == "local" {
+                DoctorCheck::fail(
+                    "kms",
+                    "MA_KMS_MASTER_KEY is required when MA_KMS_PROVIDER=local",
+                    "set MA_KMS_MASTER_KEY or `kms_master_key` in the config file, or switch to MA_KMS_PROVIDER=vault",
+                )
+            } else {
+                DoctorCheck::fail(
+                    "kms",
+                    format!("{backend} is missing {}", env_vars.join(", ")),
+                    "set the missing MA_VAULT_* variables or `vault_*` config keys, then re-run `ma-server doctor`",
+                )
+            }
+        }
+        Err(BackendConfigError::UnsupportedBackend { value, .. }) => DoctorCheck::fail(
+            "kms",
+            format!("unsupported KMS provider {value:?}"),
+            "set MA_KMS_PROVIDER to local or vault",
+        ),
+        Err(BackendConfigError::KmsInit(error)) => DoctorCheck::fail(
             "kms",
             format!("vault transit KMS configuration was rejected: {error}"),
             "verify MA_VAULT_ADDR uses https in production (http only for loopback development), and that MA_VAULT_TOKEN and MA_VAULT_TRANSIT_KEY are non-empty",
         ),
+        Err(error) => DoctorCheck::fail(
+            "kms",
+            format!("KMS configuration was rejected: {error}"),
+            "verify MA_KMS_PROVIDER and KMS settings",
+        ),
     }
-}
-
-fn missing_names(entries: &[(&'static str, bool)]) -> Vec<&'static str> {
-    entries
-        .iter()
-        .filter(|(_, present)| !*present)
-        .map(|(name, _)| *name)
-        .collect()
-}
-
-fn doctor_store_config(config: &Config) -> StoreConfig {
-    let mut store_config = StoreConfig::new(config.database_url.expose_secret().to_owned());
-    store_config.listen_database_url = config
-        .database_listen_url
-        .as_ref()
-        .map(|url| url.expose_secret().to_owned());
-    store_config.pool_mode = config.database_pool_mode;
-    store_config.rls_pool_hooks = false;
-    store_config.max_connections = 1;
-    store_config.lock_connections = 1;
-    store_config.acquire_timeout = Duration::from_millis(config.database_acquire_timeout_ms);
-    store_config.statement_timeout = Duration::from_millis(config.database_statement_timeout_ms);
-    store_config.idle_in_transaction_session_timeout =
-        Duration::from_millis(config.database_idle_in_transaction_session_timeout_ms);
-    store_config.max_lifetime = Duration::from_millis(config.database_max_lifetime_ms);
-    store_config.dek_cache_ttl = Duration::ZERO;
-    store_config
 }
 
 fn database_error_message(error: &StoreError) -> String {
@@ -309,8 +267,12 @@ fn database_remediation() -> &'static str {
     "verify MA_DATABASE_URL is a valid postgres:// connection string and that the host, credentials, TLS settings, and network access allow connections"
 }
 
-pub(super) async fn check_database(config: &Config) -> (DoctorCheck, DoctorCheck) {
-    let store = match Store::connect_with_config(doctor_store_config(config)).await {
+pub(super) async fn check_database(
+    config: &Config,
+) -> (DoctorCheck, DoctorCheck, Option<WorkerLaunchStats>) {
+    let store = match Store::connect_with_config(build_store_config(config, StoreRole::DoctorProbe))
+        .await
+    {
         Ok(store) => store,
         Err(error) => {
             return (
@@ -320,6 +282,7 @@ pub(super) async fn check_database(config: &Config) -> (DoctorCheck, DoctorCheck
                     database_remediation(),
                 ),
                 DoctorCheck::skipped("schema", "skipped: database connection unavailable"),
+                None,
             );
         }
     };
@@ -331,27 +294,51 @@ pub(super) async fn check_database(config: &Config) -> (DoctorCheck, DoctorCheck
                 database_remediation(),
             ),
             DoctorCheck::skipped("schema", "skipped: database connection unavailable"),
+            None,
         );
     }
     let connectivity = DoctorCheck::pass(
         "database",
         format!(
             "connected to Postgres (pool mode: {})",
-            config.database_pool_mode.as_str()
+            config.database.pool_mode.as_str()
         ),
     );
-    let schema = match store.schema_up_to_date().await {
-        Ok(true) => DoctorCheck::pass("schema", "database schema is up to date"),
-        Ok(false) => DoctorCheck::fail(
-            "schema",
-            "database schema is not up to date (missing, failed, out-of-order, or checksum-mismatched migrations)",
-            "run `ma-server migrate` with MA_DATABASE_MIGRATE_URL, or set MA_AUTO_MIGRATE=true only in development",
+    let (schema, schema_ok) = match store.schema_up_to_date().await {
+        Ok(true) => (
+            DoctorCheck::pass("schema", "database schema is up to date"),
+            true,
         ),
-        Err(_) => DoctorCheck::fail(
-            "schema",
-            "could not verify database schema readiness",
-            "verify the application role can read _sqlx_migrations and that Postgres connectivity is healthy; run `ma-server migrate` if migrations were not applied",
+        Ok(false) => (
+            DoctorCheck::fail(
+                "schema",
+                "database schema is not up to date (missing, failed, out-of-order, or checksum-mismatched migrations)",
+                "run `ma-server migrate` with MA_DATABASE_MIGRATE_URL, or set MA_AUTO_MIGRATE=true only in development",
+            ),
+            false,
+        ),
+        Err(_) => (
+            DoctorCheck::fail(
+                "schema",
+                "could not verify database schema readiness",
+                "verify the application role can read _sqlx_migrations and that Postgres connectivity is healthy; run `ma-server migrate` if migrations were not applied",
+            ),
+            false,
         ),
     };
-    (connectivity, schema)
+    let stats = if schema_ok {
+        match store
+            .worker_launch_stats("doctor", config.worker_launch.lease_seconds)
+            .await
+        {
+            Ok(stats) => Some(stats),
+            Err(error) => {
+                tracing::debug!(%error, "doctor worker launch stats query failed");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    (connectivity, schema, stats)
 }

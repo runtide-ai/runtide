@@ -111,7 +111,7 @@ pub(crate) async fn create_vault(
             context.workspace_id.as_str(),
             &request.display_name,
             &metadata,
-            &actor(&context),
+            ma_store::attribution::ResourceAttribution::from_context(&context),
         )
         .await?;
     Ok(Json(render::vault(&row)))

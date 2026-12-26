@@ -68,9 +68,9 @@ The surface is enforced by `python3 scripts/check-spec-surface.py` (run as part 
 | Server harness | Pluggable Lane A `HarnessDriver` contract and `HarnessRegistry` (ADR 0036) with built-in `native@1` driver (`subagents: true`, ADR 0045) plus `/v1/runtide/admin/harnesses`, `/v1/runtide/admin/workspaces/harness`, and `/v1/runtide/admin/agents/{agent_id}/harness` management endpoints (zero intrusion on `/v1/agents`). `HarnessRegistry::register` enforces descriptor identity and Lane A `server_loop` invariants and rejects duplicate `(id, version)` registrations; agent creation, update, and Admin harness binding validate `HarnessCapabilities` atomically inside `FOR UPDATE` / `FOR KEY SHARE` transactions; `HarnessRuntime` builds the authoritative `ToolCatalog` itself (drivers never supply tool policies), guards driver steps with a bounded outer timeout, and enforces `validate_session_execution` fail-closed at runtime (including rejecting `multiagent` execution when `subagents` is `false`, while preserving Anthropic `/v1/agents` CRUD storage of `multiagent`). On multiagent `native@1` sessions, coordinators delegate to pinned roster members via the server-internal `delegate_to_agent` tool (depth limit 1, bounded by `MA_MULTIAGENT_MAX_CONCURRENT_THREADS` and `MA_MULTIAGENT_MAX_THREADS_PER_SESSION`), spawning durable per-thread `session_threads` and `harness_runs` with atomic mixed-call commits, wait-state priority (`waiting_confirmation` > `waiting_custom_tool` > `waiting_worker` > `waiting_thread`), thread-scoped context projection and per-thread/aggregate status and usage accounting, targeted vs broadcast interrupts, and shared session `environment_work` lifecycle. Provides durable runs, lease-epoch fencing, recovery, tool confirmation/custom tools, `requires_action`, interrupt (including waking idle `requires_action` turns to close open calls and settle idle `end_turn`, while normal-idle interrupts are no-ops), retries with `retrying`/`exhausted`/`terminal` statuses, deterministic provider context/replay metadata, and SSE live `event_start`/`event_delta` preview frames. For `native@1`, each step's system prompt appends a deterministic `<available_skills>` catalog for the executing thread's own declared custom skills, resolved per thread to name, description, and the worker-aligned `skills/<sanitized-directory>/SKILL.md` location (built-in/unresolvable/conflicting entries skipped, descriptions normalized, XML-escaped, and bounded to 1024 characters, sorted by name/location/description, with no empty section); ACP drivers keep their own context assembly and receive no injected skills catalog. MCP servers use Streamable HTTP; active `mcp_toolset` tools are discovered and exposed as `{server}_{tool}`, permissions follow the toolset config, vault `static_bearer` and `mcp_oauth` credentials inject Bearer auth (proactively refreshing near expiry and refreshing once after a 401/403 initialize failure), and calls emit canonical `agent.mcp_tool_use`/`agent.mcp_tool_result` events. MCP tool discovery uses explicit paginated `tools/list` under one overall deadline and fails closed on deployment-configured limits (`MA_MCP_DISCOVERY_TIMEOUT_SECONDS=30`, `MA_MCP_MAX_LIST_PAGES=64`, `MA_MCP_MAX_TOOLS=2048`, `MA_MCP_MAX_CURSOR_BYTES=65536`, `MA_MCP_MAX_TOOL_NAME_BYTES=256`, `MA_MCP_MAX_TOOL_SCHEMA_BYTES=65536`, `MA_MCP_MAX_CATALOG_BYTES=4194304`, `MA_MCP_MAX_PAGE_RESPONSE_BYTES=8388608`, `MA_MCP_MAX_DESCRIPTION_CHARS=2048`); successful discovery is cached in memory per workspace, canonical server URL, credential binding, and token fingerprint for `MA_MCP_LIST_CACHE_TTL_SECONDS=60` (`0` disables caching), with global LRU caps `MA_MCP_LIST_CACHE_MAX_BYTES=67108864` and `MA_MCP_LIST_CACHE_MAX_ENTRIES=256`; failed discovery is not cached, entries expire or invalidate on authentication failure and credential refresh/rotation, and the cache does not subscribe to `tools/list_changed`; raw JSON/SSE pages are capped before parsing at `max(MA_MCP_MAX_PAGE_RESPONSE_BYTES, 2 * MA_MCP_MAX_CATALOG_BYTES)`, descriptions strip Unicode tag and invisible control characters, normalize whitespace, and truncate by Unicode scalar value, and overlong tool names are rejected rather than renamed. Discovery violations return no partial catalog and surface `mcp_connection_failed_error` with the server name, limit name, and observed value or cap. Configured `AcpBridgeDriver` drivers (`MA_ACP_HARNESSES_JSON`, ADR 0037) are standard Zed ACP v1 JSON-RPC 2.0 clients: `initialize` (integer protocolVersion 1) → `session/new` (absolute `cwd`, `mcpServers: []`) → `session/prompt` (camelCase `sessionId`, text content blocks). Stdio sessions use a full-duplex pump for forward-compatible `session/update` notifications, answer `session/request_permission` with `deny` (default) or explicit `allow_once` and return JSON-RPC `-32601` for unsupported reverse methods such as `fs/*`/`terminal/*`; normal completion sends no `session/cancel`, while cancellation sends standard camelCase `sessionId`. Default capabilities advertise only `server_loop` and `interrupt` (worker tool dispatch, custom/MCP tools, confirmation, subagents, steering, and compaction are false), so agents requiring Runtide-managed tools fail closed on admission. Production requires absolute stdio `cwd`/command plus `MA_ACP_ALLOW_STDIO_IN_PRODUCTION=true`, or public HTTPS HTTP endpoints. |
 | Built-in web tools | `agent_toolset_20260401` `web_fetch` and `web_search` are validated/enabled per toolset configs and executed server-side by the harness (ADR 0044); canonical `agent.tool_use`/`agent.tool_result` events and `harness_tool_calls` family `web` (never worker-dispatched). `web_fetch` enforces SSRF/DNS pinning, redirect, timeout, size, and text content-type limits; `web_search` uses the configured Tavily-compatible backend and fails closed when unconfigured. |
 | Reference worker | `ma-worker` official-protocol worker: poll/ack/heartbeat/stop, claim-bound session token, resumable session event stream, per-thread `SessionToolState` scheduling (unconfirmed `always_ask` calls block only their own thread), optional `session_thread_id` echo on `user.tool_result`, deterministic `user.tool_result` submission with bounded best-effort stop-time result flush (ADR 0055), reclaim replay suppression of unsettled calls from earlier claim generations (ADR 0055), hydration of attached files, deduplicated union of coordinator and resolved multiagent roster custom skills (custom-only hydration: `type: anthropic` entries are skipped with a debug log carrying only `skill_id` and never fetched, malformed entries without `skill_id` are skipped, and version/directory conflicts fail closed; unmodified official SDK/CLI workers hydrate only top-level `session.agent.skills`), memory stores, and `github_repository` clones, read-write memory write-back with CAS preconditions, and sandbox tools (bash in a persistent per-claim shell with cwd/env/background-job state across calls, per-call timeout/cancellation, `restart`, and Gone-until-restart semantics per ADR 0050; read/write/edit/glob/grep with path confinement and newest-first glob ordering). Production uses the container sandbox provider or the Kubernetes Pod sandbox provider (ADR 0043): each claimed work item runs a persistent session container/Pod reused across `bash` tool calls, with the persistent shell bounded to that claim with CPU/memory/PID/disk limits, read-only mounts, and either `none` egress (default, no network) or, for the container provider only, `proxied` egress (per-session internal network with DNS pinned to `127.0.0.1` plus a fixed-port per-session host-side HTTP(S) proxy listener), driven through the Docker API (`bollard`) for the default `docker` runtime and through the runtime CLI for `podman` or absolute-path runtimes. In `proxied` mode the proxy intercepts TLS with an ephemeral per-session CA whose public certificate is mounted read-only at `/run/runtide/ca.pem` and exposed through the standard CA trust variables `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `PIP_CERT` (system trust store unchanged; ADR 0051), enforces the exact host/port allowlist with strict DNS/global-IP checks and pinned addresses, rejects ambiguous request paths and chunked trailers, strips hop-by-hop and client credential headers, and injects host-side credentials resolved from the existing session Git credential endpoint only after destination and SNI/Host validation; redirects are not followed and non-HTTP egress is blocked. Docker internal networking still exposes the host bridge gateway, so `proxied` mode requires the deployment-enforced host/network firewall prerequisite in [ADR 0042](adr/0042-proxied-egress-host-firewall-prerequisite.md), a fixed proxy port (`MA_SANDBOX_CONTAINER_EGRESS_PROXY_PORT`, default `3128`), and `MA_SANDBOX_CONTAINER_EGRESS_HOST_GATEWAY_FIREWALL_ACKNOWLEDGED=true`; worker startup and Helm rendering fail closed without them. Containers carry `runtide.managed`, `runtide.worker_id`, `runtide.work_id`, and `runtide.claim_generation` labels, reuse only an exact active claim, and are reconciled/reclaimed on startup, idle timeout, quota, work completion, stop, lease loss, and shutdown; timeouts/cancellation/exit/transport loss kill the persistent shell and its background jobs while keeping the healthy container/Pod, and further calls are refused until `restart: true`; claim cleanup kills the shell; the local subprocess sandbox stays development-only. |
-| Deployments | Create/list/get/update/archive/pause/unpause/run deployments and list/get deployment runs. Strict wire validation (including cron expression/IANA timezone and reject-unknown-fields), synchronous manual run session creation, encrypted deployment GitHub resource tokens, workspace RLS, and a restart-safe background scheduler with bounded oldest-first catch-up (at most 20 occurrences per deployment per tick), per-occurrence dedupe, deterministic 0-29s jitter, stale-run sweep, and auto-pause on fatal scheduled failures. |
+| Deployments | Create/list/get/update/archive/pause/unpause/run deployments and list/get deployment runs. Strict wire validation (including cron expression/IANA timezone and reject-unknown-fields), synchronous manual run session creation (the run session inherits the deployment's owner pair and recorded creator), encrypted deployment GitHub resource tokens, workspace RLS, and a restart-safe background scheduler with bounded oldest-first catch-up (at most 20 occurrences per deployment per tick), per-occurrence dedupe, deterministic 0-29s jitter, stale-run sweep, and auto-pause on fatal scheduled failures. |
 | Models | Read-only `GET /v1/models` and `GET /v1/models/{model_id}` serve the configured provider profiles (ADR 0057, including its catalog discovery amendment; `MA_MODEL_PROVIDERS_JSON` or legacy Anthropic configuration) with the pinned envelope and `ModelInfo` shape. Optional profile `catalog` blocks (`protocol`, inherited `base_url`/`api_key`/`api_key_env`/`list_models`, openai-compatible `path`) decouple discovery from the inference protocol. Anthropic catalog profiles forward cursor/limit/`beta=true` and return native envelopes unchanged when listing is enabled; OpenAI-compatible catalog profiles query `<base>/v1/models` then `<base>/models` (or an explicit path), continuing only on `404`/`405`/`501`, and normalize `data[]` (preferred), `models[]`, and `models` maps (object, string, or `null` values; string values are display names) to pinned `ModelInfo` objects. Successful catalogs use a 5-minute per-provider cache with ETag revalidation and last-good retention; failures and empty lists never overwrite last-good. Explicit `models` serve as operator fallbacks only on `list_models=false` or when all native endpoints return `404`/`405`/`501`; after all native candidates return those statuses, discovery is negatively cached for a bounded 60-second TTL and repeated list/get requests skip upstream, while without explicit models those statuses return `404 not_found_error` with route-specific messages (`model provider does not support listing models` for list, `model not found` for retrieve), and other failures return typed errors. The optional Runtide `provider=<id>` query selects a profile; model ids stay provider-local single segments. |
-| Dreams | Create/list/get/cancel/archive persisted dreams (`pending`, `running`, `completed`, `failed`, `canceled`) with strict input/model/instruction validation, `memory_store` and `sessions` reference checks, workspace RLS, and audit records. Creation stores a `pending` dream with empty outputs and zero usage; cancel is idempotent for `canceled` and rejects terminal dreams; archive requires a terminal status. A background server executor (ADR 0062, migration `0058_dream_executor_leases.sql`) claims pending or lease-expired running dreams with generation fencing and bounded claim attempts, re-validates and bounds inputs, checks the workspace token budget, calls the configured model without tools, and atomically stores successful output in a new workspace memory store (`/dream.md`) with usage, ledger accounting, and audit; failures record stable bounded dream error types and leave no outputs. Workspace archive cancels non-terminal dreams. The pinned response shape and null `session_id` are unchanged. |
+| Dreams | Create/list/get/cancel/archive persisted dreams (`pending`, `running`, `completed`, `failed`, `canceled`) with strict input/model/instruction validation, `view` input authorization on every referenced `memory_store` and `sessions` input before persisting (invisible `404`, no Dream row on failure), workspace RLS, and audit records. Creation stores a `pending` dream with empty outputs and zero usage; cancel is idempotent for `canceled` and rejects terminal dreams; archive requires a terminal status. A background server executor (ADR 0062, migration `0058_dream_executor_leases.sql`) claims pending or lease-expired running dreams with generation fencing and bounded claim attempts, re-checks the recorded creator's access to every input after claim and before any input read or model call (`dream_authorization_failed` with zero usage and an `authorization_revoked` `dream_executor` audit on denial), re-validates and bounds inputs, checks the workspace token budget, calls the configured model without tools, and atomically stores successful output in a new workspace memory store (`/dream.md`) with usage, ledger accounting, and audit; the output memory store inherits the Dream's owner pair and recorded creator; failures record stable bounded dream error types and leave no outputs. Workspace archive cancels non-terminal dreams. The pinned response shape and null `session_id` are unchanged. |
 | Tunnels and certificates | Control-plane resources and credentials only: tunnel create/list/get/archive, reveal/rotate connector token, and certificate create/list/get/archive. Connector tokens are encrypted at rest with the workspace DEK and AAD and returned only by reveal/rotate with `Cache-Control: no-store`; rotation audit records the optional reason. CA certificates must be a single PEM X.509 certificate without private-key material and must be within their inclusive UTC `notBefore`..`notAfter` validity window at registration time (expired, not-yet-valid, or reversed-window certificates return `400 invalid_request_error`); the server stores the DER SHA-256 fingerprint and expiry, enforces at most two non-archived certificates, and archiving a tunnel archives its certificates. No tunnel data-plane or connector runtime is implemented: generated `t-*.tunnels...` domain values are stored identifiers and do not route MCP traffic. |
 | User profiles | Create/list/get/update profiles, create enrollment URLs, and consume enrollment links. Relationships are `external`, `resold` (requires `name`), or `internal`; metadata enforces 16 pairs/64-character keys/512-character values on create and merge-patch update. Enrollment URLs use a 256-bit random token stored only as SHA-256, expire after 24 hours, are built from the effective enrollment base URL under `/user-profiles/enrollment/{token}`, and return `Cache-Control: no-store`. The effective enrollment base URL comes from `MA_ENROLLMENT_BASE_URL`, falling back to the resolved server base URL (`MA_SERVER_BASE_URL`, falling back to `MA_BASE_URL` when unset or blank, then `http://127.0.0.1:8080`); config loading rejects non-http(s) URLs, credentials, query, and fragment, and the production profile requires https. Issuance revalidates the in-memory base URL as a runtime guard before generating a token or storing a row, returning `500 api_error` for an empty or invalid state value without inserting an enrollment row. Public `GET /user-profiles/enrollment/{token}` returns pending minimal profile context (no workspace id, token hash, profile timestamps, or stored trust grants; `trust_grants` is `{}`) with `expires_at`, without consuming or auditing. Public `POST /user-profiles/enrollment/{token}/complete` atomically sets `consumed_at`, appends audit action `user_profile.enrollment.complete` with actor `public_enrollment`, and returns `{"type":"user_profile_enrollment","status":"completed","user_profile_id","completed_at"}` without modifying profile fields or trust grants. Both public routes require no API key or `anthropic-beta` header, use the shared pre-authentication limiter, return `Cache-Control: no-store`, and map unknown, malformed, expired, consumed, and archived-Workspace tokens to the uniform `404 not_found_error`. Enrollment rows are single-use and expired rows are not pruned automatically. `trust_grants` is a response-only pinned schema field (`BetaUserProfile` requires it; the pinned create/update request bodies have no setter): Runtide stores `{}` at creation and has no path to populate it (no trust-grant issuance, update, or state transitions), so responses return `{}`. |
 | Legacy completions | `POST /v1/complete` validates the pinned legacy completion request shape (`model`, `prompt`, `max_tokens_to_sample`, sampling parameters, metadata, optional `stream: false`) and proxies the configured provider's `/v1/complete` endpoint. Streaming and invalid/unknown fields return `400`. After request validation it checks the workspace monthly token budget and returns `429 rate_limit_error` without calling the provider when the budget is already reached. After a successful provider response it records one `usage_ledger` row priced from workspace `model_prices`, using `session_id` `sys:v1/complete` and attempt id `compl_<workspace id>_<upstream completion id>`; the response shape is unchanged and never includes usage. |
@@ -79,9 +79,35 @@ The surface is enforced by `python3 scripts/check-spec-surface.py` (run as part 
 | Probes | `GET /healthz`, `GET /readyz` (database ping + full migration set, order, and checksum check). |
 | Harness wake recovery | Post-commit work-stop and reaper wakes run after the terminal work transition commits; a failed per-session wake logs a warning without rolling back the finalized work or aborting remaining rows. A background compensation sweep discovers only workspaces with at least one actionable non-runnable parked run and sweeps each in its own scoped transaction with bounded oldest-first batches (`WAKE_RUN_BATCH_LIMIT` = 100 runs per batch, up to `WAKE_RUN_MAX_BATCHES_PER_WORKSPACE` = 10 batches per tick). Durable-state predicates: `waiting_worker` calls whose claim is stopped, generation-mismatched, or heartbeat-expired (live heartbeats are never woken), `waiting_thread` parents whose delegated children are all terminal with no active child run (child `idle` `requires_action` waits stay parked), and `waiting_custom_tool`/`waiting_confirmation` runs whose `waiting_custom_result` call already has its canonical `user.custom_tool_result` event (the custom branch never wakes or relabels `waiting_worker`/`waiting_thread` runs). The sweep is idempotent, woken runs settle through normal idempotent harness recovery, and one workspace failing does not block other workspaces. During parent recovery, child-run wake updates are retried a bounded three times with warnings; if the child still cannot be woken, the recovery pass fails and stays lease-reclaimable instead of parking the parent on an unclaimable child. |
 
-Not implemented: only the 8 `v1/messages` operations remain outside the implemented surface (see
-[`docs/roadmap.md`](roadmap.md) and `python3 scripts/check-spec-surface.py`); OpenAI Agents API
-compatibility is a separate decision. The `production` deployment profile is accepted when Vault
+## Upstream drift fail-closed additions
+
+The pinned OpenAPI snapshot remains `spec/anthropic/openapi.json`; the following additive fields
+are accepted ahead of the next snapshot pin, while unsupported newer upstream variants fail closed
+with `400 invalid_request_error` instead of being silently ignored:
+
+- `GET /v1/sessions/{session_id}/threads` accepts repeated `statuses[]` filters (`running`, `idle`,
+  `rescheduling`, `terminated`); unknown filters or query parameters return `400`.
+- Session and thread idle events may carry `stop_reason: {"type": "refusal"}` when a model turn
+  ends with a content-filter or explicit refusal finish. Budget-pause commits emit `session.usage`
+  with the cumulative usage snapshot before `session.status_idle`.
+- Agent responses expose `execution_identity: {"type": "service_account"}`, and session/deployment
+  expose `async_tools: {"type": "disabled"}`. Requests accept `service_account` execution identity
+  and disabled async tools; `aws_role` execution identity and enabled async tools return a named
+  `400 invalid_request_error`.
+- `agent_toolset_20260401` per-tool configs validate the typed web fields: optional matching
+  `type`, `allowed_domains` / `blocked_domains` (1-64 plain hostnames, no IPs/wildcards/ports;
+  `web_search` may carry a path suffix, `web_fetch` may not), `web_fetch.max_content_tokens`, and
+  `web_search.user_location` (`type: "approximate"`, uppercase country code, at least one location
+  field). Web fetches and search results enforce the configured domain lists, including redirects.
+  Unsupported upstream variants (`permission_policy.type = "auto"`, `aws_agentcore_gateway`,
+  S3 skills/resources, `max_uses`) return a named `400 invalid_request_error`.
+
+Not implemented relative to the pinned snapshot: only the 8 `v1/messages` operations remain outside
+the implemented pinned surface (see [`docs/roadmap.md`](roadmap.md) and
+`python3 scripts/check-spec-surface.py`); newer upstream additions beyond the fail-closed subset
+above (for example `multiagent_20261001`, session/deployment list-cost budgets,
+`memory_toolset_20261030`, MCP elicitation, dynamic workflow runs) remain planned. OpenAI Agents
+API compatibility is a separate decision. The `production` deployment profile is accepted when Vault
 Transit KMS + S3 blobs (server) and the container sandbox + https server URL (worker) are
 configured, with https required for the server public base URL, OIDC issuer/JWKS, Vault, S3,
 OTLP, and `MA_WEB_SEARCH_ENDPOINT` endpoints; the local KMS, local blob directory, and local subprocess sandbox remain
@@ -144,11 +170,165 @@ identity/workspace/membership routes may add `error.details.error_code` (for exa
 `human_identity_required`, `context_credential_required`, and `user_rate_limited`) without changing
 the envelope or pinned `/v1/**` wire shapes.
 
+The resource sharing, transfer, and claim extension routes add these codes on the same envelope:
+`403 permission_error` + `resource_not_shared` (a visible resource where the caller lacks the
+`share` action for grant management or transfer) and `403 permission_error` + `claim_not_allowed`
+(an ordinary member claiming an owner-null resource); `400 invalid_request_error` +
+`invalid_grantee`, `invalid_role_ref`, `invalid_expires_at`, `grant_limit_exceeded`,
+`workspace_members_grant_forbidden`, and `invalid_transfer_target`; `409 conflict_error` +
+`resource_not_owned` (grant create, grant revoke, or transfer on an owner-null resource) and
+`resource_already_owned` (claim on an owned or orphaned resource). Invisible and cross-Workspace
+resources keep the existing uncoded `404 not_found_error`, and the existing
+`workspace_archived`/role envelopes keep their priority.
+
+The deployment isolation profile guard adds two `503 api_error` codes on the existing envelope:
+`error.details.error_code = "isolation_profile_stale"` when a live process observes a database
+marker stricter than its configured profile, and
+`error.details.error_code = "isolation_profile_unavailable"` when marker reads cannot confirm a
+match (two consecutive read failures or 15 seconds without a successful matching read, whichever
+comes first, or a confirmed marker weaker than the startup profile). Protected human and Workspace
+API-key `/v1/**` requests fail closed with these codes; worker environment-key routes,
+session-token routes, public enrollment routes, `/healthz`, and `/metrics` are exempt from the
+additional guard, while `/readyz` reflects the guard and returns 503 when stale or unavailable.
+Authentication failures keep their existing errors.
+
 ## Contract notes
 
 The contract references for planned surfaces and acceptance are defined by the ADRs, not by this
 page:
 
+- Deployment isolation profile (Runtide extension): `MA_ISOLATION_PROFILE` accepts
+  `workspace_shared` (default), `owner_scoped`, or `owner_scoped_strict` in every deployment
+  profile; invalid values fail configuration loading/startup, `config check` and `doctor` print the
+  effective value, and no API or Workspace runtime setting can change it. Startup reconciles the
+  value with the deployment-global `deployment_isolation_profile` marker and refuses a weaker
+  profile without `--allow-isolation-profile-relaxation` (recorded in marker
+  `previous_profile`/`relaxed_at` and operational logs, not `audit_log`). A background heartbeat
+  gates protected `/v1/**` human and Workspace API-key requests and `/readyz` with the
+  `isolation_profile_stale`/`isolation_profile_unavailable` `503` codes above, and `/metrics`
+  exposes `runtide_isolation_profile{profile="..."} 1` and
+  `runtide_isolation_profile_matches_db_marker`; `/healthz` stays `{"status":"ok"}` without profile
+  disclosure. `/readyz` includes `isolation_profile` when ready. `GET /v1/runtide/context`
+  capabilities add `isolation_profile` (string), `isolation_read_path_enforced` (`true`),
+  `sees_others_resources` (`true` for `workspace_shared`, `false` for `owner_scoped` and
+  `owner_scoped_strict`), and `sharing` (shareable resource types, grantee types, built-in resource
+  roles, `workspace_members_grants`, and the active-grant limits; see the sharing/transfer/claim
+  note below). The heartbeat reads the marker with the background database role: if
+  that role is unavailable, `/readyz` drains after the grace window and protected
+  human/Workspace-key requests fail closed with `isolation_profile_unavailable`, while exempt
+  environment-key/session-token data-plane traffic, public enrollment, and operational probes keep
+  their own capability/claim and database-failure semantics without the additional guard error.
+  Dream create input validation, Dream executor creator re-checks, Dream output / deployment
+  run-session ownership inheritance, session and deployment mount target validation,
+  shared-session attachment isolation, and session artifact ownership inheritance are enforced as
+  documented below. Owner-scoped authorization covers the five privacy resource families:
+  sessions (including events, SSE, threads, and session resources), files, memory stores and their
+  memories/versions, dreams, and deployments plus deployment runs (which inherit the parent
+  deployment predicate).
+- Owner-scoped resource authorization (Runtide extension): no pinned `/v1/**` response, request,
+  or SSE shape changes. In `owner_scoped` and `owner_scoped_strict`, the existing session, file,
+  memory store/memory/version, dream, and deployment/deployment-run routes apply ownership, grant,
+  implicit admin override, and break-glass visibility while keeping Workspace RBAC as the upper
+  bound: list results are filtered before the existing cursor or limit+1 pagination logic, and
+  invisible or cross-Workspace resources return the existing `404 not_found_error`. Visible
+  resources lacking an action return `403 permission_error` (`resource_not_shared` for share and
+  transfer refusals, `claim_not_allowed` for ordinary-member claims; see the sharing note below).
+  `owner_scoped_strict` accepts the
+  Runtide headers `x-runtide-break-glass: true` and
+  `x-runtide-break-glass-reason` (trimmed non-empty, at most 256 bytes); missing or invalid values
+  are ignored without a `400`. Structured authorization audit uses `outcome` `allow`/`deny`,
+  `isolation_action` `owner_view`/`break_glass`/`access_denied` (for visible denials), and `reason`
+  `owner`/`grant`/`admin_override`/`break_glass`; owner self-access, owner-null normal Workspace
+  access, and invisible `404` probes are not audited. Grant revocation and member removal apply at
+  request granularity: already open SSE streams are not proactively terminated in this release.
+  Worker environment-key, session-token, and claim-bound routes keep their existing raw store and
+  capability semantics. `POST /v1/dreams` validates `view` on every referenced input memory store
+  and session under the current profile and facts before persisting the Dream: invisible or
+  cross-Workspace inputs return `404 not_found_error` with no Dream row or execution work, a
+  visible input lacking the action returns `403 permission_error`, and a visible archived memory
+  store keeps its existing `400 invalid_request_error` after visibility is settled. After claiming
+  a lease and before reading input content or calling the model, the Dream executor re-checks the
+  recorded creator (active non-disabled human member, non-disabled service account, or null creator
+  only over owner-null inputs) with `view` on every input under the current profile; a failure
+  marks the Dream `failed` with error type `dream_authorization_failed`, zero usage, no output, and
+  an `authorization_revoked` `dream_executor` denial audit in the same fence, and a passed re-check
+  lets the in-flight job complete under normal lease/cancel rules. A completed Dream's output
+  memory store inherits the Dream's owner pair and `created_by_principal_id`; a deployment run
+  session inherits the deployment's owner pair and `created_by_principal_id` instead of the
+  scheduler or invoking actor; owner-null parents produce owner-null children, and executors,
+  schedulers, and workers never become owners. `POST /v1/sessions` resource entries and
+  `POST /v1/sessions/{id}/resources` validate the caller's action on each file or memory-store
+  target inside the mutation transaction before any row is written: file and `read_only` memory
+  mounts require `view`, `read_write` and default memory mounts require `use`, invisible or
+  cross-Workspace targets return `404 not_found_error`, visible targets lacking the action return
+  `403 permission_error`, and rejected requests create no session or resource row; GitHub
+  repository resources have no target privacy ACL. Deployment resource configuration validates the
+  same target actions on create and resource replacement. Grant, admin override, and break-glass
+  allows on mount targets write structured target audit rows in the mutation transaction while
+  owner self and owner-null access are not audited. In owner-scoped profiles, session resource
+  lists, point reads, and embedded session `resources` arrays require the caller's independent
+  `view` on each attached file or memory store: hidden attachments are omitted from filtered
+  pagination and point reads return `404 not_found_error`, GitHub attachments follow session
+  visibility, target grants take effect immediately, and session grants never cascade. Files and
+  memory stores created through a session or worker context inherit the session's owner pair and
+  recorded creator (`Store::session_artifact_attribution`); owner-null sessions produce owner-null
+  artifacts and workers, executors, and schedulers never become owners. The pinned wire adds no
+  session-token or worker file/memory-store creation route; session tokens keep their existing
+  attached-file read and mounted memory read/write allowlist. Writing into an existing
+  shared memory store with `use` keeps the store's owner pair and creator unchanged. Worker
+  environment-key queue routes and claim-bound session-token allowlists, fencing, and raw
+  hydration keep their existing semantics in every profile, including full attachment hydration.
+  Accepted boundaries: already-open SSE streams are not proactively terminated on grant revocation
+  or member removal (revocation is request-granularity for new requests, reconnects, and
+  list/get); there is no session-scoped output artifact route; sharing a session does not cascade
+  grants to attached resources; background execution re-checks use the recorded principal without
+  key-level provenance; and existing attachments remain claim-bound for worker hydration until
+  removed. `workspace_shared` keeps its existing behavior and wire output unchanged.
+- Resource sharing, transfer, and claim (Runtide extension): every route is a literal path under
+  `/v1/runtide/**` for the five privacy families —
+  `GET`/`PUT /v1/runtide/{sessions,files,memory_stores,dreams,deployments}/{id}/shares`,
+  `DELETE .../{id}/shares/{grant_id}`, `POST .../{id}/transfer`, and `POST .../{id}/claim`. No
+  pinned `/v1/**` route, response body, event, or SSE shape changes. Request bodies are strict
+  (`deny_unknown_fields`): `PUT` accepts `grantee_type` (`principal` or `workspace_members`),
+  `grantee_id`, `role_ref` (`builtin:viewer`/`builtin:operator`/`builtin:editor`/`builtin:manager`),
+  and an optional RFC 3339 `expires_at`; `transfer` accepts `target_principal_id`; `claim` accepts
+  `{}`. `GET` returns `resource_type`, `resource_id`, the typed `owner` pair or `null`, the caller's
+  `capabilities` (`view`, `use`, `edit`, `delete`, `share`, `transfer`, `claim`), and the active
+  grants ordered by creation time; revoked and expired grants are not listed. `PUT` returns the
+  active grant view and is idempotent for an identical active grant; a role change revokes the old
+  row and inserts a new one in one transaction. `DELETE` returns `204 No Content` and is idempotent,
+  preserving the first revocation metadata; a later grant to the same grantee always gets a new grant
+  id. `transfer` changes only the owner pair (the recorded creator and grants are untouched) and
+  requires an active `user`/`service_account` principal in the same Workspace. `claim` only applies
+  to an owner-null resource and is allowed for the recorded active creator or a Workspace
+  owner/admin. Grant management and transfer require the `share` action (owner, a `share`-granting
+  role grantee, or an audited admin override/`owner_scoped_strict` break-glass); the share view on an
+  owner-null resource falls back to ordinary resource visibility so eligible callers can see
+  `capabilities.claim`. Active grants are capped at 64 per resource and 256 per grantee in a
+  Workspace, counted before insert with no side effects on refusal; `workspace_members` grantees are
+  limited to `builtin:viewer`/`builtin:operator` and are rejected on owned resources in
+  `owner_scoped_strict`. Grant creation/role change/revocation, transfer, and claim each write
+  structured audit in the same transaction (`grant.created`, `grant.revoked`, `owner.transferred`,
+  `owner.claimed`, with `reason` `owner`/`grant`/`admin_override`/`break_glass`). Member removal and
+  principal disablement revoke, in the same transaction and in the documented lock order, the active
+  grants on the principal's owned resources and the grants the principal holds; the resources keep
+  their original owner pair and become orphaned (invisible to ordinary members, still
+  viewable/archivable/deletable/transferable by an audited admin, never claimable).
+- Session effective tools (Runtide extension): `GET
+  /v1/runtide/sessions/{session_id}/effective-tools` is an additive literal route outside the
+  pinned OpenAPI surface that adds no pinned `/v1/**` request, response, event, or SSE changes. It
+  follows the standard `/v1` authentication and `managed-agents-2026-04-01` beta-header rules,
+  requires `workspace_read`/`ResourceRead`, and rejects environment keys and claim-bound session
+  tokens. Owner-scoped visibility applies: unknown, cross-Workspace, and invisible sessions return
+  `404 not_found_error`. The response is `{"type": "session_effective_tools", "session_id":
+  "...", "tools": [{"name": "<tool>", "kind": "builtin"|"custom"}], "mcp_servers": [...],
+  "latest_manifest": null | {...}}`. `tools` lists only enabled built-in and custom tools from the
+  session agent snapshot sorted by name (MCP tools are runtime-discovered and summarized by
+  `latest_manifest.tool_count`); `mcp_servers` is the deduplicated sorted snapshot declaration;
+  `latest_manifest` maps the newest `harness_model_attempts` row and its request manifest to
+  `provider_id`, `wire_model`, `message_count`, `tool_count`, `tools_sha256`, `system_sha256`,
+  `state`, and `started_at` (missing manifest fields are `null`) and never returns provider state,
+  usage, or error details.
 - SSE streams support the resume extension (`?replay=1` and `Last-Event-ID: <seq>`) on session and
   thread event streams; without either, the default stream delivers only events emitted after open.
   A session event stream closes after delivering `session.status_terminated`; a stream opened for an
@@ -199,6 +379,98 @@ page:
   deployment-default OAuth timeout. The endpoint is outside the pinned
   Claude Managed Agents OpenAPI surface and worker protocol, follows the normal `/v1` beta-header
   rule, accepts workspace API keys/OIDC, and denies session and environment keys.
+- Environment worker auto-launch (Runtide extension, ADR 0067): `PUT
+  /v1/runtide/environments/{environment_id}/worker-desired-state` (`workspace_write` +
+  `ResourceWrite`), `GET /v1/runtide/environments/{environment_id}/worker-status`
+  (`ResourceRead`), and `POST /v1/runtide/environments/{environment_id}/worker-retry`
+  (`ResourceWrite`) are additive literal routes outside the pinned OpenAPI surface; pinned
+  `/v1/**` environment, worker, and work protocol shapes are unchanged. Workspace API keys and
+  OIDC members with the required permission reach these routes under the normal `/v1` beta-header
+  rule; environment keys, session tokens, and invalid launcher-family credentials are rejected
+  (`403 permission_error` or `401 authentication_error`), and unknown or cross-Workspace
+  Environments return `404 not_found_error`. `PUT` accepts `{"desired_state": "running"|"stopped",
+  "profile": "<opaque>"}` where `profile` is optional/`null` (defaults to
+  `MA_WORKER_LAUNCH_DEFAULT_PROFILE`) and must match `^[a-z0-9][a-z0-9._-]{0,63}$`; it returns
+  `environment_id`, `desired_state`, `profile`, and a monotonic `revision`. An equivalent `PUT`
+  does not increment the revision, create a launch row, or emit audit; a profile or desired-state
+  change increments the revision once and supersedes the prior launch in the same transaction.
+  `POST .../worker-retry` accepts `{}` and returns the same shape as `worker-status`; it is
+  idempotent while a launch is `requested`/`provisioning`/`online`, conflicts when desired state is
+  `stopped` or absent (`409 conflict_error` + `worker_desired_stopped`), and otherwise creates a new
+  launch request at the unchanged revision with cleared counters/errors. `GET .../worker-status`
+  returns `environment_id`, `desired_state`, `effective_state`, `state_gate`, `profile`, `revision`,
+  `launch` (`null` when no launch exists, otherwise launch lifecycle identifiers, state, revision,
+  profile, attempts/failures/backoff, lease owner/expiry, worker/provider attribution,
+  credential-active and presence freshness flags, bounded last error, cleanup/blocking fields, and
+  terminal reason), and `workers` (`total`/`active` from the existing Environment Work stats
+  windows, launch-scoped `auto_online`, and observed worker rows with `source`
+  `auto`/`manual`, `launch_request_id`, and display-only `worker_type`, `sandbox_provider`, and
+  `runtime_version` labels). No field exposes credential material, lease tokens, launcher
+  configuration, or provider payloads longer than 512 bytes. When
+  `MA_WORKER_LAUNCH_ENABLED=false` (default), both write routes return `409 conflict_error` +
+  `worker_launch_disabled`, while `worker-status` and `GET /v1/runtide/context` keep working;
+  `capabilities.worker_launch` is `{"enabled": <bool>}` with no profile list. Additional coded
+  errors on the existing envelope: `400 invalid_request_error` + `worker_desired_state_invalid` /
+  `worker_profile_invalid`, `409 conflict_error` + `environment_archived` /
+  `worker_launch_contended` (with `Retry-After: 1`), `429 rate_limit_error` +
+  `worker_active_quota_exceeded` / `worker_launch_queue_full` (with `Retry-After: 1`) /
+  `worker_launch_rate_limited` (with `Retry-After` from the fixed 60-second window), and
+  `worker_desired_stopped` / `worker_launch_disabled` as above. The per-Workspace churn lane
+  (`MA_WORKER_LAUNCH_CHANGE_LIMIT_PER_MINUTE`, default 20, independent of `requests_per_minute`)
+  counts `POST /v1/environments`, `DELETE /v1/environments/{id}`, desired-state `PUT`, and
+  `worker-retry` after authentication and before mutation (including equivalent `PUT`s and
+  idempotent retries); exceeding it on the two pinned Environment lifecycle routes is a deliberate
+  Runtide behavior difference returning the same `429` envelope plus `Retry-After` and
+  `worker_launch_rate_limited`, while `GET .../worker-status` is not counted. Environment `work.poll`
+  keeps its pinned shape while accepting optional `x-runtide-launch-request-id`,
+  `x-runtide-worker-type`, `x-runtide-sandbox-provider`, and `x-runtide-runtime-version` headers:
+  launch attribution still comes from the authenticated environment credential metadata, a
+  mismatching launch header is ignored for attribution and logged without failing the request, and
+  over-long or non-printable label values are dropped. `GET/PUT /v1/runtide/admin/limits` adds
+  `max_active_workers` (`null` or a non-negative integer) to the existing workspace limits
+  contract, and the three extension writes emit `worker_launch.desired_state_update`,
+  `worker_launch.requested`, `worker_launch.retry`, and `worker_launch.superseded` audit rows with
+  no credential material.
+- Internal launcher API (non-Workspace backend surface, ADR 0067): `POST
+  /internal/launcher/claims`, `POST /internal/launcher/launches/{launch_request_id}/reports`,
+  `POST /internal/launcher/launches/{launch_request_id}/credentials`, and `GET
+  /internal/launcher/snapshot` are served outside `/v1` and are neither part of the pinned
+  Anthropic OpenAPI surface nor Workspace extension routes. They require no beta or
+  `anthropic-version` header and accept only `Authorization: Bearer ma_lau_...`, compared at
+  startup-loaded SHA-256 digests (`MA_WORKER_LAUNCH_CREDENTIAL_FILE` preferred: regular,
+  non-symlink, mode `0600` or stricter, one plaintext `ma_lau_...` or `sha256:<64 hex>` value per
+  line; or development-only `MA_WORKER_LAUNCH_CREDENTIAL`, rejected in the production deployment
+  profile). Plaintext launcher credentials are never logged, stored, audited, or returned; each
+  credential line maps to a stable `launcher_id` (`default`, `credential-2`, ...) used for the
+  launcher-lane RLS GUC and audit actor, and every digest is compared without early exit.
+  Workspace API keys, environment keys, session tokens, and malformed/missing bearers return `401
+  authentication_error` + `details.error_code = "launcher_unauthorized"`; a `ma_lau_...` credential
+  is likewise rejected on `/v1/**`. Unknown method/path pairs return `404 not_found_error` without
+  an error code; POST routes require `Content-Type: application/json`; every response (including
+  credential issuance and errors) carries `Cache-Control: no-store` and `Pragma: no-cache`; and
+  `MA_WORKER_LAUNCH_ENABLED=false` returns `409 conflict_error` + `launch_disabled` after
+  authentication. `POST .../claims` accepts optional `limit` (clamped `1..=8`) and optional
+  `lease_owner` (also accepted as `x-launcher-id`, defaulting to the accepted credential label)
+  and returns launched lease projections
+  with server-issued `lease_ttl_seconds`/`lease_expires_at`, one-time `ltr_...` lease tokens, labels,
+  persisted attempt/backoff/last-error state, and cleanup-only claims over terminal `stopped` and
+  `failed` rows. `POST .../reports` accepts `lease_token`, `event` (`worker_started`, `adopted`,
+  `progress`, `worker_failed`, `release`, `stopped`), and optional `worker_id`, `provider_ref`,
+  `error_code`, and `error_message`; invalid events, label-unsafe ids, or malformed bodies return
+  `400 invalid_request_error` + `launch_event_invalid`, while unknown launches return `404
+  not_found_error` + `launch_not_found`, stale/wrong/expired leases return `409 conflict_error` +
+  `launch_lease_lost`, and disallowed states return `409 conflict_error` +
+  `launch_not_claimable`. `POST .../credentials` executes revoke-then-issue for one claimed launch
+  (a plaintext `ma_env_...` key appears exactly once in that response, never in the database, logs,
+  or audit) and maps a lost unique-index race to `409 conflict_error` + `launch_state_conflict`.
+  `GET .../snapshot` returns launch and launch-adjacent rows (including desired/effective state,
+  archive gate, cleanup blocker, credential-active flag, derived provider labels, and last
+  attributed presence timestamp) with an opaque keyset `cursor`, `limit` clamped `1..=500`,
+  `next_cursor`, and `server_time`; it exposes no Workspace content, credential rows, or
+  cross-Workspace counts. The internal lane reaches only its five narrow launcher-plane RLS
+  policies: launch rows for claims/reports, read-only desired state, launch-bound `environment_keys`
+  (manual keys are invisible), read-only `environment_work_workers` presence, and insert-only
+  `audit_log`.
 - Identity, workspace membership, invitations, and context (Runtide extension):
   `GET/POST /v1/runtide/workspaces`, `POST /v1/runtide/invitations/lookup`,
   `POST /v1/runtide/invitations/accept`, and `GET /v1/runtide/context` are additive routes outside
@@ -679,13 +951,23 @@ page:
 - Dreams execute through the server background executor (ADR 0062): each tick claims pending or
   lease-expired running dreams in unarchived workspaces with `FOR UPDATE SKIP LOCKED`, a
   `claim_generation` fence, and at most 3 claim attempts (`dream_execution_exhausted` thereafter).
+  After claiming a lease and before reading inputs or calling the model, the executor re-checks the
+  recorded creator's `view` access to every input under the current isolation profile (an active,
+  non-disabled human member, a non-disabled service account, or a null creator over owner-null
+  inputs only); a denial fails the dream with `dream_authorization_failed`, zero usage, no output,
+  and an `authorization_revoked` `dream_executor` audit in the same fenced transaction. Once the
+  check passes, in-flight model work completes under normal lease and cancellation rules. Dream
+  executor ticks skip claiming and already claimed work abandons without input reads, model calls,
+  or results while the process isolation guard does not confirm a matching database marker; Dreams
+  remain pending/running until the guard matches again.
   Inputs are re-validated at execution and read deterministically with bounded truncation
   (missing/archived inputs fail with `dream_input_missing`/`dream_input_archived`). The workspace
   token budget is checked before input reading or model calls (`dream_budget_exceeded`). The model
   is resolved from the dream `model` JSON and called with no tools and 4096 max tokens under the
   existing harness lease TTL, model timeout, and attempt settings; cancellation and lease loss stop
   execution without writing results. Completion creates one new workspace memory store named
-  `Dream <dream_id>` with a single `/dream.md` memory and version in the same transaction as the
+  `Dream <dream_id>` (owner pair and `created_by_principal_id` inherited from the Dream, never the
+  executor) with a single `/dream.md` memory and version in the same transaction as the
   fenced dream update, then records usage on the dream and in `usage_ledger` (`session_id`
   `sys:v1/dreams`, attempt id `dream_<dream_id>_<claim_generation>`). Empty or >102400-byte output
   fails with `dream_output_empty`/`dream_output_too_large`; provider failure or retry exhaustion

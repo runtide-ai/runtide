@@ -402,19 +402,19 @@ async fn container_sandbox_bash_uses_runtime_limits_and_read_only_mounts() {
         .await
         .expect("write");
     sandbox
-        .register_read_only_root("mnt/memory/ro")
+        .register_read_only_root("/workspace/mnt/memory/ro")
         .await
         .expect("register read-only");
     let (_stop_tx, mut stop) = watch::channel(false);
     let result = sandbox
         .execute(
             "bash",
-            &json!({"command": "touch ran && printf ok"}),
+            &json!({"command": "touch ran && printf ok && printf ' %s' /workspace/native"}),
             &mut stop,
         )
         .await;
     assert!(!result.is_error, "{}", result.content);
-    assert_eq!(result.content, "ok");
+    assert_eq!(result.content, "ok /workspace/native");
     assert!(root.join("ran").exists());
     let created = runtime.invocations("create ");
     assert_eq!(created.len(), 1, "one persistent container created");
@@ -448,6 +448,7 @@ async fn container_sandbox_bash_uses_runtime_limits_and_read_only_mounts() {
         line.contains(":/workspace/mnt/memory/ro:ro"),
         "read-only mount destination must keep its workspace path: {line}"
     );
+    assert!(!line.contains("/workspace/workspace"), "{line}");
     assert!(
         !line.contains(&format!("-v {workdir}/mnt/memory/ro:")),
         "read-only mount must not bind the writable workdir path directly: {line}"

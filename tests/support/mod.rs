@@ -22,6 +22,7 @@
     clippy::unwrap_used
 )]
 
+pub mod access;
 pub mod db;
 pub mod rls;
 pub mod wait;

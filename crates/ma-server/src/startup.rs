@@ -17,6 +17,9 @@ pub enum CliError {
     /// The admin API base URL is malformed or uses an insecure scheme.
     #[error("invalid admin API base URL: {0}")]
     InvalidBaseUrl(String),
+    /// A serve-only flag was combined with an administrative subcommand.
+    #[error("{0} is only valid when serving (omit the subcommand)")]
+    ServeOnlyFlag(&'static str),
 }
 
 // Running with no subcommand serves the HTTP API. Every option overrides
@@ -29,9 +32,30 @@ pub struct Cli {
     /// Path to a TOML configuration file (overrides MA_CONFIG_FILE and runtide.toml)
     #[arg(long, global = true, value_name = "path", overrides_with = "config")]
     pub config: Option<String>,
+    /// Allow serve startup to relax the database isolation profile marker to the
+    /// configured weaker profile (recorded in marker metadata and operational logs)
+    #[arg(long, global = true)]
+    pub allow_isolation_profile_relaxation: bool,
     /// Administrative operation to run; omit to serve the API
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+impl Cli {
+    /// Rejects serve-only flags combined with administrative subcommands.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError::ServeOnlyFlag`] when
+    /// `--allow-isolation-profile-relaxation` is supplied with a subcommand.
+    pub fn validate(&self) -> Result<(), CliError> {
+        if self.command.is_some() && self.allow_isolation_profile_relaxation {
+            return Err(CliError::ServeOnlyFlag(
+                "--allow-isolation-profile-relaxation",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// One-shot administrative commands parsed from the CLI.

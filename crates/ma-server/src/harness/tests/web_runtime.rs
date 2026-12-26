@@ -215,6 +215,18 @@ async fn fetch_success_redirect_limits_and_content_type() {
     let text = result_text(&truncated);
     assert!(text.contains("Truncated: true"), "{text}");
     assert!(text.ends_with("hello"), "{text}");
+
+    let mut restricted = web.default_limits();
+    restricted.domain_filter.allowed_domains = vec!["allowed.example".to_owned()];
+    let blocked = web
+        .execute_with_limits(
+            "web_fetch",
+            &json!({"url": format!("http://{addr}/page")}),
+            &restricted,
+        )
+        .await;
+    assert!(blocked.is_error);
+    assert!(result_text(&blocked).contains("url_not_allowed"));
     task.abort();
 }
 
@@ -361,7 +373,7 @@ async fn workspace_overrides_drive_effective_web_limits() {
         .execute_with_limits(
             "web_fetch",
             &json!({"url": format!("http://{addr}/page")}),
-            limits,
+            &limits,
         )
         .await;
     assert!(!truncated.is_error, "{truncated:?}");
@@ -373,7 +385,7 @@ async fn workspace_overrides_drive_effective_web_limits() {
         .execute_with_limits(
             "web_fetch",
             &json!({"url": format!("http://{addr}/redirect")}),
-            limits,
+            &limits,
         )
         .await;
     assert!(redirect.is_error);
@@ -383,7 +395,7 @@ async fn workspace_overrides_drive_effective_web_limits() {
         .execute_with_limits(
             "web_fetch",
             &json!({"url": format!("http://{addr}/hang")}),
-            limits,
+            &limits,
         )
         .await;
     assert!(timed_out.is_error);
@@ -412,4 +424,29 @@ fn web_runtime_validates_limits_and_production_search_endpoint() {
     assert!(WebRuntime::new(production, true).is_ok());
 
     assert_eq!(WebToolErrorCode::UrlNotAllowed.as_str(), "url_not_allowed");
+}
+
+#[test]
+fn web_domain_filter_enforces_allowed_and_blocked_domains() {
+    use crate::harness::web_runtime::WebDomainFilter;
+    let snapshot = json!({
+        "tools": [{
+            "type": "agent_toolset_20260401",
+            "configs": [
+                {"name": "web_fetch", "allowed_domains": ["docs.rs", "*.example.com"]},
+                {"name": "web_search", "blocked_domains": ["evil.test"]}
+            ]
+        }]
+    });
+    let fetch_filter = WebDomainFilter::from_agent_snapshot(&snapshot, "web_fetch");
+    assert!(fetch_filter.allows_host("docs.rs"));
+    assert!(fetch_filter.allows_host("api.docs.rs"));
+    assert!(fetch_filter.allows_host("sub.example.com"));
+    assert!(!fetch_filter.allows_host("notdocs.rs"));
+    assert!(!fetch_filter.allows_host("other.org"));
+
+    let search_filter = WebDomainFilter::from_agent_snapshot(&snapshot, "web_search");
+    assert!(search_filter.allows_host("docs.rs"));
+    assert!(!search_filter.allows_host("evil.test"));
+    assert!(!search_filter.allows_host("a.evil.test"));
 }

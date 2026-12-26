@@ -6,23 +6,26 @@ use std::collections::HashMap;
 use std::fmt;
 
 use serde_json::{Map, Value, json};
-use sqlx::{FromRow, Postgres, QueryBuilder, Transaction};
+use sqlx::{FromRow, Postgres, Transaction};
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
+use crate::attribution::{ResourceAttribution, resolve_privacy_attribution};
 use crate::dek::ActiveDek;
 use crate::kms::{Kms, field_aad, open, seal};
-use crate::pagination::push_composite_cursor;
 use crate::{Store, StoreError, map_unique_conflict, merge_metadata};
 
+mod authorized;
+mod queries;
 mod run_admission;
 
-const DEPLOYMENT_COLUMNS: &str = "id, workspace_id, name, description, agent_id, agent_version, \
-    environment_id, vault_ids, initial_events, resources, metadata, schedule_expression, \
-    schedule_timezone, schedule_last_run_at, schedule_anchor_at, status, paused_reason, revision, \
-    archived_at, created_at, updated_at";
-const DEPLOYMENT_RUN_COLUMNS: &str = "id, workspace_id, deployment_id, agent_id, agent_version, \
-    trigger_type, scheduled_at, session_id, error, revision, created_at, updated_at";
+pub(super) const DEPLOYMENT_COLUMNS: &str = "id, workspace_id, name, description, agent_id, \
+    agent_version, environment_id, vault_ids, initial_events, resources, metadata, \
+    schedule_expression, schedule_timezone, schedule_last_run_at, schedule_anchor_at, status, \
+    paused_reason, revision, archived_at, created_at, updated_at, owner_subject_type, \
+    owner_subject_id, created_by_principal_id";
+pub(super) const DEPLOYMENT_RUN_COLUMNS: &str = "id, workspace_id, deployment_id, agent_id, \
+    agent_version, trigger_type, scheduled_at, session_id, error, revision, created_at, updated_at";
 
 /// Stored deployment.
 #[derive(Debug, Clone, FromRow)]
@@ -69,6 +72,12 @@ pub struct DeploymentRow {
     pub created_at: OffsetDateTime,
     /// Update timestamp.
     pub updated_at: OffsetDateTime,
+    /// Owner subject type copied to run sessions, or `None` for owner-null.
+    pub owner_subject_type: Option<String>,
+    /// Owner subject id copied to run sessions, or `None` for owner-null.
+    pub owner_subject_id: Option<String>,
+    /// Recorded creator copied to run sessions.
+    pub created_by_principal_id: Option<String>,
 }
 
 /// Stored deployment run.
@@ -318,30 +327,59 @@ impl Store {
         workspace_id: &str,
         input: &NewDeployment,
         kms: &dyn Kms,
-        actor: &str,
+        actor: impl Into<ResourceAttribution>,
     ) -> Result<DeploymentRow, StoreError> {
-        let dek = if input.resource_secrets.is_empty() {
-            None
+        let attribution = actor.into();
+        let dek = self.deployment_create_dek(workspace_id, input, kms).await?;
+        let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        let row = self
+            .create_deployment_tx(&mut tx, id, workspace_id, input, dek.as_ref(), &attribution)
+            .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    pub(super) async fn deployment_create_dek(
+        &self,
+        workspace_id: &str,
+        input: &NewDeployment,
+        kms: &dyn Kms,
+    ) -> Result<Option<ActiveDek>, StoreError> {
+        if input.resource_secrets.is_empty() {
+            Ok(None)
         } else {
-            Some(self.get_or_create_active_dek(workspace_id, kms).await?)
-        };
-        let sealed =
-            Self::seal_deployment_secrets(workspace_id, id, &input.resource_secrets, dek.as_ref())?;
+            self.get_or_create_active_dek(workspace_id, kms)
+                .await
+                .map(Some)
+        }
+    }
+
+    pub(super) async fn create_deployment_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        id: &str,
+        workspace_id: &str,
+        input: &NewDeployment,
+        dek: Option<&ActiveDek>,
+        attribution: &ResourceAttribution,
+    ) -> Result<DeploymentRow, StoreError> {
+        let sealed = Self::seal_deployment_secrets(workspace_id, id, &input.resource_secrets, dek)?;
         let now = OffsetDateTime::now_utc();
         let schedule_anchor = input.schedule.as_ref().map(|_| now);
         let (schedule_expression, schedule_timezone) = match &input.schedule {
             Some((expression, timezone)) => (Some(expression.as_str()), Some(timezone.as_str())),
             None => (None, None),
         };
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        let resolved = resolve_privacy_attribution(&mut *tx, workspace_id, attribution).await?;
         let row = sqlx::query_as::<_, DeploymentRow>(&format!(
             "INSERT INTO deployments \
              (id, workspace_id, name, description, agent_id, agent_version, environment_id, \
               vault_ids, initial_events, resources, metadata, schedule_expression, \
               schedule_timezone, schedule_anchor_at, status, paused_reason, revision, \
-              archived_at, created_at, updated_at) \
+              archived_at, created_at, updated_at, owner_subject_type, owner_subject_id, \
+              created_by_principal_id) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, \
-                     'active', NULL, 1, NULL, $15, $15) \
+                     'active', NULL, 1, NULL, $15, $15, $16, $17, $18) \
              RETURNING {DEPLOYMENT_COLUMNS}"
         ))
         .bind(id)
@@ -359,7 +397,10 @@ impl Store {
         .bind(schedule_timezone)
         .bind(schedule_anchor)
         .bind(now)
-        .fetch_one(&mut *tx)
+        .bind(resolved.owner_subject_type)
+        .bind(resolved.owner_subject_id)
+        .bind(resolved.created_by_principal_id)
+        .fetch_one(&mut **tx)
         .await
         .map_err(|error| map_unique_conflict(error, "deployment already exists"))?;
         for secret in &sealed {
@@ -376,13 +417,13 @@ impl Store {
             .bind(&secret.ciphertext)
             .bind(secret.dek_version)
             .bind(now)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         }
         self.append_audit(
-            &mut tx,
+            tx,
             workspace_id,
-            actor,
+            &attribution.audit_actor,
             "deployment.create",
             Some("deployment"),
             Some(id),
@@ -390,7 +431,6 @@ impl Store {
             None,
         )
         .await?;
-        tx.commit().await?;
         Ok(row)
     }
 
@@ -401,90 +441,48 @@ impl Store {
         id: &str,
     ) -> Result<DeploymentRow, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        sqlx::query_as::<_, DeploymentRow>(&format!(
-            "SELECT {DEPLOYMENT_COLUMNS} FROM deployments \
-             WHERE workspace_id = $1 AND id = $2"
-        ))
-        .bind(workspace_id)
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or(StoreError::NotFound)
+        queries::fetch_deployment(&mut conn, workspace_id, id, None)
+            .await?
+            .ok_or(StoreError::NotFound)
     }
 
-    /// Lists deployments newest-first with filters and composite cursor pagination.
-    pub async fn list_deployments(
+    pub(crate) async fn deployment_update_dek(
         &self,
         workspace_id: &str,
-        filters: &DeploymentListFilters,
-        limit: i64,
-    ) -> Result<Vec<DeploymentRow>, StoreError> {
-        let mut conn = self.scoped_conn(workspace_id).await?;
-        let mut builder = QueryBuilder::<Postgres>::new(format!(
-            "SELECT {DEPLOYMENT_COLUMNS} FROM deployments WHERE workspace_id = "
-        ));
-        builder.push_bind(workspace_id);
-        if !filters.include_archived {
-            builder.push(" AND archived_at IS NULL");
-        }
-        if let Some(agent_id) = &filters.agent_id {
-            builder.push(" AND agent_id = ");
-            builder.push_bind(agent_id);
-        }
-        if let Some(status) = &filters.status {
-            builder.push(" AND status = ");
-            builder.push_bind(status);
-        }
-        if let Some(created_gte) = filters.created_gte {
-            builder.push(" AND created_at >= ");
-            builder.push_bind(created_gte);
-        }
-        if let Some(created_lte) = filters.created_lte {
-            builder.push(" AND created_at <= ");
-            builder.push_bind(created_lte);
-        }
-        if let (Some(created_at), Some(id)) =
-            (filters.after_created_at, filters.after_id.as_deref())
-        {
-            push_composite_cursor(&mut builder, created_at, id, false);
-        }
-        builder.push(" ORDER BY created_at DESC, id DESC LIMIT ");
-        builder.push_bind(limit);
-        builder
-            .build_query_as::<DeploymentRow>()
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(Into::into)
-    }
-
-    /// Applies an update patch to a non-archived deployment.
-    #[allow(clippy::too_many_lines)]
-    pub async fn update_deployment(
-        &self,
-        workspace_id: &str,
-        id: &str,
         update: &DeploymentUpdate,
         kms: &dyn Kms,
-        actor: &str,
-    ) -> Result<DeploymentRow, StoreError> {
+    ) -> Result<Option<ActiveDek>, StoreError> {
         let needs_dek = update
             .resources
             .as_ref()
             .is_some_and(|(_, secrets)| !secrets.is_empty());
-        let dek = if needs_dek {
-            Some(self.get_or_create_active_dek(workspace_id, kms).await?)
+        if needs_dek {
+            self.get_or_create_active_dek(workspace_id, kms)
+                .await
+                .map(Some)
         } else {
-            None
-        };
+            Ok(None)
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) async fn update_deployment_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        workspace_id: &str,
+        id: &str,
+        update: &DeploymentUpdate,
+        dek: Option<&ActiveDek>,
+        actor: &str,
+    ) -> Result<DeploymentRow, StoreError> {
         let now = OffsetDateTime::now_utc();
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let current = sqlx::query_as::<_, DeploymentRow>(&format!(
             "SELECT {DEPLOYMENT_COLUMNS} FROM deployments \
              WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
         ))
         .bind(workspace_id)
         .bind(id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(StoreError::NotFound)?;
         if current.archived_at.is_some() {
@@ -573,7 +571,7 @@ impl Store {
         .bind(schedule_last_run_at)
         .bind(schedule_anchor_at)
         .bind(now)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         if let Some((_, secrets)) = &update.resources {
             sqlx::query(
@@ -582,9 +580,9 @@ impl Store {
             )
             .bind(workspace_id)
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
-            let sealed = Self::seal_deployment_secrets(workspace_id, id, secrets, dek.as_ref())?;
+            let sealed = Self::seal_deployment_secrets(workspace_id, id, secrets, dek)?;
             for secret in &sealed {
                 sqlx::query(
                     "INSERT INTO deployment_resource_secrets \
@@ -599,12 +597,12 @@ impl Store {
                 .bind(&secret.ciphertext)
                 .bind(secret.dek_version)
                 .bind(now)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?;
             }
         }
         self.append_audit(
-            &mut tx,
+            tx,
             workspace_id,
             actor,
             "deployment.update",
@@ -614,25 +612,24 @@ impl Store {
             None,
         )
         .await?;
-        tx.commit().await?;
         Ok(row)
     }
 
-    /// Archives a deployment; already archived deployments conflict.
-    pub async fn archive_deployment(
+    pub(crate) async fn archive_deployment_tx(
         &self,
+        tx: &mut Transaction<'_, Postgres>,
         workspace_id: &str,
         id: &str,
         actor: &str,
+        revoked_by_principal_id: Option<&str>,
     ) -> Result<DeploymentRow, StoreError> {
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let current = sqlx::query_as::<_, DeploymentRow>(&format!(
             "SELECT {DEPLOYMENT_COLUMNS} FROM deployments \
              WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
         ))
         .bind(workspace_id)
         .bind(id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(StoreError::NotFound)?;
         if current.archived_at.is_some() {
@@ -647,10 +644,18 @@ impl Store {
         ))
         .bind(workspace_id)
         .bind(id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
+        .await?;
+        crate::resource_access::revoke_resource_grants_tx(
+            tx,
+            workspace_id,
+            ma_domain::authorization::ResourceType::Deployment,
+            id,
+            revoked_by_principal_id,
+        )
         .await?;
         self.append_audit(
-            &mut tx,
+            tx,
             workspace_id,
             actor,
             "deployment.archive",
@@ -660,25 +665,23 @@ impl Store {
             None,
         )
         .await?;
-        tx.commit().await?;
         Ok(row)
     }
 
-    /// Pauses an active deployment with a manual pause reason.
-    pub async fn pause_deployment(
+    pub(crate) async fn pause_deployment_tx(
         &self,
+        tx: &mut Transaction<'_, Postgres>,
         workspace_id: &str,
         id: &str,
         actor: &str,
     ) -> Result<DeploymentRow, StoreError> {
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let current = sqlx::query_as::<_, DeploymentRow>(&format!(
             "SELECT {DEPLOYMENT_COLUMNS} FROM deployments \
              WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
         ))
         .bind(workspace_id)
         .bind(id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(StoreError::NotFound)?;
         if current.archived_at.is_some() {
@@ -696,10 +699,10 @@ impl Store {
         ))
         .bind(workspace_id)
         .bind(id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         self.append_audit(
-            &mut tx,
+            tx,
             workspace_id,
             actor,
             "deployment.pause",
@@ -709,25 +712,23 @@ impl Store {
             None,
         )
         .await?;
-        tx.commit().await?;
         Ok(row)
     }
 
-    /// Unpauses a paused deployment after confirming readiness.
-    pub async fn unpause_deployment(
+    pub(crate) async fn unpause_deployment_tx(
         &self,
+        tx: &mut Transaction<'_, Postgres>,
         workspace_id: &str,
         id: &str,
         actor: &str,
     ) -> Result<DeploymentRow, StoreError> {
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let current = sqlx::query_as::<_, DeploymentRow>(&format!(
             "SELECT {DEPLOYMENT_COLUMNS} FROM deployments \
              WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
         ))
         .bind(workspace_id)
         .bind(id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(StoreError::NotFound)?;
         if current.archived_at.is_some() {
@@ -738,7 +739,7 @@ impl Store {
                 "Deployment {id} is already active"
             )));
         }
-        if let Some(error) = Self::readiness_error_tx(&mut tx, workspace_id, &current).await? {
+        if let Some(error) = Self::readiness_error_tx(tx, workspace_id, &current).await? {
             return Err(StoreError::Conflict(format!(
                 "Deployment {id} is not ready: {}",
                 error.as_str()
@@ -753,10 +754,10 @@ impl Store {
         ))
         .bind(workspace_id)
         .bind(id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         self.append_audit(
-            &mut tx,
+            tx,
             workspace_id,
             actor,
             "deployment.unpause",
@@ -766,7 +767,6 @@ impl Store {
             None,
         )
         .await?;
-        tx.commit().await?;
         Ok(row)
     }
 
@@ -1052,15 +1052,9 @@ impl Store {
         run_id: &str,
     ) -> Result<DeploymentRunRow, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        sqlx::query_as::<_, DeploymentRunRow>(&format!(
-            "SELECT {DEPLOYMENT_RUN_COLUMNS} FROM deployment_runs \
-             WHERE workspace_id = $1 AND id = $2"
-        ))
-        .bind(workspace_id)
-        .bind(run_id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or(StoreError::NotFound)
+        queries::get_deployment_run_conn(&mut conn, workspace_id, run_id)
+            .await?
+            .ok_or(StoreError::NotFound)
     }
 
     /// Lists deployment runs newest-first with filters and composite cursor pagination.
@@ -1071,55 +1065,14 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<DeploymentRunRow>, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        let mut builder = QueryBuilder::<Postgres>::new(format!(
-            "SELECT {DEPLOYMENT_RUN_COLUMNS} FROM deployment_runs WHERE workspace_id = "
-        ));
-        builder.push_bind(workspace_id);
-        if let Some(deployment_id) = &filters.deployment_id {
-            builder.push(" AND deployment_id = ");
-            builder.push_bind(deployment_id);
-        }
-        if let Some(trigger_type) = &filters.trigger_type {
-            builder.push(" AND trigger_type = ");
-            builder.push_bind(trigger_type);
-        }
-        match filters.has_error {
-            Some(true) => {
-                builder.push(" AND error IS NOT NULL");
-            }
-            Some(false) => {
-                builder.push(" AND session_id IS NOT NULL");
-            }
-            None => {}
-        }
-        if let Some(value) = filters.created_gte {
-            builder.push(" AND created_at >= ");
-            builder.push_bind(value);
-        }
-        if let Some(value) = filters.created_gt {
-            builder.push(" AND created_at > ");
-            builder.push_bind(value);
-        }
-        if let Some(value) = filters.created_lte {
-            builder.push(" AND created_at <= ");
-            builder.push_bind(value);
-        }
-        if let Some(value) = filters.created_lt {
-            builder.push(" AND created_at < ");
-            builder.push_bind(value);
-        }
-        if let (Some(created_at), Some(id)) =
-            (filters.after_created_at, filters.after_id.as_deref())
-        {
-            push_composite_cursor(&mut builder, created_at, id, false);
-        }
-        builder.push(" ORDER BY created_at DESC, id DESC LIMIT ");
-        builder.push_bind(limit);
-        builder
-            .build_query_as::<DeploymentRunRow>()
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(Into::into)
+        queries::list_deployment_runs_scoped(
+            &mut conn,
+            workspace_id,
+            filters,
+            limit,
+            &ma_domain::authorization::AccessScope::All,
+        )
+        .await
     }
 
     /// Auto-pauses an active deployment after a fatal scheduled run failure.

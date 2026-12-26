@@ -13,9 +13,10 @@ scalable server with isolated production sandboxes ([ADR 0006](adr/0006-deployme
 tiered official SDK and worker acceptance ([ADR 0007](adr/0007-compatibility-acceptance-and-release.md)).
 
 Control-plane foundations and resources, sessions/events/SSE/threads/resources, the official
-Environment Work queue, the native server harness and reference worker, MCP and resource mounting,
-and the extended API surface (models, deployments, deployment runs, dreams, tunnels, user profiles,
-and complete) are implemented; see [`architecture.md`](architecture.md) and
+Environment Work queue, the native server harness and reference worker, environment worker
+auto-launch, MCP and resource mounting, and the extended API surface (models, deployments,
+deployment runs, dreams, tunnels, user profiles, and complete) are implemented; see
+[`architecture.md`](architecture.md) and
 [`compatibility.md`](compatibility.md). Tier 1 official TypeScript, Python, Go, and Java client SDK
 smokes, Tier 2 official C#, Ruby, and PHP client SDK smokes (`sdk-compat-tier2`), and the official
 Python/TypeScript/Go `EnvironmentWorker` + `ant` CLI worker matrix run in CI and are required on
@@ -114,6 +115,36 @@ Python/TypeScript/Go `EnvironmentWorker` and `ant` CLI worker matrix runs in CI 
 provider. Official TypeScript, Python, Go, and Java client SDK smokes, Tier 2 C#/Ruby/PHP client
 SDK smokes, the pinned OpenAPI surface and dependency/image pin checks, the real MinIO/S3
 integration test, and the weekly/manual upstream drift workflow are wired into CI (ADR 0032).
+
+## Environment worker auto-launch (implemented)
+
+Contract: [ADR 0067](adr/0067-environment-worker-auto-launch.md), executed in
+[`design/environment-worker-launch.md`](design/environment-worker-launch.md).
+
+- Server-owned desired state and launch history: migrations `0062`-`0064` add
+  `environment_worker_desired_state`, `environment_worker_launches`, `workspace_rate_lane_windows`,
+  launch-bound `environment_keys.launch_request_id`, presence attribution/label columns on
+  `environment_work_workers`, and `workspace_limits.max_active_workers`, with forced workspace RLS
+  plus five narrow launcher-plane policies.
+- Workspace extension routes: `PUT /v1/runtide/environments/{id}/worker-desired-state`,
+  `GET /v1/runtide/environments/{id}/worker-status`, and
+  `POST /v1/runtide/environments/{id}/worker-retry`, plus `capabilities.worker_launch`, the
+  per-Workspace churn rate lane, and `max_active_workers` in admin limits. The pinned `/v1/**`
+  surface is unchanged.
+- Internal non-Workspace launcher API under `/internal/launcher/**` with file-backed `ma_lau_...`
+  credential digests, server-issued lease TTLs, closed operations (`claims`, `reports`,
+  `credentials`, `snapshot`), `no-store` responses, server metrics, and `doctor` diagnostics.
+- `ma-worker-launcher` binary with TOML profiles, `local-process` and `external-spec` providers,
+  launch-credential handoff through per-launch `0600` files, reconcile/adoption/lease-renewal/reaper
+  loops, work root, and `/healthz`/`/metrics` probes.
+- Helm wiring (`server.workerLaunch.*`, `launcher.*`, launcher ConfigMap/Deployment/Secret mount,
+  work-root volume, and NetworkPolicy) disabled by default; deployment, upgrade, backup/restore,
+  testing, and reference documentation cover the current behavior.
+
+Not implemented (ADR 0067 non-goals): profile discovery or listing APIs, per-Workspace profile
+definitions, short-TTL worker tokens and renewal, multi-replica desired counts, autoscaling,
+heterogeneous launcher pools, profile-affinity routing, worker-type/sandbox attestation, and
+`config.type = "cloud"` environments.
 
 ## MCP and resource mounting (implemented)
 
@@ -276,3 +307,48 @@ Remaining in the extended API surface:
   the current stage; a future connector/runtime requires a separate ADR and deployment unit.
 - The stateless `/v1/messages` API (8 operations) remains out of scope. OpenAI Agents API
   compatibility is a separate decision requiring its own ADR.
+
+## Runtime authorization and isolation profiles (planned)
+
+Contract: [ADR 0064](adr/0064-runtime-authorization-core.md),
+[ADR 0065](adr/0065-isolation-profiles-and-authorization-audit.md),
+[ADR 0066](adr/0066-resource-sharing-transfer-claim-and-execution-authorization.md), and the
+[authorization core design](design/authorization-core.md).
+
+- Authorization core: typed subjects, resource ownership for human and service principals, explicit
+  grants with built-in resource roles, sharing/revocation/expiry, transfer and claim under
+  `/v1/runtide/**`, subresource inheritance, execution authorization and Confused Deputy checks,
+  structured authorization audit, and deployment isolation profiles (`workspace_shared` default,
+  `owner_scoped`, `owner_scoped_strict`) with a monotonic database marker and fail-closed
+  stale-replica gating.
+- Edition boundary: the open-source edition owns the complete base authorization loop above,
+  including built-in roles, owner/grant lifecycle, execution identity, and the built-in policy
+  provider with extension interfaces. Commercial/enterprise editions add Organization
+  productization and identity federation (SSO/SCIM/LDAP, IdP groups), custom roles, ABAC and
+  conditions, delegation, approval and break-glass governance workflows, external policy decision
+  points, compliance audit (WORM/SIEM/legal hold), and managed operations. Commercial providers
+  extend `Subject`, `RoleRegistry`, and `PolicyProvider` and do not fork the SQL filtering path or
+  build a parallel ACL model.
+- Compatibility: the default remains `workspace_shared` with pinned `/v1/**` wire unchanged;
+  sharing, transfer, claim, and capability fields are extension routes; the documented two-step
+  binary-then-profile rollout is the upgrade path.
+
+## Upstream Managed Agents drift follow-ups (planned)
+
+The 2026-12-25 drift review identified newer upstream additions beyond the pinned OpenAPI snapshot.
+The first fail-closed slice (thread status filters, refusal stop reasons, `session.usage`, typed
+web-tool config validation, and explicit rejection of cloud-only variants) is implemented and
+documented in [`compatibility.md`](compatibility.md). Remaining planned slices:
+
+- `memory_toolset_20261030`: define the memory list/read/search/write/str_replace/append tools,
+  expose them dynamically for session-attached memory stores, and execute them server-side.
+- Session and deployment list-cost budgets: persist `budget` and `usage.list_cost`, validate
+  `model_not_budgetable`, pause on `budget_reached`, and resume idle sessions after budget changes.
+- MCP elicitation: persist pending elicitation requests and handle
+  `agent.mcp_elicitation` / `user.mcp_elicitation_response` accept/decline/cancel/URL payloads.
+- `multiagent_20261001`: layered config merge with explicit-null defaults, normalized internal
+  roster model, `workflow_run_id`/inline/advisor thread forms, and worker skill hydration updates.
+- Advisor consultations: primary-thread-only `anthropic.advisor`, automatic termination, quota
+  exemption, fail-soft behavior, and budget accounting.
+- User Profiles follow-ups and other newer upstream operations require a separate contract review
+  and snapshot pin update.

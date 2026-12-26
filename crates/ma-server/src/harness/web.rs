@@ -3,12 +3,17 @@
 //! Lease-fenced web tool execution and confirmation revalidation.
 
 use ma_harness::StoredEvent;
+use ma_harness::events;
 use ma_harness::policy::{EvaluatedPermission, ToolCatalog, is_web_tool_name};
-use ma_store::harness::{HarnessLease, HarnessToolCallRow};
+use ma_store::harness::{HarnessCommit, HarnessLease, HarnessToolCallRow};
 use ma_store::sessions::SessionRow;
 use serde_json::Value;
 
-use super::web_runtime::{WebCallResult, WebToolError, WebToolErrorCode, error_result};
+use super::subagent::ThreadContext;
+use super::support::{completed_call, new_event};
+use super::web_runtime::{
+    WebCallResult, WebDomainFilter, WebToolError, WebToolErrorCode, error_result,
+};
 use super::{ConfirmedWebCall, FencedOutcome, HarnessError, HarnessRuntime};
 use crate::runtime_settings::RuntimeSettingsOverrides;
 
@@ -16,6 +21,7 @@ impl HarnessRuntime {
     pub(super) async fn execute_web_call_fenced(
         &self,
         lease: &HarnessLease,
+        agent_snapshot: &Value,
         name: &str,
         input: Value,
         overrides: RuntimeSettingsOverrides,
@@ -23,8 +29,10 @@ impl HarnessRuntime {
         let future = async {
             match &self.web {
                 Some(runtime) => {
-                    let limits = runtime.effective_limits(overrides);
-                    runtime.execute_with_limits(name, &input, limits).await
+                    let mut limits = runtime.effective_limits(overrides);
+                    limits.domain_filter =
+                        WebDomainFilter::from_agent_snapshot(agent_snapshot, name);
+                    runtime.execute_with_limits(name, &input, &limits).await
                 }
                 None => error_result(
                     name,
@@ -71,5 +79,45 @@ impl HarnessRuntime {
             name,
             input,
         })
+    }
+
+    pub(super) async fn execute_and_commit_web_call(
+        &self,
+        lease: &HarnessLease,
+        ctx: &ThreadContext,
+        tool_use_id: &str,
+        name: &str,
+        input: Value,
+        overrides: RuntimeSettingsOverrides,
+    ) -> Result<bool, HarnessError> {
+        let outcome = Box::pin(self.execute_web_call_fenced(
+            lease,
+            &ctx.thread.agent_snapshot,
+            name,
+            input,
+            overrides,
+        ))
+        .await?;
+        let Some(execution) = outcome else {
+            self.cancel_after_interrupt(lease, ctx).await?;
+            return Ok(false);
+        };
+        let result = events::agent_tool_result_blocks(
+            tool_use_id,
+            &execution.content,
+            execution.is_error,
+            &events::now_timestamp(),
+        );
+        let result_id = result.id.clone();
+        self.commit(
+            lease,
+            HarnessCommit {
+                events: vec![new_event(result)],
+                tool_calls: vec![completed_call(tool_use_id, "web", name, result_id)],
+                ..Default::default()
+            },
+        )
+        .await?;
+        Ok(true)
     }
 }

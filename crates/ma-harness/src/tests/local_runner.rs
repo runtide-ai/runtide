@@ -13,7 +13,6 @@ use serde_json::{Value, json};
 
 use crate::StoredEvent;
 use crate::driver::{CompactionTrigger, DriverCompaction, HarnessHost};
-use crate::local_runner::confirmation::{ToolFamily, revalidate_confirmed_tool};
 use crate::local_runner::{
     AgentRunner, ConfirmationDecision, ConfirmationHandler, InMemoryHost, RunOutcome,
     ToolConfirmationRequest, ToolExecutionResult, ToolExecutor, UsageKind,
@@ -23,6 +22,7 @@ use crate::model::{
     TextDeltaEvent, TextEndEvent, TextStartEvent, ToolCallEvent,
 };
 use crate::provider::{ModelProviderRoute, ModelRequest, ProviderFailure, ToolCallOutput};
+use crate::step_commit::{ToolFamily, revalidate_confirmed_tool};
 
 mod confirmations;
 #[path = "local_runner/orphan_tools.rs"]

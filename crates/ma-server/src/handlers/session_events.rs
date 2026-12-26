@@ -10,16 +10,15 @@ use ma_api::error::ApiError;
 use ma_api::ids::{IdPrefix, new_id};
 use ma_api::resources::format_timestamp;
 use ma_api::sessions::{ParsedEvent, SendEventsRequest, parse_send_events};
-use ma_domain::AuthContext;
 use ma_store::sessions::NewSessionEvent;
-use ma_store::work::SessionFence;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
+use crate::authz::{ScopedRead, ScopedWrite};
 use crate::error::{ApiFailure, ApiResult};
 use crate::extract::{ApiJson, ApiRawQuery};
-use crate::handlers::{actor, page_limit, parse_timestamp_param, require_read, require_write};
+use crate::handlers::{page_limit, parse_timestamp_param};
 use crate::middleware::{decode_cursor, encode_page_cursor};
 use crate::render;
 use crate::state::{AppState, ShutdownSignal};
@@ -95,21 +94,21 @@ pub(crate) fn event_id_for(
 /// `POST /v1/sessions/{session_id}/events`
 pub(crate) async fn send(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    ScopedWrite(caller): ScopedWrite,
     Path(session_id): Path<String>,
     headers: HeaderMap,
     ApiJson(request): ApiJson<SendEventsRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_write(&context)?;
     let parsed = parse_send_events(&request)?;
-    if matches!(context.principal, ma_domain::Principal::SessionClaim { .. })
-        && let Some(event) = parsed.iter().find(|event| {
-            !matches!(
-                event.event_type.as_str(),
-                "user.tool_result" | "user.custom_tool_result"
-            )
-        })
-    {
+    if matches!(
+        caller.auth.principal,
+        ma_domain::Principal::SessionClaim { .. }
+    ) && let Some(event) = parsed.iter().find(|event| {
+        !matches!(
+            event.event_type.as_str(),
+            "user.tool_result" | "user.custom_tool_result"
+        )
+    }) {
         return Err(ApiFailure(ApiError::Permission(format!(
             "session token cannot send {} events",
             event.event_type
@@ -127,7 +126,7 @@ pub(crate) async fn send(
         .map(|(index, event)| {
             let id = event_id_for(
                 event,
-                context.workspace_id.as_str(),
+                caller.workspace_id(),
                 &session_id,
                 idempotency_key,
                 index,
@@ -135,19 +134,30 @@ pub(crate) async fn send(
             materialize_event(event, id, &accepted_at)
         })
         .collect();
-    let fence = SessionFence::from_auth(&context);
+    let fence = caller.fence();
     let append_started = std::time::Instant::now();
-    let rows = state
-        .store
-        .append_events(
-            context.workspace_id.as_str(),
-            &session_id,
-            &events,
-            None,
-            fence.as_ref(),
-            &actor(&context),
-        )
-        .await?;
+    let rows = match caller.privacy() {
+        Some(privacy) => {
+            let access = privacy.resource_access();
+            state
+                .store
+                .authorized_append_events(&access, &session_id, &events, None, fence.as_ref())
+                .await?
+        }
+        None => {
+            state
+                .store
+                .append_events(
+                    caller.workspace_id(),
+                    &session_id,
+                    &events,
+                    None,
+                    fence.as_ref(),
+                    &caller.actor(),
+                )
+                .await?
+        }
+    };
     crate::metrics::global().record_event_append(events.len() as u64, append_started.elapsed());
     let data: Vec<Value> = rows.iter().map(render::session_event).collect();
     Ok(Json(json!({ "data": data })))
@@ -156,11 +166,10 @@ pub(crate) async fn send(
 /// `GET /v1/sessions/{session_id}/events`
 pub(crate) async fn list(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    ScopedRead(caller): ScopedRead,
     Path(session_id): Path<String>,
     ApiRawQuery(query): ApiRawQuery,
 ) -> ApiResult<Json<Value>> {
-    require_read(&context)?;
     let mut limit: Option<u32> = None;
     let mut page: Option<String> = None;
     let mut order = "asc".to_owned();
@@ -212,22 +221,45 @@ pub(crate) async fn list(
                 ApiFailure(ApiError::InvalidRequest("invalid page cursor".to_owned()))
             })?),
         };
-    let mut rows = state
-        .store
-        .list_session_events(
-            context.workspace_id.as_str(),
-            &session_id,
-            None,
-            after_seq,
-            &order,
-            &types,
-            created_gte,
-            created_gt,
-            created_lte,
-            created_lt,
-            limit + 1,
-        )
-        .await?;
+    let mut rows = match caller.privacy() {
+        Some(privacy) => {
+            let access = privacy.resource_access();
+            state
+                .store
+                .authorized_list_session_events(
+                    &access,
+                    &session_id,
+                    None,
+                    after_seq,
+                    &order,
+                    &types,
+                    created_gte,
+                    created_gt,
+                    created_lte,
+                    created_lt,
+                    limit + 1,
+                )
+                .await?
+        }
+        None => {
+            state
+                .store
+                .list_session_events(
+                    caller.workspace_id(),
+                    &session_id,
+                    None,
+                    after_seq,
+                    &order,
+                    &types,
+                    created_gte,
+                    created_gt,
+                    created_lte,
+                    created_lt,
+                    limit + 1,
+                )
+                .await?
+        }
+    };
     let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
     let next_page = if rows.len() > limit_usize {
         rows.truncate(limit_usize);
@@ -325,16 +357,22 @@ pub(crate) async fn resolve_stream_cursor(
 /// `GET /v1/sessions/{session_id}/events/stream`
 pub(crate) async fn stream(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    ScopedRead(caller): ScopedRead,
     Extension(shutdown): Extension<ShutdownSignal>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
     ApiRawQuery(query): ApiRawQuery,
 ) -> ApiResult<Response> {
-    require_read(&context)?;
+    if let Some(privacy) = caller.privacy() {
+        let access = privacy.resource_access();
+        state
+            .store
+            .authorized_get_session(&access, &session_id)
+            .await?;
+    }
     let after_seq = resolve_stream_cursor(
         &state,
-        context.workspace_id.as_str(),
+        caller.workspace_id(),
         &session_id,
         None,
         &headers,
@@ -342,10 +380,10 @@ pub(crate) async fn stream(
     )
     .await?;
     let requested_event_deltas = super::sse::requested_event_deltas(&query);
-    let fence = SessionFence::from_auth(&context);
+    let fence = caller.fence();
     super::sse::stream_response_ready(
         state.clone(),
-        context.workspace_id.to_string(),
+        caller.workspace_id().to_owned(),
         session_id,
         None,
         after_seq,

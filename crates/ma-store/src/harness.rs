@@ -535,6 +535,25 @@ impl Store {
         .map_err(Into::into)
     }
 
+    /// Returns the latest model attempt for a session.
+    pub async fn latest_harness_attempt(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<Option<HarnessModelAttemptRow>, StoreError> {
+        let mut conn = self.scoped_conn(workspace_id).await?;
+        sqlx::query_as::<_, HarnessModelAttemptRow>(&format!(
+            "SELECT {ATTEMPT_COLUMNS} FROM harness_model_attempts \
+             WHERE workspace_id = $1 AND session_id = $2 \
+             ORDER BY started_at DESC, id DESC LIMIT 1"
+        ))
+        .bind(workspace_id)
+        .bind(session_id)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(Into::into)
+    }
+
     /// Lists all open tool calls for a session (recovery across runs).
     pub async fn list_session_tool_calls(
         &self,
@@ -752,23 +771,25 @@ impl Store {
         .await?;
         let (status_owned, extra_events) = aggregate::finalize_commit_session_tx(
             &mut tx,
-            lease,
-            &primary_thread,
-            &session.status,
-            session.stop_reason.as_ref(),
-            &session.usage,
-            commit.thread.as_ref(),
-            commit.session.unwrap_or_default(),
-            commit.usage_delta.as_ref(),
-            commit.cancel_children,
-            &commit.cancel_child_thread_ids,
-            commit.wake_parent_run,
-            commit.recompute_session_aggregate,
-            new_count,
+            aggregate::SessionCommitFinalize {
+                lease,
+                primary_thread: &primary_thread,
+                session_status: &session.status,
+                session_stop_reason: session.stop_reason.as_ref(),
+                session_usage: &session.usage,
+                thread_update: commit.thread.as_ref(),
+                session_update: commit.session.unwrap_or_default(),
+                usage_delta: commit.usage_delta.as_ref(),
+                cancel_children: commit.cancel_children,
+                cancel_child_thread_ids: &commit.cancel_child_thread_ids,
+                wake_parent_run: commit.wake_parent_run,
+                recompute_session_aggregate: commit.recompute_session_aggregate,
+                new_count,
+                now,
+            },
             &mut next_seq,
             &mut outcomes,
             &mut rows,
-            now,
         )
         .await?;
         let status = status_owned.as_str();

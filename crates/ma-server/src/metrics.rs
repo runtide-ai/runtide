@@ -7,42 +7,15 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ma_store::PoolStats;
+use ma_store::worker_launch::WorkerLaunchStats;
 
-/// Latency histogram upper bounds in seconds.
-const LATENCY_BUCKETS_SECONDS: [f64; 11] = [
-    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
-];
+mod auth;
+mod histogram;
+mod worker_launch;
 
-/// Monotonic counter histogram with fixed latency buckets.
-#[derive(Debug)]
-struct Histogram {
-    sum_nanos: AtomicU64,
-    count: AtomicU64,
-    buckets: [AtomicU64; 11],
-}
-
-impl Histogram {
-    fn new() -> Self {
-        Self {
-            sum_nanos: AtomicU64::new(0),
-            count: AtomicU64::new(0),
-            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
-        }
-    }
-
-    fn record(&self, duration: Duration) {
-        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-        self.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
-        let seconds = duration.as_secs_f64();
-        if let Some(index) = LATENCY_BUCKETS_SECONDS
-            .iter()
-            .position(|bound| seconds <= *bound)
-        {
-            self.buckets[index].fetch_add(1, Ordering::Relaxed);
-        }
-    }
-}
+pub use auth::metrics_authorized;
+use histogram::{Histogram, write_histogram};
+use worker_launch::WorkerLaunchMetrics;
 
 /// RAII guard for one in-flight HTTP request.
 #[derive(Debug)]
@@ -109,6 +82,7 @@ pub struct Metrics {
     harness_run_duration: Histogram,
     worker_poll_duration: Histogram,
     worker_heartbeat_duration: Histogram,
+    worker_launch: WorkerLaunchMetrics,
 }
 
 impl Default for Metrics {
@@ -141,7 +115,49 @@ impl Metrics {
             harness_run_duration: Histogram::new(),
             worker_poll_duration: Histogram::new(),
             worker_heartbeat_duration: Histogram::new(),
+            worker_launch: WorkerLaunchMetrics::default(),
         }
+    }
+
+    /// Records one internal launcher API operation outcome.
+    pub fn record_launcher_operation(&self, operation: &'static str, outcome: &'static str) {
+        self.worker_launch
+            .record_launcher_operation(operation, outcome);
+    }
+
+    /// Records one worker auto-launch extension route request outcome.
+    pub fn record_worker_launch_request(&self, route: &'static str, outcome: &'static str) {
+        self.worker_launch.record_request(route, outcome);
+    }
+
+    /// Records one worker launch admission outcome.
+    pub fn record_worker_launch_admission(&self, outcome: &'static str) {
+        self.worker_launch.record_admission(outcome);
+    }
+
+    /// Records one internal launcher claim outcome.
+    pub fn record_worker_launch_claim(&self, outcome: &'static str) {
+        self.worker_launch.record_claim(outcome);
+    }
+
+    /// Records one internal launcher report outcome for an event.
+    pub fn record_worker_launch_report(&self, event: &'static str, outcome: &'static str) {
+        self.worker_launch.record_report(event, outcome);
+    }
+
+    /// Records one launch worker credential endpoint action.
+    pub fn record_worker_launch_credential(&self, action: &'static str) {
+        self.worker_launch.record_credential(action);
+    }
+
+    /// Records one worker launch state transition observed from claim/report.
+    pub fn record_worker_launch_transition(&self, from: &'static str, to: &'static str) {
+        self.worker_launch.record_transition(from, to);
+    }
+
+    /// Observes one computed worker crash-loop backoff delay in seconds.
+    pub fn observe_worker_launch_backoff_seconds(&self, seconds: f64) {
+        self.worker_launch.observe_backoff_seconds(seconds);
     }
 
     /// Records one completed HTTP request.
@@ -244,6 +260,36 @@ impl Metrics {
         primary_pool: Option<PoolStats>,
         lock_pool: Option<PoolStats>,
     ) -> String {
+        self.render_prometheus_with_pools_and_isolation(primary_pool, lock_pool, None)
+    }
+
+    /// Renders the registry with Postgres pool gauges and the effective
+    /// isolation profile observation.
+    #[must_use]
+    pub fn render_prometheus_with_pools_and_isolation(
+        &self,
+        primary_pool: Option<PoolStats>,
+        lock_pool: Option<PoolStats>,
+        isolation: Option<(&str, bool)>,
+    ) -> String {
+        self.render_prometheus_with_pools_isolation_and_launch(
+            primary_pool,
+            lock_pool,
+            isolation,
+            None,
+        )
+    }
+
+    /// Renders the registry with Postgres pool gauges, the effective isolation
+    /// profile observation, and optional worker-launch state gauges.
+    #[must_use]
+    pub fn render_prometheus_with_pools_isolation_and_launch(
+        &self,
+        primary_pool: Option<PoolStats>,
+        lock_pool: Option<PoolStats>,
+        isolation: Option<(&str, bool)>,
+        launch_stats: Option<&WorkerLaunchStats>,
+    ) -> String {
         let requests = self.requests_total.load(Ordering::Relaxed);
         let errors = self.errors_total.load(Ordering::Relaxed);
         let rate_limited = self.rate_limited_total.load(Ordering::Relaxed);
@@ -338,6 +384,7 @@ impl Metrics {
              # TYPE runtide_harness_runs_active gauge\n",
         );
         let _ = writeln!(output, "runtide_harness_runs_active {harness_active}");
+        write_isolation_metrics(&mut output, isolation);
         if primary_pool.is_some() || lock_pool.is_some() {
             output.push_str(
                 "# HELP runtide_db_pool_connections Postgres pool connections by pool and state.\n\
@@ -380,10 +427,33 @@ impl Metrics {
             "Worker work-queue heartbeat latency in seconds.",
             &self.worker_heartbeat_duration,
         );
+        self.worker_launch.render(&mut output, launch_stats);
         output
     }
 }
 
+fn write_isolation_metrics(output: &mut String, isolation: Option<(&str, bool)>) {
+    let Some((profile, matches_marker)) = isolation else {
+        return;
+    };
+    let matches_marker = u8::from(matches_marker);
+    output.push_str(
+        "# HELP runtide_isolation_profile Effective deployment isolation profile (1 for the configured profile).\n\
+         # TYPE runtide_isolation_profile gauge\n",
+    );
+    let _ = writeln!(
+        output,
+        "runtide_isolation_profile{{profile=\"{profile}\"}} 1"
+    );
+    output.push_str(
+        "# HELP runtide_isolation_profile_matches_db_marker Whether the local isolation profile matches the database marker.\n\
+         # TYPE runtide_isolation_profile_matches_db_marker gauge\n",
+    );
+    let _ = writeln!(
+        output,
+        "runtide_isolation_profile_matches_db_marker {matches_marker}"
+    );
+}
 fn write_pool_stats(output: &mut String, pool: &str, stats: PoolStats) {
     let _ = writeln!(
         output,
@@ -402,23 +472,6 @@ fn write_pool_stats(output: &mut String, pool: &str, stats: PoolStats) {
     );
 }
 
-fn write_histogram(output: &mut String, name: &str, help: &str, histogram: &Histogram) {
-    let _ = writeln!(output, "# HELP {name} {help}");
-    let _ = writeln!(output, "# TYPE {name} histogram");
-    let mut cumulative = 0u64;
-    for (index, bound) in LATENCY_BUCKETS_SECONDS.iter().enumerate() {
-        cumulative = cumulative.saturating_add(histogram.buckets[index].load(Ordering::Relaxed));
-        let _ = writeln!(output, "{name}_bucket{{le=\"{bound}\"}} {cumulative}");
-    }
-    // Read the total after all buckets so concurrent records cannot make a
-    // finite bucket exceed the +Inf total in the rendered snapshot.
-    let count = histogram.count.load(Ordering::Relaxed).max(cumulative);
-    let _ = writeln!(output, "{name}_bucket{{le=\"+Inf\"}} {count}");
-    let sum_seconds = histogram.sum_nanos.load(Ordering::Relaxed) as f64 / 1_000_000_000.0;
-    let _ = writeln!(output, "{name}_sum {sum_seconds:.6}");
-    let _ = writeln!(output, "{name}_count {count}");
-}
-
 #[allow(clippy::disallowed_types)]
 static GLOBAL_METRICS: std::sync::LazyLock<Metrics> = std::sync::LazyLock::new(Metrics::new);
 
@@ -426,39 +479,6 @@ static GLOBAL_METRICS: std::sync::LazyLock<Metrics> = std::sync::LazyLock::new(M
 #[must_use]
 pub fn global() -> &'static Metrics {
     &GLOBAL_METRICS
-}
-
-/// Returns whether a `/metrics` request is authorized for the optional token.
-///
-/// When `token` is `None` or empty, metrics are open. Otherwise the request
-/// must present `Authorization: Bearer <token>`.
-#[must_use]
-pub fn metrics_authorized(authorization: Option<&str>, token: Option<&str>) -> bool {
-    let Some(token) = token.filter(|value| !value.trim().is_empty()) else {
-        return true;
-    };
-    let Some(authorization) = authorization else {
-        return false;
-    };
-    let Some(provided) = authorization
-        .strip_prefix("Bearer ")
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
-        return false;
-    };
-    constant_time_eq(token.as_bytes(), provided.as_bytes())
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut difference = 0u8;
-    for (left, right) in left.iter().zip(right) {
-        difference |= left ^ right;
-    }
-    difference == 0
 }
 
 #[cfg(test)]

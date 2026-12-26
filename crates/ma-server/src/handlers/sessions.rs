@@ -3,7 +3,7 @@
 //! Session CRUD and archive endpoints.
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use ma_api::ApiError;
 use ma_api::ids::{IdPrefix, new_id};
@@ -12,21 +12,18 @@ use ma_api::sessions::{
     AgentReference, CreateSessionRequest, SendEventsRequest, UpdateSessionRequest,
     parse_agent_reference, parse_send_events,
 };
-use ma_domain::AuthContext;
 use ma_store::sessions::{
     AgentSelection, NewSession, SessionFilters, SessionUpdate as StoreSessionUpdate,
 };
 use serde_json::Value;
 use time::OffsetDateTime;
 
+use crate::authz::{PrivacyRead, PrivacyWrite, ScopedRead};
 use crate::error::{ApiFailure, ApiResult};
 use crate::extract::{ApiJson, ApiRawQuery};
 use crate::handlers::session_events::{event_id_for, materialize_event};
 use crate::handlers::session_resources::to_store_input;
-use crate::handlers::{
-    actor, list_body_nullable_next, page_limit, parse_timestamp_param, require_read, require_write,
-    split_page,
-};
+use crate::handlers::{list_body_nullable_next, page_limit, parse_timestamp_param, split_page};
 use crate::middleware::decode_cursor;
 use crate::render;
 use crate::state::AppState;
@@ -88,14 +85,14 @@ async fn validate_agent_override_references(
 /// `POST /v1/sessions`
 pub(crate) async fn create(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyWrite(caller): PrivacyWrite,
     headers: HeaderMap,
     ApiJson(request): ApiJson<CreateSessionRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_write(&context)?;
     request.validate()?;
+    let workspace_id = caller.workspace_id();
     let agent = parse_agent_reference(&request.agent)?;
-    validate_agent_override_references(&state, context.workspace_id.as_str(), &agent).await?;
+    validate_agent_override_references(&state, workspace_id, &agent).await?;
     let resources: Vec<_> = request
         .resources
         .unwrap_or_default()
@@ -116,13 +113,7 @@ pub(crate) async fn create(
                 .iter()
                 .enumerate()
                 .map(|(index, event)| {
-                    let id = event_id_for(
-                        event,
-                        context.workspace_id.as_str(),
-                        &session_id,
-                        idempotency_key,
-                        index,
-                    );
+                    let id = event_id_for(event, workspace_id, &session_id, idempotency_key, index);
                     materialize_event(event, id, &accepted_at)
                 })
                 .collect()
@@ -132,7 +123,7 @@ pub(crate) async fn create(
     let input = NewSession {
         id: session_id,
         primary_thread_id: new_id(IdPrefix::Thread),
-        workspace_id: context.workspace_id.to_string(),
+        workspace_id: workspace_id.to_owned(),
         agent: AgentSelection {
             id: agent.id,
             version: agent.version,
@@ -147,12 +138,14 @@ pub(crate) async fn create(
         initial_events,
     };
     let harnesses = &state.harnesses;
+    let access = caller.access();
     let row = state
         .store
-        .create_session_with_admission(
+        .authorized_create_session_with_admission(
+            &access,
             &input,
             state.kms.as_ref(),
-            &actor(&context),
+            caller.attribution(),
             |harness_id, harness_version, snapshot| {
                 let driver = harnesses
                     .resolve(harness_id, harness_version)
@@ -166,7 +159,7 @@ pub(crate) async fn create(
         .await?;
     let resources = state
         .store
-        .list_all_session_resources(context.workspace_id.as_str(), &row.id)
+        .authorized_list_all_session_resources(&access, &row.id)
         .await?;
     Ok(Json(render::session(&row, &resources)))
 }
@@ -174,10 +167,9 @@ pub(crate) async fn create(
 /// `GET /v1/sessions`
 pub(crate) async fn list(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyRead(caller): PrivacyRead,
     ApiRawQuery(query): ApiRawQuery,
 ) -> ApiResult<Json<Value>> {
-    require_read(&context)?;
     let mut limit: Option<u32> = None;
     let mut page = None;
     let mut filters = SessionFilters {
@@ -252,15 +244,30 @@ pub(crate) async fn list(
     filters.statuses = statuses;
     filters.after_id = decode_cursor(page.as_deref())?;
     let limit = page_limit(limit);
+    let audit_details = caller.is_owner_scoped().then(|| {
+        serde_json::json!({
+            "operation": "list",
+            "include_archived": filters.include_archived,
+            "agent_id": filters.agent_id,
+            "agent_version": filters.agent_version,
+            "deployment_id": filters.deployment_id,
+            "memory_store_id": filters.memory_store_id,
+            "statuses": filters.statuses,
+            "order": filters.order,
+            "after_id": filters.after_id,
+            "limit": limit,
+        })
+    });
+    let access = caller.access();
     let rows = state
         .store
-        .list_sessions(context.workspace_id.as_str(), &filters, limit + 1)
+        .authorized_list_sessions(&access, &filters, limit + 1, audit_details.as_ref())
         .await?;
     let (rows, next_page) = split_page(rows, limit, |row| row.id.as_str());
     let session_ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
     let mut resources_by_session = state
         .store
-        .list_resources_for_sessions(context.workspace_id.as_str(), &session_ids)
+        .authorized_list_resources_for_sessions(&access, &session_ids)
         .await?;
     let data = rows
         .iter()
@@ -275,29 +282,44 @@ pub(crate) async fn list(
 /// `GET /v1/sessions/{session_id}`
 pub(crate) async fn get(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    ScopedRead(caller): ScopedRead,
     Path(session_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_read(&context)?;
-    let row = state
-        .store
-        .get_session(context.workspace_id.as_str(), &session_id)
-        .await?;
-    let resources = state
-        .store
-        .list_all_session_resources(context.workspace_id.as_str(), &row.id)
-        .await?;
+    let (row, resources) = match caller.privacy() {
+        Some(privacy) => {
+            let access = privacy.resource_access();
+            let row = state
+                .store
+                .authorized_get_session(&access, &session_id)
+                .await?;
+            let resources = state
+                .store
+                .authorized_list_all_session_resources(&access, &row.id)
+                .await?;
+            (row, resources)
+        }
+        None => {
+            let row = state
+                .store
+                .get_session(caller.workspace_id(), &session_id)
+                .await?;
+            let resources = state
+                .store
+                .list_all_session_resources(caller.workspace_id(), &row.id)
+                .await?;
+            (row, resources)
+        }
+    };
     Ok(Json(render::session(&row, &resources)))
 }
 
 /// `POST /v1/sessions/{session_id}`
 pub(crate) async fn update(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyWrite(caller): PrivacyWrite,
     Path(session_id): Path<String>,
     ApiJson(request): ApiJson<UpdateSessionRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_write(&context)?;
     let validated = request.validate()?;
     let update = StoreSessionUpdate {
         title: validated.title,
@@ -305,18 +327,14 @@ pub(crate) async fn update(
         tools: validated.tools,
         mcp_servers: validated.mcp_servers,
     };
+    let access = caller.access();
     let row = state
         .store
-        .update_session(
-            context.workspace_id.as_str(),
-            &session_id,
-            &update,
-            &actor(&context),
-        )
+        .authorized_update_session(&access, &session_id, &update)
         .await?;
     let resources = state
         .store
-        .list_all_session_resources(context.workspace_id.as_str(), &row.id)
+        .authorized_list_all_session_resources(&access, &row.id)
         .await?;
     Ok(Json(render::session(&row, &resources)))
 }
@@ -324,17 +342,17 @@ pub(crate) async fn update(
 /// `POST /v1/sessions/{session_id}/archive`
 pub(crate) async fn archive(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyWrite(caller): PrivacyWrite,
     Path(session_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_write(&context)?;
+    let access = caller.access();
     let row = state
         .store
-        .archive_session(context.workspace_id.as_str(), &session_id, &actor(&context))
+        .authorized_archive_session(&access, &session_id)
         .await?;
     let resources = state
         .store
-        .list_all_session_resources(context.workspace_id.as_str(), &row.id)
+        .authorized_list_all_session_resources(&access, &row.id)
         .await?;
     Ok(Json(render::session(&row, &resources)))
 }
@@ -342,26 +360,13 @@ pub(crate) async fn archive(
 /// `DELETE /v1/sessions/{session_id}`
 pub(crate) async fn delete(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyWrite(caller): PrivacyWrite,
     Path(session_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_write(&context)?;
-    let draft = ma_harness::events::session_deleted(&ma_harness::events::now_timestamp());
-    let event = ma_store::sessions::NewSessionEvent {
-        id: draft.id,
-        event_type: draft.event_type,
-        payload: draft.payload,
-        thread_id: draft.thread_id,
-        outcome: None,
-    };
+    let access = caller.access();
     let id = state
         .store
-        .delete_session_with_event(
-            context.workspace_id.as_str(),
-            &session_id,
-            &event,
-            &actor(&context),
-        )
+        .authorized_delete_session(&access, &session_id)
         .await?;
     Ok(Json(serde_json::json!({
         "type": "session_deleted",

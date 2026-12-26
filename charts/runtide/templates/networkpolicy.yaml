@@ -20,6 +20,12 @@ spec:
             matchLabels:
               {{- include "runtide.selectorLabels" . | nindent 14 }}
               app.kubernetes.io/component: worker
+        {{- if .Values.launcher.enabled }}
+        - podSelector:
+            matchLabels:
+              {{- include "runtide.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: launcher
+        {{- end }}
         {{- with .Values.networkPolicy.server.ingressFrom }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -142,4 +148,62 @@ spec:
     {{- with .Values.networkPolicy.worker.extraEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
+{{- if .Values.launcher.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "runtide.fullname" . }}-launcher
+  labels:
+    {{- include "runtide.labels" . | nindent 4 }}
+    app.kubernetes.io/component: launcher
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "runtide.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: launcher
+  policyTypes:
+    - Ingress
+    - Egress
+  {{- if and .Values.launcher.probe.enabled .Values.networkPolicy.launcher.probeIngressFrom }}
+  ingress:
+    - from:
+        {{- toYaml .Values.networkPolicy.launcher.probeIngressFrom | nindent 8 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.launcher.probe.port }}
+  {{- else }}
+  ingress: []
+  {{- end }}
+  # NetworkPolicy is L3/L4 only: this rule cannot filter /internal/launcher/**
+  # by path. Block that path at the ingress/edge and never route it from the
+  # public Ingress; the server port rule below is the network boundary for the
+  # launcher pods only.
+  egress:
+    - to:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.dns.namespaceSelector | nindent 12 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "runtide.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: server
+      ports:
+        - protocol: TCP
+          port: {{ .Values.server.port }}
+    - to:
+        - ipBlock:
+            cidr: {{ .Values.networkPolicy.launcher.externalHttpsCidr | quote }}
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- with .Values.networkPolicy.launcher.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
 {{- end }}

@@ -9,6 +9,7 @@ use super::{
     AgentJoinedRow, AgentRecord, AgentUpdate, parse_roster_input, referenced_ids,
     resolve_roster_tx, validate_mcp_references,
 };
+use crate::attribution::ResourceAttribution;
 use crate::{Store, StoreError};
 
 /// Pinned `(harness_id, harness_version)` pair.
@@ -58,12 +59,13 @@ impl Store {
         id: &str,
         workspace_id: &str,
         config: &Value,
-        actor: &str,
+        actor: impl Into<ResourceAttribution>,
         validate_harness: F,
     ) -> Result<AgentRecord, StoreError>
     where
         F: FnOnce(&str, i32, &Value) -> Result<(), String>,
     {
+        let attribution = actor.into();
         let multiagent = config.get("multiagent").filter(|value| !value.is_null());
         let roster_entries = multiagent.map(parse_roster_input).transpose()?;
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
@@ -115,8 +117,8 @@ impl Store {
             default_harness.unwrap_or_else(|| ("native".to_owned(), 1));
         validate_harness(&harness_id, harness_version, config).map_err(StoreError::Invalid)?;
         let row = sqlx::query_as::<_, AgentJoinedRow>(
-            "INSERT INTO agents (id, workspace_id, name, latest_version) \
-             VALUES ($1, $2, $3, 1) \
+            "INSERT INTO agents (id, workspace_id, name, latest_version, created_by_principal_id) \
+             VALUES ($1, $2, $3, 1, $5) \
              RETURNING id, workspace_id, name, latest_version, archived_at, created_at, updated_at, \
                        $4::jsonb AS config",
         )
@@ -124,6 +126,7 @@ impl Store {
         .bind(workspace_id)
         .bind(name)
         .bind(config)
+        .bind(attribution.created_by_principal_id())
         .fetch_one(&mut *tx)
         .await?;
         sqlx::query(
@@ -141,7 +144,7 @@ impl Store {
         self.append_audit(
             &mut tx,
             workspace_id,
-            actor,
+            &attribution.audit_actor,
             "agent.create",
             Some("agent"),
             Some(id),
@@ -159,7 +162,7 @@ impl Store {
         id: &str,
         workspace_id: &str,
         config: &Value,
-        actor: &str,
+        actor: impl Into<ResourceAttribution>,
     ) -> Result<AgentRecord, StoreError> {
         self.create_agent_with_harness_check(id, workspace_id, config, actor, |_, _, _| Ok(()))
             .await

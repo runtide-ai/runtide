@@ -84,6 +84,7 @@ async fn session_update_emits_only_changed_fields_and_noops_emit_nothing() {
 
     // Empty bodies, identical title values, identical metadata patches, and
     // identical tool lists are no-ops and emit no event.
+    let access = super::shared_access(&workspace_id);
     for update in [
         SessionUpdate::default(),
         SessionUpdate {
@@ -102,7 +103,7 @@ async fn session_update_emits_only_changed_fields_and_noops_emit_nothing() {
         },
     ] {
         store
-            .update_session(&workspace_id, &session_id, &update, "test")
+            .authorized_update_session(&access.as_access(), &session_id, &update)
             .await
             .expect("no-op update");
     }
@@ -117,8 +118,8 @@ async fn session_update_emits_only_changed_fields_and_noops_emit_nothing() {
     // carried, `agent` is the full materialized snapshot, and the event is
     // mirrored to the outbox in the same transaction.
     let updated = store
-        .update_session(
-            &workspace_id,
+        .authorized_update_session(
+            &access.as_access(),
             &session_id,
             &SessionUpdate {
                 title: Some(Some("renamed".to_owned())),
@@ -131,7 +132,6 @@ async fn session_update_emits_only_changed_fields_and_noops_emit_nothing() {
                 tools: Some(Vec::new()),
                 mcp_servers: None,
             },
-            "test",
         )
         .await
         .expect("update");
@@ -154,8 +154,8 @@ async fn session_update_emits_only_changed_fields_and_noops_emit_nothing() {
 
     // The same update repeated is a no-op now.
     store
-        .update_session(
-            &workspace_id,
+        .authorized_update_session(
+            &access.as_access(),
             &session_id,
             &SessionUpdate {
                 title: Some(Some("renamed".to_owned())),
@@ -168,7 +168,6 @@ async fn session_update_emits_only_changed_fields_and_noops_emit_nothing() {
                 tools: Some(Vec::new()),
                 mcp_servers: None,
             },
-            "test",
         )
         .await
         .expect("repeated update");
@@ -181,14 +180,13 @@ async fn session_update_emits_only_changed_fields_and_noops_emit_nothing() {
 
     // Clearing metadata to empty emits an event without a `metadata` field.
     let cleared = store
-        .update_session(
-            &workspace_id,
+        .authorized_update_session(
+            &access.as_access(),
             &session_id,
             &SessionUpdate {
                 metadata: Some(None),
                 ..SessionUpdate::default()
             },
-            "test",
         )
         .await
         .expect("clear metadata");
@@ -202,14 +200,13 @@ async fn session_update_emits_only_changed_fields_and_noops_emit_nothing() {
 
     // Clearing the title carries `title: null`.
     let cleared = store
-        .update_session(
-            &workspace_id,
+        .authorized_update_session(
+            &access.as_access(),
             &session_id,
             &SessionUpdate {
                 title: Some(None),
                 ..SessionUpdate::default()
             },
-            "test",
         )
         .await
         .expect("clear title");
@@ -225,14 +222,13 @@ async fn session_update_emits_only_changed_fields_and_noops_emit_nothing() {
     // Changing agent tools carries only the full agent snapshot alongside the
     // common envelope.
     let updated = store
-        .update_session(
-            &workspace_id,
+        .authorized_update_session(
+            &access.as_access(),
             &session_id,
             &SessionUpdate {
                 tools: Some(vec![json!({"type": "agent_toolset_20260401"})]),
                 ..SessionUpdate::default()
             },
-            "test",
         )
         .await
         .expect("restore tools");
@@ -292,19 +288,19 @@ async fn rejected_session_updates_emit_no_event_and_stay_workspace_scoped() {
     let (workspace_id, session_id, _thread_id) =
         session_with(&store, Some("initial"), json!({})).await;
 
+    let access = super::shared_access(&workspace_id);
     // Invalid metadata (more than 16 pairs) is rejected before any write.
     let too_many: serde_json::Map<String, Value> = (0..17)
         .map(|index| (format!("k{index}"), Value::String("v".to_owned())))
         .collect();
     let invalid = store
-        .update_session(
-            &workspace_id,
+        .authorized_update_session(
+            &access.as_access(),
             &session_id,
             &SessionUpdate {
                 metadata: Some(Some(too_many)),
                 ..SessionUpdate::default()
             },
-            "test",
         )
         .await
         .expect_err("metadata limit");
@@ -317,8 +313,8 @@ async fn rejected_session_updates_emit_no_event_and_stay_workspace_scoped() {
 
     // Invalid merged MCP references roll back without an event.
     let invalid = store
-        .update_session(
-            &workspace_id,
+        .authorized_update_session(
+            &access.as_access(),
             &session_id,
             &SessionUpdate {
                 tools: Some(vec![json!({
@@ -327,7 +323,6 @@ async fn rejected_session_updates_emit_no_event_and_stay_workspace_scoped() {
                 })]),
                 ..SessionUpdate::default()
             },
-            "test",
         )
         .await
         .expect_err("mcp validation");
@@ -346,14 +341,13 @@ async fn rejected_session_updates_emit_no_event_and_stay_workspace_scoped() {
         .await
         .expect("force running");
     let busy = store
-        .update_session(
-            &workspace_id,
+        .authorized_update_session(
+            &access.as_access(),
             &session_id,
             &SessionUpdate {
                 tools: Some(Vec::new()),
                 ..SessionUpdate::default()
             },
-            "test",
         )
         .await
         .expect_err("running update rejected");
@@ -372,18 +366,17 @@ async fn rejected_session_updates_emit_no_event_and_stay_workspace_scoped() {
 
     // Archived sessions reject updates and emit nothing.
     store
-        .archive_session(&workspace_id, &session_id, "test")
+        .authorized_archive_session(&access.as_access(), &session_id)
         .await
         .expect("archive");
     let archived = store
-        .update_session(
-            &workspace_id,
+        .authorized_update_session(
+            &access.as_access(),
             &session_id,
             &SessionUpdate {
                 title: Some(Some("must-not-stick".to_owned())),
                 ..SessionUpdate::default()
             },
-            "test",
         )
         .await
         .expect_err("archived update rejected");
@@ -407,15 +400,15 @@ async fn rejected_session_updates_emit_no_event_and_stay_workspace_scoped() {
         &default_agent_config(),
     )
     .await;
+    let other_access = super::shared_access(&other_workspace);
     let missing = store
-        .update_session(
-            &other_workspace,
+        .authorized_update_session(
+            &other_access.as_access(),
             &session_id,
             &SessionUpdate {
                 title: Some(Some("cross-workspace".to_owned())),
                 ..SessionUpdate::default()
             },
-            "test",
         )
         .await
         .expect_err("cross-workspace update");

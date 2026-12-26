@@ -17,6 +17,7 @@ use ma_api::resources::{
 };
 use ma_domain::AuthContext;
 use ma_store::StoreError;
+use ma_store::attribution::ResourceAttribution;
 use ma_store::tunnels::{
     NewTunnelCertificate, TunnelCertificateListFilters, TunnelCertificateRow, TunnelListFilters,
     TunnelRow, generate_tunnel_token,
@@ -113,7 +114,7 @@ pub(crate) async fn create(
                 &token_id,
                 &token_plaintext,
                 state.kms.as_ref(),
-                &actor(&context),
+                ResourceAttribution::from_context(&context),
             )
             .await
         {

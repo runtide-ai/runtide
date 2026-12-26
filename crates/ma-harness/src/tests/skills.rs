@@ -220,3 +220,55 @@ fn derivation_without_skills_keeps_memory_section_behavior() {
     assert!(!with_skills.contains("<available_skills>"));
     assert!(with_skills.contains("cite sources"));
 }
+
+#[test]
+fn memory_store_mount_paths_render_under_workspace_root() {
+    let events = user_events();
+    let snapshot = snapshot();
+    let stores = vec![
+        MemoryStoreResource {
+            name: "notes".to_owned(),
+            description: None,
+            mount_path: "/mnt/notes".to_owned(),
+            access: "read_only".to_owned(),
+            instructions: None,
+        },
+        MemoryStoreResource {
+            name: "repo".to_owned(),
+            description: None,
+            mount_path: "/workspace/repo".to_owned(),
+            access: "read_write".to_owned(),
+            instructions: None,
+        },
+        MemoryStoreResource {
+            name: "relative".to_owned(),
+            description: None,
+            mount_path: "relative/store".to_owned(),
+            access: "read_only".to_owned(),
+            instructions: None,
+        },
+    ];
+    let system = derive_model_context_with_resources(
+        &events,
+        &snapshot,
+        "thread",
+        &HashMap::new(),
+        "mock",
+        "model",
+        &BTreeMap::new(),
+        &stores,
+    )
+    .expect("context")
+    .system;
+    assert!(
+        system.contains("Mount path: /workspace/mnt/notes"),
+        "{system}"
+    );
+    assert!(system.contains("Mount path: /workspace/repo"), "{system}");
+    assert!(
+        system.contains("Mount path: /workspace/relative/store"),
+        "{system}"
+    );
+    assert!(!system.contains("/workspace/workspace"), "{system}");
+    assert!(!system.contains("Mount path: /mnt/notes"), "{system}");
+}

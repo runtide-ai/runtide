@@ -21,6 +21,13 @@ use ma_store::sessions::{AgentSelection, NewSession, SessionResourceInput, Sessi
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
+#[path = "../../../tests/support/mod.rs"]
+mod support;
+
+fn shared_access(workspace_id: &str) -> support::access::SharedAccessFixture {
+    support::access::SharedAccessFixture::new(workspace_id, "test")
+}
+
 #[path = "store_consistency/multiagent_roster.rs"]
 mod multiagent_roster;
 #[path = "store_consistency/session_active.rs"]
@@ -242,8 +249,9 @@ async fn environment_archive_and_delete_respect_session_references() {
         .expect_err("archived environment must reject new sessions");
     assert!(matches!(blocked, StoreError::Invalid(_)), "{blocked:?}");
 
+    let access = shared_access(&workspace_id);
     store
-        .delete_session(&workspace_id, &session.id, "test")
+        .authorized_delete_session(&access.as_access(), &session.id)
         .await
         .expect("delete session");
     let deleted = store
@@ -313,15 +321,15 @@ async fn update_session_revalidates_merged_mcp_references_inside_transaction() {
         .await
         .expect("create session");
 
+    let access = shared_access(&workspace_id);
     let drop_servers = store
-        .update_session(
-            &workspace_id,
+        .authorized_update_session(
+            &access.as_access(),
             &session.id,
             &SessionUpdate {
                 mcp_servers: Some(Vec::new()),
                 ..SessionUpdate::default()
             },
-            "test",
         )
         .await
         .expect_err("merged toolset must still reference a declared server");
@@ -331,8 +339,8 @@ async fn update_session_revalidates_merged_mcp_references_inside_transaction() {
     );
 
     let unreferenced = store
-        .update_session(
-            &workspace_id,
+        .authorized_update_session(
+            &access.as_access(),
             &session.id,
             &SessionUpdate {
                 tools: Some(vec![json!({"type": "agent_toolset_20260401"})]),
@@ -343,7 +351,6 @@ async fn update_session_revalidates_merged_mcp_references_inside_transaction() {
                 })]),
                 ..SessionUpdate::default()
             },
-            "test",
         )
         .await
         .expect_err("unreferenced server must be rejected");
@@ -353,15 +360,14 @@ async fn update_session_revalidates_merged_mcp_references_inside_transaction() {
     );
 
     let updated = store
-        .update_session(
-            &workspace_id,
+        .authorized_update_session(
+            &access.as_access(),
             &session.id,
             &SessionUpdate {
                 tools: Some(vec![json!({"type": "agent_toolset_20260401"})]),
                 mcp_servers: Some(Vec::new()),
                 ..SessionUpdate::default()
             },
-            "test",
         )
         .await
         .expect("valid merged configuration");
@@ -513,6 +519,7 @@ async fn session_resource_mutations_reject_active_work_states_and_running() {
     .await
     .expect("insert work");
 
+    let access = shared_access(&workspace_id);
     for (index, state) in ["queued", "starting", "active", "stopping"]
         .into_iter()
         .enumerate()
@@ -530,8 +537,8 @@ async fn session_resource_mutations_reject_active_work_states_and_running() {
             .expect("advance work state");
         }
         let add = store
-            .add_session_resource(
-                &workspace_id,
+            .authorized_add_session_resource(
+                &access.as_access(),
                 &session.id,
                 &SessionResourceInput {
                     kind: "file".to_owned(),
@@ -540,7 +547,6 @@ async fn session_resource_mutations_reject_active_work_states_and_running() {
                     ..SessionResourceInput::default()
                 },
                 &kms,
-                "test",
             )
             .await;
         assert!(
@@ -548,13 +554,12 @@ async fn session_resource_mutations_reject_active_work_states_and_running() {
             "add must reject state {state}: {add:?}"
         );
         let update = store
-            .update_session_resource_token(
-                &workspace_id,
+            .authorized_update_session_resource_token(
+                &access.as_access(),
                 &session.id,
                 &github_resource.id,
                 "ghp_rotated",
                 &kms,
-                "test",
             )
             .await;
         assert!(
@@ -562,7 +567,7 @@ async fn session_resource_mutations_reject_active_work_states_and_running() {
             "token update must reject state {state}: {update:?}"
         );
         let delete = store
-            .delete_session_resource(&workspace_id, &session.id, &file_resource.id, "test")
+            .authorized_delete_session_resource(&access.as_access(), &session.id, &file_resource.id)
             .await;
         assert!(
             matches!(delete, Err(StoreError::Invalid(_))),
@@ -580,33 +585,31 @@ async fn session_resource_mutations_reject_active_work_states_and_running() {
     .await
     .expect("stop work");
     let added = store
-        .add_session_resource(
-            &workspace_id,
+        .authorized_add_session_resource(
+            &access.as_access(),
             &session.id,
             &SessionResourceInput {
                 kind: "file".to_owned(),
-                file_id: Some(file_id),
+                file_id: Some(file_id.clone()),
                 mount_path: Some("/uploads/b.txt".to_owned()),
                 ..SessionResourceInput::default()
             },
             &kms,
-            "test",
         )
         .await
         .expect("add after work stopped");
     store
-        .update_session_resource_token(
-            &workspace_id,
+        .authorized_update_session_resource_token(
+            &access.as_access(),
             &session.id,
             &github_resource.id,
             "ghp_rotated",
             &kms,
-            "test",
         )
         .await
         .expect("rotate token after work stopped");
     store
-        .delete_session_resource(&workspace_id, &session.id, &added.id, "test")
+        .authorized_delete_session_resource(&access.as_access(), &session.id, &added.id)
         .await
         .expect("delete after work stopped");
 
@@ -615,19 +618,22 @@ async fn session_resource_mutations_reject_active_work_states_and_running() {
         .await
         .expect("set running");
     let rejected = store
-        .add_session_resource(
-            &workspace_id,
+        .authorized_add_session_resource(
+            &access.as_access(),
             &session.id,
             &SessionResourceInput {
                 kind: "file".to_owned(),
-                file_id: Some(unique("file")),
+                file_id: Some(file_id.clone()),
+                mount_path: Some("/uploads/c.txt".to_owned()),
                 ..SessionResourceInput::default()
             },
             &kms,
-            "test",
         )
         .await;
-    assert!(matches!(rejected, Err(StoreError::Invalid(_))));
+    assert!(
+        matches!(rejected, Err(StoreError::Invalid(_))),
+        "running session resource mutation must fail invalid: {rejected:?}"
+    );
 }
 
 #[tokio::test]

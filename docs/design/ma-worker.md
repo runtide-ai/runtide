@@ -136,30 +136,42 @@ only the root this sandbox created. `Sandbox::capabilities()` reports
 `SandboxCapabilities::local()` (`LocalProcess` isolation, no read-only mount, resource-limit, or
 egress enforcement, process-tree cleanup only), and `is_production_ready()` is false.
 
-- Path inputs are parsed lexically under the root: leading `/` is session-absolute under the work
-  root and parent traversal is rejected. On Unix, built-in file tools traverse one path component at
-  a time with `openat(O_NOFOLLOW)` anchored at a root directory descriptor, without
-  canonicalize-and-reopen, so symlink components, intermediate directory swaps, and replaced mount
-  targets cannot redirect reads, writes, edits, searches, or removal outside the sandbox. File opens
-  require regular files with `O_NOFOLLOW | O_NONBLOCK`; reads are bounded to 10 MiB before
-  allocation (`take(10 MiB + 1)`). The sandbox conformance suite covers symlink escapes, cleanup
-  ownership/idempotency, cancellation/process-tree teardown, and fail-closed capability reporting.
-  Remaining limits are shell-level: a same-UID shell can `chmod` read-only mounts, open network
-  connections, exceed CPU/memory/disk/process limits beyond the bash timeout and output cap, create
-  hard links to readable files, or leave the sandbox process group with `setsid`.
+- Workspace paths share one logical root, `/workspace`, across every provider. Built-in file tools
+  accept workspace-relative paths or `/workspace/...` paths; any other absolute path (for example
+  `/tmp/test.txt`) is an error and is never mapped under the work root. `..`, NUL, and the root
+  itself are rejected for `read`/`write`/`edit` (and `write_file`); `glob`/`grep` accept
+  `/workspace` as the search root. Resource and mount bookkeeping paths are API-absolute logical
+  paths: `/workspace/repo`, `/repo`, and `repo` all normalize to the canonical root-relative display
+  `repo`, `/data/a.txt` normalizes to `data/a.txt`, and parent traversal is rejected.
+- On Unix, built-in file tools traverse one path component at a time with `openat(O_NOFOLLOW)`
+  anchored at a root directory descriptor, without canonicalize-and-reopen, so symlink components,
+  intermediate directory swaps, and replaced mount targets cannot redirect reads, writes, edits,
+  searches, or removal outside the sandbox. File opens require regular files with
+  `O_NOFOLLOW | O_NONBLOCK`; reads are bounded to 10 MiB before allocation (`take(10 MiB + 1)`).
+  The sandbox conformance suite covers symlink escapes, cleanup ownership/idempotency,
+  cancellation/process-tree teardown, and fail-closed capability reporting. Remaining limits are
+  shell-level: a same-UID shell can `chmod` read-only mounts, open network connections, exceed
+  CPU/memory/disk/process limits beyond the bash timeout and output cap, create hard links to
+  readable files, or leave the sandbox process group with `setsid`. The local provider has no
+  filesystem isolation: bash can still access host absolute paths such as `/tmp` and `~`.
 - `bash`: one lazy `/bin/bash --noprofile --norc` persistent shell per sandbox/claim with pipes
   (no PTY) and a sentinel protocol on fds 30/31 (per-call random nonce, `eval`, `</dev/null`) so
   cwd, environment, and background jobs persist across calls while each call gets its exact exit
   code and bounded stdout/stderr (existing tail truncation and `.tmp/bash-output-*` spill apply).
   The sanitized environment baseline is `PATH`, `HOME`, `PWD`, `TMPDIR`, `TERM=dumb`, `PS1=`,
-  `PS2=`, and `HISTFILE=` with no inherited worker credentials. The shell runs in its own process
-  group with an unreaped group anchor and a watchdog that kills the group when the worker's stdin
-  closes. `timeout_ms` defaults to the validated `bash_timeout_ms` (`1..=600000`); timeout,
-  cancellation, process exit, or transport loss kills the shell/background jobs (including Linux
-  `setsid` descendants) and marks the shell gone, so later calls are refused until `restart: true`
-  (`restart: true` with an empty command returns `bash session restarted`; with a command it starts
-  a fresh shell in the original workdir/environment first). Cleanup kills any live shell and drops
-  the sandbox. Non-zero exit is an error tool result.
+  `PS2=`, and `HISTFILE=` with no inherited worker credentials. Before each local-provider call,
+  complete `/workspace` path tokens (`/workspace` and `/workspace/...`, bounded by shell separators,
+  whitespace, quotes, `=`, `:`, `(`, and backticks) are rewritten to the actual sandbox root while
+  `/workspaces` and `/workspace2` are left untouched; if the root path contains characters that are
+  not safe to insert into an unquoted shell word, commands containing `/workspace` tokens are
+  rejected instead of quoted. The shell runs in its own process group with an unreaped group anchor
+  and a watchdog that kills the group when the worker's stdin closes. `timeout_ms` defaults to the
+  validated `bash_timeout_ms` (`1..=600000`); timeout, cancellation, process exit, or transport
+  loss kills the shell/background jobs (including Linux `setsid` descendants) and marks the shell
+  gone, so later calls are refused until `restart: true` (`restart: true` with an empty command
+  returns `bash session restarted`; with a command it starts a fresh shell in the original
+  workdir/environment first). Cleanup kills any live shell and drops the sandbox. Non-zero exit is
+  an error tool result.
 - `read`: UTF-8 text file with optional 1-based inclusive `view_range`; binary, non-regular
   (including FIFOs), oversized, and missing files are error results; reads are bounded (2,000 lines
   / 50 KiB first page, with a truncation notice).
@@ -184,7 +196,10 @@ per claimed work item, reused across `bash` tool calls:
   `runtide.claim_generation` labels; only an exact active claim is reused, stale generations are
   removed and never adopted, and foreign/unmanaged containers are left untouched;
 - the workspace is bind-mounted read-write at `/workspace`; registered read-only roots (read-only
-  memory mounts) are copied to a sealed mirror and bind-mounted read-only beneath `/workspace`;
+  memory mounts) are resolved through the same workspace logical path normalization (so
+  `/workspace/repo` becomes `/workspace/repo`, never `/workspace/workspace/repo`), copied to a
+  sealed mirror, and bind-mounted read-only beneath `/workspace`; container `bash` commands are not
+  rewritten and use the native `/workspace` working directory;
 - `none` egress uses `--network none` with no proxy or CA environment; `proxied` egress
   (ADR 0040/0042/0051) attaches a per-session internal network, pins DNS to `127.0.0.1`, and
   injects only `HTTPS_PROXY`/`https_proxy` (plus `HTTP_PROXY`/`http_proxy` only when the
@@ -238,12 +253,15 @@ kill exec). A dropped/closed WebSocket marks the shell gone without silent recon
 cancellation, exit, or restart kills the shell/background jobs with the healthy Pod kept, and
 claim cleanup kills the shell before removing the Pod. Pods carry the same ADR 0040 claim labels,
 reuse, orphan/idle/quota cleanup, and bounded removal semantics, mount only their own workdir and
-sealed read-only mirrors by `subPath` from a shared PVC or node `hostPath` volume, and run with
-the hardened Pod/container security contexts and fixed environment. The provider supports `none`
-egress only; `proxied` egress is rejected fail-closed. It requires the deployment acknowledgement
-for per-Pod PID/disk quota and NetworkPolicy enforcement and exposes `SandboxCapabilities::container()`.
-Offline conformance uses a fake `PodRuntime` and a local HTTP/WebSocket API double; the target
-cluster gate is ignored and manual (`docs/adr/0043-kubernetes-pod-sandbox-backend.md`).
+sealed read-only mirrors by `subPath` from a shared PVC or node `hostPath` volume (mount paths use
+the same normalized workspace logical root, so `/workspace/repo` never renders as
+`/workspace/workspace/repo`), and run with the hardened Pod/container security contexts and fixed
+environment. Pod shell commands use the native `/workspace` working directory and are not
+rewritten. The provider supports `none` egress only; `proxied` egress is rejected fail-closed. It
+requires the deployment acknowledgement for per-Pod PID/disk quota and NetworkPolicy enforcement
+and exposes `SandboxCapabilities::container()`. Offline conformance uses a fake `PodRuntime` and a
+local HTTP/WebSocket API double; the target cluster gate is ignored and manual
+(`docs/adr/0043-kubernetes-pod-sandbox-backend.md`).
 
 ## 5. Hydration
 
@@ -252,7 +270,9 @@ host workdir is bind-mounted into the claim's session container. After the sessi
 before tool execution:
 
 - `file` resources: download `/v1/files/{file_id}/content` and write to the resource `mount_path`
-  relative to the sandbox root.
+  resolved through the workspace logical path (API `/workspace/repo/a.txt` and `/data/a.txt` write
+  to `repo/a.txt` and `data/a.txt` under the root; `/workspace` never becomes a duplicate
+  `workspace/` directory).
 - custom skills declared in the session agent snapshot (custom-only hydration): for multiagent
   coordinator sessions, collect the deduplicated union across `agent.skills` and resolved
   `agent.multiagent.agents[].skills`; a `skill_id` mapped to conflicting versions, or two skills
@@ -285,7 +305,29 @@ idempotent success. While the claim is still active and not server-stopped, hear
 during cleanup and failed force-stop requests retry with bounded backoff until the stop is
 accepted or the lease stops being authoritative.
 
-## 6. Tests
+## 6. Worker presence and launch attribution
+
+`ma-worker` sends `anthropic-worker-id` on `work.poll` and `work.<id>.ack`; `ma-worker` does not
+send the optional `x-runtide-launch-request-id`, `x-runtide-worker-type`,
+`x-runtide-sandbox-provider`, or `x-runtide-runtime-version` headers in this build, and none is
+required by the pinned protocol. The launcher hands a launch-bound environment credential
+(`ma_env_...` issued for one launch) to the worker through the per-launch `0600` file named by
+`--environment-key-file` (or a profile-mounted credential path). The server resolves the credential's
+`launch_request_id` from `environment_keys.launch_request_id`; a `work.poll` carrying that credential
+and `anthropic-worker-id` records worker presence, marks the launch `online`, sets
+`first_online_at`, and resets `consecutive_failures`. A poll without `anthropic-worker-id`, a poll
+with a manual environment key, and per-work heartbeat/stream/stop calls never advance launch state.
+Idle workers keep polling when no work is queued, so launch presence is reachable without any
+Session existing.
+
+The server also accepts the four optional `x-runtide-*` poll headers from compatible workers for
+observability: `x-runtide-launch-request-id` must match the credential's launch metadata (a mismatch
+is logged and ignored while the credential remains authoritative), and the worker-type,
+sandbox-provider, and runtime-version headers are recorded as bounded observed labels (over-long or
+non-printable values are dropped). `worker-status` reports observed workers and labels when present;
+`ma-worker` itself does not report them.
+
+## 7. Tests
 
 - `ma-worker` unit tests: local sandbox tools, path/symlink confinement, per-claim root ownership
   and cleanup, FIFO/oversized-file rejection, `edit` uniqueness, glob/grep behavior, persistent

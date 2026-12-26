@@ -69,6 +69,14 @@
         "count": 6634,
         "percent": 81.369
       }
+    },
+    "ma-worker-launcher": {
+      "min_lines_percent": 80.1,
+      "baseline": {
+        "covered": 3024,
+        "count": 3751,
+        "percent": 80.619
+      }
     }
   },
   "measurement": {

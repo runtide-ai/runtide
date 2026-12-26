@@ -11,15 +11,20 @@ use serde_json::{Map, Value, json};
 
 use crate::harness::mcp_cache::canonical_credential_url;
 
+use super::super::ConfigError;
 use super::super::env::optional;
-use super::super::limits::parse_bounded_positive;
-use super::super::schema::{SettingSpec, plain};
-use super::super::{
-    ConfigError, DEFAULT_MCP_LOAD_MODE, DEFAULT_MCP_MAX_EAGER_CATALOG_BYTES,
-    DEFAULT_MCP_MAX_EAGER_TOOLS, ENV_MCP_LOAD_MODE, ENV_MCP_MAX_EAGER_CATALOG_BYTES,
-    ENV_MCP_MAX_EAGER_TOOLS, ENV_MCP_SERVER_POLICIES_JSON, MAX_MCP_MAX_EAGER_CATALOG_BYTES,
-    MAX_MCP_MAX_EAGER_TOOLS,
+use super::super::limits::{
+    MAX_MCP_MAX_EAGER_CATALOG_BYTES, MAX_MCP_MAX_EAGER_TOOLS, parse_bounded_positive,
 };
+use super::super::schema::{SettingSpec, plain};
+
+const DEFAULT_MCP_LOAD_MODE: &str = "auto";
+pub(crate) const DEFAULT_MCP_MAX_EAGER_TOOLS: usize = 24;
+pub(crate) const DEFAULT_MCP_MAX_EAGER_CATALOG_BYTES: usize = 32_768;
+pub(crate) const ENV_MCP_LOAD_MODE: &str = "MA_MCP_LOAD_MODE";
+pub(crate) const ENV_MCP_MAX_EAGER_TOOLS: &str = "MA_MCP_MAX_EAGER_TOOLS";
+pub(crate) const ENV_MCP_MAX_EAGER_CATALOG_BYTES: &str = "MA_MCP_MAX_EAGER_CATALOG_BYTES";
+pub(crate) const ENV_MCP_SERVER_POLICIES_JSON: &str = "MA_MCP_SERVER_POLICIES_JSON";
 
 /// Deployment MCP server exposure mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

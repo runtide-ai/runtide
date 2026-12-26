@@ -257,10 +257,11 @@ pub(super) fn plan_delegation_call(
     })
 }
 
-/// Builds the official events emitted when a child thread finishes a turn normally (`end_turn`).
+/// Builds the official events emitted when a child thread finishes a turn.
 pub(super) fn child_completion_events(
     ctx: &ThreadContext,
     texts: &[String],
+    stop_reason: Value,
     ts: &str,
 ) -> Vec<NewSessionEvent> {
     let joined = texts
@@ -275,12 +276,7 @@ pub(super) fn child_completion_events(
         truncate_delegation_text(&joined)
     };
 
-    let mut idle = events::thread_status_idle(
-        &ctx.thread.id,
-        &ctx.agent_name,
-        events::stop_reason("end_turn"),
-        ts,
-    );
+    let mut idle = events::thread_status_idle(&ctx.thread.id, &ctx.agent_name, stop_reason, ts);
     idle.thread_id = Some(ctx.thread.id.clone());
 
     let mut sent = events::thread_message_sent(&ctx.primary_thread_id, None, &result_text, ts);

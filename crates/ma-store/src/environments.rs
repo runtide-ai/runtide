@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 use sqlx::FromRow;
 use time::OffsetDateTime;
 
+use crate::attribution::ResourceAttribution;
 use crate::{Store, StoreError, map_foreign_key_conflict, map_unique_conflict, merge_metadata};
 
 /// Stored environment row.
@@ -60,18 +61,20 @@ impl Store {
         config: &Value,
         metadata: &Value,
         scope: &str,
-        actor: &str,
+        actor: impl Into<ResourceAttribution>,
     ) -> Result<EnvironmentRow, StoreError> {
         if metadata.as_object().is_some_and(|object| object.len() > 16) {
             return Err(StoreError::Invalid(
                 "metadata must contain at most 16 pairs".to_owned(),
             ));
         }
+        let attribution = actor.into();
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let row = sqlx::query_as::<_, EnvironmentRow>(
             "INSERT INTO environments \
-             (id, workspace_id, name, description, config, metadata, scope) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7) \
+             (id, workspace_id, name, description, config, metadata, scope, \
+              created_by_principal_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
              RETURNING id, workspace_id, name, description, config, metadata, scope, \
                        archived_at, created_at, updated_at",
         )
@@ -82,13 +85,14 @@ impl Store {
         .bind(config)
         .bind(metadata)
         .bind(scope)
+        .bind(attribution.created_by_principal_id())
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| map_unique_conflict(error, "environment already exists"))?;
         self.append_audit(
             &mut tx,
             workspace_id,
-            actor,
+            &attribution.audit_actor,
             "environment.create",
             Some("environment"),
             Some(id),
@@ -235,6 +239,15 @@ impl Store {
         if locked.is_none() {
             return Err(StoreError::NotFound);
         }
+        crate::worker_launch::archive_environment_worker_state_tx(
+            self,
+            &mut tx,
+            workspace_id,
+            id,
+            actor,
+            OffsetDateTime::now_utc(),
+        )
+        .await?;
         let row = sqlx::query_as::<_, EnvironmentRow>(
             "UPDATE environments \
              SET archived_at = COALESCE(archived_at, now()), updated_at = now() \

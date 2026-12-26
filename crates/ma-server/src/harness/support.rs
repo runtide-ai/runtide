@@ -76,20 +76,6 @@ pub(super) fn tool_result_event_from_content(
     tool_result_event(call, &text, is_error, timestamp)
 }
 
-pub(super) fn route_result_parts<'a>(provider: &'a str, model: &'a str) -> (&'a str, &'a str) {
-    (provider, model)
-}
-
-pub(super) fn apply_event_id(draft: &mut EventDraft, id: Option<&str>) {
-    let Some(id) = id else {
-        return;
-    };
-    draft.id = id.to_owned();
-    if let Some(payload) = draft.payload.as_object_mut() {
-        payload.insert("id".to_owned(), Value::String(id.to_owned()));
-    }
-}
-
 pub(super) fn new_event(draft: EventDraft) -> NewSessionEvent {
     NewSessionEvent {
         id: draft.id,
@@ -293,18 +279,7 @@ pub(super) fn request_manifest(
     Value::Object(manifest)
 }
 
-pub(super) fn model_usage(usage: Option<&ModelUsage>) -> Value {
-    json!({
-        "input_tokens": usage.and_then(|usage| usage.input_tokens).unwrap_or(0) as i64,
-        "output_tokens": usage.and_then(|usage| usage.output_tokens).unwrap_or(0) as i64,
-        "cache_creation_input_tokens": usage
-            .and_then(|usage| usage.cache_write_input_tokens)
-            .unwrap_or(0) as i64,
-        "cache_read_input_tokens": usage
-            .and_then(|usage| usage.cache_read_input_tokens)
-            .unwrap_or(0) as i64,
-    })
-}
+pub(super) use ma_harness::step_commit::model_usage_json as model_usage;
 
 pub(super) fn add_usage(existing: &Value, usage: Option<&ModelUsage>) -> Value {
     let mut map = existing.as_object().cloned().unwrap_or_default();
