@@ -34,6 +34,9 @@ mod core_rls;
 #[path = "operations/rate_window.rs"]
 mod rate_window;
 
+#[path = "operations/worker_launch/mod.rs"]
+mod worker_launch;
+
 #[path = "operations/usage_ledger.rs"]
 mod usage_ledger;
 
@@ -51,6 +54,50 @@ mod work_retention_rls;
 
 #[path = "operations/runtime_settings.rs"]
 mod runtime_settings;
+
+#[path = "operations/authorization_schema.rs"]
+mod authorization_schema;
+
+#[path = "operations/authorization_rls.rs"]
+mod authorization_rls;
+
+#[path = "operations/authorization_scope.rs"]
+mod authorization_scope;
+
+#[path = "operations/authorization_attribution.rs"]
+mod authorization_attribution;
+
+#[path = "operations/authorization_audit.rs"]
+mod authorization_audit;
+
+#[path = "operations/isolation_profile.rs"]
+mod isolation_profile;
+
+#[path = "operations/authorization_session_artifacts.rs"]
+mod authorization_session_artifacts;
+#[path = "operations/authorization_sessions_files.rs"]
+mod authorization_sessions_files;
+
+#[path = "operations/authorization_memory_dreams_deployments.rs"]
+mod authorization_memory_dreams_deployments;
+
+#[path = "operations/authorization_gate.rs"]
+mod authorization_gate;
+
+#[path = "operations/deployment_lifecycle.rs"]
+mod deployment_lifecycle;
+#[path = "operations/deployment_readiness.rs"]
+mod deployment_readiness;
+#[path = "operations/deployment_secrets.rs"]
+mod deployment_secrets;
+
+#[path = "operations/dream_execution_authz.rs"]
+mod dream_execution_authz;
+
+#[path = "operations/authorization_sharing.rs"]
+mod authorization_sharing;
+#[path = "operations/authorization_sharing_race.rs"]
+mod authorization_sharing_race;
 
 use support::db::{create_temp_database, database_url, drop_temp_database, unique};
 use support::rls;
@@ -184,6 +231,7 @@ async fn limits_rate_windows_usage_cost_and_reports_are_isolated() {
                     requests_per_minute: Some(2),
                     monthly_token_budget: Some(1800),
                     max_active_sessions: Some(1),
+                    max_active_workers: None,
                 },
                 "test",
             )
@@ -593,6 +641,7 @@ async fn new_operation_tables_enforce_rls_under_application_role() {
                     requests_per_minute: Some(5),
                     monthly_token_budget: Some(500),
                     max_active_sessions: Some(3),
+                    max_active_workers: None,
                 },
                 "test",
             )

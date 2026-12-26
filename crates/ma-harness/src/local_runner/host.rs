@@ -20,6 +20,7 @@ use crate::driver::{
 use crate::events;
 use crate::model::ModelUsage;
 use crate::provider::{ModelProviderRoute, ProviderFailure};
+use crate::step_commit::model_usage_json;
 use crate::thinking::ThinkingContentPolicy;
 use crate::{EventDraft, StoredEvent};
 
@@ -258,19 +259,6 @@ impl InMemoryHost {
             kind,
         });
     }
-}
-
-pub(crate) fn model_usage_json(usage: Option<&ModelUsage>) -> Value {
-    json!({
-        "input_tokens": usage.and_then(|usage| usage.input_tokens).unwrap_or(0) as i64,
-        "output_tokens": usage.and_then(|usage| usage.output_tokens).unwrap_or(0) as i64,
-        "cache_creation_input_tokens": usage
-            .and_then(|usage| usage.cache_write_input_tokens)
-            .unwrap_or(0) as i64,
-        "cache_read_input_tokens": usage
-            .and_then(|usage| usage.cache_read_input_tokens)
-            .unwrap_or(0) as i64,
-    })
 }
 
 fn push_draft(inner: &mut Inner, draft: EventDraft) -> StoredEvent {

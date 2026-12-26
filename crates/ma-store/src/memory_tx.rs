@@ -8,6 +8,7 @@ use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 
 use crate::StoreError;
+use crate::attribution::{ResourceAttribution, resolve_privacy_attribution};
 use crate::memory::{MemoryRow, MemoryStoreRow};
 
 pub(crate) fn content_sha256(content: &str) -> String {
@@ -56,16 +57,19 @@ pub(crate) async fn insert_memory_store(
     name: &str,
     description: &str,
     metadata: &Value,
-    actor: &str,
+    attribution: &ResourceAttribution,
 ) -> Result<MemoryStoreRow, StoreError> {
     if metadata.as_object().is_some_and(|object| object.len() > 16) {
         return Err(StoreError::Invalid(
             "metadata must contain at most 16 pairs".to_owned(),
         ));
     }
+    let resolved = resolve_privacy_attribution(tx, workspace_id, attribution).await?;
     let row = sqlx::query_as::<_, MemoryStoreRow>(
-        "INSERT INTO memory_stores (id, workspace_id, name, description, metadata) \
-         VALUES ($1, $2, $3, $4, $5) \
+        "INSERT INTO memory_stores \
+         (id, workspace_id, name, description, metadata, owner_subject_type, owner_subject_id, \
+          created_by_principal_id) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
          RETURNING id, workspace_id, name, description, metadata, archived_at, \
                    created_at, updated_at",
     )
@@ -74,13 +78,16 @@ pub(crate) async fn insert_memory_store(
     .bind(name)
     .bind(description)
     .bind(metadata)
+    .bind(resolved.owner_subject_type)
+    .bind(resolved.owner_subject_id)
+    .bind(resolved.created_by_principal_id)
     .fetch_one(&mut **tx)
     .await?;
     store
         .append_audit(
             tx,
             workspace_id,
-            actor,
+            &attribution.audit_actor,
             "memory_store.create",
             Some("memory_store"),
             Some(id),

@@ -7,6 +7,7 @@ use axum::extract::{Extension, Path, State};
 use ma_api::ids::{IdPrefix, new_id};
 use ma_api::resources::{CreateEnvironmentRequest, ListParams, UpdateEnvironmentRequest};
 use ma_domain::AuthContext;
+use ma_store::attribution::ResourceAttribution;
 use ma_store::environments::EnvironmentUpdate;
 use serde_json::{Value, json};
 
@@ -42,7 +43,7 @@ pub(crate) async fn create(
             &config,
             &metadata,
             scope,
-            &actor(&context),
+            ResourceAttribution::from_context(&context),
         )
         .await?;
     Ok(Json(render::environment(&row)))

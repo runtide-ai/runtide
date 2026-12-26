@@ -18,6 +18,7 @@ use tokio::sync::watch;
 use crate::sandbox::{
     HYDRATION_MARKER_PATH, ReapedSandbox, Sandbox, SandboxBindingState, SandboxCapabilities,
     SandboxError, SandboxFactory, SandboxIsolation, SessionClaim, ToolExecution,
+    normalize_logical_path,
 };
 
 /// Sandbox whose tool execution never returns, so cancellation can be observed.
@@ -117,10 +118,11 @@ impl FakeSandbox {
 #[async_trait::async_trait]
 impl Sandbox for FakeSandbox {
     async fn write_file(&self, path: &str, bytes: &[u8]) -> Result<(), SandboxError> {
+        let (_, display) = normalize_logical_path(path).map_err(SandboxError::InvalidPath)?;
         self.files
             .lock()
             .expect("files lock")
-            .insert(path.trim_start_matches('/').to_owned(), bytes.to_vec());
+            .insert(display, bytes.to_vec());
         Ok(())
     }
 
@@ -202,15 +204,16 @@ impl Sandbox for FakeSandbox {
     }
 
     async fn register_read_only_root(&self, raw: &str) -> Result<(), SandboxError> {
+        let (_, display) = normalize_logical_path(raw).map_err(SandboxError::InvalidPath)?;
         self.read_only_roots
             .lock()
             .expect("read only lock")
-            .push(raw.trim_start_matches('/').to_owned());
+            .push(display);
         Ok(())
     }
 
     fn resolve_logical_path(&self, raw: &str) -> Result<(PathBuf, String), SandboxError> {
-        let display = raw.trim_start_matches('/').trim_end_matches('/').to_owned();
+        let (_, display) = normalize_logical_path(raw).map_err(SandboxError::InvalidPath)?;
         Ok((self.root.join(&display), display))
     }
 

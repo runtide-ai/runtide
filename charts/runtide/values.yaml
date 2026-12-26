@@ -59,6 +59,11 @@ server:
   bindHost: "0.0.0.0"
   port: 8080
   autoMigrate: false
+  # Deployment isolation profile (MA_ISOLATION_PROFILE): workspace_shared (default),
+  # owner_scoped, or owner_scoped_strict. Startup compares this with the
+  # deployment-global database marker; lowering a profile below the marker
+  # requires the explicit --allow-isolation-profile-relaxation serve flag.
+  isolationProfile: workspace_shared
   logFilter: "info,ma_server=info"
   logFormat: json
   retentionIntervalSeconds: 300
@@ -173,6 +178,11 @@ server:
 
   extraEnv: []
 
+  # Extra container args appended to the ma-server entrypoint. For an explicit
+  # profile relaxation on serve startup, pass
+  # ["--allow-isolation-profile-relaxation"] for one rollout, then remove it.
+  extraArgs: []
+
   resources:
     requests:
       cpu: 250m
@@ -231,6 +241,50 @@ server:
   affinity: {}
   extraVolumes: []
   extraVolumeMounts: []
+
+  # Environment worker auto-launch server plane. Disabled by default; enabling
+  # it wires the extension write routes and the internal /internal/launcher/**
+  # API, and requires a launcher credential Secret key mounted as a file. The
+  # server owns every launch threshold, lease, backoff, and retention value;
+  # server.workerLaunch and launcher.* are deployment wiring only.
+  workerLaunch:
+    enabled: false
+    # Profile name used when a desired-state write omits profile. It must exist
+    # in the homogeneous launcher profile set deployed with this release.
+    defaultProfile: "default"
+    # Default per-Workspace active auto-launched worker cap when
+    # workspace_limits.max_active_workers is unset (0 allowed).
+    maxActivePerWorkspace: 8
+    # Deployment-wide concurrent launch/provisioning/online cap.
+    globalCap: 32
+    # Deployment-wide bound on the requested launch backlog.
+    queueCap: 128
+    # Consecutive launcher failures at which a launch becomes failed (>= 1).
+    failureThreshold: 5
+    # First retry delay before jitter and delay ceiling, in milliseconds.
+    backoffInitialMs: 1000
+    backoffMaxMs: 600000
+    # Claim lease TTL (15..=900) and online presence staleness bound; startup
+    # fails when leaseSeconds < 2 * presenceTimeoutSeconds.
+    leaseSeconds: 60
+    presenceTimeoutSeconds: 30
+    # Presence sweep cadence/batch, per-Workspace churn-lane limit, and
+    # terminal launch/revoked launch-credential retention window.
+    sweepSeconds: 15
+    sweepBatch: 200
+    changeLimitPerMinute: 20
+    historyRetentionDays: 30
+    # File path inside the server container holding the mounted launcher
+    # credential. The Secret content is never rendered into the ConfigMap.
+    credentialFile: "/etc/runtide/worker-launch/credential"
+    credentialSecret:
+      # Empty uses the chart Secret (runtide.secretName).
+      name: ""
+      # Secret key holding the credential (plaintext ma_lau_... or a
+      # sha256:<64 hex> digest per line). The launcher reads the same Secret
+      # key and requires one plaintext ma_lau_... line, so use a single
+      # plaintext value when both Deployments are enabled.
+      key: "MA_WORKER_LAUNCH_CREDENTIAL"
 
   podDisruptionBudget:
     enabled: true
@@ -434,6 +488,179 @@ worker:
     enabled: true
     minAvailable: 1
 
+# Environment worker auto-launch reconciler (`ma-worker-launcher`). Disabled
+# by default and requires server.workerLaunch.enabled=true; all launch
+# thresholds stay on the server. One replica is the documented default
+# topology. Multiple replicas are homogeneous: every replica must carry the
+# same profiles and the server's default profile, and they converge through
+# server leases/fencing rather than local state.
+launcher:
+  enabled: false
+  replicaCount: 1
+  # Image defaults to the top-level image.*; set any field here to override
+  # only the launcher container.
+  image:
+    repository: ""
+    tag: ""
+    digest: ""
+    pullPolicy: ""
+  # Server base URL for /internal/launcher/** (MA_LAUNCHER_API_URL). In
+  # production this must be set explicitly to a reachable PRIVATE HTTPS
+  # route/gateway (VPN/private LB) that forwards ONLY /internal/launcher/** to
+  # the server Service. It must NOT be the public Ingress host: the chart never
+  # creates this route, server.publicBaseUrl (for example
+  # https://runtide.example.internal in values-production.example.yaml) is the
+  # public Ingress host unless a separate private listener on that hostname serves
+  # only /internal/launcher/**, and a 200 from the public server /healthz does not
+  # prove launcher reachability.
+  # Leave empty outside production to fall back to server.publicBaseUrl; a
+  # loopback http URL is accepted only outside production. The chart
+  # NetworkPolicy admits DNS, the server port, and HTTPS egress by default; see
+  # docs/helm.md for an nginx/private-Ingress example and verification commands.
+  apiUrl: ""
+  # Lease owner label. Empty injects the pod name via the Downward API
+  # (MA_LAUNCHER_ID); keep it unique among live launchers.
+  launcherId: ""
+  # Mounted launcher TOML config from the launcher ConfigMap.
+  configFile: "/etc/runtide/launcher/runtide-launcher.toml"
+  # Mounted credential file (read-only, mode 0400 after the init copy; the
+  # source Secret file is never writable by the launcher container).
+  credentialFile: "/etc/runtide/launcher-credential/credential"
+  credentialSecret:
+    # Empty uses the chart Secret (runtide.secretName).
+    name: ""
+    # Must hold one plaintext ma_lau_... value (43 url-safe characters after
+    # the prefix); the launcher rejects sha256-only and multi-line files.
+    # The default shares server.workerLaunch.credentialSecret.key; that shared
+    # key cannot hold two credential lines during append-then-roll rotation
+    # because the launcher requires exactly one line. For zero-downtime
+    # rotation use a separate key/Secret for the launcher (one plaintext line)
+    # and server (multi-line accepted), or accept a brief stop/rotation window;
+    # see docs/helm.md and docs/upgrade.md.
+    key: "MA_WORKER_LAUNCH_CREDENTIAL"
+  # Worker executable used by local-process profiles.
+  workerBinary: "/usr/local/bin/ma-worker"
+  # Per-launch credential/provider/state directory. Mount a writable volume
+  # (workRootVolume) when the container root filesystem is read-only.
+  workRoot: "/var/lib/runtide/launcher"
+  workRootVolume:
+    # emptyDir, hostPath, or pvc. A PVC is single-writer per launcher replica;
+    # do not share one PVC between concurrently running replicas.
+    type: emptyDir
+    hostPath: ""
+    hostPathType: Directory
+    claimName: ""
+  # Informational launcher default profile; must exist in profiles. Keep the
+  # server.workerLaunch.defaultProfile entry present in profiles as well.
+  defaultProfile: "default"
+  reconcileSeconds: 5
+  # Claims per reconcile iteration (1..=8) and local concurrent-launch cap.
+  claimBatch: 4
+  maxConcurrent: 8
+  onlineTimeoutSeconds: 120
+  reaperBatch: 32
+  shutdownGraceSeconds: 30
+  # The launcher probe serves only GET /healthz and GET /metrics. Setting
+  # probeAddr overrides probe.bindHost:probe.port; probe.enabled=false sets an
+  # explicit empty MA_LAUNCHER_PROBE_ADDR to disable the listener.
+  probeAddr: ""
+  probe:
+    enabled: true
+    bindHost: "0.0.0.0"
+    port: 9090
+    startup:
+      enabled: true
+      failureThreshold: 30
+      periodSeconds: 2
+    liveness:
+      path: /healthz
+      initialDelaySeconds: 10
+      periodSeconds: 10
+      timeoutSeconds: 3
+      failureThreshold: 3
+    readiness:
+      path: /healthz
+      initialDelaySeconds: 5
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 3
+  logFilter: "info,ma_worker_launcher=info"
+  # Launcher profiles in the `[[profiles]]` TOML schema. Required when
+  # launcher.enabled=true. Every item accepts name, provider
+  # (local-process|external-spec), worker_args, worker_env, command, run_args,
+  # inspect_args, remove_args, list_args, image, sandbox_provider
+  # (local|container|kubernetes), deployment_profile (development|production),
+  # and stop_on_release. external-spec injects neither worker_env nor
+  # deployment/sandbox settings into the runtime CLI process; its run_args
+  # template passes worker settings explicitly. Production profiles require
+  # sandbox_provider container or kubernetes.
+  profiles: []
+  # Example external-spec profile (replace the runtime command and image):
+  # - name: default
+  #   provider: external-spec
+  #   command: /usr/bin/docker
+  #   run_args:
+  #     - run
+  #     - --rm
+  #     - -d
+  #     - --label
+  #     - runtide-launch-request-id={launch_request_id}
+  #     - --label
+  #     - runtide-environment-id={environment_id}
+  #     - -v
+  #     - "{credential_file}:/run/runtide/environment.key:ro"
+  #     - "{image}"
+  #     - --base-url
+  #     - "{api_url}"
+  #     - --environment-id
+  #     - "{environment_id}"
+  #     - --environment-key-file
+  #     - /run/runtide/environment.key
+  #     - --worker-id
+  #     - "{worker_id}"
+  #   remove_args: ["rm", "-f", "{provider_ref}"]
+  #   inspect_args: ["inspect", "-f", "{{.State.Status}}", "{provider_ref}"]
+  #   image: "registry.example.internal/runtide/worker:0.1.0"
+  #   sandbox_provider: container
+  #   deployment_profile: production
+  # Default Recreate avoids two launchers managing the same local work root
+  # with a single-replica emptyDir. RollingUpdate is valid for homogeneous
+  # replicas with provider-visible discovery (for example external-spec
+  # list_args).
+  strategy:
+    type: Recreate
+  progressDeadlineSeconds: 600
+  podAnnotations: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+  terminationGracePeriodSeconds: 60
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+  topologySpreadConstraints: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+  extraArgs: []
+  extraVolumes: []
+  extraVolumeMounts: []
+
 # Optional Prometheus Operator monitors. Disabled by default so the chart
 # installs without monitoring.coreos.com CRDs. Custom labels are merged with
 # the chart labels (use them for your Prometheus selector, for example
@@ -506,6 +733,14 @@ secrets:
     MA_METRICS_TOKEN: ""
     MA_WEB_SEARCH_API_KEY: ""
     MA_WORKER_ENVIRONMENT_KEY: ""
+    # Required when server.workerLaunch.enabled or launcher.enabled is true
+    # and the chart Secret is used. With launcher.enabled=true this must be
+    # EXACTLY ONE plaintext ma_lau_... value (the launcher rejects sha256 and
+    # multi-line files). With server-only (launcher.enabled=false) it accepts
+    # one plaintext ma_lau_... or sha256:<64 hex> value per line. Never
+    # rendered into a ConfigMap. For launcher zero-downtime rotation configure
+    # separate server/launcher Secret keys instead of this shared default.
+    MA_WORKER_LAUNCH_CREDENTIAL: ""
 
 ingress:
   enabled: false
@@ -513,8 +748,20 @@ ingress:
   annotations: {}
   hosts:
     - host: runtide.example.internal
+      # Route explicit public prefixes only (tightened from catch-all `/`):
+      # /healthz and /readyz stay routed so validate/upgrade scripts can probe
+      # the ingress host; /metrics and /internal/launcher/** must never be
+      # exposed through the public Ingress. When ingress.enabled=true the
+      # chart rejects covering paths (including normalized dot-segment paths).
+      # NetworkPolicy is L3/L4 and cannot filter by path.
       paths:
-        - path: /
+        - path: /v1
+          pathType: Prefix
+        - path: /user-profiles
+          pathType: Prefix
+        - path: /healthz
+          pathType: Prefix
+        - path: /readyz
           pathType: Prefix
   tls: []
 
@@ -525,7 +772,9 @@ networkPolicy:
       matchLabels:
         kubernetes.io/metadata.name: kube-system
   server:
-    # Additional ingress sources added to the same-namespace worker pods.
+    # Additional ingress sources added to the same-namespace worker and
+    # launcher pods (launcher pods are admitted automatically when
+    # launcher.enabled=true).
     ingressFrom:
       - namespaceSelector:
           matchLabels:
@@ -555,4 +804,21 @@ networkPolicy:
     # enforcement also applies to kubelet probes.
     probeIngressFrom: []
     # Raw NetworkPolicy egress rules appended to the worker policy.
+    extraEgress: []
+  launcher:
+    # Launcher egress: DNS, the server port, and HTTPS for the private
+    # launcher.apiUrl route and external-spec runtime endpoints. NetworkPolicy
+    # is L3/L4 only and cannot filter by /internal/launcher/** path; block that
+    # path at the ingress/edge and never route it from the public Ingress.
+    # If the private route lives in a trusted namespace/port other than 443 or
+    # the cluster default, add a matching networkPolicy.launcher.extraEgress
+    # rule and admit that route to the server port through
+    # networkPolicy.server.ingressFrom.
+    externalHttpsCidr: "0.0.0.0/0"
+    # Ingress sources admitted to the launcher probe/metrics port when
+    # launcher.probe.enabled is true (for example the Prometheus namespace).
+    # Empty keeps launcher ingress denied; depending on the CNI, kubelet
+    # probes may also need an explicit rule.
+    probeIngressFrom: []
+    # Raw NetworkPolicy egress rules appended to the launcher policy.
     extraEgress: []

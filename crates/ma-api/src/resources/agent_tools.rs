@@ -11,6 +11,8 @@ use super::common::{
 };
 use crate::error::ApiError;
 
+use super::agent_tool_web::validate_web_tool_extras;
+
 /// Model-facing built-in tool names granted by `agent_toolset_20260401`.
 pub const BUILTIN_TOOL_NAMES: [&str; 8] = [
     "bash",
@@ -193,11 +195,11 @@ fn validate_permission_policy(value: &Value, path: &str) -> Result<(), ApiError>
         return Ok(());
     }
     let object = require_object(value, path)?;
-    reject_unknown_keys(object, &["type"], path)?;
     let kind = require_non_empty(object, "type", path)?;
     if !matches!(kind.as_str(), "always_allow" | "always_ask") {
         return Err(invalid(format!("{path}.type {kind:?} is not supported")));
     }
+    reject_unknown_keys(object, &["type"], path)?;
     Ok(())
 }
 
@@ -231,20 +233,48 @@ pub(super) fn validate_tool_configs(
     for (index, entry) in array.iter().enumerate() {
         let entry_path = format!("{path}.configs[{index}]");
         let entry_object = require_object(entry, &entry_path)?;
-        reject_unknown_keys(
-            entry_object,
-            &["name", "enabled", "permission_policy"],
-            &entry_path,
-        )?;
         require_limited_string(entry_object, "name", &entry_path, 128, true)?;
-        if builtin_only
-            && !entry_object
-                .get("name")
-                .and_then(Value::as_str)
-                .is_some_and(|name| BUILTIN_TOOL_NAMES.contains(&name))
-        {
+        let name = entry_object
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if builtin_only && !BUILTIN_TOOL_NAMES.contains(&name) {
             return Err(invalid(format!(
                 "{entry_path}.name must be a supported built-in tool"
+            )));
+        }
+        let allowed_keys: &[&str] = if builtin_only && name == "web_search" {
+            &[
+                "name",
+                "type",
+                "enabled",
+                "permission_policy",
+                "allowed_domains",
+                "blocked_domains",
+                "user_location",
+            ]
+        } else if builtin_only && name == "web_fetch" {
+            &[
+                "name",
+                "type",
+                "enabled",
+                "permission_policy",
+                "allowed_domains",
+                "blocked_domains",
+                "max_content_tokens",
+            ]
+        } else if builtin_only {
+            &["name", "type", "enabled", "permission_policy"]
+        } else {
+            &["name", "enabled", "permission_policy"]
+        };
+        reject_unknown_keys(entry_object, allowed_keys, &entry_path)?;
+        if builtin_only
+            && let Some(kind) = entry_object.get("type")
+            && kind.as_str() != Some(name)
+        {
+            return Err(invalid(format!(
+                "{entry_path}.type must match the config name {name:?}"
             )));
         }
         if let Some(enabled) = entry_object.get("enabled")
@@ -255,6 +285,9 @@ pub(super) fn validate_tool_configs(
         }
         if let Some(policy) = entry_object.get("permission_policy") {
             validate_permission_policy(policy, &format!("{entry_path}.permission_policy"))?;
+        }
+        if builtin_only && matches!(name, "web_fetch" | "web_search") {
+            validate_web_tool_extras(entry_object, &entry_path, name)?;
         }
     }
     Ok(())

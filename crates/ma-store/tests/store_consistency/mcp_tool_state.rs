@@ -139,22 +139,22 @@ async fn mcp_tool_state_upsert_clear_reset_and_cascade() {
     .await
     .expect("stop queued session work");
 
+    let access = super::shared_access(&workspace_id);
     // Title-only and metadata-only updates do not reset MCP state.
     store
-        .update_session(
-            &workspace_id,
+        .authorized_update_session(
+            &access.as_access(),
             &session_id,
             &SessionUpdate {
                 title: Some(Some("renamed".to_owned())),
                 ..SessionUpdate::default()
             },
-            "test",
         )
         .await
         .expect("title update");
     store
-        .update_session(
-            &workspace_id,
+        .authorized_update_session(
+            &access.as_access(),
             &session_id,
             &SessionUpdate {
                 metadata: Some(Some(
@@ -162,7 +162,6 @@ async fn mcp_tool_state_upsert_clear_reset_and_cascade() {
                 )),
                 ..SessionUpdate::default()
             },
-            "test",
         )
         .await
         .expect("metadata update");
@@ -181,7 +180,7 @@ async fn mcp_tool_state_upsert_clear_reset_and_cascade() {
         ..SessionUpdate::default()
     };
     store
-        .update_session(&workspace_id, &session_id, &cleared_tools, "test")
+        .authorized_update_session(&access.as_access(), &session_id, &cleared_tools)
         .await
         .expect("agent change");
     assert!(
@@ -201,7 +200,7 @@ async fn mcp_tool_state_upsert_clear_reset_and_cascade() {
         .await
         .expect("reinsert state");
     store
-        .update_session(&workspace_id, &session_id, &cleared_tools, "test")
+        .authorized_update_session(&access.as_access(), &session_id, &cleared_tools)
         .await
         .expect("no-op agent update");
     assert!(

@@ -3,12 +3,14 @@
 //! Mock provider routes and database/HTTP helpers for dream executor tests.
 
 use async_trait::async_trait;
+use ma_domain::authorization::IsolationProfile;
 use ma_harness::model::{
     FinishDetails, FinishEvent, FinishReason, ModelEventStream, ModelStreamEvent, ModelUsage,
     TextDeltaEvent, TextEndEvent, TextStartEvent,
 };
 use ma_harness::provider::{ModelProviderRoute, ModelRequest, ModelRouteResolver, ProviderFailure};
 use ma_server::dream_executor::{DreamExecutor, DreamExecutorSettings};
+use ma_server::isolation::IsolationGuard;
 use tokio::sync::Notify;
 
 use super::*;
@@ -190,11 +192,26 @@ pub(super) fn dream_executor(
     provider: &MockProvider,
     settings: DreamExecutorSettings,
 ) -> DreamExecutor {
+    dream_executor_for_profile(
+        server,
+        provider,
+        settings,
+        IsolationProfile::WorkspaceShared,
+    )
+}
+
+pub(super) fn dream_executor_for_profile(
+    server: &TestServer,
+    provider: &MockProvider,
+    settings: DreamExecutorSettings,
+    profile: IsolationProfile,
+) -> DreamExecutor {
     DreamExecutor::new(
         server.store.clone(),
         provider.resolver(),
         "test-dream-executor",
         settings,
+        Arc::new(IsolationGuard::new(profile)),
     )
 }
 

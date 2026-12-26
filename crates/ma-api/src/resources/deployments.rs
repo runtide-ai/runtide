@@ -11,7 +11,9 @@ use crate::error::ApiError;
 use crate::schedule::{self, CronSchedule};
 use crate::sessions::{Present, SessionResourceParams, parse_deployment_initial_events};
 
-use super::common::{invalid, reject_unknown_keys, require_non_empty, validate_metadata};
+use super::common::{
+    invalid, reject_unknown_keys, require_non_empty, validate_async_tools, validate_metadata,
+};
 
 /// Maximum number of vault IDs a deployment may reference.
 pub const MAX_DEPLOYMENT_VAULT_IDS: usize = 50;
@@ -128,6 +130,9 @@ pub struct CreateDeploymentRequest {
     /// Optional cron schedule.
     #[serde(default)]
     pub schedule: Option<DeploymentScheduleParams>,
+    /// Optional async tools toggle (`disabled` or `null`; `enabled` is rejected).
+    #[serde(default)]
+    pub async_tools: Option<Value>,
 }
 
 impl CreateDeploymentRequest {
@@ -148,6 +153,7 @@ impl CreateDeploymentRequest {
         if let Some(schedule) = &self.schedule {
             schedule.validate()?;
         }
+        validate_async_tools(self.async_tools.as_ref(), "async_tools")?;
         Ok(())
     }
 
@@ -193,6 +199,9 @@ pub struct UpdateDeploymentRequest {
     /// Full schedule replacement; `null` clears.
     #[serde(default)]
     pub schedule: Present<DeploymentScheduleParams>,
+    /// Optional async tools toggle (`disabled` or `null`; `enabled` is rejected).
+    #[serde(default)]
+    pub async_tools: Present<Value>,
 }
 
 impl UpdateDeploymentRequest {
@@ -255,6 +264,9 @@ impl UpdateDeploymentRequest {
             && let Some(schedule) = &self.schedule.value
         {
             schedule.validate()?;
+        }
+        if self.async_tools.present {
+            validate_async_tools(self.async_tools.value.as_ref(), "async_tools")?;
         }
         Ok(())
     }
@@ -414,130 +426,4 @@ pub fn run_error_auto_pauses(error_type: &str) -> bool {
 #[must_use]
 pub fn run_error_json(error_type: &str, message: &str) -> Value {
     json!({ "type": error_type, "message": message })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn create_body() -> Value {
-        json!({
-            "name": "Daily report",
-            "agent": "agent_1",
-            "environment_id": "env_1",
-            "initial_events": [
-                {"type": "user.message", "content": [{"type": "text", "text": "run"}]}
-            ]
-        })
-    }
-
-    #[test]
-    fn create_request_rejects_unknown_fields_including_budget() {
-        let request: CreateDeploymentRequest =
-            serde_json::from_value(create_body()).expect("shape");
-        assert!(request.validate().is_ok());
-        let mut body = create_body();
-        body["budget"] = json!({"max_tokens": 100});
-        assert!(serde_json::from_value::<CreateDeploymentRequest>(body).is_err());
-    }
-
-    #[test]
-    fn create_request_validates_limits_and_schedule() {
-        let mut body = create_body();
-        body["vault_ids"] = json!(vec!["vlt_a"; 51]);
-        let request: CreateDeploymentRequest = serde_json::from_value(body).expect("shape");
-        assert!(request.validate().is_err());
-
-        let mut body = create_body();
-        body["vault_ids"] = json!(["vlt_a", "vlt_a"]);
-        let request: CreateDeploymentRequest = serde_json::from_value(body).expect("shape");
-        assert!(request.validate().is_err());
-
-        let mut body = create_body();
-        body["initial_events"] = json!([]);
-        let request: CreateDeploymentRequest = serde_json::from_value(body).expect("shape");
-        assert!(request.validate().is_err());
-
-        let mut body = create_body();
-        body["schedule"] = json!({
-            "type": "cron",
-            "expression": "0 9 * * 1-5",
-            "timezone": "America/Los_Angeles"
-        });
-        let request: CreateDeploymentRequest = serde_json::from_value(body).expect("shape");
-        assert!(request.validate().is_ok());
-
-        let mut body = create_body();
-        body["schedule"] = json!({
-            "type": "cron",
-            "expression": "bad cron",
-            "timezone": "UTC"
-        });
-        let request: CreateDeploymentRequest = serde_json::from_value(body).expect("shape");
-        assert!(request.validate().is_err());
-    }
-
-    #[test]
-    fn initial_events_allow_system_message_only_after_user_message() {
-        let mut body = create_body();
-        body["initial_events"] = json!([
-            {"type": "user.message", "content": [{"type": "text", "text": "run"}]},
-            {"type": "system.message", "content": [{"type": "text", "text": "context"}]}
-        ]);
-        let request: CreateDeploymentRequest = serde_json::from_value(body).expect("shape");
-        assert!(request.validate().is_ok());
-
-        let mut body = create_body();
-        body["initial_events"] = json!([
-            {"type": "system.message", "content": [{"type": "text", "text": "context"}]}
-        ]);
-        let request: CreateDeploymentRequest = serde_json::from_value(body).expect("shape");
-        assert!(request.validate().is_err());
-    }
-
-    #[test]
-    fn resources_strip_authorization_token_from_configs() {
-        let mut body = create_body();
-        body["resources"] = json!([{
-            "type": "github_repository",
-            "url": "https://github.com/example/repo.git",
-            "authorization_token": "ghp_secret",
-            "mount_path": "/workspace/repo"
-        }]);
-        let request: CreateDeploymentRequest = serde_json::from_value(body).expect("shape");
-        assert!(request.validate().is_ok());
-        let configs = request.resource_configs();
-        assert_eq!(configs.len(), 1);
-        assert!(configs[0].get("authorization_token").is_none());
-        assert_eq!(configs[0]["url"], "https://github.com/example/repo.git");
-        assert_eq!(
-            request.resource_secrets(),
-            vec![(0, "ghp_secret".to_owned())]
-        );
-    }
-
-    #[test]
-    fn update_request_validation_handles_clears_and_nullables() {
-        let request: UpdateDeploymentRequest = serde_json::from_value(json!({
-            "description": null,
-            "vault_ids": null,
-            "resources": null,
-            "metadata": null,
-            "schedule": null
-        }))
-        .expect("shape");
-        assert!(request.validate().is_ok());
-
-        let request: UpdateDeploymentRequest = serde_json::from_value(json!({
-            "initial_events": null
-        }))
-        .expect("shape");
-        assert!(request.validate().is_err());
-
-        let request: UpdateDeploymentRequest = serde_json::from_value(json!({
-            "name": null
-        }))
-        .expect("shape");
-        assert!(request.validate().is_err());
-    }
 }

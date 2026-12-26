@@ -4,8 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use ma_domain::authorization::{AccessScope, ResourceType};
 use serde_json::Value;
-use sqlx::{Postgres, QueryBuilder, Row, Transaction};
+use sqlx::{PgConnection, Postgres, QueryBuilder, Row, Transaction};
 use time::OffsetDateTime;
 
 use super::projection::{is_primary_visible, project_event_payload};
@@ -287,7 +288,7 @@ impl Store {
     }
 
     /// Appends a batch of events atomically with the settle-only gate and event-ID dedupe.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn append_events(
         &self,
         workspace_id: &str,
@@ -298,10 +299,63 @@ impl Store {
         actor: &str,
     ) -> Result<Vec<SessionEventRow>, StoreError> {
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        let rows = self
+            .append_events_tx(
+                &mut tx,
+                workspace_id,
+                session_id,
+                events,
+                expected_revision,
+                fence,
+                actor,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(rows)
+    }
+
+    /// Appends events inside the caller's transaction after authorization.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn append_events_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        workspace_id: &str,
+        session_id: &str,
+        events: &[NewSessionEvent],
+        expected_revision: Option<i64>,
+        fence: Option<&SessionFence>,
+        actor: &str,
+    ) -> Result<Vec<SessionEventRow>, StoreError> {
         let workspace_archived =
-            crate::mutation_guard::lock_workspace_archived_share(&mut tx, workspace_id)
+            crate::mutation_guard::lock_workspace_archived_share(tx, workspace_id)
                 .await?
                 .ok_or(StoreError::NotFound)?;
+        self.append_events_locked_tx(
+            tx,
+            workspace_id,
+            session_id,
+            events,
+            expected_revision,
+            fence,
+            actor,
+            workspace_archived,
+        )
+        .await
+    }
+
+    /// Appends events after the caller already locked the Workspace `FOR SHARE`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) async fn append_events_locked_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        workspace_id: &str,
+        session_id: &str,
+        events: &[NewSessionEvent],
+        expected_revision: Option<i64>,
+        fence: Option<&SessionFence>,
+        actor: &str,
+        workspace_archived: bool,
+    ) -> Result<Vec<SessionEventRow>, StoreError> {
         // Locked projection: only the columns append_events reads are fetched,
         // keeping agent_snapshot and other large fields off the wire.
         let row = sqlx::query(
@@ -310,7 +364,7 @@ impl Store {
         )
         .bind(workspace_id)
         .bind(session_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?
         .ok_or(StoreError::NotFound)?;
         let environment_id: String = row.try_get("environment_id")?;
@@ -319,7 +373,7 @@ impl Store {
         let outcome_evaluations: Value = row.try_get("outcome_evaluations")?;
         let revision: i64 = row.try_get("revision")?;
         let archived_at: Option<OffsetDateTime> = row.try_get("archived_at")?;
-        crate::work::check_session_fence_tx(&mut tx, workspace_id, fence).await?;
+        crate::work::check_session_fence_tx(tx, workspace_id, fence).await?;
         if archived_at.is_some() {
             return Err(StoreError::Invalid("session is archived".to_owned()));
         }
@@ -332,7 +386,7 @@ impl Store {
             return Err(StoreError::Conflict("session revision conflict".to_owned()));
         }
         let existing_events =
-            Self::load_existing_events(&mut tx, workspace_id, session_id, events).await?;
+            Self::load_existing_events(tx, workspace_id, session_id, events).await?;
         if workspace_archived
             && events.iter().any(|event| {
                 !existing_events.contains_key(&event.id)
@@ -379,7 +433,7 @@ impl Store {
                COALESCE((SELECT MAX(seq) FROM session_events WHERE session_id = $1), 0)",
         )
         .bind(session_id)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         let primary = primary.ok_or(StoreError::NotFound)?;
         let mut outcomes: Vec<Value> = match outcome_evaluations {
@@ -387,7 +441,7 @@ impl Store {
             _ => Vec::new(),
         };
         let resolved_events = resolve_user_events_tx(
-            &mut tx,
+            tx,
             workspace_id,
             session_id,
             &primary,
@@ -397,7 +451,7 @@ impl Store {
         )
         .await?;
         let (new_rows, new_count, new_actionable) = Self::append_event_rows(
-            &mut tx,
+            tx,
             workspace_id,
             session_id,
             &primary,
@@ -410,7 +464,7 @@ impl Store {
         .await?;
         if new_count > 0 {
             wake_threads_on_events_tx(
-                &mut tx,
+                tx,
                 workspace_id,
                 session_id,
                 &primary,
@@ -420,7 +474,7 @@ impl Store {
             )
             .await?;
             if new_actionable {
-                Self::ensure_session_work_in_tx(&mut tx, workspace_id, session_id, &environment_id)
+                Self::ensure_session_work_in_tx(tx, workspace_id, session_id, &environment_id)
                     .await?;
             }
             let notification = Self::session_notification_payload(workspace_id, session_id);
@@ -437,10 +491,10 @@ impl Store {
             .bind(session_id)
             .bind(Value::Array(outcomes))
             .bind(&notification)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
             self.append_audit(
-                &mut tx,
+                tx,
                 workspace_id,
                 actor,
                 "session.events.send",
@@ -451,7 +505,6 @@ impl Store {
             )
             .await?;
         }
-        tx.commit().await?;
         Ok(Self::ordered_event_rows_owned(
             events,
             existing_events,
@@ -476,13 +529,51 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<SessionEventRow>, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        let exists: Option<String> =
-            sqlx::query_scalar("SELECT id FROM sessions WHERE workspace_id = $1 AND id = $2")
-                .bind(workspace_id)
-                .bind(session_id)
-                .fetch_optional(&mut *conn)
-                .await?;
-        if exists.is_none() {
+        self.list_session_events_conn(
+            &mut conn,
+            &AccessScope::All,
+            workspace_id,
+            session_id,
+            thread_id,
+            after_seq,
+            order,
+            types,
+            created_gte,
+            created_gt,
+            created_lte,
+            created_lt,
+            limit,
+        )
+        .await
+    }
+
+    /// Lists session events on a caller-owned connection after scoped parent access.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn list_session_events_conn(
+        &self,
+        conn: &mut PgConnection,
+        scope: &AccessScope,
+        workspace_id: &str,
+        session_id: &str,
+        thread_id: Option<&str>,
+        after_seq: Option<i64>,
+        order: &str,
+        types: &[String],
+        created_gte: Option<OffsetDateTime>,
+        created_gt: Option<OffsetDateTime>,
+        created_lte: Option<OffsetDateTime>,
+        created_lt: Option<OffsetDateTime>,
+        limit: i64,
+    ) -> Result<Vec<SessionEventRow>, StoreError> {
+        if !crate::resource_gate::resource_access_exists(
+            conn,
+            scope,
+            workspace_id,
+            ResourceType::Session,
+            session_id,
+        )
+        .await?
+        {
             return Err(StoreError::NotFound);
         }
         if let Some(thread_id) = thread_id {
@@ -569,66 +660,5 @@ impl Store {
             row.data = project_event_payload(row, primary_view, primary_thread.as_deref());
         }
         Ok(rows)
-    }
-
-    /// Returns the current maximum sequence for a session or thread.
-    pub async fn max_session_event_seq(
-        &self,
-        workspace_id: &str,
-        session_id: &str,
-        thread_id: Option<&str>,
-    ) -> Result<i64, StoreError> {
-        let mut conn = self.scoped_conn(workspace_id).await?;
-        let primary: Option<String> = sqlx::query_scalar(
-            "SELECT (SELECT id FROM session_threads \
-                     WHERE workspace_id = $1 AND session_id = $2 AND parent_thread_id IS NULL \
-                     ORDER BY created_at ASC, id ASC LIMIT 1) \
-             FROM sessions WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or(StoreError::NotFound)?;
-        let primary_view = match (thread_id, primary.as_deref()) {
-            (None, _) => true,
-            (Some(tid), Some(primary_id)) => tid == primary_id,
-            (Some(_), None) => false,
-        };
-        if let Some(tid) = thread_id {
-            let exists: Option<String> = sqlx::query_scalar(
-                "SELECT id FROM session_threads \
-                 WHERE workspace_id = $1 AND session_id = $2 AND id = $3",
-            )
-            .bind(workspace_id)
-            .bind(session_id)
-            .bind(tid)
-            .fetch_optional(&mut *conn)
-            .await?;
-            if exists.is_none() {
-                return Err(StoreError::NotFound);
-            }
-        }
-        let seq: i64 = if primary_view {
-            sqlx::query_scalar(
-                "SELECT COALESCE(MAX(seq), 0) FROM session_events \
-                 WHERE workspace_id = $1 AND session_id = $2 AND primary_visible = true",
-            )
-            .bind(workspace_id)
-            .bind(session_id)
-            .fetch_one(&mut *conn)
-            .await?
-        } else {
-            sqlx::query_scalar(
-                "SELECT COALESCE(MAX(seq), 0) FROM session_events \
-                 WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3",
-            )
-            .bind(workspace_id)
-            .bind(session_id)
-            .bind(thread_id)
-            .fetch_one(&mut *conn)
-            .await?
-        };
-        Ok(seq)
     }
 }

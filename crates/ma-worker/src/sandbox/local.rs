@@ -36,6 +36,7 @@ use super::local_io::read_bytes_no_follow;
 #[cfg(not(unix))]
 use super::local_io::{seal_read_only_tree, set_private_file, write_bytes_no_follow};
 use super::local_shell::set_private_dir;
+use super::paths::{normalize_logical_path, normalize_tool_path, normalize_tool_search_path};
 
 /// Local filesystem sandbox for development and tests.
 #[derive(Debug)]
@@ -129,33 +130,6 @@ impl LocalSandbox {
         })
     }
 
-    fn normalize_relative(raw: &str) -> Result<(Vec<String>, String), String> {
-        if raw.is_empty() {
-            return Err("path is required".to_owned());
-        }
-        if raw.contains('\0') {
-            return Err("path must not contain NUL".to_owned());
-        }
-        let trimmed = raw.trim_start_matches('/');
-        let mut parts: Vec<String> = Vec::new();
-        for component in Path::new(trimmed).components() {
-            match component {
-                Component::Normal(segment) => {
-                    parts.push(segment.to_string_lossy().into_owned());
-                }
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(format!("path escapes sandbox root: {raw}"));
-                }
-            }
-        }
-        if parts.is_empty() {
-            return Err(format!("path resolves to sandbox root: {raw}"));
-        }
-        let display = parts.join("/");
-        Ok((parts, display))
-    }
-
     #[cfg(unix)]
     fn secure_handle(&self) -> Result<SecureRoot, String> {
         self.secure
@@ -173,7 +147,7 @@ impl LocalSandbox {
     }
 
     pub(super) fn lexical_read_only(&self, raw: &str) -> bool {
-        let Ok((_, display)) = Self::normalize_relative(raw) else {
+        let Ok((_, display)) = normalize_tool_path(raw) else {
             return false;
         };
         let Ok(roots) = self.read_only_roots.read() else {
@@ -213,7 +187,7 @@ impl LocalSandbox {
         &self,
         raw: &str,
     ) -> Result<(PathBuf, String), SandboxError> {
-        let (parts, display) = Self::normalize_relative(raw).map_err(SandboxError::InvalidPath)?;
+        let (parts, display) = normalize_logical_path(raw).map_err(SandboxError::InvalidPath)?;
         let target = self.path_for_parts(&parts);
         #[cfg(unix)]
         {
@@ -266,7 +240,7 @@ impl LocalSandbox {
         &self,
         raw: &str,
     ) -> Result<(PathBuf, String), SandboxError> {
-        let (parts, display) = Self::normalize_relative(raw).map_err(SandboxError::InvalidPath)?;
+        let (parts, display) = normalize_logical_path(raw).map_err(SandboxError::InvalidPath)?;
         let canonical = self.path_for_parts(&parts);
         #[cfg(unix)]
         let identity = {
@@ -324,7 +298,7 @@ impl LocalSandbox {
     ///
     /// Used by callers that register a root and must roll back when later setup fails.
     pub(super) async fn unregister_read_only_root(&self, raw: &str) -> Result<(), SandboxError> {
-        let (_, display) = Self::normalize_relative(raw).map_err(SandboxError::InvalidPath)?;
+        let (_, display) = normalize_logical_path(raw).map_err(SandboxError::InvalidPath)?;
         let root = {
             let mut roots = self.read_only_roots.write().map_err(|_| {
                 SandboxError::InvalidPath("read-only root registry is unavailable".to_owned())
@@ -382,7 +356,7 @@ impl LocalSandbox {
         raw: &str,
         create: bool,
     ) -> Result<(PathBuf, String), SandboxError> {
-        let (parts, display) = Self::normalize_relative(raw).map_err(SandboxError::InvalidPath)?;
+        let (parts, display) = normalize_logical_path(raw).map_err(SandboxError::InvalidPath)?;
         #[cfg(unix)]
         {
             let secure = self.secure_handle().map_err(SandboxError::InvalidPath)?;
@@ -564,7 +538,7 @@ impl LocalSandbox {
         &self,
         raw: &str,
     ) -> Result<(PathBuf, String), SandboxError> {
-        let (parts, display) = Self::normalize_relative(raw).map_err(SandboxError::InvalidPath)?;
+        let (parts, display) = normalize_logical_path(raw).map_err(SandboxError::InvalidPath)?;
         Ok((self.path_for_parts(&parts), display))
     }
 
@@ -574,7 +548,7 @@ impl LocalSandbox {
         raw: &str,
         max_bytes: usize,
     ) -> Result<(String, Vec<u8>), String> {
-        let (parts, display) = Self::normalize_relative(raw)?;
+        let (parts, display) = normalize_tool_path(raw)?;
         #[cfg(unix)]
         {
             let secure = self.secure_handle()?;
@@ -610,7 +584,7 @@ impl LocalSandbox {
                 "write denied: {raw} is under a read_only memory store mount"
             ));
         }
-        let (parts, display) = Self::normalize_relative(raw)?;
+        let (parts, display) = normalize_tool_path(raw)?;
         #[cfg(unix)]
         {
             let read_only = self.read_only_snapshot()?;
@@ -686,7 +660,7 @@ impl LocalSandbox {
                 "write denied: {raw} is under a read_only memory store mount"
             ));
         }
-        let (parts, display) = Self::normalize_relative(raw)?;
+        let (parts, display) = normalize_tool_path(raw)?;
         #[cfg(unix)]
         {
             let read_only = self.read_only_snapshot()?;
@@ -784,11 +758,7 @@ impl LocalSandbox {
         &self,
         raw_search: &str,
     ) -> Result<Vec<(String, Vec<String>, std::fs::Metadata)>, String> {
-        let (parts, display) = if raw_search.is_empty() || raw_search == "." || raw_search == "/" {
-            (Vec::new(), String::new())
-        } else {
-            Self::normalize_relative(raw_search)?
-        };
+        let (parts, display) = normalize_tool_search_path(raw_search)?;
         #[cfg(unix)]
         {
             let secure = self.secure_handle()?;
@@ -924,8 +894,7 @@ impl Sandbox for LocalSandbox {
         }
         #[cfg(unix)]
         {
-            let (parts, display) =
-                Self::normalize_relative(path).map_err(SandboxError::InvalidPath)?;
+            let (parts, display) = normalize_tool_path(path).map_err(SandboxError::InvalidPath)?;
             let read_only = self
                 .read_only_snapshot()
                 .map_err(SandboxError::InvalidPath)?;

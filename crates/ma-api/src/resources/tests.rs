@@ -575,6 +575,7 @@ fn resource_paths_and_urls_are_validated() {
         url: None,
         authorization_token: None,
         checkout: None,
+        extra: Map::new(),
     };
     assert!(file.validate().is_err());
     let github = SessionResourceParams {
@@ -587,6 +588,7 @@ fn resource_paths_and_urls_are_validated() {
         url: Some("not-a-url".to_owned()),
         authorization_token: Some("tok".to_owned()),
         checkout: None,
+        extra: Map::new(),
     };
     assert!(github.validate().is_err());
 }
@@ -689,5 +691,6 @@ fn oauth_refresh_create_and_update_rules() {
     assert!(validate_credential_auth(&partial, false).is_ok());
     assert!(validate_credential_auth(&partial, true).is_err());
 }
+mod deployments;
 mod tool_collisions;
 mod web_tools;

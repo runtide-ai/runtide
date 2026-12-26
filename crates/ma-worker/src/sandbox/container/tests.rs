@@ -355,7 +355,7 @@ async fn read_only_mounts_are_sealed_and_recreate_container_when_added() {
     assert!(!before.is_error, "{}", before.content);
     assert_eq!(runtime.count("create "), 1);
     sandbox
-        .register_read_only_root("mnt/memory/ro")
+        .register_read_only_root("/workspace/mnt/memory/ro")
         .await
         .expect("register ro");
     assert_eq!(
@@ -400,6 +400,7 @@ async fn read_only_mounts_are_sealed_and_recreate_container_when_added() {
         )),
         "{create_log}"
     );
+    assert!(!create_log.contains("/workspace/workspace"), "{create_log}");
     let denied = sandbox
         .execute(
             "write",
@@ -953,34 +954,34 @@ async fn container_sandbox_validates_inputs_and_mount_helpers() {
     assert!(cancelled_tool.content.contains("cancelled"));
 
     let (target, display) = sandbox
-        .prepare_mount_target("workspace/repo")
+        .prepare_mount_target("/workspace/repo")
         .await
         .expect("prepare mount");
     assert!(target.starts_with(sandbox.workdir()));
-    assert_eq!(display, "workspace/repo");
+    assert_eq!(display, "repo");
     sandbox
-        .write_file("workspace/repo/file.txt", b"peak\n")
+        .write_file("/workspace/repo/file.txt", b"peak\n")
         .await
         .expect("write file");
     let (resolved, resolved_display) = sandbox
-        .resolve_mount_root("workspace/repo")
+        .resolve_mount_root("/workspace/repo")
         .await
         .expect("resolve root");
     assert_eq!(resolved, target);
     assert_eq!(resolved_display, display);
     let (ensured, ensured_display) = sandbox
-        .ensure_mount_root("workspace/newdir")
+        .ensure_mount_root("/workspace/newdir")
         .await
         .expect("ensure root");
-    assert!(ensured.ends_with("workspace/newdir"));
-    assert_eq!(ensured_display, "workspace/newdir");
+    assert!(ensured.ends_with("newdir"));
+    assert_eq!(ensured_display, "newdir");
     let (ro_root, _) = sandbox
-        .ensure_mount_root("workspace/ro")
+        .ensure_mount_root("/workspace/ro")
         .await
         .expect("ensure ro root");
     assert!(ro_root.exists());
     sandbox
-        .register_read_only_root("workspace/ro")
+        .register_read_only_root("/workspace/ro")
         .await
         .expect("register read-only");
     let files = sandbox.list_memory_files(&target).expect("list files");
@@ -992,10 +993,10 @@ async fn container_sandbox_validates_inputs_and_mount_helpers() {
         .expect("read no follow");
     assert_eq!(bytes, b"peak\n");
     let (logical, logical_display) = sandbox
-        .resolve_logical_path("workspace/repo/file.txt")
+        .resolve_logical_path("/workspace/repo/file.txt")
         .expect("logical path");
     assert_eq!(logical, target.join("file.txt"));
-    assert_eq!(logical_display, "workspace/repo/file.txt");
+    assert_eq!(logical_display, "repo/file.txt");
     sandbox
         .remove_mount_target(&target)
         .await

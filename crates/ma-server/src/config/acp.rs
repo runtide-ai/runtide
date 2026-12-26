@@ -14,7 +14,8 @@ use ma_harness::driver::HarnessCapabilities;
 use secrecy::SecretString;
 use serde::Deserialize;
 
-use super::{ConfigError, ENV_ACP_HARNESSES_JSON};
+use super::ConfigError;
+use super::harness::ENV_ACP_HARNESSES_JSON;
 
 /// Resolved ACP harness transport configuration.
 #[derive(Clone)]

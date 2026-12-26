@@ -151,6 +151,7 @@ async fn transaction_pooler_never_calls_session_scoped_set_config_and_enforces_r
                     requests_per_minute: Some(42),
                     monthly_token_budget: None,
                     max_active_sessions: None,
+                    max_active_workers: None,
                 },
                 "test",
             )

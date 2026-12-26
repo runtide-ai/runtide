@@ -9,7 +9,7 @@ pub(super) fn builtin_tools() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::new(
             "bash",
-            "Run a bash command in a persistent shell. State (cwd, env vars) persists across calls.",
+            "Run a bash command in a persistent shell. The working directory starts at the workspace root; use workspace-relative paths or /workspace/... paths. State (cwd, env vars) persists across calls.",
             json!({
                 "type": "object",
                 "properties": {
@@ -34,7 +34,10 @@ pub(super) fn builtin_tools() -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string"},
+                    "file_path": {
+                        "type": "string",
+                        "description": "Workspace-relative path or /workspace/... path"
+                    },
                     "view_range": {"type": "array", "items": {"type": "integer"}}
                 },
                 "required": ["file_path"]
@@ -46,7 +49,10 @@ pub(super) fn builtin_tools() -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string"},
+                    "file_path": {
+                        "type": "string",
+                        "description": "Workspace-relative path or /workspace/... path"
+                    },
                     "content": {"type": "string"}
                 },
                 "required": ["file_path", "content"]
@@ -58,7 +64,10 @@ pub(super) fn builtin_tools() -> Vec<ToolDefinition> {
             json!({
                 "type": "object",
                 "properties": {
-                    "file_path": {"type": "string"},
+                    "file_path": {
+                        "type": "string",
+                        "description": "Workspace-relative path or /workspace/... path"
+                    },
                     "old_string": {"type": "string"},
                     "new_string": {"type": "string"},
                     "replace_all": {"type": "boolean"}
@@ -71,7 +80,13 @@ pub(super) fn builtin_tools() -> Vec<ToolDefinition> {
             "Find files matching a glob pattern.",
             json!({
                 "type": "object",
-                "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "path": {
+                        "type": "string",
+                        "description": "Workspace-relative directory or file path, or /workspace/...; defaults to the workspace root"
+                    }
+                },
                 "required": ["pattern"]
             }),
         ),
@@ -80,7 +95,13 @@ pub(super) fn builtin_tools() -> Vec<ToolDefinition> {
             "Search files for a regex pattern.",
             json!({
                 "type": "object",
-                "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "path": {
+                        "type": "string",
+                        "description": "Workspace-relative directory or file path, or /workspace/...; defaults to the workspace root"
+                    }
+                },
                 "required": ["pattern"]
             }),
         ),

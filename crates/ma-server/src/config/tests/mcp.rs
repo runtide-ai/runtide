@@ -8,6 +8,7 @@ use ma_harness::mcp::McpDiscoveryLimits;
 use super::super::file::ConfigFile;
 use super::super::load::build_loaded_config;
 use super::super::*;
+use super::env_consts::*;
 use super::lookup;
 
 #[test]
@@ -17,19 +18,19 @@ fn mcp_discovery_config_defaults_and_overrides_parse() {
         "postgres://localhost/runtide",
     )]))
     .expect("config");
-    assert_eq!(config.mcp_discovery, McpDiscoveryConfig::default());
-    assert_eq!(config.mcp_discovery.timeout_seconds, 30);
-    assert_eq!(config.mcp_discovery.max_list_pages, 64);
-    assert_eq!(config.mcp_discovery.max_tools, 2048);
-    assert_eq!(config.mcp_discovery.max_cursor_bytes, 65_536);
-    assert_eq!(config.mcp_discovery.max_tool_name_bytes, 256);
-    assert_eq!(config.mcp_discovery.max_tool_schema_bytes, 65_536);
-    assert_eq!(config.mcp_discovery.max_catalog_bytes, 4_194_304);
-    assert_eq!(config.mcp_discovery.max_page_response_bytes, 8_388_608);
-    assert_eq!(config.mcp_discovery.max_description_chars, 2048);
-    assert_eq!(config.mcp_discovery.list_cache_ttl_seconds, 60);
-    assert_eq!(config.mcp_discovery.list_cache_max_bytes, 67_108_864);
-    assert_eq!(config.mcp_discovery.list_cache_max_entries, 256);
+    assert_eq!(config.mcp.discovery, McpDiscoveryConfig::default());
+    assert_eq!(config.mcp.discovery.timeout_seconds, 30);
+    assert_eq!(config.mcp.discovery.max_list_pages, 64);
+    assert_eq!(config.mcp.discovery.max_tools, 2048);
+    assert_eq!(config.mcp.discovery.max_cursor_bytes, 65_536);
+    assert_eq!(config.mcp.discovery.max_tool_name_bytes, 256);
+    assert_eq!(config.mcp.discovery.max_tool_schema_bytes, 65_536);
+    assert_eq!(config.mcp.discovery.max_catalog_bytes, 4_194_304);
+    assert_eq!(config.mcp.discovery.max_page_response_bytes, 8_388_608);
+    assert_eq!(config.mcp.discovery.max_description_chars, 2048);
+    assert_eq!(config.mcp.discovery.list_cache_ttl_seconds, 60);
+    assert_eq!(config.mcp.discovery.list_cache_max_bytes, 67_108_864);
+    assert_eq!(config.mcp.discovery.list_cache_max_entries, 256);
 
     let config = Config::from_source(lookup(&[
         (ENV_DATABASE_URL, "postgres://localhost/runtide"),
@@ -48,7 +49,7 @@ fn mcp_discovery_config_defaults_and_overrides_parse() {
     ]))
     .expect("config");
     assert_eq!(
-        config.mcp_discovery.limits(),
+        config.mcp.discovery.limits(),
         McpDiscoveryLimits {
             timeout: Duration::from_secs(12),
             max_list_pages: 8,
@@ -61,11 +62,11 @@ fn mcp_discovery_config_defaults_and_overrides_parse() {
             max_description_chars: 128,
         }
     );
-    assert_eq!(config.mcp_discovery.list_cache_ttl_seconds, 15);
-    assert_eq!(config.mcp_discovery.list_cache_max_bytes, 1_048_576);
-    assert_eq!(config.mcp_discovery.list_cache_max_entries, 32);
+    assert_eq!(config.mcp.discovery.list_cache_ttl_seconds, 15);
+    assert_eq!(config.mcp.discovery.list_cache_max_bytes, 1_048_576);
+    assert_eq!(config.mcp.discovery.list_cache_max_entries, 32);
     assert_eq!(
-        config.mcp_discovery.cache_config(),
+        config.mcp.discovery.cache_config(),
         crate::harness::mcp_cache::DiscoveryCacheConfig {
             ttl: Duration::from_secs(15),
             max_entries: 32,
@@ -73,10 +74,7 @@ fn mcp_discovery_config_defaults_and_overrides_parse() {
         }
     );
     let debug = format!("{config:?}");
-    assert!(
-        debug.contains("mcp_discovery: McpDiscoveryConfig"),
-        "{debug}"
-    );
+    assert!(debug.contains("discovery: McpDiscoveryConfig"), "{debug}");
 }
 
 #[test]
@@ -86,8 +84,8 @@ fn mcp_discovery_cache_ttl_zero_disables_caching() {
         (ENV_MCP_LIST_CACHE_TTL_SECONDS, "0"),
     ]))
     .expect("config");
-    assert_eq!(config.mcp_discovery.list_cache_ttl_seconds, 0);
-    assert_eq!(config.mcp_discovery.cache_config().ttl, Duration::ZERO);
+    assert_eq!(config.mcp.discovery.list_cache_ttl_seconds, 0);
+    assert_eq!(config.mcp.discovery.cache_config().ttl, Duration::ZERO);
 }
 
 #[test]
@@ -164,14 +162,14 @@ fn mcp_discovery_config_file_keys_layer_with_env() {
         ]),
     )
     .expect("loaded config");
-    assert_eq!(loaded.config.mcp_discovery.max_tools, 12);
+    assert_eq!(loaded.config.mcp.discovery.max_tools, 12);
     assert_eq!(
-        loaded.config.mcp_discovery.max_page_response_bytes,
+        loaded.config.mcp.discovery.max_page_response_bytes,
         10_000_000
     );
-    assert_eq!(loaded.config.mcp_discovery.list_cache_ttl_seconds, 0);
-    assert_eq!(loaded.config.mcp_discovery.list_cache_max_bytes, 4096);
-    assert_eq!(loaded.config.mcp_discovery.list_cache_max_entries, 9);
+    assert_eq!(loaded.config.mcp.discovery.list_cache_ttl_seconds, 0);
+    assert_eq!(loaded.config.mcp.discovery.list_cache_max_bytes, 4096);
+    assert_eq!(loaded.config.mcp.discovery.list_cache_max_entries, 9);
 }
 
 #[test]
@@ -181,11 +179,11 @@ fn mcp_exposure_defaults_overrides_and_per_server_policies_parse() {
         "postgres://localhost/runtide",
     )]))
     .expect("config");
-    assert_eq!(config.mcp_exposure, McpExposureConfig::default());
-    assert_eq!(config.mcp_exposure.load_mode, McpLoadMode::Auto);
-    assert_eq!(config.mcp_exposure.max_eager_tools, 24);
-    assert_eq!(config.mcp_exposure.max_eager_catalog_bytes, 32_768);
-    assert!(config.mcp_exposure.server_policies.is_empty());
+    assert_eq!(config.mcp.exposure, McpExposureConfig::default());
+    assert_eq!(config.mcp.exposure.load_mode, McpLoadMode::Auto);
+    assert_eq!(config.mcp.exposure.max_eager_tools, 24);
+    assert_eq!(config.mcp.exposure.max_eager_catalog_bytes, 32_768);
+    assert!(config.mcp.exposure.server_policies.is_empty());
 
     let policies = r#"{
         "HTTPS://MCP.EXAMPLE.COM:443/mcp/?a=1": {
@@ -204,12 +202,13 @@ fn mcp_exposure_defaults_overrides_and_per_server_policies_parse() {
         (ENV_MCP_SERVER_POLICIES_JSON, policies),
     ]))
     .expect("config");
-    assert_eq!(config.mcp_exposure.load_mode, McpLoadMode::Discoverable);
-    assert_eq!(config.mcp_exposure.max_eager_tools, 12);
-    assert_eq!(config.mcp_exposure.max_eager_catalog_bytes, 4096);
+    assert_eq!(config.mcp.exposure.load_mode, McpLoadMode::Discoverable);
+    assert_eq!(config.mcp.exposure.max_eager_tools, 12);
+    assert_eq!(config.mcp.exposure.max_eager_catalog_bytes, 4096);
     let canonical = "https://mcp.example.com/mcp?a=1";
     let policy = config
-        .mcp_exposure
+        .mcp
+        .exposure
         .server_policy(canonical)
         .expect("canonical policy");
     assert_eq!(policy.load_mode, Some(McpLoadMode::Essential));
@@ -217,25 +216,28 @@ fn mcp_exposure_defaults_overrides_and_per_server_policies_parse() {
     assert_eq!(policy.max_catalog_bytes, Some(2048));
     assert_eq!(policy.list_cache_ttl_secs, Some(0));
     assert_eq!(
-        config.mcp_exposure.effective_load_mode(canonical),
+        config.mcp.exposure.effective_load_mode(canonical),
         McpLoadMode::Essential
     );
     assert_eq!(
         config
-            .mcp_exposure
+            .mcp
+            .exposure
             .effective_load_mode("http://localhost:9000/mcp"),
         McpLoadMode::Discoverable
     );
     assert_eq!(
         config
-            .mcp_exposure
+            .mcp
+            .exposure
             .effective_load_mode("https://other.example.com/mcp"),
         McpLoadMode::Discoverable
     );
 
     let base = McpDiscoveryConfig::default().limits();
     let limits = config
-        .mcp_exposure
+        .mcp
+        .exposure
         .effective_discovery_limits(base, canonical);
     assert_eq!(limits.max_tools, 16);
     assert_eq!(limits.max_catalog_bytes, 2048);
@@ -243,13 +245,15 @@ fn mcp_exposure_defaults_overrides_and_per_server_policies_parse() {
     let default_ttl = Duration::from_secs(60);
     assert_eq!(
         config
-            .mcp_exposure
+            .mcp
+            .exposure
             .effective_cache_ttl(default_ttl, canonical),
         Duration::ZERO
     );
     assert_eq!(
         config
-            .mcp_exposure
+            .mcp
+            .exposure
             .effective_cache_ttl(default_ttl, "https://other.example.com/mcp"),
         default_ttl
     );
@@ -264,7 +268,8 @@ fn mcp_exposure_defaults_overrides_and_per_server_policies_parse() {
     ]))
     .expect("config");
     let limits = large
-        .mcp_exposure
+        .mcp
+        .exposure
         .effective_discovery_limits(base, "https://mcp.example.com/mcp");
     assert_eq!(limits.max_catalog_bytes, 6_000_000);
     assert_eq!(
@@ -273,7 +278,7 @@ fn mcp_exposure_defaults_overrides_and_per_server_policies_parse() {
     );
 
     let debug = format!("{config:?}");
-    assert!(debug.contains("mcp_exposure: McpExposureConfig"), "{debug}");
+    assert!(debug.contains("exposure: McpExposureConfig"), "{debug}");
 }
 
 #[test]
@@ -290,7 +295,7 @@ fn mcp_exposure_debug_and_policy_report_redact_url_queries() {
     assert!(!debug.contains(secret), "{debug}");
     assert!(!debug.contains("mcp.example.com"), "{debug}");
     assert!(debug.contains("server_policy_count: 1"), "{debug}");
-    let redacted = config.mcp_exposure.redacted_policies_json();
+    let redacted = config.mcp.exposure.redacted_policies_json();
     assert!(!redacted.contains(secret), "{redacted}");
     assert!(
         redacted.contains("https://mcp.example.com/mcp?<redacted>"),
@@ -413,12 +418,13 @@ fn mcp_exposure_config_file_keys_layer_with_env() {
         lookup(&[(ENV_MCP_MAX_EAGER_TOOLS, "9")]),
     )
     .expect("loaded config");
-    assert_eq!(loaded.config.mcp_exposure.load_mode, McpLoadMode::Essential);
-    assert_eq!(loaded.config.mcp_exposure.max_eager_tools, 9);
-    assert_eq!(loaded.config.mcp_exposure.max_eager_catalog_bytes, 2048);
+    assert_eq!(loaded.config.mcp.exposure.load_mode, McpLoadMode::Essential);
+    assert_eq!(loaded.config.mcp.exposure.max_eager_tools, 9);
+    assert_eq!(loaded.config.mcp.exposure.max_eager_catalog_bytes, 2048);
     let policy = loaded
         .config
-        .mcp_exposure
+        .mcp
+        .exposure
         .server_policy("https://mcp.example.com/mcp")
         .expect("file policy");
     assert_eq!(policy.list_cache_ttl_secs, Some(0));

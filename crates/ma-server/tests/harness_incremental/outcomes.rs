@@ -628,6 +628,7 @@ async fn budget_exhaustion_takes_precedence_over_evaluation() {
                 requests_per_minute: None,
                 monthly_token_budget: Some(1),
                 max_active_sessions: None,
+                max_active_workers: None,
             },
             "test",
         )
@@ -681,6 +682,7 @@ async fn budget_exhaustion_stops_needs_revision_before_revision_turn() {
                 requests_per_minute: None,
                 monthly_token_budget: Some(20),
                 max_active_sessions: None,
+                max_active_workers: None,
             },
             "test",
         )

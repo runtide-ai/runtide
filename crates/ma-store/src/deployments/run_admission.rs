@@ -2,10 +2,64 @@
 
 //! Manual and scheduled deployment run admission gated on Workspace archive state.
 
+use ma_domain::authorization::{Action, ResourceType};
+use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 
-use super::{DEPLOYMENT_RUN_COLUMNS, DeploymentRunRow};
-use crate::{Store, StoreError};
+use super::queries;
+use super::{DEPLOYMENT_RUN_COLUMNS, DeploymentRow, DeploymentRunRow};
+use crate::Store;
+use crate::StoreError;
+use crate::resource_access::ResourceAccess;
+
+async fn insert_manual_run_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: &str,
+    deployment_id: &str,
+    run_id: &str,
+    expected_revision: i64,
+    now: OffsetDateTime,
+) -> Result<DeploymentRunRow, StoreError> {
+    let inserted = sqlx::query_as::<_, DeploymentRunRow>(&format!(
+        "INSERT INTO deployment_runs \
+         (id, workspace_id, deployment_id, agent_id, agent_version, trigger_type, \
+          scheduled_at, session_id, error, revision, created_at, updated_at) \
+         SELECT $1, d.workspace_id, d.id, d.agent_id, d.agent_version, 'manual', \
+                NULL, NULL, NULL, 1, $2, $2 \
+         FROM deployments d \
+         WHERE d.workspace_id = $3 AND d.id = $4 AND d.revision = $5 \
+           AND d.status = 'active' AND d.archived_at IS NULL \
+         ON CONFLICT (id) DO NOTHING \
+         RETURNING {DEPLOYMENT_RUN_COLUMNS}"
+    ))
+    .bind(run_id)
+    .bind(now)
+    .bind(workspace_id)
+    .bind(deployment_id)
+    .bind(expected_revision)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(row) = inserted {
+        return Ok(row);
+    }
+    let guard: Option<(i64, String, Option<OffsetDateTime>)> = sqlx::query_as(
+        "SELECT revision, status, archived_at FROM deployments \
+         WHERE workspace_id = $1 AND id = $2",
+    )
+    .bind(workspace_id)
+    .bind(deployment_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    match guard {
+        None => Err(StoreError::NotFound),
+        Some((revision, _, _)) if revision != expected_revision => Err(StoreError::Conflict(
+            format!("Deployment changed concurrently at revision {revision}"),
+        )),
+        Some(_) => Err(StoreError::Conflict(format!(
+            "Deployment {deployment_id} is not active"
+        ))),
+    }
+}
 
 impl Store {
     /// Atomically admits a manual deployment run against the expected revision.
@@ -19,46 +73,57 @@ impl Store {
         let now = OffsetDateTime::now_utc();
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
         crate::mutation_guard::lock_workspace_for_new_work(&mut tx, workspace_id).await?;
-        let inserted = sqlx::query_as::<_, DeploymentRunRow>(&format!(
-            "INSERT INTO deployment_runs \
-             (id, workspace_id, deployment_id, agent_id, agent_version, trigger_type, \
-              scheduled_at, session_id, error, revision, created_at, updated_at) \
-             SELECT $1, d.workspace_id, d.id, d.agent_id, d.agent_version, 'manual', \
-                    NULL, NULL, NULL, 1, $2, $2 \
-             FROM deployments d \
-             WHERE d.workspace_id = $3 AND d.id = $4 AND d.revision = $5 \
-               AND d.status = 'active' AND d.archived_at IS NULL \
-             ON CONFLICT (id) DO NOTHING \
-             RETURNING {DEPLOYMENT_RUN_COLUMNS}"
-        ))
-        .bind(run_id)
-        .bind(now)
-        .bind(workspace_id)
-        .bind(deployment_id)
-        .bind(expected_revision)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(row) = inserted {
-            tx.commit().await?;
-            return Ok(row);
-        }
-        let guard: Option<(i64, String, Option<OffsetDateTime>)> = sqlx::query_as(
-            "SELECT revision, status, archived_at FROM deployments \
-             WHERE workspace_id = $1 AND id = $2",
+        let row = insert_manual_run_tx(
+            &mut tx,
+            workspace_id,
+            deployment_id,
+            run_id,
+            expected_revision,
+            now,
         )
-        .bind(workspace_id)
-        .bind(deployment_id)
-        .fetch_optional(&mut *tx)
         .await?;
-        match guard {
-            None => Err(StoreError::NotFound),
-            Some((revision, _, _)) if revision != expected_revision => Err(StoreError::Conflict(
-                format!("Deployment changed concurrently at revision {revision}"),
-            )),
-            Some(_) => Err(StoreError::Conflict(format!(
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    /// Admits a manual deployment run under the caller's compiled `deployment` `use` scope.
+    pub async fn authorized_begin_manual_deployment_run(
+        &self,
+        access: &ResourceAccess<'_>,
+        deployment_id: &str,
+        run_id: &str,
+    ) -> Result<(DeploymentRow, DeploymentRunRow), StoreError> {
+        let workspace_id = access.subject.workspace_id.as_str();
+        let mut gate = self
+            .begin_authorized_point_for_new_work(
+                access,
+                ResourceType::Deployment,
+                deployment_id,
+                Action::Use,
+            )
+            .await?;
+        let scope = gate.scope().clone();
+        let deployment =
+            queries::fetch_deployment(&mut gate.tx, workspace_id, deployment_id, Some(&scope))
+                .await?
+                .ok_or(StoreError::NotFound)?;
+        if deployment.archived_at.is_some() || deployment.status != "active" {
+            return Err(StoreError::Conflict(format!(
                 "Deployment {deployment_id} is not active"
-            ))),
+            )));
         }
+        let now = OffsetDateTime::now_utc();
+        let run = insert_manual_run_tx(
+            &mut gate.tx,
+            workspace_id,
+            deployment_id,
+            run_id,
+            deployment.revision,
+            now,
+        )
+        .await?;
+        gate.commit_allowed(self, access).await?;
+        Ok((deployment, run))
     }
 
     /// Atomically claims a scheduled occurrence; returns `None` when deduped,

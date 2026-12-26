@@ -21,7 +21,7 @@ impl WebRuntime {
     pub(super) async fn search(
         &self,
         input: &Value,
-        limits: WebExecutionLimits,
+        limits: &WebExecutionLimits,
     ) -> Result<Vec<Value>, WebToolError> {
         let query = input
             .get("query")
@@ -75,7 +75,7 @@ impl WebRuntime {
         &self,
         endpoint: &Url,
         query: &str,
-        limits: WebExecutionLimits,
+        limits: &WebExecutionLimits,
     ) -> Result<Vec<Value>, WebToolError> {
         let target = self.resolve_target(endpoint, limits.timeout).await?;
         let client = self.build_client(&target, limits.timeout)?;
@@ -123,11 +123,14 @@ impl WebRuntime {
                 "search backend returned invalid JSON",
             )
         })?;
-        parse_search_results(&payload)
+        parse_search_results(&payload, &limits.domain_filter)
     }
 }
 
-fn parse_search_results(payload: &Value) -> Result<Vec<Value>, WebToolError> {
+fn parse_search_results(
+    payload: &Value,
+    domain_filter: &super::WebDomainFilter,
+) -> Result<Vec<Value>, WebToolError> {
     let Some(entries) = payload.get("results").and_then(Value::as_array) else {
         return Err(WebToolError::new(
             WebToolErrorCode::Unavailable,
@@ -149,6 +152,9 @@ fn parse_search_results(payload: &Value) -> Result<Vec<Value>, WebToolError> {
             continue;
         };
         if !matches!(parsed.scheme(), "http" | "https") {
+            continue;
+        }
+        if !domain_filter.allows_host(parsed.host_str().unwrap_or_default()) {
             continue;
         }
         let title = entry

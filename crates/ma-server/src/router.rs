@@ -2,22 +2,19 @@
 
 //! HTTP router construction, probe endpoints, and metrics exposure.
 
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::Router;
+use axum::extract::DefaultBodyLimit;
+use axum::response::Response;
+use axum::routing::{any, delete, get, post, put};
 use ma_api::ApiError;
-use secrecy::ExposeSecret;
-use serde::Serialize;
 use tower_http::trace::TraceLayer;
 
 use crate::error;
 use crate::handlers::{self, admin_prices};
-use crate::metrics;
 use crate::middleware;
-use crate::observability;
 use crate::{AppState, OidcVerifier, ShutdownSignal};
+
+mod probes;
 
 /// Builds the HTTP router with every route wired to `state`.
 pub fn build_router(state: AppState) -> Router {
@@ -355,6 +352,10 @@ fn build_router_inner(
             post(handlers::git_credential::get),
         )
         .route(
+            "/runtide/sessions/{session_id}/effective-tools",
+            get(handlers::session_effective_tools::get),
+        )
+        .route(
             "/runtide/runtime-settings",
             get(handlers::runtime_settings::get).patch(handlers::runtime_settings::patch),
         )
@@ -371,6 +372,18 @@ fn build_router_inner(
             post(handlers::workspaces::accept_invitation),
         )
         .route("/runtide/context", get(handlers::context::get_context))
+        .route(
+            "/runtide/environments/{environment_id}/worker-desired-state",
+            put(handlers::worker_launch::put_desired_state),
+        )
+        .route(
+            "/runtide/environments/{environment_id}/worker-status",
+            get(handlers::worker_launch::status),
+        )
+        .route(
+            "/runtide/environments/{environment_id}/worker-retry",
+            post(handlers::worker_launch::retry),
+        )
         .route(
             "/runtide/admin/workspaces",
             get(handlers::admin::get_current_workspace)
@@ -457,7 +470,11 @@ fn build_router_inner(
             "/runtide/admin/usage",
             get(handlers::admin::get_usage_report),
         )
-        .merge(handlers::harnesses::routes().merge(handlers::work::admin_routes()))
+        .merge(
+            handlers::harnesses::routes()
+                .merge(handlers::work::admin_routes())
+                .merge(handlers::sharing::routes()),
+        )
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(max_body_bytes))
@@ -476,6 +493,8 @@ fn build_router_inner(
         middleware::preauth_limit,
     ));
 
+    let internal_launcher = internal_launcher_router(state.clone(), max_body_bytes);
+
     let enrollment = Router::new()
         .route(
             "/user-profiles/enrollment/{token}",
@@ -491,16 +510,49 @@ fn build_router_inner(
         ));
 
     Router::new()
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
-        .route("/metrics", get(metrics_endpoint))
+        .route("/healthz", get(probes::healthz))
+        .route("/readyz", get(probes::readyz))
+        .route("/metrics", get(probes::metrics_endpoint))
         .merge(enrollment)
+        .merge(internal_launcher)
         .nest("/v1", v1)
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(TraceLayer::new_for_http().make_span_with(request_span))
         .layer(axum::Extension(shutdown))
         .with_state(state)
+}
+
+fn internal_launcher_router(state: AppState, max_body_bytes: usize) -> Router<AppState> {
+    Router::new()
+        .route("/internal/launcher/claims", any(handlers::launcher::claims))
+        .route(
+            "/internal/launcher/launches/{launch_request_id}/reports",
+            any(handlers::launcher::reports),
+        )
+        .route(
+            "/internal/launcher/launches/{launch_request_id}/credentials",
+            any(handlers::launcher::credentials),
+        )
+        .route(
+            "/internal/launcher/snapshot",
+            any(handlers::launcher::snapshot),
+        )
+        .route("/internal/launcher", any(handlers::launcher::not_found))
+        .route("/internal/launcher/", any(handlers::launcher::not_found))
+        .route(
+            "/internal/launcher/{*rest}",
+            any(handlers::launcher::not_found),
+        )
+        .layer(DefaultBodyLimit::max(max_body_bytes))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::launcher::launcher_pipeline,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state,
+            middleware::preauth_limit,
+        ))
 }
 
 fn redact_enrollment_path(uri: &axum::http::Uri) -> String {
@@ -519,66 +571,6 @@ fn request_span(request: &axum::http::Request<axum::body::Body>) -> tracing::Spa
         uri = %uri,
         version = ?request.version(),
     )
-}
-
-#[derive(Debug, Serialize)]
-struct HealthBody {
-    status: &'static str,
-}
-
-async fn healthz() -> Json<HealthBody> {
-    Json(HealthBody { status: "ok" })
-}
-
-async fn readyz(State(state): State<AppState>) -> Response {
-    if let Err(error) = state.store.ping().await {
-        tracing::warn!(%error, "readiness probe failed: database unreachable");
-        return error::error_response(&ApiError::Unavailable("database unavailable".to_owned()));
-    }
-    match state.store.schema_up_to_date().await {
-        Ok(true) => (StatusCode::OK, Json(HealthBody { status: "ready" })).into_response(),
-        Ok(false) => {
-            tracing::warn!("readiness probe failed: database schema is behind");
-            error::error_response(&ApiError::Unavailable(
-                "database schema is behind".to_owned(),
-            ))
-        }
-        Err(error) => {
-            tracing::warn!(%error, "readiness probe failed: schema check failed");
-            error::error_response(&ApiError::Unavailable("database unavailable".to_owned()))
-        }
-    }
-}
-
-async fn metrics_endpoint(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-) -> Response {
-    let authorization = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok());
-    let token = observability::metrics_token();
-    let token = token.as_ref().map(|value| value.expose_secret());
-    if !metrics::metrics_authorized(authorization, token) {
-        return error::error_response(&ApiError::Authentication(
-            "metrics bearer token required".to_owned(),
-        ));
-    }
-    (
-        StatusCode::OK,
-        [
-            (
-                axum::http::header::CONTENT_TYPE,
-                "text/plain; version=0.0.4; charset=utf-8",
-            ),
-            (axum::http::header::CACHE_CONTROL, "no-store"),
-        ],
-        metrics::global().render_prometheus_with_pools(
-            Some(state.store.pool_stats()),
-            Some(state.store.lock_pool_stats()),
-        ),
-    )
-        .into_response()
 }
 
 async fn not_found() -> Response {

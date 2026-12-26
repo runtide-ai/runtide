@@ -221,6 +221,19 @@ impl Store {
         if updated.rows_affected() == 0 {
             return Err(StoreError::NotFound);
         }
+        let actor_user_id =
+            crate::sharing::actor_user_id(&mut tx, workspace_id, authority.principal_id.as_deref())
+                .await?;
+        crate::sharing::revoke_grants_for_removed_principal_tx(
+            self,
+            &mut tx,
+            workspace_id,
+            principal_id,
+            authority.principal_id.as_deref(),
+            actor_user_id.as_deref(),
+            &authority.audit_actor,
+        )
+        .await?;
         let record = fetch_principal(&mut tx, workspace_id, principal_id)
             .await?
             .ok_or(StoreError::NotFound)?;

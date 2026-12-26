@@ -4,6 +4,7 @@
 
 use super::*;
 use axum::body::Body;
+use axum::http::StatusCode;
 
 use crate::test_state;
 use axum::http::Request;

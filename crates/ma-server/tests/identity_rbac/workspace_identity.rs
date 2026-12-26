@@ -27,6 +27,8 @@ mod archive;
 mod archive_races;
 #[path = "workspace_credential_invalidation.rs"]
 mod credential_invalidation;
+#[path = "isolation_profile.rs"]
+mod isolation_profile;
 #[path = "workspace_identity/oidc_cutover.rs"]
 mod oidc_cutover;
 #[path = "workspace_identity/rate_limit.rs"]

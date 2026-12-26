@@ -357,6 +357,29 @@ async fn coordinator_delegates_concurrently_with_thread_order_projection_and_usa
     assert_eq!(p2[0]["agent"]["name"], "Reviewer");
     assert!(page2["next_page"].is_null());
 
+    let idle_threads = list_threads(&router, &admin_key, &session_id, "?statuses[]=idle").await;
+    assert_eq!(idle_threads["data"].as_array().expect("idle").len(), 3);
+    let running_threads =
+        list_threads(&router, &admin_key, &session_id, "?statuses[]=running").await;
+    assert!(
+        running_threads["data"]
+            .as_array()
+            .expect("running")
+            .is_empty()
+    );
+    for query in ["statuses[]=archived", "statuses=running", "order=desc"] {
+        let (status, bad_filter) = send(
+            &router,
+            "GET",
+            &format!("/v1/sessions/{session_id}/threads?{query}"),
+            Auth::ApiKey(&admin_key),
+            None,
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {bad_filter}");
+    }
+
     // Thread usage & stats populated on idle; primary startup reflects pre-run time; child
     // startup_seconds is 0.0 because child threads start immediately.
     for thread in [&p1[0], &p1[1], &p2[0]] {

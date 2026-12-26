@@ -2,15 +2,11 @@
 
 //! Work admission, polling, claim issuance, and acknowledgement.
 
-use base64::Engine;
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 
 use super::types::EnvironmentWorkRow;
-use super::{
-    DEFAULT_HEARTBEAT_TTL_SECONDS, HEARTBEAT_PREDICATE, STOPPING_ACTIVE_PREDICATE, WORK_COLUMNS,
-};
-use crate::identity::generate_bearer;
+use super::{STOPPING_ACTIVE_PREDICATE, WORK_COLUMNS};
 use crate::{Store, StoreError};
 
 impl Store {
@@ -230,123 +226,6 @@ impl Store {
             .await?;
         tx.commit().await?;
         Ok(Some(row))
-    }
-
-    /// Polls for a claimable work item and issues a fresh session token on claim.
-    pub async fn poll_environment_work(
-        &self,
-        workspace_id: &str,
-        environment_id: &str,
-        worker_id: Option<&str>,
-        reclaim_older_than_ms: i64,
-    ) -> Result<Option<(EnvironmentWorkRow, String)>, StoreError> {
-        if reclaim_older_than_ms < 1 {
-            return Err(StoreError::Invalid(
-                "reclaim_older_than_ms must be positive".to_owned(),
-            ));
-        }
-        let now = OffsetDateTime::now_utc();
-        let reclaim_before = now
-            .checked_sub(time::Duration::milliseconds(reclaim_older_than_ms))
-            .ok_or_else(|| {
-                StoreError::Invalid("reclaim_older_than_ms is out of range".to_owned())
-            })?;
-        let (token, hash, _prefix) = generate_bearer("ma_st_")?;
-        let token_id = format!("stok_{}", uuid::Uuid::now_v7().simple());
-        let sql = format!(
-            "WITH polled AS ( \
-                 INSERT INTO environment_work_workers \
-                     (workspace_id, environment_id, worker_id, last_polled_at) \
-                 SELECT $1, $2, $3, $4 \
-                 WHERE $3::text IS NOT NULL \
-                 ON CONFLICT (workspace_id, environment_id, worker_id) \
-                 DO UPDATE SET last_polled_at = EXCLUDED.last_polled_at \
-                 WHERE environment_work_workers.last_polled_at <= EXCLUDED.last_polled_at - interval '5 seconds' \
-             ), claim AS ( \
-                 UPDATE environment_work SET \
-                     state = 'queued', \
-                     claim_generation = claim_generation + 1, \
-                     claim_worker_id = $3, \
-                     claimed_at = $4, \
-                     acknowledged_at = NULL, \
-                     started_at = NULL, \
-                     latest_heartbeat_at = NULL, \
-                     heartbeat_ttl_seconds = $5, \
-                     revision = revision + 1, \
-                     updated_at = $4 \
-                 WHERE workspace_id = $1 AND environment_id = $2 \
-                   AND id = ( \
-                     SELECT id FROM environment_work \
-                     WHERE workspace_id = $1 AND environment_id = $2 \
-                       AND state IN ('queued', 'starting', 'active') \
-                       AND ( \
-                         (state = 'queued' AND (claimed_at IS NULL OR claimed_at <= $6)) \
-                         OR {HEARTBEAT_PREDICATE} \
-                       ) \
-                     ORDER BY COALESCE(claimed_at, created_at) ASC, created_at ASC, id ASC \
-                     LIMIT 1 \
-                     FOR UPDATE SKIP LOCKED \
-                   ) \
-                   AND ( \
-                     (state = 'queued' AND (claimed_at IS NULL OR claimed_at <= $6)) \
-                     OR {HEARTBEAT_PREDICATE} \
-                   ) \
-                 RETURNING {WORK_COLUMNS} \
-             ), revoked AS ( \
-                 UPDATE session_tokens SET revoked_at = $4 \
-                 WHERE workspace_id = $1 AND work_id IN (SELECT id FROM claim) \
-                   AND revoked_at IS NULL \
-             ), issued AS ( \
-                 INSERT INTO session_tokens \
-                     (id, workspace_id, session_id, work_id, claim_generation, token_hash) \
-                 SELECT $7, $1, data_id, id, claim_generation, $8 FROM claim \
-             ) \
-             SELECT {WORK_COLUMNS} FROM claim"
-        );
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        let Some(archived) =
-            crate::mutation_guard::lock_workspace_archived_share(&mut tx, workspace_id).await?
-        else {
-            return Err(StoreError::NotFound);
-        };
-        if archived {
-            tx.commit().await?;
-            return Ok(None);
-        }
-        let environment: Option<Option<OffsetDateTime>> = sqlx::query_scalar(
-            "SELECT archived_at FROM environments \
-             WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(workspace_id)
-        .bind(environment_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if !matches!(environment, Some(None)) {
-            return Err(StoreError::NotFound);
-        }
-        let row = sqlx::query_as::<_, EnvironmentWorkRow>(&sql)
-            .bind(workspace_id)
-            .bind(environment_id)
-            .bind(worker_id)
-            .bind(now)
-            .bind(DEFAULT_HEARTBEAT_TTL_SECONDS)
-            .bind(reclaim_before)
-            .bind(&token_id)
-            .bind(&hash)
-            .fetch_optional(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
-            serde_json::json!({
-                "sessions_token": token,
-                "claim_generation": row.claim_generation,
-            })
-            .to_string(),
-        );
-        Ok(Some((row, secret)))
     }
 
     /// Acknowledges a claimed queued work item, moving it to `starting`.

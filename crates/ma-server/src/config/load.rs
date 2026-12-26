@@ -11,8 +11,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use super::file::ConfigFile;
+use super::observability::ENV_LOG_FORMAT;
 use super::schema::{settings, spec_for_env};
-use super::{Config, ConfigError, ENV_LOG_FORMAT, LogFormat};
+use super::{Config, ConfigError, LogFormat};
 
 /// Environment variable naming an explicit configuration file.
 pub(crate) const ENV_CONFIG_FILE: &str = "MA_CONFIG_FILE";
@@ -204,7 +205,7 @@ where
             let warning = config_file
                 .as_ref()
                 .and_then(|file| file.warning().map(str::to_owned));
-            if config.deployment_profile == "production"
+            if config.http.is_production()
                 && let Some(warning) = warning.as_ref()
             {
                 return Err(ConfigError::ConfigFile {
@@ -248,7 +249,11 @@ impl Config {
         Self::load_detailed_with(config_path, |name| std::env::var(name).ok()).await
     }
 
-    pub(crate) async fn load_detailed_with<F>(
+    /// Loads configuration using a caller-supplied environment variable lookup.
+    ///
+    /// This supports embedders and tests that need an explicit environment
+    /// source instead of the process environment.
+    pub async fn load_detailed_with<F>(
         config_path: Option<&str>,
         env_lookup: F,
     ) -> Result<LoadedConfig, ConfigError>
@@ -257,7 +262,9 @@ impl Config {
     {
         let cli_path = config_path.map(Path::new);
         let (config_file, config_file_source) = read_config_file(cli_path, &env_lookup).await?;
-        build_loaded_config(config_file, config_file_source, env_lookup)
+        let mut loaded = build_loaded_config(config_file, config_file_source, env_lookup)?;
+        loaded.config.load_worker_launch_credentials().await?;
+        Ok(loaded)
     }
 }
 

@@ -12,18 +12,17 @@ use ma_server::config::Config;
 use ma_server::startup::{
     ApiKeyCli, BootstrapCli, ConfigCheckCli, DoctorCli, EnvKeyCli, WorkspaceCli,
 };
+use ma_server::wiring::{StoreRole, build_store_config};
 use ma_store::Store;
 use ma_store::identity_global::identity_issuer_preflight;
 use ma_tls::ensure_crypto_provider;
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::serve::{background_store_config, migration_store_config, store_config};
-
 pub(crate) async fn run_replay_tombstones(config_path: Option<String>) -> anyhow::Result<()> {
     let config = Config::load(config_path.as_deref())
         .await
         .context("invalid configuration")?;
-    let store = Store::connect_with_config(background_store_config(&config))
+    let store = Store::connect_with_config(build_store_config(&config, StoreRole::Background))
         .await
         .context("connect to Postgres")?;
     if !store
@@ -57,11 +56,11 @@ pub(crate) async fn run_migrate(config_path: Option<String>) -> anyhow::Result<(
     let config = Config::load(config_path.as_deref())
         .await
         .context("invalid configuration")?;
-    let store = Store::connect_with_config(migration_store_config(&config))
+    let store = Store::connect_with_config(build_store_config(&config, StoreRole::Migration))
         .await
         .context("connect to Postgres")?;
     store.migrate().await.context("run database migrations")?;
-    if let Some(oidc) = &config.oidc {
+    if let Some(oidc) = &config.http.oidc {
         let issuers = store
             .list_user_identity_issuers()
             .await
@@ -83,7 +82,7 @@ pub(crate) async fn run_validate_constraints(config_path: Option<String>) -> any
     let config = Config::load(config_path.as_deref())
         .await
         .context("invalid configuration")?;
-    let store = Store::connect_with_config(migration_store_config(&config))
+    let store = Store::connect_with_config(build_store_config(&config, StoreRole::Migration))
         .await
         .context("connect to Postgres")?;
     if !store
@@ -113,7 +112,7 @@ pub(crate) async fn run_bootstrap(
     let config = Config::load(config_path.as_deref())
         .await
         .context("invalid configuration")?;
-    let store = Store::connect_with_config(store_config(&config))
+    let store = Store::connect_with_config(build_store_config(&config, StoreRole::App))
         .await
         .context("connect to Postgres")?;
     if !store

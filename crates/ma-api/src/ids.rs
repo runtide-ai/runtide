@@ -13,6 +13,8 @@ pub enum IdPrefix {
     ApiKey,
     /// Workspace principal record.
     Principal,
+    /// Resource grant record.
+    Grant,
     /// Harness model attempt record.
     ModelAttempt,
     /// Environment service key record.
@@ -67,6 +69,8 @@ pub enum IdPrefix {
     UserProfile,
     /// User profile enrollment URL record.
     UserProfileEnrollment,
+    /// Environment worker launch request record.
+    WorkerLaunch,
     /// Workspace invitation record.
     Invitation,
 }
@@ -78,6 +82,7 @@ impl IdPrefix {
             Self::Workspace => "ws",
             Self::ApiKey => "key",
             Self::Principal => "prin",
+            Self::Grant => "grnt",
             Self::ModelAttempt => "matt",
             Self::EnvironmentKey => "envkey",
             Self::SessionToken => "stok",
@@ -105,6 +110,7 @@ impl IdPrefix {
             Self::TunnelCertificate => "tcrt",
             Self::UserProfile => "uprof",
             Self::UserProfileEnrollment => "upe",
+            Self::WorkerLaunch => "launch",
             Self::Invitation => "invt",
         }
     }
@@ -156,6 +162,7 @@ mod tests {
             IdPrefix::Outcome,
             IdPrefix::Deployment,
             IdPrefix::DeploymentRun,
+            IdPrefix::WorkerLaunch,
         ] {
             assert_eq!(prefix.to_string(), prefix.as_str());
             assert!(!prefix.as_str().is_empty());
@@ -168,13 +175,9 @@ mod tests {
     }
 
     #[test]
-    fn vault_and_credential_prefixes_match_upstream() {
+    fn upstream_resource_prefixes_match() {
         assert!(new_id(IdPrefix::Vault).starts_with("vlt_"));
         assert!(new_id(IdPrefix::Credential).starts_with("vcrd_"));
-    }
-
-    #[test]
-    fn deployment_prefixes_match_upstream() {
         assert!(new_id(IdPrefix::Deployment).starts_with("depl_"));
         assert!(new_id(IdPrefix::DeploymentRun).starts_with("drun_"));
     }

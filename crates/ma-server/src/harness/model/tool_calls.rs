@@ -2,7 +2,10 @@
 
 //! Classifies model tool calls into built-in, custom, MCP, and web families.
 
+use ma_harness::StoredEvent;
+use ma_harness::driver::DriverStepOutput;
 use ma_harness::events;
+use ma_harness::step_commit::{classify_tool_family, tool_not_enabled_message};
 use ma_harness::truncation;
 use std::collections::HashSet;
 
@@ -17,7 +20,6 @@ use serde_json::Value;
 
 mod mcp_call;
 
-use super::ModelOutputCommit;
 use super::mcp_retry_gate::{McpCallKey, McpRetryGate};
 use crate::harness::mcp_exposure::McpThreadExposure;
 use crate::harness::support::{completed_call, mcp_text_content, new_event, snapshot_sha256};
@@ -123,8 +125,12 @@ impl ToolCallCollector<'_> {
             });
         } else {
             evs.push(new_event(draft));
-            let result =
-                events::agent_tool_result(&id, &tool_not_enabled(&tool_call.name), true, self.ts);
+            let result = events::agent_tool_result(
+                &id,
+                &tool_not_enabled_message(&tool_call.name),
+                true,
+                self.ts,
+            );
             let result_id = result.id.clone();
             evs.push(new_event(result));
             self.state
@@ -140,18 +146,8 @@ impl ToolCallCollector<'_> {
         error: &str,
         evs: &mut Vec<NewSessionEvent>,
     ) {
-        let is_custom = self.context.is_custom(&tool_call.name);
-        let family = if mcp_binding.is_some() {
-            "mcp"
-        } else if is_custom {
-            "custom"
-        } else if is_delegation_tool_name(&tool_call.name) {
-            "subagent"
-        } else if is_web_tool_name(&tool_call.name) {
-            "web"
-        } else {
-            "builtin"
-        };
+        let family = classify_tool_family(self.context, &tool_call.name).as_str();
+        let is_custom = family == "custom";
         let draft = if let Some(binding) = mcp_binding {
             events::agent_mcp_tool_use(
                 &binding.tool_name,
@@ -255,7 +251,7 @@ impl ToolCallCollector<'_> {
                 evs.push(new_event(draft));
                 let result = events::agent_tool_result(
                     &id,
-                    &tool_not_enabled(&tool_call.name),
+                    &tool_not_enabled_message(&tool_call.name),
                     true,
                     self.ts,
                 );
@@ -305,7 +301,7 @@ impl ToolCallCollector<'_> {
                 evs.push(new_event(draft));
                 let result = events::agent_tool_result(
                     &id,
-                    &tool_not_enabled(&tool_call.name),
+                    &tool_not_enabled_message(&tool_call.name),
                     true,
                     self.ts,
                 );
@@ -326,19 +322,25 @@ impl ToolCallCollector<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn collect_tool_calls(
-    commit: &ModelOutputCommit<'_>,
+    tools: &ToolCatalog,
+    thread_id: &str,
+    thread_snapshot: &Value,
+    step: &DriverStepOutput,
+    mcp_exposure: Option<&McpThreadExposure>,
+    history_events: &[StoredEvent],
     evs: &mut Vec<NewSessionEvent>,
     ts: &str,
 ) -> ToolCallState {
-    let gate = McpRetryGate::from_events(commit.history_events, &commit.ctx.thread.id);
+    let gate = McpRetryGate::from_events(history_events, thread_id);
     collect_tool_calls_with_gate(
-        commit.tools,
-        &commit.ctx.thread.agent_snapshot,
-        commit.invalid_tool_inputs,
-        commit.mcp_exposure,
+        tools,
+        thread_snapshot,
+        &step.invalid_tool_inputs,
+        mcp_exposure,
         &gate,
-        &commit.output.tool_calls,
+        &step.output.tool_calls,
         evs,
         ts,
     )
@@ -392,8 +394,4 @@ pub(super) fn open_call(
         mcp_snapshot_sha256: snapshot_sha256,
         child_thread_id: None,
     }
-}
-
-fn tool_not_enabled(name: &str) -> String {
-    format!("Tool {name:?} is not enabled for this agent.")
 }

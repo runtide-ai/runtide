@@ -31,7 +31,16 @@ image:
 # MA_S3_SECRET_ACCESS_KEY, MA_ANTHROPIC_API_KEY, MA_WEB_SEARCH_API_KEY (optional),
 # and MA_WORKER_ENVIRONMENT_KEY keys before installing (see the Quick install
 # section in docs/helm.md for the
-# exact commands). Never commit secret values into a values file.
+# exact commands). When enabling worker auto-launch, also add
+# MA_WORKER_LAUNCH_CREDENTIAL. With launcher.enabled=true it must hold exactly
+# one plaintext ma_lau_... value (43 url-safe characters after the prefix; the
+# launcher rejects sha256 and multi-line files). With server-only
+# (launcher.enabled=false) it accepts one plaintext ma_lau_... or
+# sha256:<64 hex> value per line. The shared default key cannot hold two lines
+# during launcher rotation (the launcher requires exactly one line): for
+# zero-downtime rotation use separate server/launcher Secret keys/Secrets, or
+# accept a brief stop/rotation window (see docs/helm.md and docs/upgrade.md).
+# Never commit secret values into a values file.
 secrets:
   create: false
   existingSecret: runtide-secrets
@@ -62,6 +71,23 @@ server:
     provider: anthropic
     # Must use https in the production profile.
     anthropicBaseUrl: "https://api.anthropic.com"
+  # Optional Environment worker auto-launch server plane (disabled by default).
+  # To enable it, uncomment workerLaunch, uncomment the top-level `launcher:`
+  # block below, and provide MA_WORKER_LAUNCH_CREDENTIAL in the Secret. Keep
+  # leaseSeconds >= 2 * presenceTimeoutSeconds and ensure
+  # workerLaunch.defaultProfile names one entry in launcher.profiles. The
+  # server reads this credential as a multi-line-capable file (plaintext or
+  # sha256 lines). For zero-downtime launcher rotation use a separate Secret
+  # key for server vs launcher (server may hold old+new lines; launcher must
+  # hold exactly one plaintext line), for example server key
+  # MA_WORKER_LAUNCH_CREDENTIAL and launcher key MA_LAUNCHER_CREDENTIAL in the
+  # same Secret (see the top-level launcher block below):
+  # workerLaunch:
+  #   enabled: true
+  #   defaultProfile: "default"
+  #   credentialSecret:
+  #     name: "runtide-secrets"
+  #     key: "MA_WORKER_LAUNCH_CREDENTIAL"
 
 # Render the Ingress for the server Service when your ingress controller
 # terminates TLS for the publicBaseUrl host. Adjust className and add your
@@ -71,8 +97,21 @@ ingress:
   className: "nginx"
   hosts:
     - host: runtide.example.internal
+      # Explicit public prefixes only (tightened from catch-all `/`): /healthz
+      # and /readyz stay routed for validate/upgrade probes; never route
+      # /metrics or /internal/launcher/** from the public ingress/edge
+      # (NetworkPolicy is L3/L4 only). The chart rejects covering paths
+      # (including normalized dot-segment paths) whenever ingress is enabled.
+      # See docs/helm.md for the separate private HTTPS route required
+      # by launcher.apiUrl.
       paths:
-        - path: /
+        - path: /v1
+          pathType: Prefix
+        - path: /user-profiles
+          pathType: Prefix
+        - path: /healthz
+          pathType: Prefix
+        - path: /readyz
           pathType: Prefix
   tls: []
 
@@ -156,3 +195,68 @@ worker:
     enabled: true
     path: /var/run/docker.sock
     type: Socket
+
+# Optional Environment worker auto-launch launcher (disabled by default). It
+# requires the server workerLaunch block above and a matching launcher
+# credential in the Secret. Every launcher replica must carry the same
+# profiles; the server's workerLaunch.defaultProfile must be present here.
+# The external-spec template is an example; adjust the runtime/image and pass
+# worker settings explicitly because external-spec does not inject worker_env.
+# launcher:
+#   enabled: true
+#   replicaCount: 1
+#   # REQUIRED in production: apiUrl must be a reachable PRIVATE HTTPS
+#   # route/gateway that forwards ONLY /internal/launcher/** to the server
+#   # Service (see docs/helm.md for an nginx/private-Ingress example and
+#   # verification commands). The chart does not create this route; it must
+#   # NOT be the public Ingress host (server.publicBaseUrl below is public),
+#   # and a 200 from the public server /healthz does not prove launcher
+#   # reachability. If this hostname is routed only on a private network/VPN,
+#   # the public Ingress must still not route /internal/launcher/**.
+#   # For helm template this hostname is a placeholder; replace it with your
+#   # private route endpoint. If you instead set
+#   # apiUrl: "https://runtide.example.internal" (the public server.publicBaseUrl
+#   # host), that hostname must have a separate private HTTPS route/listener
+#   # that forwards only /internal/launcher/** to the server Service; the public
+#   # Ingress behind server.publicBaseUrl must not expose that path, and /healthz
+#   # success through the public Ingress does not prove launcher reachability.
+#   apiUrl: "https://launcher.runtide.example.internal"
+# credentialSecret:
+#   name: "runtide-secrets"
+#   # Must hold exactly one plaintext ma_lau_... line. For zero-downtime
+#   # rotation keep this key distinct from server.workerLaunch.credentialSecret
+#   # (MA_LAUNCHER_CREDENTIAL here; server uses MA_WORKER_LAUNCH_CREDENTIAL);
+#   # do not put two lines in this key. If you keep the shared default
+#   # MA_WORKER_LAUNCH_CREDENTIAL, rotation requires a brief launcher stop.
+#   key: "MA_LAUNCHER_CREDENTIAL"
+#   workRoot: "/var/lib/runtide/launcher"
+#   workRootVolume:
+#     type: emptyDir
+#   profiles:
+#     - name: default
+#       provider: external-spec
+#       command: /usr/bin/docker
+#       run_args:
+#         - run
+#         - --rm
+#         - -d
+#         - --label
+#         - runtide-launch-request-id={launch_request_id}
+#         - --label
+#         - runtide-environment-id={environment_id}
+#         - -v
+#         - "{credential_file}:/run/runtide/environment.key:ro"
+#         - "{image}"
+#         - --base-url
+#         - "{api_url}"
+#         - --environment-id
+#         - "{environment_id}"
+#         - --environment-key-file
+#         - /run/runtide/environment.key
+#         - --worker-id
+#         - "{worker_id}"
+#       remove_args: ["rm", "-f", "{provider_ref}"]
+#       inspect_args: ["inspect", "-f", "{{.State.Status}}", "{provider_ref}"]
+#       image: "registry.example.internal/runtide/worker:0.1.0"
+#       sandbox_provider: container
+#       deployment_profile: production

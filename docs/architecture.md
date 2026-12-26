@@ -8,6 +8,7 @@ This document describes what the repository contains today. Work that is not bui
 ```mermaid
 flowchart LR
     Client[HTTP client] -->|REST| Server[ma-server]
+    Launcher[ma-worker-launcher] -->|/internal/launcher/**| Server
     Server --> Api[ma-api wire types]
     Server --> Domain[ma-domain identity/state]
     Server --> Store[ma-store]
@@ -26,6 +27,7 @@ flowchart LR
 | `crates/ma-provider` | Provider routing and Anthropic Messages adapter over pinned `opencode-ai` (agent model `effort`/`speed` propagation through typed `AnthropicOptions`, text, image/document media parts with document title/context/citations, and rich tool results, ADR 0046), multi-provider profile configuration and routing (ADR 0057), and the configured Anthropic-compatible/OpenAI-compatible Models and legacy complete API clients. |
 | `crates/ma-server`  | axum application: typed config with optional `runtide.toml` file and `config check`/`doctor` diagnostics, request pipeline (pre-auth rate limit, body limit, strict headers, credential dispatch, idempotency, no-store), HTTP handlers across all 14 implemented resource groups (including dreams/tunnels/user_profiles/complete), MCP runtime/vault resolver and OAuth refresh service, server-side web tool runtime (`web_fetch`/`web_search`, ADR 0044), outcome evaluation judge loop with rubric resolution and recovery (ADR 0047, ADR 0063), deployment scheduler, dream executor (ADR 0062), harness scheduler, SSE streaming (shared per-session fan-out + LISTEN/NOTIFY wakeups + polling fallback + local lossy preview frames), `/healthz`, `/readyz`, `migrate`/`bootstrap` and admin HTTP client subcommands. |
 | `crates/ma-worker`  | Separate official-protocol reference worker binary/library: poll/claim/heartbeat/stop, session event streaming, hydration of files/skills/memory stores/GitHub repositories, memory write-back, and `Sandbox` tools with local (development), container, and Kubernetes Pod (production) providers (persistent claim-labeled session containers/Pods; persistent bash shell per claim via `bash`/`restart` per ADR 0050; read-only resources mirrored outside the writable workdir). |
+| `crates/ma-worker-launcher` | Separate environment worker auto-launch reconciler binary/library: `runtide-launcher.toml`/`MA_LAUNCHER_*` configuration, `ma_lau_...` credential file loading, internal `/internal/launcher/**` client, `local-process` and `external-spec` providers, reconcile/adoption/lease-renewal/reaper loop, per-launch work root, and `/healthz`/`/metrics` probe listener. It holds no Workspace data and caches no resource content; its only local state is the work root (default `/var/lib/runtide/launcher`, a writable volume when the container root filesystem is read-only), and launch thresholds stay on the server. |
 
 Dependency rule: `ma-api`, `ma-domain`, and `ma-tls` are leaves; `ma-store` depends on `ma-domain` and
 `ma-tls`; `ma-harness` owns provider-neutral model/stream types (ADR 0035) and depends on
@@ -33,7 +35,9 @@ Dependency rule: `ma-api`, `ma-domain`, and `ma-tls` are leaves; `ma-store` depe
 `ma-harness` and encapsulates `opencode-ai`; `ma-server` depends on `ma-api`,
 `ma-domain`, `ma-tls`, `ma-store`, `ma-harness`, and `ma-provider` (with no direct `opencode-ai` dependency);
 `ma-worker` depends on `ma-api`, `ma-domain`, `ma-tls`, and HTTP/transport crates (no server, store,
-harness, or provider dependency).
+harness, or provider dependency); `ma-worker-launcher` depends on `ma-api`, `ma-domain`, `ma-tls`,
+and HTTP/transport crates (`reqwest`, `tokio`, `toml`, `serde`, `secrecy`, `thiserror`, `clap`,
+`tracing`, `anyhow`) with no dependency on `ma-server`, `ma-store`, `ma-worker`, or provider crates.
 
 ## Multimodal content projection (ADR 0046)
 
@@ -573,7 +577,8 @@ counter fields, so no synthetic usage is recorded.
 
 ## Request pipeline
 
-All `/v1/**` API routes and the two public user-profile enrollment routes pass through a pre-authentication limiter
+All `/v1/**` API routes, the two public user-profile enrollment routes, and the internal
+`/internal/launcher/**` routes pass through a pre-authentication limiter
 (`MA_AUTH_RATE_LIMIT_PER_MINUTE`, `MA_AUTH_MAX_CONCURRENT`) that rejects excess requests with
 `429 rate_limit_error` and `Retry-After` before credential extraction; `/healthz`, `/readyz`, and
 `/metrics` are exempt so API bursts or shared SNAT peer IPs cannot trigger probe failures. The
@@ -605,7 +610,17 @@ passes through `ma-server::middleware::api_pipeline` and receives `Cache-Control
 `Pragma: no-cache`. The public user-profile enrollment routes do not enter `api_pipeline`: they
 require no API key, beta, version, or Workspace headers, consume the same pre-authentication
 token bucket and global concurrent budget before database work, and also receive
-`Cache-Control: no-store` and `Pragma: no-cache`:
+`Cache-Control: no-store` and `Pragma: no-cache`. The internal launcher routes
+(`/internal/launcher/**`) are merged outside the `/v1` nest and likewise do not enter
+`api_pipeline`: they need no beta, version, or Workspace headers, reject every method/path pair
+outside the closed four-operation set with `404 not_found_error`, authenticate only
+`Authorization: Bearer ma_lau_...` against startup-loaded constant-time-compared SHA-256 digests
+(`401 authentication_error` + `launcher_unauthorized`, with `ma_key_`/`ma_env_`/`ma_st_` rejected
+and no matching-credential hint), require JSON content type on POST, attach the credential label as
+the launcher transaction GUC, and set `Cache-Control: no-store`/`Pragma: no-cache` on every
+response. `MA_WORKER_LAUNCH_ENABLED=false` returns `409 conflict_error` + `launch_disabled` after
+authentication. The launcher lane is non-Workspace and isolated by its five narrow RLS policies
+rather than Workspace credentials or the human/Workspace isolation guard:
 
 1. Body is buffered with a hard size cap (`MA_MAX_BODY_BYTES`, default 10 MiB); overflow returns
    `413 request_too_large`.
@@ -749,7 +764,24 @@ unexpired lease; terminal writes verify the same fence inside the transaction so
 canceled dream, or archived workspace cannot overwrite results or leave output rows. Expired
 running dreams at 3 attempts fail closed as `dream_execution_exhausted`.
 
-Execution re-validates and reads declared memory-store memories and primary-visible session events
+After renewing the claimed lease and before reading any input content, building the prompt, or
+calling the model, the executor re-evaluates authorization for the Dream's recorded creator under
+the process isolation profile and current facts (no cached decision): a human creator must still
+be an active Workspace member (membership not removed and `principals.disabled_at IS NULL`) with
+`view` on every input; a service-account creator must not be disabled and must have `view` on
+every input; a Dream with a null creator is allowed only when every input resource is owner-null.
+A failed re-check writes the fenced terminal failure in one transaction: status `failed`, error
+type `dream_authorization_failed`, zero usage, empty outputs, and one `dream.use` denial audit
+with `reason = authorization_revoked`, `execution_identity = dream_executor`, and
+`isolation_action = access_denied`; no input is read and no model is called. A lost lease or
+canceled Dream abandons the attempt without writing that failure or audit. Once the re-check
+passes, the in-flight job completes under the normal lease and cancellation rules. Ticks skip
+claiming while the process isolation guard is not `Matched` (the database marker is stale,
+unavailable, or unconfirmed), and an already claimed lease is abandoned before lease renewal or
+re-check; no inputs are read, no model is called, and no result or audit is written until a
+matching marker is observed again.
+
+Execution then re-validates and reads declared memory-store memories and primary-visible session events
 in deterministic bounded pages (50,000 characters total, 4,000 per item, 200 items per source,
 truncated with markers) and fails closed for missing/archived inputs before calling the model.
 The workspace monthly token budget is checked first (`dream_budget_exceeded`). The configured model
@@ -759,7 +791,9 @@ between retries.
 
 Successful output is written atomically with the fenced dream completion: a new workspace memory
 store named `Dream <dream_id>` with description `Consolidated output of dream <dream_id>`,
-metadata `{"dream_id":"<dream_id>"}`, one `/dream.md` memory, and one `created` version. The dream
+metadata `{"dream_id":"<dream_id>"}`, one `/dream.md` memory, and one `created` version. The new
+store inherits the Dream's owner pair current at completion and `created_by_principal_id`, never
+the executor; an owner-null Dream produces an owner-null store. The dream
 gets `outputs = [{"type":"memory_store","memory_store_id":"<id>"}]`, cumulative usage, `completed`
 status, `ended_at`, and a `dream.complete` audit. Empty or oversized output fails with
 `dream_output_empty`/`dream_output_too_large`; provider failures fail `dream_model_error`; failed
@@ -793,8 +827,32 @@ unchanged.
 | Session threads | `GET /v1/sessions/{id}/threads`, `GET /v1/sessions/{id}/threads/{thread_id}`, `POST .../archive`, `GET .../events`, `GET .../stream` |
 | Runtime settings (Runtide extension) | `GET/PATCH /v1/runtide/runtime-settings` (workspace read/write; returns `values`/`defaults`/`overrides` for all 21 workspace-overridable keys; PATCH applies a key subset, `null` clears to the deployment default, and validates types/ranges/enums/cross-field constraints; includes the ADR 0059 `thinking_content_enabled`/`thinking_content_max_bytes` keys and applies to the next harness step/tool operation) |
 | Environment work | `GET /v1/environments/{id}/work`, `GET .../work/stats`, `GET .../work/poll`, `GET/POST .../work/{work_id}`, `POST .../work/{work_id}/ack`, `POST .../heartbeat`, `POST .../stop` |
+| Environment worker (Runtide extension) | `PUT /v1/runtide/environments/{id}/worker-desired-state` (`workspace_write` + `ResourceWrite`), `GET /v1/runtide/environments/{id}/worker-status` (`ResourceRead`), `POST /v1/runtide/environments/{id}/worker-retry` (`ResourceWrite`); additive extension routes with desired-state/revision writes, launch status and observed-worker projection, admission caps/queue/churn-rate errors, audit actions, and `409 worker_launch_disabled` on writes when `MA_WORKER_LAUNCH_ENABLED=false` |
+| Internal launcher (non-Workspace backend API) | `POST /internal/launcher/claims`, `POST /internal/launcher/launches/{launch_request_id}/reports`, `POST /internal/launcher/launches/{launch_request_id}/credentials`, `GET /internal/launcher/snapshot`; bearer `ma_lau_...` only, no beta/version headers, `Cache-Control: no-store` on every response, closed operation set (`404 not_found_error` without a code for unknown paths/methods), and coded errors `launcher_unauthorized` (401), `launch_disabled` (409), `launch_not_found` (404), `launch_lease_lost` / `launch_not_claimable` / `launch_state_conflict` (409), and `launch_event_invalid` (400); lease TTL is server-issued, reports cover `worker_started`/`adopted`/`progress`/`worker_failed`/`release`/`stopped`, credential calls revoke-then-issue with plaintext returned once, and snapshots use an opaque keyset cursor with `limit` clamped `1..=500` |
 | Admin extension | Canonical contract in [`admin-api.md`](admin-api.md): `GET/PATCH /v1/runtide/admin/workspaces`, `GET/POST /v1/runtide/admin/api_keys`, `DELETE .../api_keys/{key_id}`, `GET/POST /v1/runtide/admin/environments/{id}/keys`, `DELETE .../keys/{key_id}`, `GET /v1/runtide/admin/audit_log`, `GET/POST /v1/runtide/admin/principals`, `DELETE .../principals/{principal_id}`, `GET/POST .../roles`, `DELETE .../roles/{role}`, `POST .../api_keys`, `GET/PUT /v1/runtide/admin/limits`, `GET /v1/runtide/admin/model_prices`, `GET/PUT/DELETE /v1/runtide/admin/model_prices/{provider_id}/{model}`, `GET /v1/runtide/admin/usage`, `GET /v1/runtide/admin/harnesses`, `GET/PUT /v1/runtide/admin/workspaces/harness`, `GET/PUT /v1/runtide/admin/agents/{id}/harness`, `GET /v1/runtide/admin/environments/{id}/work`, `GET .../work/stats` |
 | Unknown / wrong method | `404 not_found_error` / `405 invalid_request_error` in the error envelope |
+
+`GET/PUT /v1/runtide/admin/limits` includes `max_active_workers`, the per-Workspace active
+auto-launched worker cap (`null` uses the deployment default; `0` rejects new running transitions).
+`GET /v1/runtide/context` capabilities include `worker_launch: {"enabled": <bool>}`.
+
+`GET /metrics` exposes the implemented server-side worker-launch series:
+`runtide_launcher_operations_total{operation,outcome}` for the four internal launcher
+operations, `runtide_worker_launch_requests_total{route,outcome}` for the three extension routes,
+`runtide_worker_launch_admission_total{outcome}` (`allowed`, `quota`, `queue`, `rate_limited`,
+`contended`, `disabled`), `runtide_worker_launch_claims_total{outcome}` (`claimed`, `empty`,
+`no_headroom`, `unauthorized`), `runtide_worker_launch_report_total{event,outcome}`,
+`runtide_worker_launch_credentials_total{action}` (`issue`, `revoke` from the credential endpoint),
+`runtide_worker_launch_transitions_total{from,to}` (only transitions observed from claim/report
+results: `requested`→`provisioning` and active→`failed`), and the
+`runtide_worker_launch_backoff_seconds` histogram (computed delays on non-terminal `worker_failed`
+reports). When `MA_WORKER_LAUNCH_ENABLED=true`, the scrape also queries the launcher lane for
+`runtide_worker_launch_active` and `runtide_worker_launch_state{state}` gauges (counting current
+launches only). `runtide_worker_launch_presence_expired_total` is not emitted because the server
+background presence-sweep loop is not wired yet; transitions from extension writes, presence,
+archive, retry, and supersede are likewise not instrumented. Structured launcher logs carry
+workspace/environment/launch ids, operation, lease generation, and outcome, never credential or
+lease-token material; path-supplied launch ids are validated and bounded before logging.
 
 No session-scoped output artifact route (`/v1/sessions/{id}/outputs`) or sandbox
 `/mnt/session/outputs` capture path is exposed. Current file/artifact surfaces are Files for direct
@@ -832,7 +890,8 @@ Every non-2xx response uses `ma_api::ApiError::envelope`. Internal error details
   `environments`, `files`, `memory_stores`, `memories`, `memory_versions`, `skills`,
   `skill_versions`, `vaults`, `credentials`, `workspace_data_keys`, `workspace_data_key_versions`, `sessions`,
   `session_threads`, `session_events`, `session_deleted_events`, `session_resources`, `environment_work`,
-  `environment_work_workers`, `session_tokens`, `environment_keys`, `harness_runs`,
+  `environment_work_workers`, `environment_worker_desired_state`, `environment_worker_launches`,
+  `workspace_rate_lane_windows`, `session_tokens`, `environment_keys`, `harness_runs`,
   `harness_model_attempts`, `harness_tool_calls`, `harness_mcp_tool_state`, `event_outbox`, `deletion_tombstones`,
   `principals`, `principal_roles`, `users`, `user_identities`, `workspace_memberships`,
   `workspace_invitations`, `workspace_limits`, `workspace_rate_windows`,
@@ -840,7 +899,21 @@ Every non-2xx response uses `ma_api::ApiError::envelope`. Internal error details
   migration `0053_workspace_runtime_settings.sql` and removed in a later release), `usage_ledger`,
   `model_prices`, `organizations`, `deployments`, `deployment_resource_secrets`,
   `deployment_runs`, `dreams`, `tunnels`, `tunnel_certificates`, `user_profiles`, and
-  `user_profile_enrollment_urls`. Archiving or terminating a
+  `user_profile_enrollment_urls`. Environment worker desired-state, launch, and churn-lane tables
+  use forced workspace RLS; `environment_keys.launch_request_id` records launch-bound credentials,
+  `environment_work_workers` carries optional launch attribution and self-reported labels,
+  `workspace_limits.max_active_workers` overrides the deployment active-worker cap, and
+  Environment/Workspace archive transitions update the desired-state archive gate while
+  terminalizing and revoking launch state. The internal launcher lane runs under
+  transaction-local `app.launcher_id` and five narrow permissive policies: launch rows for
+  claims/reports, read-only desired state, launch-bound `environment_keys` only (manual keys are
+  invisible), read-only `environment_work_workers` presence, and insert-only `audit_log`; the
+  launcher GUC is set only by `Store::begin_launcher_tx`. Launcher credentials (`ma_lau_...`) are
+  deployment configuration rather than database state: `ma-server` hashes the values accepted from
+  `MA_WORKER_LAUNCH_CREDENTIAL_FILE` (or the development-only inline source) at startup and keeps
+  only digests and stable labels in memory, while `ma-worker-launcher` reads its own plaintext
+  credential file and keeps only per-launch local work-root files (`credential`, `provider.json`,
+  `state.json`) with no Workspace data or durable launch state. Archiving or terminating a
   session stops its active work and revokes its session tokens in the same transaction. Every workspace-owned table
   carries `workspace_id` and queries filter by it. Migration `0011_workspace_referential_integrity.sql`
   adds `workspace_id` foreign keys to `workspaces(id)` with `ON DELETE CASCADE` and composite
@@ -946,8 +1019,9 @@ Every non-2xx response uses `ma_api::ApiError::envelope`. Internal error details
 ## Configuration
 
 `ma-server` loads configuration with this precedence: built-in defaults < declarative config file <
-`MA_*` environment variables < explicit CLI flags (currently the global `--config <path>` flag
-selects the file; there are no per-setting CLI flags). The config file is optional: `--config <path>`
+`MA_*` environment variables < explicit CLI flags (the global `--config <path>` flag selects the
+file and the global `--allow-isolation-profile-relaxation` flag applies only to the serve startup
+path; there are no per-setting CLI flags). The config file is optional: `--config <path>`
 overrides `MA_CONFIG_FILE`, which overrides `runtide.toml` in the working directory. An absent
 default file is ignored; a file selected by `--config` or `MA_CONFIG_FILE` must exist and parse.
 The selected file must be a regular file (symlinks are rejected). Because it may contain secrets,
@@ -958,6 +1032,122 @@ The file is a flat TOML subset: top-level `key = value` entries with `#` comment
 BOM, and quoted string, boolean, integer, or float values. Table headers and arrays are rejected.
 Keys map one-to-one onto the `MA_*` variables below; file values use the same parsing, validation,
 and deployment-profile checks as environment values, and secrets are never logged or printed.
+
+### Deployment isolation profile
+
+`MA_ISOLATION_PROFILE` (config key `isolation_profile`) is deployment startup configuration, not a
+Workspace runtime setting and not changeable through any API, PATCH route, header, or harness
+setting. Values are `workspace_shared` (default, rank 0), `owner_scoped` (rank 1), and
+`owner_scoped_strict` (rank 2). An unset value resolves to `workspace_shared`; an invalid value fails
+configuration loading, startup, `config check`, and `doctor` for every deployment profile. `config
+check` prints the effective value with its source and `doctor` prints it in the `config` check.
+
+`ma-server` reconciles the local profile with the single-row deployment-global
+`deployment_isolation_profile` marker at startup using the application database role: a missing
+marker is inserted with the local profile; a stricter local profile atomically advances the marker
+under a row lock and records `previous_profile`/`recorded_at`; an equal profile continues; a weaker
+local profile refuses startup unless the global `--allow-isolation-profile-relaxation` flag is
+supplied, in which case the marker records `previous_profile`, `relaxed_at`, and `recorded_at` and
+emits a structured operational log (relaxation is not written to workspace-scoped `audit_log`).
+Concurrent startups serialize on the marker row and never regress it during normal tightening. The
+marker table has no RLS, is owned by the migration role, grants the runtime roles only `SELECT`,
+`INSERT`, and `UPDATE`, and restored backup/PITR markers follow the same startup comparison.
+
+Each serving process runs a background heartbeat (2-second interval, 5-second read timeout) using
+the background database role and caches the latest observation in a process-level guard owned by
+`AppState`. A confirmed stricter marker (`local < marker`) becomes stale immediately: `/readyz`
+returns `503`, `runtide_isolation_profile_matches_db_marker` becomes `0`, and protected human and
+Workspace API-key `/v1/**` requests (business, admin, extension, and new SSE opening requests) fail
+closed with `503 api_error` and `error.details.error_code = "isolation_profile_stale"`. A confirmed
+weaker marker (`local > marker`, for example an external database change) becomes unavailable
+immediately with `isolation_profile_unavailable` and an operational log. Marker read failures never
+fail open: one transient failure retains the previous matching observation within the grace window,
+while two consecutive failures or 15 seconds without a successful matching read (whichever comes
+first) fail closed as `isolation_profile_unavailable` until a successful read confirms a match.
+Worker environment-key routes, session-token routes, public enrollment routes, `/healthz`, and
+`/metrics` are exempt from the extra guard; authentication failures still return their normal
+errors before the guard is evaluated. `/readyz` is not exempt from the guard: it returns 503 when
+the guard is stale or unavailable and drains the replica from load balancing. `/healthz` stays
+`{"status":"ok"}` and leaks no profile. `/readyz` includes `isolation_profile` when ready;
+`/metrics` exposes
+`runtide_isolation_profile{profile="..."} 1` and `runtide_isolation_profile_matches_db_marker`.
+`GET /v1/runtide/context` capabilities include `isolation_profile`,
+`isolation_read_path_enforced` (`true`), `sees_others_resources` (`true` for
+`workspace_shared`, `false` for `owner_scoped` and `owner_scoped_strict`), and
+`worker_launch` (`{"enabled": <bool>}`, no profile list). A cached matching
+observation also fails closed when no successful marker read has occurred for the grace window, so
+a dead heartbeat task cannot fail open.
+
+The marker heartbeat uses the background database role (`MA_DATABASE_BACKGROUND_URL`, or
+`MA_DATABASE_URL` when unset). If that role is unavailable or cannot read the marker, `/readyz`
+drains after the grace window and protected human/Workspace-key requests fail closed with
+`isolation_profile_unavailable`; exempt environment-key/session-token data-plane traffic, public
+enrollment, and operational probes keep their own capability/claim and database-failure semantics
+without receiving the additional isolation guard error.
+
+Current behavior scope: marker reconciliation, startup relaxation rules, the heartbeat fail-closed
+guard, readiness, metrics, context capabilities, and owner-scoped authorization for all five
+privacy resource families are enforced. Every authenticated human or Workspace API-key request
+builds a request subject context (primary principal, `workspace_members` only for active human
+members, Workspace role, credential scopes, optional break-glass context); request entry resolves
+the principal kind and human membership without caching decisions. Session routes (`list`, `get`,
+events, SSE open/replay, threads, thread events and streams, session resources), file routes
+(`list`, metadata, content, delete), memory store routes (stores, memories, memory versions),
+dream routes (`list`, `get`, cancel, archive), and deployment routes (`list`, `get`, update,
+archive, pause, unpause, run, deployment-run list/get) use the shared domain policy provider and
+the single `ma-store` `AccessScope` compiler for list pushdown and scoped point reads/mutations.
+Memory versions reuse the parent memory store predicate; deployment runs reuse the parent
+deployment predicate; worker environment-key routes and claim-bound session-token/git-credential
+routes keep their capability and claim semantics unchanged. Ownership, grants, implicit admin
+override (`owner_scoped`), and explicit break-glass headers (`owner_scoped_strict`) never raise the
+Workspace RBAC role; invisible or cross-Workspace resources return `404 not_found_error`, and
+visible resources lacking an action return `403 permission_error`. Structured authorization audit
+covers override, break-glass, grant allow, visible denials, and one list row per request for
+override or grant-backed lists; owner self-access, owner-null normal access, and invisible `404`
+probes are not audited. Session archive/delete, file delete, memory store archive/delete, dream
+archive, and deployment archive revoke active grants in the same transaction. Sharing, transfer, and
+claim run on the literal `/v1/runtide/{sessions,files,memory_stores,dreams,deployments}/{id}/shares`,
+`.../shares/{grant_id}`, `.../transfer`, and `.../claim` routes through the same policy provider
+(`share` and `claim` actions), the same grantee/role/expiry validation, the
+`workspaces -> invitations -> memberships -> principals -> resource rows -> resource_grants` lock
+order, and the 64-per-resource/256-per-grantee active-grant limits; `GET /v1/runtide/context`
+publishes the matching `sharing` capability block. Member removal and principal disablement revoke
+both directions of grants in the same transaction and leave the owned resources orphaned with their
+original owner pair.
+
+Dream creation validates `view` on every referenced input memory store and session through the
+shared policy provider before persisting the Dream (invisible inputs `404`, visible lacking action
+`403`, visible archived memory stores keep `400`, no row/work on failure). The Dream executor
+re-checks the recorded creator after renewing its lease and before reading input content or
+calling the model (active non-disabled human member / non-disabled service account with `view` on
+every input; null creator only over owner-null inputs); a denial writes the fenced `failed`
+transition, zero usage, empty outputs, and `authorization_revoked` `dream_executor` audit in one
+transaction. A completed Dream's output memory store inherits the Dream's current owner pair and
+`created_by_principal_id`, and a deployment run session inherits the deployment's owner pair and
+`created_by_principal_id` rather than the scheduler or invoking actor; owner-null parents produce
+owner-null children, and executors/schedulers/workers never become owners.
+
+Session creation and resource attachment validate each file and memory-store target against the
+caller (file and `read_only` memory mounts require `view`; `read_write` and default memory mounts
+require `use`; invisible targets are `404`, visible targets lacking the action are `403`, and
+rejected requests create no session or resource row), and deployment resource configuration
+validates the same targets on create and resource replacement. In owner-scoped profiles session
+resource lists, point reads, and embedded session `resources` arrays require independent target
+`view` for file and memory-store attachments: hidden attachments are filtered, point reads return
+`404`, and GitHub repository attachments follow session visibility. Target grants take effect
+immediately and session grants never cascade. Files and memory stores created for a session inherit
+the session's owner pair and recorded creator through the store-layer
+`session_artifact_attribution` helper; workers, Dream executors, and schedulers never become
+owners; owner-null sessions produce owner-null artifacts; and writes into an existing shared memory
+store with `use` keep the store's owner and creator unchanged. Worker environment-key routes and
+claim-bound session-token raw hydration keep their existing capability and claim semantics in every
+profile, including full session attachment hydration. Accepted boundaries: already-open SSE streams
+are not proactively terminated on grant revocation or member removal (revocation is
+request-granularity for new requests, reconnects, and list/get); there is no session-scoped output
+artifact route; sharing a session does not cascade grants to attached resources; background
+execution re-checks use the recorded principal without key-level provenance; and existing
+attachments stay claim-bound until removed. Default `workspace_shared` behavior and wire output are
+unchanged.
 
 The following 21 keys are deployment defaults and can be overridden per workspace at runtime
 through `GET/PATCH /v1/runtide/runtime-settings`: `thinking_content_enabled`,
@@ -1007,6 +1197,7 @@ workspace defaults).
 | `vault_namespace` | `MA_VAULT_NAMESPACE` |
 | `dek_cache_ttl_seconds` | `MA_DEK_CACHE_TTL_SECONDS` |
 | `deployment_profile` | `MA_DEPLOYMENT_PROFILE` |
+| `isolation_profile` | `MA_ISOLATION_PROFILE` |
 | `blob_backend` | `MA_BLOB_BACKEND` |
 | `blob_dir` | `MA_BLOB_DIR` |
 | `s3_endpoint` | `MA_S3_ENDPOINT` |
@@ -1099,8 +1290,9 @@ ma-server doctor [--json] [--config <path>]
 
 `doctor` validates configuration and checks the local blob directory's existence and permissions
 (without creating it), configured blob backend settings (local or S3 client construction), KMS
-settings (local master key or Vault Transit client construction), Postgres connectivity, and schema
-readiness against `_sqlx_migrations`. Text output prints `PASS`/`WARN`/`FAIL`/`SKIP` rows with
+settings (local master key or Vault Transit client construction), worker auto-launch configuration
+summary (enabled/disabled, default profile, caps), Postgres connectivity, and schema readiness
+against `_sqlx_migrations`. Text output prints `PASS`/`WARN`/`FAIL`/`SKIP` rows with
 actionable remediation; `--json` emits `{ "ok": bool, "checks": [...] }`. Output is secret-safe and
 the command exits nonzero when any check fails.
 
@@ -1116,6 +1308,7 @@ the command exits nonzero when any check fails.
 | `MA_ENROLLMENT_BASE_URL` | no | resolved `MA_SERVER_BASE_URL` | Public base URL for user-profile enrollment links; falls back to the resolved server base URL when unset or blank; same http(s)/credentials/query/fragment rules and https required in production |
 | `MA_AUTH_RATE_LIMIT_PER_MINUTE` / `MA_AUTH_MAX_CONCURRENT` | no | `600` / `128` | Pre-authentication request budget per TCP peer IP per server replica for `/v1/**` routes and public user-profile enrollment routes (probes exempt; size for aggregate traffic behind ingress/SNAT) and global concurrent authentication-attempt budget |
 | `MA_DEPLOYMENT_PROFILE` | no | `production` | `production` requires Vault Transit KMS + S3 blobs (server) and container or kubernetes sandbox + https worker URL (worker) with a unique worker identity (`MA_WORKER_ID`/`--worker-id`, stable per worker for crash reconciliation), plus https for server and enrollment base URLs/OIDC/S3/OTLP, a separate background DB role, and `MA_AUTO_MIGRATE=false`; `development` allows local providers and loopback HTTP |
+| `MA_ISOLATION_PROFILE` | no | `workspace_shared` | Deployment isolation profile: `workspace_shared`, `owner_scoped`, or `owner_scoped_strict`; valid in every deployment profile, validated at startup/config load, compared with the deployment-global database marker, and gated at runtime by the heartbeat fail-closed guard (see Deployment isolation profile above); lowering below the marker requires `--allow-isolation-profile-relaxation` on serve |
 | `MA_SANDBOX_PROVIDER` | no | `local` | Worker sandbox provider: `container` or `kubernetes` required in production, `local` allowed only with `development` |
 | `MA_SANDBOX_CONTAINER_IMAGE` / `MA_SANDBOX_CONTAINER_RUNTIME` / `MA_SANDBOX_CONTAINER_CPUS` / `MA_SANDBOX_CONTAINER_MEMORY_MB` / `MA_SANDBOX_CONTAINER_PIDS_LIMIT` / `MA_SANDBOX_CONTAINER_DISK_MB` / `MA_SANDBOX_CONTAINER_EGRESS` | container or kubernetes | — / `docker` / `1.0` / `512` / `256` / `1024` / `none` | Container sandbox image/runtime selector (`docker` uses the Docker API socket; `podman`/absolute path invokes the CLI) and shared resource limits (CPU, memory, PID, storage quota; also used by the Kubernetes provider). Egress mode (`none` or `proxied`; `proxied` is container-only) |
 | `MA_SANDBOX_CONTAINER_EGRESS_ALLOWLIST` / `MA_SANDBOX_CONTAINER_EGRESS_ALLOW_HTTP` / `MA_SANDBOX_CONTAINER_EGRESS_*_TIMEOUT_SECONDS` / `MA_SANDBOX_CONTAINER_EGRESS_MAX_*` / `MA_SANDBOX_CONTAINER_EGRESS_CA_VALIDITY_SECONDS` / `MA_SANDBOX_CONTAINER_EGRESS_PROXY_PORT` / `MA_SANDBOX_CONTAINER_EGRESS_HOST_GATEWAY_FIREWALL_ACKNOWLEDGED` | proxied | empty / `false` / `5` / `10` / `120` / `32` / `32768` / `16777216` / `67108864` / `86400` / `3128` / `false` | Proxied egress exact `host[:port]` allowlist, development-only plaintext HTTP opt-in, bounded proxy timeouts/concurrency/header and body sizes, ephemeral CA lifetime, fixed gateway listener port (`>= 1024`), and ADR 0042 host/network firewall acknowledgement required when `proxied`; validated at startup. Proxied containers receive `HTTPS_PROXY`/`https_proxy` (plus plaintext `HTTP_PROXY`/`http_proxy` only when `ALLOW_HTTP` is enabled) and the read-only public CA path via `SSL_CERT_FILE`, `GIT_SSL_CAINFO`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, and `PIP_CERT` (ADR 0051); `none` egress receives neither and the system trust store is unchanged |
@@ -1182,6 +1375,12 @@ the command exits nonzero when any check fails.
 | `MA_WEB_SEARCH_API_KEY` | no | — | Optional bearer key for the search endpoint (secret; never logged or emitted in events) |
 | `MA_MULTIAGENT_MAX_CONCURRENT_THREADS` | no | `8` | Maximum unsettled active child delegations per multiagent session (`1-25`, ADR 0045) |
 | `MA_MULTIAGENT_MAX_THREADS_PER_SESSION` | no | `64` | Maximum total child threads created over a multiagent session's lifetime (`1-1000`, archived/terminated children still count, ADR 0045) |
+| `MA_WORKER_LAUNCH_ENABLED` / `MA_WORKER_LAUNCH_DEFAULT_PROFILE` | no | `false` / `default` | Enable the Environment worker auto-launch extension write routes and internal `/internal/launcher/**` API, and use the default launcher profile for `PUT` requests omitting `profile`; the read route, launcher authentication, and `capabilities.worker_launch` remain available while disabled |
+| `MA_WORKER_LAUNCH_CREDENTIAL_FILE` / `MA_WORKER_LAUNCH_CREDENTIAL` | no | — / — | Accepted launcher credentials: preferred regular, non-symlink file with mode `0600` or stricter containing one plaintext `ma_lau_...` or `sha256:<64 hex>` value per line (blank lines skipped, malformed/duplicate lines and permissive modes fail startup), or a development-only single inline credential rejected in production; startup keeps only SHA-256 digests plus stable labels (`default`, `credential-2`, ...), and at least one source is required when `MA_WORKER_LAUNCH_ENABLED=true` |
+| `MA_WORKER_LAUNCH_MAX_ACTIVE_PER_WORKSPACE` / `MA_WORKER_LAUNCH_GLOBAL_CAP` / `MA_WORKER_LAUNCH_QUEUE_CAP` | no | `8` / `32` / `128` | Default per-Workspace active auto-launched worker cap (zero allowed; overridden by `workspace_limits.max_active_workers`), deployment-wide active cap enforced at claim time, and global `requested` backlog bound |
+| `MA_WORKER_LAUNCH_FAILURE_THRESHOLD` / `MA_WORKER_LAUNCH_BACKOFF_INITIAL_MS` / `MA_WORKER_LAUNCH_BACKOFF_MAX_MS` | no | `5` / `1000` / `600000` | Server-owned crash-loop failure threshold (`>=1`), initial retry delay, and delay ceiling (`>= initial`) |
+| `MA_WORKER_LAUNCH_LEASE_SECONDS` / `MA_WORKER_LAUNCH_PRESENCE_TIMEOUT_SECONDS` | no | `60` / `30` | Claim lease TTL (clamped `15..=900`) and online presence staleness bound; startup/config load rejects `LEASE_SECONDS < 2 * PRESENCE_TIMEOUT_SECONDS` naming both variables |
+| `MA_WORKER_LAUNCH_SWEEP_SECONDS` / `MA_WORKER_LAUNCH_SWEEP_BATCH` / `MA_WORKER_LAUNCH_CHANGE_LIMIT_PER_MINUTE` / `MA_WORKER_LAUNCH_HISTORY_RETENTION_DAYS` | no | `15` / `200` / `20` / `30` | Presence sweep cadence/batch bounds, per-Workspace churn-lane limit across Environment create/delete and desired-state/retry writes (independent of `requests_per_minute`), and terminal launch/revoked launch-credential retention window in days |
 | `MA_WORKER_ENVIRONMENT_KEY` | worker CLI | — | Environment service key for `ma-worker` when `--environment-key-file` is not used |
 | `MA_WORKER_ID` | no | random per process | Stable worker identity (unique among concurrently live workers; `--worker-id` takes precedence). A stable identity reused after restart lets startup reconciliation remove that worker's stale session containers; empty/omitted is unique live but cannot reconcile a crashed prior process |
 | `MA_WORKER_CONCURRENCY` | no | `1` | Concurrent sandbox execution units per `ma-worker` process (global FIFO execution permit pool); one process hosts a shared attachment manager, one poll/claim loop, and the process `worker_id` |
@@ -1189,10 +1388,21 @@ the command exits nonzero when any check fails.
 | `MA_WORKER_STREAM_CONNECT_TIMEOUT_SECONDS` | no | `15` | Worker session event stream connect handshake timeout in seconds (must be positive) |
 | `MA_WORKER_STREAM_IDLE_TIMEOUT_SECONDS` | no | `60` | Worker session event stream idle read timeout between frames in seconds (must be positive) |
 | `MA_WORKER_PROBE_ADDR` | no | empty (disabled) | Worker HTTP probe/metrics listener address (`/healthz`, `/readyz`, `/metrics`); the listener has no bearer token, so bind it only to loopback or a network where ingress to that port is restricted (Helm admits scrapers via `networkPolicy.worker.probeIngressFrom`) |
+| `MA_LAUNCHER_CONFIG_FILE` / `MA_LAUNCHER_API_URL` / `MA_LAUNCHER_ID` / `MA_LAUNCHER_CREDENTIAL_FILE` / `MA_LAUNCHER_WORKER_BINARY` / `MA_LAUNCHER_WORK_ROOT` | launcher | `runtide-launcher.toml` (when present) / — / hostname / — / `/usr/local/bin/ma-worker` / `/var/lib/runtide/launcher` | `ma-worker-launcher` configuration for the TOML file (also `--config <path>`), server base URL (https unless loopback), claim lease owner label, plaintext `ma_lau_...` credential file (regular non-symlink, mode `0600` or stricter, exactly one line), `local-process` worker executable, and per-launch work-root directory. Precedence is `--config`, then environment, then file, then defaults. |
+| `MA_LAUNCHER_RECONCILE_SECONDS` / `MA_LAUNCHER_CLAIM_BATCH` / `MA_LAUNCHER_MAX_CONCURRENT` / `MA_LAUNCHER_ONLINE_TIMEOUT_SECONDS` / `MA_LAUNCHER_REAPER_BATCH` / `MA_LAUNCHER_SHUTDOWN_GRACE_SECONDS` / `MA_LAUNCHER_DEFAULT_PROFILE` / `MA_LAUNCHER_PROBE_ADDR` | launcher | `5` / `4` / `8` / `120` / `32` / `30` / `default` / empty (disabled) | Reconcile period, claims per iteration (`1..=8`), local concurrent-launch cap, presence wait, reaper bound, shutdown release window, informational default profile (must exist in the configured `[[profiles]]`; the server's `MA_WORKER_LAUNCH_DEFAULT_PROFILE` must also exist there), and optional `/healthz`/`/metrics` probe listener (an explicit empty value disables a file-configured `probe_addr`). Launcher profiles themselves are TOML `[[profiles]]` tables only; no `MA_LAUNCHER_*` override adds or edits a profile. |
+
+`ma-server config check` reports the launcher credential file path (or unset), the redacted inline
+credential source, and the accepted launcher credential count; `ma-server doctor` augments the
+`worker_launch` check with accepted credential count, current launch counts by state, and stuck
+`requested`/`cleanup_required` counts when the database and schema checks pass, without printing
+credential material. Both stuck windows use the configured lease TTL (`MA_WORKER_LAUNCH_LEASE_SECONDS`).
+Workspaces at cap is not reported in this build because the launcher lane cannot read
+`workspace_limits`; that statistic is deferred to sweep/ops wiring.
 
 Production code reads `std::env::var` only in typed configuration modules — `ma-server::config`
-(including `MA_CONFIG_FILE` and the config-file log format lookup) and `ma-worker::config`
-(`MA_DEPLOYMENT_PROFILE`, `MA_SANDBOX_PROVIDER`, and stream timeout settings) — plus the
+(including `MA_CONFIG_FILE` and the config-file log format lookup), `ma-worker::config`
+(`MA_DEPLOYMENT_PROFILE`, `MA_SANDBOX_PROVIDER`, and stream timeout settings), and
+`ma-worker-launcher::config` (its single `env_lookup` boundary for `MA_LAUNCHER_*`) — plus the
 `ma-worker` CLI boundary for `MA_WORKER_ENVIRONMENT_KEY`; database tests read
 their required test variables with a file-level clippy allow. `scripts/check-env-example.sh`
 (run in CI) verifies that `MA_*`, `ANTHROPIC_*`, `ENV_` constants, and direct `std::env::var`
@@ -1202,7 +1412,12 @@ Session control-plane surfaces (sessions, append-only events, SSE streams, threa
 self-hosted environment work queue (claims, leases, stop lifecycle, poll-only base64url
 `sessions_token` secret with internal `claim_generation` hint, env keys, admin credential and
 read-only work-queue routes,
-CLI wrappers), the native
+CLI wrappers), the Environment worker auto-launch storage, extension API, internal launcher API,
+and `ma-worker-launcher` reconciler binary
+(`/v1/runtide/environments/{id}/worker-*`, desired state, launch projection, admission caps,
+churn lane, `max_active_workers`, and `capabilities.worker_launch`; `/internal/launcher/**`
+claims/reports/credentials/snapshot, file-backed launcher credential digests, launcher-lane RLS,
+server metrics, and audit), the native
 server-side harness (`harness_runs`/`harness_model_attempts`/`harness_tool_calls` projections,
 fenced commits, provider adapter over `opencode-ai`, scheduler, SSE preview frames, and
 server-side `web_fetch`/`web_search` execution per ADR 0044, and multiagent coordinator
@@ -1215,5 +1430,6 @@ heartbeat/stop/cleanup), and MCP/resource mounting
 session-token credential extension, and memory write-back with CAS preconditions) are implemented.
 Their execution contract is defined in [ADR 0001](adr/0001-official-worker-compatibility.md),
 [`docs/design/ma-harness.md`](design/ma-harness.md),
-[`docs/design/ma-worker.md`](design/ma-worker.md), and
+[`docs/design/ma-worker.md`](design/ma-worker.md),
+[`docs/design/environment-worker-launch.md`](design/environment-worker-launch.md), and
 [ADR 0013](adr/0013-mcp-and-resource-mounting.md).

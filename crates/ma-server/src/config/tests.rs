@@ -5,6 +5,8 @@
 use secrecy::ExposeSecret;
 
 use super::*;
+mod env_consts;
+use env_consts::*;
 
 fn lookup<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
     move |name| {
@@ -92,61 +94,67 @@ fn accepts_overrides() {
     );
     assert_eq!(
         config
-            .database_listen_url
+            .database
+            .listen_url
             .as_ref()
             .map(|url| url.expose_secret()),
         Some("postgres://listen:listen-secret@db-direct/runtide")
     );
     assert_eq!(
-        config.database_pool_mode,
+        config.database.pool_mode,
         ma_store::DatabasePoolMode::TransactionPooler
     );
-    assert_eq!(config.dek_cache_ttl_seconds, 45);
-    assert_eq!(config.retention_interval_seconds, 45);
-    assert_eq!(config.bind_addr, "0.0.0.0:9000".parse().expect("addr"));
-    assert!(config.auto_migrate);
-    assert_eq!(config.max_connections, 32);
-    assert_eq!(config.lock_connections, 6);
-    assert_eq!(config.database_acquire_timeout_ms, 15_000);
-    assert_eq!(config.database_statement_timeout_ms, 90_000);
+    assert_eq!(config.storage.dek_cache_ttl_seconds, 45);
+    assert_eq!(config.database.retention_interval_seconds, 45);
+    assert_eq!(config.http.bind_addr, "0.0.0.0:9000".parse().expect("addr"));
+    assert!(config.database.auto_migrate);
+    assert_eq!(config.database.max_connections, 32);
+    assert_eq!(config.database.lock_connections, 6);
+    assert_eq!(config.database.acquire_timeout_ms, 15_000);
+    assert_eq!(config.database.statement_timeout_ms, 90_000);
     assert_eq!(
-        config.database_idle_in_transaction_session_timeout_ms,
+        config.database.idle_in_transaction_session_timeout_ms,
         180_000
     );
-    assert_eq!(config.database_max_lifetime_ms, 3_600_000);
-    assert_eq!(config.harness_concurrency, 256);
-    assert_eq!(config.max_body_bytes, 2048);
-    assert_eq!(config.kms_provider, "vault");
+    assert_eq!(config.database.max_lifetime_ms, 3_600_000);
+    assert_eq!(config.harness.concurrency, 256);
+    assert_eq!(config.http.max_body_bytes, 2048);
+    assert_eq!(config.storage.kms_provider, "vault");
     assert_eq!(
         config
+            .storage
             .kms_master_key
             .as_ref()
             .map(|key| key.expose_secret()),
         Some("secret")
     );
     assert_eq!(
-        config.vault_addr.as_deref(),
+        config.storage.vault_addr.as_deref(),
         Some("https://vault.internal:8200")
     );
     assert_eq!(
-        config.vault_token.as_ref().map(|key| key.expose_secret()),
+        config
+            .storage
+            .vault_token
+            .as_ref()
+            .map(|key| key.expose_secret()),
         Some("vault-token")
     );
     assert_eq!(
-        config.vault_transit_key.as_deref(),
+        config.storage.vault_transit_key.as_deref(),
         Some("runtide-workspace")
     );
-    assert_eq!(config.vault_namespace.as_deref(), Some("tenant-a"));
-    assert_eq!(config.deployment_profile, "development");
-    assert_eq!(config.blob_backend, "s3");
-    assert_eq!(config.s3_bucket.as_deref(), Some("bucket"));
-    assert_eq!(config.s3_region, "eu-west-1");
+    assert_eq!(config.storage.vault_namespace.as_deref(), Some("tenant-a"));
+    assert_eq!(config.http.deployment_profile, "development");
+    assert_eq!(config.storage.blob_backend, "s3");
+    assert_eq!(config.storage.s3_bucket.as_deref(), Some("bucket"));
+    assert_eq!(config.storage.s3_region, "eu-west-1");
     assert_eq!(
-        config.mcp_allowed_hosts,
+        config.mcp.allowed_hosts,
         vec!["mcp.example.com".to_owned(), "internal.local".to_owned()]
     );
     assert_eq!(
-        config.oidc,
+        config.http.oidc,
         Some(OidcConfig {
             issuer: "https://idp.example".to_owned(),
             audience: "runtide".to_owned(),
@@ -156,22 +164,23 @@ fn accepts_overrides() {
             subject_claim: "uid".to_owned(),
         })
     );
-    assert_eq!(config.log_format, LogFormat::Json);
+    assert_eq!(config.observability.log_format, LogFormat::Json);
     assert_eq!(
         config
+            .observability
             .metrics_token
             .as_ref()
             .map(|token| token.expose_secret()),
         Some("metrics-bearer-secret")
     );
     assert_eq!(
-        config.otel_exporter_otlp_endpoint.as_deref(),
+        config.observability.otel_exporter_otlp_endpoint.as_deref(),
         Some("http://collector.internal:4318")
     );
-    assert_eq!(config.otel_service_name, "runtide-test");
-    assert_eq!(config.otel_sample_rate, 0.25);
-    assert_eq!(config.auth_rate_limit_per_minute, 77);
-    assert_eq!(config.auth_max_concurrent, 9);
+    assert_eq!(config.observability.otel_service_name, "runtide-test");
+    assert_eq!(config.observability.otel_sample_rate, 0.25);
+    assert_eq!(config.http.auth_rate_limit_per_minute, 77);
+    assert_eq!(config.http.auth_max_concurrent, 9);
 }
 
 #[test]
@@ -183,7 +192,7 @@ fn oidc_claims_default_and_partial_config_is_rejected() {
         (ENV_OIDC_JWKS_URI, "https://idp.example/jwks"),
     ]))
     .expect("config");
-    let oidc = config.oidc.expect("oidc enabled");
+    let oidc = config.http.oidc.expect("oidc enabled");
     assert_eq!(oidc.issuer, "https://idp.example");
     assert_eq!(oidc.workspace_claim, DEFAULT_OIDC_WORKSPACE_CLAIM);
     assert_eq!(oidc.roles_claim, DEFAULT_OIDC_ROLES_CLAIM);
@@ -303,7 +312,7 @@ fn accepts_minimum_harness_lease_ttl() {
         (ENV_HARNESS_LEASE_TTL_SECONDS, "3"),
     ]))
     .expect("config");
-    assert_eq!(config.harness_lease_ttl_seconds, 3);
+    assert_eq!(config.harness.lease_ttl_seconds, 3);
 }
 
 #[test]
@@ -359,23 +368,23 @@ fn debug_redacts_secret_fields() {
         assert!(!debug.contains(secret), "{secret} leaked in {debug}");
     }
     assert!(debug.contains("<redacted>"), "{debug}");
-    assert!(debug.contains("database_url: \"<redacted>\""), "{debug}");
+    assert!(debug.contains("url: \"<redacted>\""), "{debug}");
     assert!(
-        debug.contains("database_background_url: Some(\"<redacted>\")"),
+        debug.contains("background_url: Some(\"<redacted>\")"),
         "{debug}"
     );
     assert!(
-        debug.contains("database_listen_url: Some(\"<redacted>\")"),
+        debug.contains("listen_url: Some(\"<redacted>\")"),
         "{debug}"
     );
     assert!(debug.contains("max_connections:"), "{debug}");
-    assert!(debug.contains("database_acquire_timeout_ms:"), "{debug}");
-    assert!(debug.contains("database_statement_timeout_ms:"), "{debug}");
+    assert!(debug.contains("acquire_timeout_ms:"), "{debug}");
+    assert!(debug.contains("statement_timeout_ms:"), "{debug}");
     assert!(
-        debug.contains("database_idle_in_transaction_session_timeout_ms:"),
+        debug.contains("idle_in_transaction_session_timeout_ms:"),
         "{debug}"
     );
-    assert!(debug.contains("database_max_lifetime_ms:"), "{debug}");
+    assert!(debug.contains("max_lifetime_ms:"), "{debug}");
     assert!(debug.contains("oidc: Some(OidcConfig"), "{debug}");
     assert!(debug.contains("issuer: \"https://idp.example\""), "{debug}");
     assert!(
@@ -404,14 +413,14 @@ fn server_base_url_defaults_overrides_and_validates() {
         "postgres://localhost/runtide",
     )]))
     .expect("config");
-    assert_eq!(config.server_base_url, "http://127.0.0.1:8080");
+    assert_eq!(config.http.server_base_url, "http://127.0.0.1:8080");
 
     let config = Config::from_source(lookup(&[
         (ENV_DATABASE_URL, "postgres://localhost/runtide"),
         (ENV_CLI_BASE_URL, "https://api.example.test/"),
     ]))
     .expect("config");
-    assert_eq!(config.server_base_url, "https://api.example.test");
+    assert_eq!(config.http.server_base_url, "https://api.example.test");
 
     for invalid in [
         "not a url",
@@ -437,7 +446,10 @@ fn server_base_url_defaults_overrides_and_validates() {
         (ENV_SERVER_BASE_URL, "https://public.example.test/"),
     ]))
     .expect("config");
-    assert_eq!(dedicated.server_base_url, "https://public.example.test");
+    assert_eq!(
+        dedicated.http.server_base_url,
+        "https://public.example.test"
+    );
 }
 
 fn production_config_pairs<'a>(extra: &'a [(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
@@ -741,7 +753,7 @@ fn transaction_pooler_requires_listen_url_in_all_profiles() {
         (ENV_DEK_CACHE_TTL_SECONDS, "0"),
     ]))
     .expect("zero TTL disables DEK cache");
-    assert_eq!(zero_ttl.dek_cache_ttl_seconds, 0);
+    assert_eq!(zero_ttl.storage.dek_cache_ttl_seconds, 0);
 }
 
 mod acp;
@@ -750,9 +762,13 @@ mod defaults;
 mod doctor;
 mod enrollment;
 mod file;
+mod isolation;
 mod load;
 mod mcp;
 mod multiagent;
 mod providers;
 mod thinking;
 mod web;
+mod wiring;
+mod worker_launch;
+mod worker_launch_credentials;

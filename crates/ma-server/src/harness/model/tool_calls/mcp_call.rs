@@ -5,11 +5,12 @@
 use ma_harness::events;
 use ma_harness::policy::{EvaluatedPermission, McpToolBinding};
 use ma_harness::provider::ToolCallOutput;
+use ma_harness::step_commit::tool_not_enabled_message;
 use ma_store::sessions::NewSessionEvent;
 
 use super::super::mcp_retry_gate::McpCallKey;
 use super::super::tool_calls::mcp_meta::deferred_mcp_not_active_message;
-use super::super::tool_calls::{PendingMcpCall, ToolCallCollector, open_call, tool_not_enabled};
+use super::super::tool_calls::{PendingMcpCall, ToolCallCollector, open_call};
 use crate::harness::support::{completed_call, mcp_text_content, new_event, snapshot_sha256};
 
 impl ToolCallCollector<'_> {
@@ -73,7 +74,7 @@ impl ToolCallCollector<'_> {
                 evs.push(new_event(draft));
                 let result = events::agent_mcp_tool_result(
                     &id,
-                    &mcp_text_content(&tool_not_enabled(&tool_call.name)),
+                    &mcp_text_content(&tool_not_enabled_message(&tool_call.name)),
                     true,
                     self.ts,
                 );

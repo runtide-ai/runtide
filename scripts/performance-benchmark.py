@@ -51,6 +51,7 @@ import json
 import math
 import multiprocessing
 import queue
+import re
 import socket
 import ssl
 import statistics
@@ -62,6 +63,7 @@ from multiprocessing.connection import wait as wait_connections
 
 BETA = "managed-agents-2026-04-01"
 VERSION = "2026-10-21"
+_HTTP_STATUS_RE = re.compile(r"\bHTTP (\d{3})\b")
 
 
 class Api:
@@ -215,11 +217,38 @@ class Api:
         return self.create_sessions(agent_id, environment_id, sessions, prefix)
 
     def delete_sessions(self, session_ids):
+        """Delete sessions and return cleanup failure statistics.
+
+        Cleanup continues after an individual failure and records only error
+        types and HTTP status codes, so response bodies and identifiers are
+        not copied into benchmark results.
+        """
+        error_counts = {}
+        failed = 0
         for session_id in session_ids:
             try:
                 self.request("DELETE", f"/v1/sessions/{session_id}")
-            except Exception:
-                pass
+            except Exception as error:  # noqa: BLE001 - cleanup must continue
+                failed += 1
+                status = None
+                if isinstance(error, RuntimeError):
+                    match = _HTTP_STATUS_RE.search(str(error))
+                    if match:
+                        status = int(match.group(1))
+                key = (type(error).__name__, status)
+                error_counts[key] = error_counts.get(key, 0) + 1
+        errors = [
+            {
+                "type": error_type,
+                **({"status": status} if status is not None else {}),
+                "count": count,
+            }
+            for (error_type, status), count in sorted(
+                error_counts.items(),
+                key=lambda item: (item[0][0], item[0][1] or 0),
+            )
+        ]
+        return {"attempted": len(session_ids), "failed": failed, "errors": errors}
 
 
 def percentile(values, fraction):
@@ -584,6 +613,7 @@ def _create_work_fixture(api, args, count):
 
 
 def _cleanup_work_fixture(api, args, fixture, work_ids):
+    cleanup = None
     if args.cleanup and work_ids:
         environment_api = Api(
             api.base_url.geturl(),
@@ -604,7 +634,7 @@ def _cleanup_work_fixture(api, args, fixture, work_ids):
         finally:
             environment_api.close()
     if args.cleanup:
-        api.delete_sessions(fixture["session_ids"])
+        cleanup = api.delete_sessions(fixture["session_ids"])
     if fixture.get("environment_key_id"):
         try:
             api.request(
@@ -614,6 +644,7 @@ def _cleanup_work_fixture(api, args, fixture, work_ids):
             )
         except Exception:
             pass
+    return cleanup
 
 
 def _claim_work_items(args, fixture):
@@ -1453,6 +1484,7 @@ def main():
     try:
         if args.mode in ("append", "sse", "turn"):
             session_ids = api.create_fixture(args.sessions, prefixes[args.mode])
+            cleanup = None
             try:
                 if args.processes == 1:
                     result = _run_single(args.mode, api, args, session_ids)
@@ -1460,7 +1492,9 @@ def main():
                     result = _run_multiprocess(args.mode, args, session_ids)
             finally:
                 if args.cleanup:
-                    api.delete_sessions(session_ids)
+                    cleanup = api.delete_sessions(session_ids)
+            if cleanup is not None:
+                result["cleanup"] = cleanup
         elif args.mode == "work-poll":
             work_count = (
                 args.work_items
@@ -1468,6 +1502,7 @@ def main():
                 else args.sessions * args.events_per_session
             )
             fixture = _create_work_fixture(api, args, work_count)
+            cleanup = None
             try:
                 result = _run_single(
                     args.mode,
@@ -1477,7 +1512,9 @@ def main():
                     {"fixture": fixture, "session_ids": fixture["session_ids"]},
                 )
             finally:
-                _cleanup_work_fixture(api, args, fixture, [])
+                cleanup = _cleanup_work_fixture(api, args, fixture, [])
+            if cleanup is not None:
+                result["cleanup"] = cleanup
         elif args.mode == "heartbeat":
             if args.work_id:
                 raw_token = args.work_token or args.environment_key
@@ -1495,6 +1532,7 @@ def main():
             else:
                 fixture = _create_work_fixture(api, args, args.sessions)
                 work_ids = []
+                cleanup = None
                 try:
                     claims = _claim_work_items(args, fixture)
                     work_items = [
@@ -1511,7 +1549,9 @@ def main():
                         args.mode, api, args, [], {"work_items": work_items}
                     )
                 finally:
-                    _cleanup_work_fixture(api, args, fixture, work_ids)
+                    cleanup = _cleanup_work_fixture(api, args, fixture, work_ids)
+                if cleanup is not None:
+                    result["cleanup"] = cleanup
         else:
             result = _run_single(args.mode, api, args, [])
     except RuntimeError as error:

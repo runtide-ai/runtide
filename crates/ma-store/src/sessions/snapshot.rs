@@ -104,6 +104,10 @@ fn build_snapshot(
         "mcp_servers": config.get("mcp_servers").cloned().unwrap_or(json!([])),
         "skills": config.get("skills").cloned().unwrap_or(json!([])),
         "multiagent": multiagent,
+        "execution_identity": config
+            .get("execution_identity")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "service_account"})),
     })
 }
 

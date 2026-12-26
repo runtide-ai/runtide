@@ -69,6 +69,72 @@ imagePullSecrets:
 {{- end }}
 {{- end -}}
 
+{{- define "runtide.launcherImage" -}}
+{{- $repository := .Values.launcher.image.repository | default .Values.image.repository -}}
+{{- $digest := .Values.launcher.image.digest | default .Values.image.digest -}}
+{{- if $digest -}}
+{{- printf "%s@%s" $repository $digest -}}
+{{- else -}}
+{{- $tag := .Values.launcher.image.tag | default .Values.image.tag | default .Chart.AppVersion -}}
+{{- printf "%s:%s" $repository $tag -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "runtide.launcherImagePullPolicy" -}}
+{{- .Values.launcher.image.pullPolicy | default .Values.image.pullPolicy -}}
+{{- end -}}
+
+{{- define "runtide.launcherApiUrl" -}}
+{{- .Values.launcher.apiUrl | default .Values.server.publicBaseUrl -}}
+{{- end -}}
+
+{{- define "runtide.launcherProbeAddr" -}}
+{{- if .Values.launcher.probeAddr -}}
+{{- .Values.launcher.probeAddr -}}
+{{- else -}}
+{{- $host := printf "%v" .Values.launcher.probe.bindHost -}}
+{{- if and (contains ":" $host) (not (hasPrefix "[" $host)) -}}
+{{- $host = printf "[%s]" $host -}}
+{{- end -}}
+{{- printf "%s:%v" $host .Values.launcher.probe.port -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "runtide.tomlInlineTable" -}}
+{{- $table := . -}}
+{{- $items := list -}}
+{{- range $key := keys $table | sortAlpha -}}
+{{- $items = append $items (printf "%s = %s" ($key | toJson) (index $table $key | toJson)) -}}
+{{- end -}}
+{{- printf "{ %s }" (join ", " $items) -}}
+{{- end -}}
+
+{{- define "runtide.validateBool" -}}
+{{- if not (kindIs "bool" .value) -}}
+{{- fail (printf "%s must be true or false, got %q (%s)" .name (printf "%v" .value) (kindOf .value)) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "runtide.validateInt" -}}
+{{- $name := .name -}}
+{{- $value := .value -}}
+{{- $kind := kindOf $value -}}
+{{- if not (has $kind (list "int" "int64" "float64" "float32" "uint" "uint64" "uint32")) -}}
+{{- fail (printf "%s must be an integer, got %q (%s)" $name (printf "%v" $value) $kind) -}}
+{{- end -}}
+{{- $number := float64 $value -}}
+{{- if ne $number (floor $number) -}}
+{{- fail (printf "%s must be an integer, got %v" $name $value) -}}
+{{- end -}}
+{{- $int := int64 $number -}}
+{{- if lt $int (int64 .min) -}}
+{{- fail (printf "%s must be at least %d, got %d" $name (int64 .min) $int) -}}
+{{- end -}}
+{{- if gt $int (int64 .max) -}}
+{{- fail (printf "%s must be at most %d, got %d" $name (int64 .max) $int) -}}
+{{- end -}}
+{{- end -}}
+
 {{/*
 Fail fast at render time when the production profile is combined with values the
 binaries reject at startup. Keep this check equivalent to the server/worker
@@ -77,6 +143,9 @@ production guards documented in docs/helm.md.
 {{- define "runtide.validateValues" -}}
 {{- if and .Values.migrations.enabled .Values.secrets.create -}}
 {{- fail "migrations.enabled=true requires an externally managed Secret (secrets.create=false); the pre-install/pre-upgrade hook reads MA_DATABASE_URL and MA_DATABASE_MIGRATE_URL through secretKeyRef before release resources exist" -}}
+{{- end -}}
+{{- if not (has .Values.server.isolationProfile (list "workspace_shared" "owner_scoped" "owner_scoped_strict")) -}}
+{{- fail "server.isolationProfile must be workspace_shared, owner_scoped, or owner_scoped_strict" -}}
 {{- end -}}
 {{- if eq .Values.deploymentProfile "production" -}}
 {{- if ne .Values.server.kms.provider "vault" -}}
@@ -265,6 +334,230 @@ production guards documented in docs/helm.md.
 {{- end -}}
 {{- if not (has .Values.server.service.type (list "NodePort" "LoadBalancer")) -}}
 {{- fail "server.service.externalTrafficPolicy requires server.service.type NodePort or LoadBalancer" -}}
+{{- end -}}
+{{- end -}}
+{{- $wl := .Values.server.workerLaunch -}}
+{{- include "runtide.validateBool" (dict "name" "server.workerLaunch.enabled" "value" $wl.enabled) -}}
+{{- include "runtide.validateInt" (dict "name" "server.workerLaunch.maxActivePerWorkspace" "value" $wl.maxActivePerWorkspace "min" 0 "max" 2147483647) -}}
+{{- include "runtide.validateInt" (dict "name" "server.workerLaunch.globalCap" "value" $wl.globalCap "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "server.workerLaunch.queueCap" "value" $wl.queueCap "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "server.workerLaunch.failureThreshold" "value" $wl.failureThreshold "min" 1 "max" 2147483647) -}}
+{{- include "runtide.validateInt" (dict "name" "server.workerLaunch.backoffInitialMs" "value" $wl.backoffInitialMs "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "server.workerLaunch.backoffMaxMs" "value" $wl.backoffMaxMs "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "server.workerLaunch.leaseSeconds" "value" $wl.leaseSeconds "min" 15 "max" 900) -}}
+{{- include "runtide.validateInt" (dict "name" "server.workerLaunch.presenceTimeoutSeconds" "value" $wl.presenceTimeoutSeconds "min" 1 "max" 900) -}}
+{{- include "runtide.validateInt" (dict "name" "server.workerLaunch.sweepSeconds" "value" $wl.sweepSeconds "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "server.workerLaunch.sweepBatch" "value" $wl.sweepBatch "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "server.workerLaunch.changeLimitPerMinute" "value" $wl.changeLimitPerMinute "min" 1 "max" 2147483647) -}}
+{{- include "runtide.validateInt" (dict "name" "server.workerLaunch.historyRetentionDays" "value" $wl.historyRetentionDays "min" 1 "max" 9223372036854775807) -}}
+{{- $leaseSeconds := int $wl.leaseSeconds -}}
+{{- if lt (int $wl.backoffMaxMs) (int $wl.backoffInitialMs) -}}
+{{- fail "server.workerLaunch.backoffMaxMs must be at least server.workerLaunch.backoffInitialMs" -}}
+{{- end -}}
+{{- if lt $leaseSeconds (mul (int $wl.presenceTimeoutSeconds) 2) -}}
+{{- fail "server.workerLaunch.leaseSeconds must be at least 2 * server.workerLaunch.presenceTimeoutSeconds" -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9._-]{0,63}$" ($wl.defaultProfile | default "")) -}}
+{{- fail "server.workerLaunch.defaultProfile must match ^[a-z0-9][a-z0-9._-]{0,63}$" -}}
+{{- end -}}
+{{- if not (hasPrefix "/" ($wl.credentialFile | default "")) -}}
+{{- fail "server.workerLaunch.credentialFile must be an absolute path" -}}
+{{- end -}}
+{{- if empty $wl.credentialSecret.key -}}
+{{- fail "server.workerLaunch.credentialSecret.key must not be empty" -}}
+{{- end -}}
+{{- if $wl.enabled -}}
+{{- if empty .Values.server.podSecurityContext.fsGroup -}}
+{{- fail "server.workerLaunch.enabled=true requires server.podSecurityContext.fsGroup so the non-root server UID can read the init-copied 0400 launcher credential file" -}}
+{{- end -}}
+{{- if and (empty $wl.credentialSecret.name) (empty .Values.secrets.existingSecret) (not .Values.secrets.create) -}}
+{{- fail "server.workerLaunch.enabled=true requires server.workerLaunch.credentialSecret.name, secrets.existingSecret, or secrets.create=true" -}}
+{{- end -}}
+{{- if and .Values.secrets.create (empty $wl.credentialSecret.name) (empty (index .Values.secrets.values $wl.credentialSecret.key)) -}}
+{{- fail (printf "secrets.values.%s must be set to the launcher credential when server.workerLaunch.enabled=true and the chart Secret is used" $wl.credentialSecret.key) -}}
+{{- end -}}
+{{- end -}}
+{{- $launcher := .Values.launcher -}}
+{{- include "runtide.validateBool" (dict "name" "launcher.enabled" "value" $launcher.enabled) -}}
+{{- include "runtide.validateBool" (dict "name" "launcher.probe.enabled" "value" $launcher.probe.enabled) -}}
+{{- include "runtide.validateBool" (dict "name" "launcher.probe.startup.enabled" "value" $launcher.probe.startup.enabled) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.replicaCount" "value" $launcher.replicaCount "min" 1 "max" 2147483647) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.reconcileSeconds" "value" $launcher.reconcileSeconds "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.claimBatch" "value" $launcher.claimBatch "min" 1 "max" 8) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.maxConcurrent" "value" $launcher.maxConcurrent "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.onlineTimeoutSeconds" "value" $launcher.onlineTimeoutSeconds "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.reaperBatch" "value" $launcher.reaperBatch "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.shutdownGraceSeconds" "value" $launcher.shutdownGraceSeconds "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.probe.port" "value" $launcher.probe.port "min" 1 "max" 65535) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.probe.startup.failureThreshold" "value" $launcher.probe.startup.failureThreshold "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.probe.startup.periodSeconds" "value" $launcher.probe.startup.periodSeconds "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.probe.liveness.initialDelaySeconds" "value" $launcher.probe.liveness.initialDelaySeconds "min" 0 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.probe.liveness.periodSeconds" "value" $launcher.probe.liveness.periodSeconds "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.probe.liveness.timeoutSeconds" "value" $launcher.probe.liveness.timeoutSeconds "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.probe.liveness.failureThreshold" "value" $launcher.probe.liveness.failureThreshold "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.probe.readiness.initialDelaySeconds" "value" $launcher.probe.readiness.initialDelaySeconds "min" 0 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.probe.readiness.periodSeconds" "value" $launcher.probe.readiness.periodSeconds "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.probe.readiness.timeoutSeconds" "value" $launcher.probe.readiness.timeoutSeconds "min" 1 "max" 9223372036854775807) -}}
+{{- include "runtide.validateInt" (dict "name" "launcher.probe.readiness.failureThreshold" "value" $launcher.probe.readiness.failureThreshold "min" 1 "max" 9223372036854775807) -}}
+{{- if not (kindIs "slice" $launcher.profiles) -}}
+{{- fail "launcher.profiles must be a list" -}}
+{{- end -}}
+{{- if $launcher.enabled -}}
+{{- if not $wl.enabled -}}
+{{- fail "launcher.enabled=true requires server.workerLaunch.enabled=true" -}}
+{{- end -}}
+{{- if not (hasPrefix "/" ($launcher.configFile | default "")) -}}
+{{- fail "launcher.configFile must be an absolute path" -}}
+{{- end -}}
+{{- if not (hasPrefix "/" ($launcher.credentialFile | default "")) -}}
+{{- fail "launcher.credentialFile must be an absolute path" -}}
+{{- end -}}
+{{- if not (hasPrefix "/" ($launcher.workRoot | default "")) -}}
+{{- fail "launcher.workRoot must be an absolute path" -}}
+{{- end -}}
+{{- if not (hasPrefix "/" ($launcher.workerBinary | default "")) -}}
+{{- fail "launcher.workerBinary must be an absolute path" -}}
+{{- end -}}
+{{- if empty $launcher.credentialSecret.key -}}
+{{- fail "launcher.credentialSecret.key must not be empty" -}}
+{{- end -}}
+{{- if empty .Values.launcher.podSecurityContext.fsGroup -}}
+{{- fail "launcher.enabled=true requires launcher.podSecurityContext.fsGroup so the non-root launcher UID can read the init-copied 0400 credential file" -}}
+{{- end -}}
+{{- if not (has (printf "%v" $launcher.workRootVolume.type) (list "emptyDir" "hostPath" "pvc")) -}}
+{{- fail "launcher.workRootVolume.type must be emptyDir, hostPath, or pvc" -}}
+{{- end -}}
+{{- if eq $launcher.workRootVolume.type "hostPath" -}}
+{{- if ne $launcher.workRootVolume.hostPath $launcher.workRoot -}}
+{{- fail "launcher.workRootVolume.hostPath must equal launcher.workRoot" -}}
+{{- end -}}
+{{- if ne $launcher.workRootVolume.hostPathType "Directory" -}}
+{{- fail "launcher.workRootVolume.hostPathType must be Directory for a pre-created host directory owned by UID/GID 10001" -}}
+{{- end -}}
+{{- else if eq $launcher.workRootVolume.type "pvc" -}}
+{{- if empty $launcher.workRootVolume.claimName -}}
+{{- fail "launcher.workRootVolume.claimName is required when launcher.workRootVolume.type=pvc" -}}
+{{- end -}}
+{{- end -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9._-]{0,63}$" ($launcher.defaultProfile | default "")) -}}
+{{- fail "launcher.defaultProfile must match ^[a-z0-9][a-z0-9._-]{0,63}$" -}}
+{{- end -}}
+{{- $apiUrl := include "runtide.launcherApiUrl" . | trim -}}
+{{- if not $apiUrl -}}
+{{- fail "launcher.enabled=true requires launcher.apiUrl or server.publicBaseUrl" -}}
+{{- end -}}
+{{- if eq .Values.deploymentProfile "production" -}}
+{{- if empty .Values.launcher.apiUrl -}}
+{{- fail "deploymentProfile=production with launcher.enabled=true requires launcher.apiUrl to be set explicitly to a private HTTPS route or gateway that forwards only /internal/launcher/** to the server Service; the chart does not create this route, server.publicBaseUrl is the public Ingress host and must not expose it, and server /healthz does not prove launcher reachability" -}}
+{{- end -}}
+{{- if not (hasPrefix "https://" $apiUrl) -}}
+{{- fail "deploymentProfile=production requires launcher.apiUrl to use https; the launcher rejects non-loopback http" -}}
+{{- end -}}
+{{- else -}}
+{{- if and (not (hasPrefix "https://" $apiUrl)) (not (hasPrefix "http://127." $apiUrl)) (not (hasPrefix "http://localhost" $apiUrl)) (not (hasPrefix "http://[::1]" $apiUrl)) -}}
+{{- fail "launcher.apiUrl must use https unless the host is loopback" -}}
+{{- end -}}
+{{- end -}}
+{{- if $launcher.probe.enabled -}}
+{{- $probePort := int $launcher.probe.port -}}
+{{- if or (lt $probePort 1) (gt $probePort 65535) -}}
+{{- fail "launcher.probe.port must be between 1 and 65535" -}}
+{{- end -}}
+{{- if and (empty $launcher.probeAddr) (not $launcher.probe.bindHost) -}}
+{{- fail "launcher.probe.bindHost must not be empty when launcher.probe.enabled=true and launcher.probeAddr is unset" -}}
+{{- end -}}
+{{- if not (has $launcher.probe.liveness.path (list "/healthz")) -}}
+{{- fail "launcher.probe.liveness.path must be /healthz; the launcher probe serves only /healthz and /metrics" -}}
+{{- end -}}
+{{- if not (has $launcher.probe.readiness.path (list "/healthz")) -}}
+{{- fail "launcher.probe.readiness.path must be /healthz; the launcher probe serves only /healthz and /metrics" -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.secrets.create (empty $launcher.credentialSecret.name) -}}
+{{- $launcherCredential := index .Values.secrets.values $launcher.credentialSecret.key | default "" -}}
+{{- if or (empty $launcherCredential) (not (hasPrefix "ma_lau_" $launcherCredential)) (contains "\n" (trim $launcherCredential)) -}}
+{{- fail (printf "secrets.values.%s must be one plaintext ma_lau_... value (43 url-safe characters after the prefix) when launcher.enabled=true and the chart Secret is used" $launcher.credentialSecret.key) -}}
+{{- end -}}
+{{- end -}}
+{{- if empty $launcher.profiles -}}
+{{- fail "launcher.enabled=true requires at least one launcher.profiles entry" -}}
+{{- end -}}
+{{- $profileNames := list -}}
+{{- $hasLocalProcess := false -}}
+{{- range $index, $profile := $launcher.profiles -}}
+{{- if not (regexMatch "^[a-z0-9][a-z0-9._-]{0,63}$" ($profile.name | default "")) -}}
+{{- fail (printf "launcher.profiles[%d].name must match ^[a-z0-9][a-z0-9._-]{0,63}$" $index) -}}
+{{- end -}}
+{{- if hasKey $profile "stop_on_release" -}}
+{{- if not (kindIs "bool" $profile.stop_on_release) -}}
+{{- fail (printf "launcher.profiles[%d].stop_on_release must be true or false" $index) -}}
+{{- end -}}
+{{- end -}}
+{{- $profileNames = append $profileNames $profile.name -}}
+{{- $provider := $profile.provider | default "" -}}
+{{- if not (has $provider (list "local-process" "external-spec")) -}}
+{{- fail (printf "launcher.profiles[%d].provider must be local-process or external-spec" $index) -}}
+{{- end -}}
+{{- if eq $provider "external-spec" -}}
+{{- if $profile.worker_args -}}
+{{- fail (printf "launcher.profiles[%d].worker_args is not allowed for external-spec profiles" $index) -}}
+{{- end -}}
+{{- if not (hasPrefix "/" ($profile.command | default "")) -}}
+{{- fail (printf "launcher.profiles[%d].command must be an absolute path for external-spec profiles" $index) -}}
+{{- end -}}
+{{- if empty $profile.run_args -}}
+{{- fail (printf "launcher.profiles[%d].run_args is required for external-spec profiles" $index) -}}
+{{- end -}}
+{{- if empty $profile.inspect_args -}}
+{{- fail (printf "launcher.profiles[%d].inspect_args is required for external-spec profiles" $index) -}}
+{{- end -}}
+{{- if empty $profile.remove_args -}}
+{{- fail (printf "launcher.profiles[%d].remove_args is required for external-spec profiles" $index) -}}
+{{- end -}}
+{{- else -}}
+{{- $hasLocalProcess = true -}}
+{{- if or $profile.command $profile.run_args $profile.inspect_args $profile.remove_args $profile.list_args $profile.image -}}
+{{- fail (printf "launcher.profiles[%d] is local-process and cannot set command, run_args, inspect_args, remove_args, list_args, or image" $index) -}}
+{{- end -}}
+{{- end -}}
+{{- $effectiveDeployment := $profile.deployment_profile | default (ternary "development" "production" (eq $provider "local-process")) -}}
+{{- $effectiveSandbox := $profile.sandbox_provider | default (ternary "local" "container" (eq $provider "local-process")) -}}
+{{- if not (has $effectiveDeployment (list "development" "production")) -}}
+{{- fail (printf "launcher.profiles[%d].deployment_profile must be development or production" $index) -}}
+{{- end -}}
+{{- if not (has $effectiveSandbox (list "local" "container" "kubernetes")) -}}
+{{- fail (printf "launcher.profiles[%d].sandbox_provider must be local, container, or kubernetes" $index) -}}
+{{- end -}}
+{{- if and (eq $effectiveDeployment "production") (eq $effectiveSandbox "local") -}}
+{{- fail (printf "launcher.profiles[%d] cannot combine deployment_profile=production with sandbox_provider=local" $index) -}}
+{{- end -}}
+{{- if and (eq $.Values.deploymentProfile "production") (ne $effectiveDeployment "production") -}}
+{{- fail (printf "launcher.profiles[%d] must set deployment_profile=production when deploymentProfile=production" $index) -}}
+{{- end -}}
+{{- if and (eq $.Values.deploymentProfile "production") (eq $effectiveSandbox "local") -}}
+{{- fail (printf "launcher.profiles[%d] must use sandbox_provider=container or kubernetes when deploymentProfile=production" $index) -}}
+{{- end -}}
+{{- end -}}
+{{- range $required := list $wl.defaultProfile $launcher.defaultProfile -}}
+{{- if not (has $required $profileNames) -}}
+{{- fail (printf "launcher.profiles must include profile %q referenced by server.workerLaunch.defaultProfile or launcher.defaultProfile" $required) -}}
+{{- end -}}
+{{- end -}}
+{{- if and $hasLocalProcess (not (hasPrefix "/" ($launcher.workerBinary | default ""))) -}}
+{{- fail "launcher.workerBinary must be an absolute path when a local-process profile is configured" -}}
+{{- end -}}
+{{- end -}}
+{{- if .Values.ingress.enabled -}}
+{{- range .Values.ingress.hosts -}}
+{{- range .paths -}}
+{{- $rawPath := .path | default "" -}}
+{{- $path := clean (printf "/%s" (trimPrefix "/" $rawPath)) -}}
+{{- $exposesInternal := or (hasPrefix "/internal" $path) (hasPrefix $path "/internal") -}}
+{{- $exposesMetrics := or (hasPrefix "/metrics" $path) (hasPrefix $path "/metrics") -}}
+{{- if or (eq $rawPath "") (eq $path "/") $exposesInternal $exposesMetrics -}}
+{{- fail (printf "ingress path %q (normalized %q) would expose /internal/launcher/** or /metrics; route explicit public prefixes such as /v1, /user-profiles, /healthz, and /readyz, and keep /internal/launcher/** and /metrics off the public Ingress (NetworkPolicy is L3/L4 and cannot filter paths)" $rawPath $path) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

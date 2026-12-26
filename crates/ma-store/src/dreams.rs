@@ -3,11 +3,15 @@
 //! Dreams persistence: input validation state, lifecycle transitions, and pagination.
 
 use serde_json::{Value, json};
-use sqlx::{FromRow, Postgres, QueryBuilder};
+use sqlx::{FromRow, Postgres, Transaction};
 use time::OffsetDateTime;
 
-use crate::pagination::push_composite_cursor;
+use crate::attribution::{ResourceAttribution, resolve_privacy_attribution};
 use crate::{Store, StoreError};
+
+mod authorized;
+mod queries;
+mod tx_ops;
 
 const DREAM_COLUMNS: &str = "id, workspace_id, inputs, outputs, status, created_at, ended_at, \
     archived_at, error, model, instructions, session_id, usage";
@@ -71,7 +75,8 @@ pub struct DreamListFilters {
     pub after_id: Option<String>,
 }
 
-fn initial_usage() -> Value {
+/// Zero-valued dream usage object.
+pub(crate) fn initial_usage() -> Value {
     json!({
         "input_tokens": 0,
         "output_tokens": 0,
@@ -87,14 +92,33 @@ impl Store {
         id: &str,
         workspace_id: &str,
         input: &NewDream,
-        actor: &str,
+        actor: impl Into<ResourceAttribution>,
     ) -> Result<DreamRow, StoreError> {
+        let attribution = actor.into();
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        let row = self
+            .create_dream_tx(&mut tx, id, workspace_id, input, &attribution)
+            .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    pub(super) async fn create_dream_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        id: &str,
+        workspace_id: &str,
+        input: &NewDream,
+        attribution: &ResourceAttribution,
+    ) -> Result<DreamRow, StoreError> {
+        let resolved = resolve_privacy_attribution(&mut *tx, workspace_id, attribution).await?;
         let row = sqlx::query_as::<_, DreamRow>(&format!(
             "INSERT INTO dreams \
              (id, workspace_id, inputs, outputs, status, error, model, instructions, \
-              session_id, usage, created_at) \
-             VALUES ($1, $2, $3, '[]'::jsonb, 'pending', NULL, $4, $5, NULL, $6, now()) \
+              session_id, usage, created_at, owner_subject_type, owner_subject_id, \
+              created_by_principal_id) \
+             VALUES ($1, $2, $3, '[]'::jsonb, 'pending', NULL, $4, $5, NULL, $6, now(), \
+                     $7, $8, $9) \
              RETURNING {DREAM_COLUMNS}"
         ))
         .bind(id)
@@ -103,12 +127,15 @@ impl Store {
         .bind(&input.model)
         .bind(&input.instructions)
         .bind(initial_usage())
-        .fetch_one(&mut *tx)
+        .bind(resolved.owner_subject_type)
+        .bind(resolved.owner_subject_id)
+        .bind(resolved.created_by_principal_id)
+        .fetch_one(&mut **tx)
         .await?;
         self.append_audit(
-            &mut tx,
+            tx,
             workspace_id,
-            actor,
+            &attribution.audit_actor,
             "dream.create",
             Some("dream"),
             Some(id),
@@ -116,21 +143,15 @@ impl Store {
             None,
         )
         .await?;
-        tx.commit().await?;
         Ok(row)
     }
 
     /// Fetches one dream, including archived dreams.
     pub async fn get_dream(&self, workspace_id: &str, id: &str) -> Result<DreamRow, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        sqlx::query_as::<_, DreamRow>(&format!(
-            "SELECT {DREAM_COLUMNS} FROM dreams WHERE workspace_id = $1 AND id = $2"
-        ))
-        .bind(workspace_id)
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or(StoreError::NotFound)
+        queries::fetch_dream(&mut conn, workspace_id, id, None)
+            .await?
+            .ok_or(StoreError::NotFound)
     }
 
     /// Lists dreams newest first with filters and composite cursor pagination.
@@ -140,39 +161,15 @@ impl Store {
         filters: &DreamListFilters,
         limit: i64,
     ) -> Result<Vec<DreamRow>, StoreError> {
-        let mut builder = QueryBuilder::<Postgres>::new(format!(
-            "SELECT {DREAM_COLUMNS} FROM dreams WHERE workspace_id = "
-        ));
-        builder.push_bind(workspace_id);
-        if !filters.include_archived {
-            builder.push(" AND archived_at IS NULL");
-        }
-        if !filters.statuses.is_empty() {
-            builder.push(" AND status = ANY(");
-            builder.push_bind(filters.statuses.clone());
-            builder.push(")");
-        }
-        if let Some(created_gt) = filters.created_gt {
-            builder.push(" AND created_at > ");
-            builder.push_bind(created_gt);
-        }
-        if let Some(created_lt) = filters.created_lt {
-            builder.push(" AND created_at < ");
-            builder.push_bind(created_lt);
-        }
-        if let (Some(created_at), Some(id)) =
-            (filters.after_created_at, filters.after_id.as_deref())
-        {
-            push_composite_cursor(&mut builder, created_at, id, false);
-        }
-        builder.push(" ORDER BY created_at DESC, id DESC LIMIT ");
-        builder.push_bind(limit);
         let mut conn = self.scoped_conn(workspace_id).await?;
-        builder
-            .build_query_as::<DreamRow>()
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(Into::into)
+        queries::list_dreams_scoped(
+            &mut conn,
+            workspace_id,
+            filters,
+            limit,
+            &ma_domain::authorization::AccessScope::All,
+        )
+        .await
     }
 
     /// Cancels a pending or running dream.
@@ -186,52 +183,9 @@ impl Store {
         actor: &str,
     ) -> Result<DreamRow, StoreError> {
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        let current = sqlx::query_as::<_, DreamRow>(&format!(
-            "SELECT {DREAM_COLUMNS} FROM dreams \
-             WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
-        ))
-        .bind(workspace_id)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(StoreError::NotFound)?;
-        match current.status.as_str() {
-            "canceled" => {
-                tx.rollback().await?;
-                return Ok(current);
-            }
-            "completed" | "failed" => {
-                return Err(StoreError::Invalid(
-                    "dream cannot be canceled after it has finished".to_owned(),
-                ));
-            }
-            "pending" | "running" => {}
-            other => {
-                return Err(StoreError::Invalid(format!(
-                    "dream has unknown status {other:?}"
-                )));
-            }
-        }
-        let row = sqlx::query_as::<_, DreamRow>(&format!(
-            "UPDATE dreams SET status = 'canceled', ended_at = COALESCE(ended_at, now()), \
-                    lease_owner = NULL, lease_expires_at = NULL \
-             WHERE workspace_id = $1 AND id = $2 RETURNING {DREAM_COLUMNS}"
-        ))
-        .bind(workspace_id)
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-        self.append_audit(
-            &mut tx,
-            workspace_id,
-            actor,
-            "dream.cancel",
-            Some("dream"),
-            Some(id),
-            "success",
-            None,
-        )
-        .await?;
+        let row = self
+            .cancel_dream_tx(&mut tx, workspace_id, id, actor)
+            .await?;
         tx.commit().await?;
         Ok(row)
     }
@@ -244,43 +198,9 @@ impl Store {
         actor: &str,
     ) -> Result<DreamRow, StoreError> {
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        let current = sqlx::query_as::<_, DreamRow>(&format!(
-            "SELECT {DREAM_COLUMNS} FROM dreams \
-             WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
-        ))
-        .bind(workspace_id)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(StoreError::NotFound)?;
-        if current.archived_at.is_some() {
-            tx.rollback().await?;
-            return Ok(current);
-        }
-        if matches!(current.status.as_str(), "pending" | "running") {
-            return Err(StoreError::Invalid(
-                "dream must finish or be canceled before it can be archived".to_owned(),
-            ));
-        }
-        let row = sqlx::query_as::<_, DreamRow>(&format!(
-            "UPDATE dreams SET archived_at = now() \
-             WHERE workspace_id = $1 AND id = $2 RETURNING {DREAM_COLUMNS}"
-        ))
-        .bind(workspace_id)
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-        self.append_audit(
-            &mut tx,
-            workspace_id,
-            actor,
-            "dream.archive",
-            Some("dream"),
-            Some(id),
-            "success",
-            None,
-        )
-        .await?;
+        let row = self
+            .archive_dream_tx(&mut tx, workspace_id, id, actor, None)
+            .await?;
         tx.commit().await?;
         Ok(row)
     }

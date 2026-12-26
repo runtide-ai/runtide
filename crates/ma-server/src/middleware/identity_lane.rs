@@ -217,6 +217,9 @@ async fn run_user(
         Err(error) => return error_response(&error),
     };
     drop(permit);
+    if let Some(error) = state.isolation_guard.protected_request_error() {
+        return error_response(&error);
+    }
     if let Err(response) = enforce_user_rate_limit(&state, &user.user_id) {
         return response;
     }
@@ -263,6 +266,9 @@ async fn run_context(
         Err(error) => return error_response(&error),
     };
     drop(permit);
+    if let Some(error) = state.isolation_guard.protected_request_error() {
+        return error_response(&error);
+    }
     let workspace_id = match &auth {
         ContextAuth::Oidc {
             access: Some(access),

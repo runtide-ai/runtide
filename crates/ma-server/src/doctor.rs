@@ -127,7 +127,8 @@ pub async fn diagnose(config_path: Option<&str>) -> DoctorReport {
     diagnose_loaded(loaded).await
 }
 
-pub(crate) async fn diagnose_loaded(loaded: Result<LoadedConfig, ConfigError>) -> DoctorReport {
+/// Runs diagnostics against an already-loaded configuration.
+pub async fn diagnose_loaded(loaded: Result<LoadedConfig, ConfigError>) -> DoctorReport {
     let mut checks = Vec::new();
     let loaded = match loaded {
         Ok(loaded) => loaded,
@@ -139,7 +140,14 @@ pub(crate) async fn diagnose_loaded(loaded: Result<LoadedConfig, ConfigError>) -
             ));
             push_skipped(
                 &mut checks,
-                &["local_paths", "blob", "kms", "database", "schema"],
+                &[
+                    "local_paths",
+                    "blob",
+                    "kms",
+                    "worker_launch",
+                    "database",
+                    "schema",
+                ],
                 "skipped: configuration could not be loaded",
             );
             return finish(checks);
@@ -153,7 +161,14 @@ pub(crate) async fn diagnose_loaded(loaded: Result<LoadedConfig, ConfigError>) -
         ));
         push_skipped(
             &mut checks,
-            &["local_paths", "blob", "kms", "database", "schema"],
+            &[
+                "local_paths",
+                "blob",
+                "kms",
+                "worker_launch",
+                "database",
+                "schema",
+            ],
             "skipped: configuration is invalid",
         );
         return finish(checks);
@@ -165,8 +180,8 @@ pub(crate) async fn diagnose_loaded(loaded: Result<LoadedConfig, ConfigError>) -
     checks.push(DoctorCheck::pass(
         "config",
         format!(
-            "configuration is valid (profile: {}, config file: {file})",
-            loaded.config.deployment_profile
+            "configuration is valid (profile: {}, isolation profile: {}, config file: {file})",
+            loaded.config.http.deployment_profile, loaded.config.http.isolation_profile
         ),
     ));
     if let Some(warning) = &loaded.config_file_warning {
@@ -177,10 +192,13 @@ pub(crate) async fn diagnose_loaded(loaded: Result<LoadedConfig, ConfigError>) -
         ));
     }
     let config = &loaded.config;
+    let (database, schema, launch_stats) = checks::check_database(config).await;
     checks.push(checks::check_local_paths(config).await);
     checks.push(checks::check_blob(config));
     checks.push(checks::check_kms(config));
-    let (database, schema) = checks::check_database(config).await;
+    let mut worker_launch = checks::check_worker_launch(config);
+    checks::append_worker_launch_stats(&mut worker_launch, launch_stats.as_ref());
+    checks.push(worker_launch);
     checks.push(database);
     checks.push(schema);
     finish(checks)

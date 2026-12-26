@@ -110,6 +110,88 @@ fn prometheus_rendering_reports_capacity_and_pool_metrics() {
 }
 
 #[test]
+fn prometheus_rendering_reports_isolation_profile_and_marker_match() {
+    let metrics = Metrics::new();
+    let text = metrics.render_prometheus_with_pools_and_isolation(
+        None,
+        None,
+        Some(("owner_scoped", true)),
+    );
+    assert!(text.contains("# TYPE runtide_isolation_profile gauge"));
+    assert!(text.contains("runtide_isolation_profile{profile=\"owner_scoped\"} 1\n"));
+    assert!(text.contains("# TYPE runtide_isolation_profile_matches_db_marker gauge"));
+    assert!(text.contains("runtide_isolation_profile_matches_db_marker 1\n"));
+
+    let stale = metrics.render_prometheus_with_pools_and_isolation(
+        None,
+        None,
+        Some(("workspace_shared", false)),
+    );
+    assert!(stale.contains("runtide_isolation_profile{profile=\"workspace_shared\"} 1\n"));
+    assert!(stale.contains("runtide_isolation_profile_matches_db_marker 0\n"));
+}
+
+#[test]
+fn prometheus_rendering_reports_launcher_and_worker_launch_metrics() {
+    use ma_store::worker_launch::{WorkerLaunchStateCounts, WorkerLaunchStats};
+
+    let metrics = Metrics::new();
+    metrics.record_launcher_operation("claims", "ok");
+    metrics.record_launcher_operation("claims", "launch_lease_lost");
+    metrics.record_worker_launch_request("desired_state", "ok");
+    metrics.record_worker_launch_admission("quota");
+    metrics.record_worker_launch_claim("claimed");
+    metrics.record_worker_launch_report("worker_failed", "accepted");
+    metrics.record_worker_launch_credential("issue");
+    metrics.record_worker_launch_credential("revoke");
+    metrics.record_worker_launch_transition("requested", "provisioning");
+    metrics.record_worker_launch_transition("provisioning", "failed");
+    metrics.observe_worker_launch_backoff_seconds(1.5);
+    metrics.observe_worker_launch_backoff_seconds(4.0);
+    let stats = WorkerLaunchStats {
+        counts: WorkerLaunchStateCounts {
+            requested: 1,
+            provisioning: 2,
+            online: 3,
+            failed: 4,
+            stopped: 5,
+        },
+        stuck_requested: 1,
+        stuck_cleanup: 2,
+    };
+    let text =
+        metrics.render_prometheus_with_pools_isolation_and_launch(None, None, None, Some(&stats));
+    for expected in [
+        "runtide_launcher_operations_total{operation=\"claims\",outcome=\"ok\"} 1\n",
+        "runtide_launcher_operations_total{operation=\"claims\",outcome=\"launch_lease_lost\"} 1\n",
+        "runtide_worker_launch_requests_total{route=\"desired_state\",outcome=\"ok\"} 1\n",
+        "runtide_worker_launch_admission_total{outcome=\"quota\"} 1\n",
+        "runtide_worker_launch_claims_total{outcome=\"claimed\"} 1\n",
+        "runtide_worker_launch_report_total{event=\"worker_failed\",outcome=\"accepted\"} 1\n",
+        "runtide_worker_launch_credentials_total{action=\"issue\"} 1\n",
+        "runtide_worker_launch_credentials_total{action=\"revoke\"} 1\n",
+        "runtide_worker_launch_transitions_total{from=\"requested\",to=\"provisioning\"} 1\n",
+        "runtide_worker_launch_transitions_total{from=\"provisioning\",to=\"failed\"} 1\n",
+        "runtide_worker_launch_backoff_seconds_bucket{le=\"2\"} 1\n",
+        "runtide_worker_launch_backoff_seconds_bucket{le=\"4\"} 2\n",
+        "runtide_worker_launch_backoff_seconds_bucket{le=\"+Inf\"} 2\n",
+        "runtide_worker_launch_backoff_seconds_sum 5.500000\n",
+        "runtide_worker_launch_backoff_seconds_count 2\n",
+        "runtide_worker_launch_active 6\n",
+        "runtide_worker_launch_state{state=\"requested\"} 1\n",
+        "runtide_worker_launch_state{state=\"provisioning\"} 2\n",
+        "runtide_worker_launch_state{state=\"online\"} 3\n",
+        "runtide_worker_launch_state{state=\"failed\"} 4\n",
+        "runtide_worker_launch_state{state=\"stopped\"} 5\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    let without_stats = metrics.render_prometheus();
+    assert!(without_stats.contains("runtide_launcher_operations_total"));
+    assert!(!without_stats.contains("runtide_worker_launch_active"));
+}
+
+#[test]
 fn metrics_token_requires_matching_bearer_when_configured() {
     assert!(metrics_authorized(None, None));
     assert!(metrics_authorized(None, Some("  ")));

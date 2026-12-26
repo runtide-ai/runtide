@@ -55,6 +55,7 @@ mod native_retry;
 #[cfg(feature = "local-runner")]
 mod native_streaming;
 mod outcome;
+mod policy_effective;
 mod skills;
 mod thinking;
 mod truncation;
@@ -785,3 +786,5 @@ fn mcp_error_event_carries_server_name() {
         "mcp_authentication_failed_error"
     );
 }
+
+mod event_builders;

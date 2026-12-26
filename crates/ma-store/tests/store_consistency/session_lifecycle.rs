@@ -484,8 +484,9 @@ async fn archived_session_rejects_commit_update_and_status_and_stops_work() {
         .expect("claim")
         .expect("queued run");
 
+    let access = super::shared_access(&workspace_id);
     store
-        .archive_session(&workspace_id, &session_id, "test")
+        .authorized_archive_session(&access.as_access(), &session_id)
         .await
         .expect("archive session");
 
@@ -523,8 +524,8 @@ async fn archived_session_rejects_commit_update_and_status_and_stops_work() {
     );
 
     let update = store
-        .update_session(
-            &workspace_id,
+        .authorized_update_session(
+            &access.as_access(),
             &session_id,
             &SessionUpdate {
                 title: Some(Some("renamed".to_owned())),
@@ -532,7 +533,6 @@ async fn archived_session_rejects_commit_update_and_status_and_stops_work() {
                 tools: None,
                 mcp_servers: None,
             },
-            "test",
         )
         .await;
     assert!(

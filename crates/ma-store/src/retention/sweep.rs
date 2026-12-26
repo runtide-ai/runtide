@@ -60,6 +60,9 @@ impl Store {
             totals.work_workers_deleted += counts.work_workers_deleted;
             totals.session_tokens_deleted += counts.session_tokens_deleted;
             totals.terminal_work_deleted += counts.terminal_work_deleted;
+            totals.worker_launches_deleted += counts.worker_launches_deleted;
+            totals.worker_launch_credentials_deleted += counts.worker_launch_credentials_deleted;
+            totals.worker_rate_lane_windows_deleted += counts.worker_rate_lane_windows_deleted;
         }
         if totals.work_workers_deleted > 0
             || totals.session_tokens_deleted > 0
@@ -120,6 +123,14 @@ async fn sweep_workspace(
     let terminal_work_deleted =
         delete_expired_terminal_work(tx, workspace_id, policy.environment_work_days, batch_limit)
             .await?;
+    let worker_retention =
+        crate::worker_launch::retention::sweep_workspace_worker_launch_retention(
+            tx,
+            workspace_id,
+            policy.worker_launch_history_days,
+            batch_limit,
+        )
+        .await?;
     Ok(RetentionSweepResult {
         event_tombstones,
         session_tombstones,
@@ -128,6 +139,9 @@ async fn sweep_workspace(
         work_workers_deleted,
         session_tokens_deleted,
         terminal_work_deleted,
+        worker_launches_deleted: worker_retention.worker_launches_deleted,
+        worker_launch_credentials_deleted: worker_retention.worker_launch_credentials_deleted,
+        worker_rate_lane_windows_deleted: worker_retention.worker_rate_lane_windows_deleted,
     })
 }
 

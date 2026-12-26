@@ -183,14 +183,11 @@ async fn complete_proxies_configured_provider_and_validates_requests() {
     mock_server.abort();
 }
 
-#[path = "../../../../tests/support/mod.rs"]
-mod support;
-
+use crate::support::db::{create_temp_database, database_url, drop_temp_database, unique};
 use ma_harness::budget::estimate_text_tokens;
 use ma_server::AppState;
 use ma_store::Store;
 use ma_store::usage::{ModelPriceUpsert, WorkspaceLimitsUpdate};
-use support::db::{create_temp_database, database_url, drop_temp_database, unique};
 
 fn usage_mock_response(prompt: &str) -> Value {
     match prompt {

@@ -11,6 +11,7 @@ mod kubernetes;
 mod local;
 mod local_io;
 mod local_shell;
+mod paths;
 #[path = "egress/proxy_process.rs"]
 pub(crate) mod proxy_process;
 mod runtime;
@@ -55,6 +56,7 @@ pub use kubernetes::{
 };
 pub(crate) use kubernetes::{validate_kubernetes_namespace, validate_kubernetes_node_name};
 pub use local::LocalSandbox;
+pub(crate) use paths::{normalize_logical_path, normalize_tool_path};
 pub use proxy_process::run_egress_proxy_child_if_requested;
 pub use runtime::{
     ContainerRuntimeAvailability, ContainerRuntimeProbe, ContainerRuntimeUnavailableReason,

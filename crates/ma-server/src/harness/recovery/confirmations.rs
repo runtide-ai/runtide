@@ -3,9 +3,8 @@
 //! Settlement of `pending_confirmation` tool calls after a user decision.
 
 use ma_harness::StoredEvent;
-use ma_harness::policy::{
-    EvaluatedPermission, ToolCatalog, is_delegation_tool_name, is_web_tool_name,
-};
+use ma_harness::policy::ToolCatalog;
+use ma_harness::step_commit::{ToolFamily, revalidate_confirmed_tool_in_catalog};
 use ma_store::harness::{HarnessLease, HarnessToolCallRow};
 use ma_store::sessions::SessionRow;
 use serde_json::Value;
@@ -179,15 +178,5 @@ pub(in crate::harness) fn revalidate_builtin_catalog(
     catalog: &ToolCatalog,
     name: &str,
 ) -> Result<(), String> {
-    if catalog.is_custom(name)
-        || catalog.is_mcp(name)
-        || is_web_tool_name(name)
-        || is_delegation_tool_name(name)
-    {
-        return Err("tool family changed while awaiting confirmation".to_owned());
-    }
-    if catalog.permission(name) == EvaluatedPermission::Deny {
-        return Err("tool is no longer enabled".to_owned());
-    }
-    Ok(())
+    revalidate_confirmed_tool_in_catalog(catalog, &ToolFamily::Builtin, name)
 }

@@ -30,6 +30,13 @@ fn audit_record_json(row: &AuditRecord) -> Value {
         "outcome": row.outcome,
         "request_id": row.request_id,
         "details": row.details,
+        "principal_id": row.principal_id,
+        "user_id": row.user_id,
+        "subject_type": row.subject_type,
+        "subject_id": row.subject_id,
+        "execution_identity": row.execution_identity,
+        "isolation_action": row.isolation_action,
+        "reason": row.reason,
         "created_at": format_timestamp(row.created_at),
     })
 }

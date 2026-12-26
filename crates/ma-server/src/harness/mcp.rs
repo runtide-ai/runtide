@@ -7,24 +7,17 @@ use std::time::Duration;
 use ma_harness::StoredEvent;
 use ma_harness::events;
 use ma_harness::policy::{EvaluatedPermission, ToolCatalog, active_mcp_server_names};
-use ma_store::harness::{
-    CancelChildrenMode, HarnessCommit, HarnessLease, HarnessRunUpdate, HarnessSessionUpdate,
-    HarnessToolCallRow,
-};
+use ma_store::harness::{HarnessCommit, HarnessLease, HarnessToolCallRow};
 use ma_store::sessions::SessionRow;
-
-use super::history::{HarnessHistory, stored_event};
-use super::subagent::ThreadContext;
 use serde_json::{Value, json};
 
 use super::mcp_runtime::McpRuntimeFailure;
-use super::support::{
-    completed_call, find_canonical_result, find_user_result, is_open_call, mcp_text_content,
-    new_event, snapshot_sha256, tool_result_event, tool_result_event_from_content,
-};
+use super::subagent::ThreadContext;
+use super::support::{completed_call, mcp_text_content, new_event, snapshot_sha256};
+use super::transitions::build_terminal_failure_commit;
 use super::{
-    ConfirmedMcpCall, FencedOutcome, HarnessError, HarnessRuntime, INTERRUPTED_RESULT,
-    McpDiscoveryOutcome, UNKNOWN_TOOL_RESULT,
+    ConfirmedMcpCall, FencedOutcome, HarnessError, HarnessRuntime, McpDiscoveryOutcome,
+    UNKNOWN_TOOL_RESULT,
 };
 use crate::runtime_settings::RuntimeSettingsOverrides;
 
@@ -209,46 +202,49 @@ impl HarnessRuntime {
         }
     }
 
-    pub(super) async fn cancel_after_interrupt(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn execute_and_commit_mcp_call(
         &self,
         lease: &HarnessLease,
         ctx: &ThreadContext,
-    ) -> Result<(), HarnessError> {
-        let event_rows: Vec<StoredEvent> = self
-            .store
-            .load_all_session_events(&lease.workspace_id, &lease.session_id)
-            .await?
-            .into_iter()
-            .map(stored_event)
-            .collect();
-        let all_calls = self
-            .store
-            .list_session_tool_calls(&lease.workspace_id, &lease.session_id)
-            .await?;
-        let open_calls: Vec<HarnessToolCallRow> = all_calls
-            .into_iter()
-            .filter(|call| call.thread_id == lease.thread_id && is_open_call(&call.state))
-            .collect();
-        self.cancel_for_interrupt(lease, ctx, &open_calls, &event_rows)
-            .await
-    }
-
-    pub(super) async fn cancel_after_interrupt_from_history(
-        &self,
-        lease: &HarnessLease,
-        ctx: &ThreadContext,
-        history: &mut HarnessHistory,
-    ) -> Result<(), HarnessError> {
-        history.refresh_events(&self.store, lease).await?;
-        let open_calls: Vec<HarnessToolCallRow> = self
-            .store
-            .list_session_tool_calls(&lease.workspace_id, &lease.session_id)
-            .await?
-            .into_iter()
-            .filter(|call| call.thread_id == lease.thread_id && is_open_call(&call.state))
-            .collect();
-        self.cancel_for_interrupt(lease, ctx, &open_calls, history.events())
-            .await
+        tool_use_id: &str,
+        composed_name: &str,
+        server_name: &str,
+        tool_name: &str,
+        input: Value,
+        overrides: RuntimeSettingsOverrides,
+    ) -> Result<bool, HarnessError> {
+        let effective_session = ctx.effective_session_for_thread();
+        let outcome = Box::pin(self.execute_mcp_call_fenced(
+            lease,
+            &effective_session,
+            server_name,
+            tool_name,
+            input,
+            overrides,
+        ))
+        .await?;
+        let Some((content, is_error)) = outcome else {
+            self.cancel_after_interrupt(lease, ctx).await?;
+            return Ok(false);
+        };
+        let result = events::agent_mcp_tool_result(
+            tool_use_id,
+            &content,
+            is_error,
+            &events::now_timestamp(),
+        );
+        let result_id = result.id.clone();
+        self.commit(
+            lease,
+            HarnessCommit {
+                events: vec![new_event(result)],
+                tool_calls: vec![completed_call(tool_use_id, "mcp", composed_name, result_id)],
+                ..Default::default()
+            },
+        )
+        .await?;
+        Ok(true)
     }
 
     pub(super) fn revalidate_confirmed_mcp(
@@ -315,154 +311,14 @@ impl HarnessRuntime {
         failure: &McpRuntimeFailure,
     ) -> Result<(), HarnessError> {
         let ts = events::now_timestamp();
-        let (next_status, stop_reason) = if ctx.is_child {
-            ("idle", Some(events::stop_reason("retries_exhausted")))
-        } else {
-            ("terminated", Some(Value::Null))
-        };
-        let evs = vec![
-            new_event(events::session_mcp_error(
-                &failure.error_type,
-                &failure.message,
-                "terminal",
-                &failure.server_name,
-                &ts,
-            )),
-            ctx.status_event(next_status, stop_reason.clone(), &ts),
-        ];
-        let mut commit = HarnessCommit {
-            events: evs,
-            run: HarnessRunUpdate {
-                state: Some("failed".to_owned()),
-                release_lease: true,
-                ..Default::default()
-            },
-            wake_parent_run: ctx.is_child,
-            cancel_children: if !ctx.is_child && ctx.is_multiagent {
-                CancelChildrenMode::AllActive
-            } else {
-                CancelChildrenMode::None
-            },
-            ..Default::default()
-        };
-        ctx.apply_status_to_commit(&mut commit, next_status, stop_reason, next_status == "idle");
-        if !ctx.is_child && ctx.is_multiagent {
-            commit.session = Some(HarnessSessionUpdate {
-                status: Some("terminated".to_owned()),
-                stop_reason: Some(Value::Null),
-                usage: None,
-            });
-        }
-        self.commit(lease, commit).await?;
-        Ok(())
-    }
-
-    pub(super) async fn cancel_for_interrupt(
-        &self,
-        lease: &HarnessLease,
-        ctx: &ThreadContext,
-        open_calls: &[HarnessToolCallRow],
-        event_rows: &[StoredEvent],
-    ) -> Result<(), HarnessError> {
-        let ts = events::now_timestamp();
-        let mut evs = Vec::new();
-        let mut call_writes = Vec::new();
-        let mut cancel_child_ids = Vec::new();
-        let mut work_to_stop: Option<String> = None;
-        for call in open_calls {
-            if let Some(result_id) = find_canonical_result(event_rows, &call.tool_use_id) {
-                call_writes.push(completed_call(
-                    &call.tool_use_id,
-                    &call.family,
-                    &call.name,
-                    result_id.to_owned(),
-                ));
-                continue;
-            }
-            if call.state != "pending_confirmation"
-                && call.family != "subagent"
-                && let Some(result) = find_user_result(event_rows, call)
-            {
-                let is_error = result
-                    .data
-                    .get("is_error")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let draft =
-                    tool_result_event_from_content(call, result.data.get("content"), is_error, &ts);
-                let id = draft.id.clone();
-                evs.push(new_event(draft));
-                call_writes.push(completed_call(
-                    &call.tool_use_id,
-                    &call.family,
-                    &call.name,
-                    id,
-                ));
-                continue;
-            }
-            if let Some(child_id) = &call.child_thread_id {
-                cancel_child_ids.push(child_id.clone());
-            }
-            if let Some(work_id) = &call.work_id {
-                work_to_stop = Some(work_id.clone());
-            }
-            let result_text = if call.family == "mcp" && call.state == "dispatched" {
-                UNKNOWN_TOOL_RESULT
-            } else {
-                INTERRUPTED_RESULT
-            };
-            let draft = tool_result_event(call, result_text, true, &ts);
-            let id = draft.id.clone();
-            evs.push(new_event(draft));
-            call_writes.push(completed_call(
-                &call.tool_use_id,
-                &call.family,
-                &call.name,
-                id,
-            ));
-        }
-        if let Some(work_id) = work_to_stop {
-            let needed_elsewhere = self
-                .store
-                .other_threads_need_work(&lease.workspace_id, &lease.session_id, &lease.thread_id)
-                .await?;
-            if !needed_elsewhere {
-                let _ = self
-                    .store
-                    .stop_environment_work(
-                        &lease.workspace_id,
-                        &ctx.session.environment_id,
-                        &work_id,
-                        true,
-                        None,
-                    )
-                    .await;
-            }
-        }
-        let (next_status, stop_reason) = if ctx.is_child {
-            ("terminated", Some(Value::Null))
-        } else {
-            ("idle", Some(events::stop_reason("end_turn")))
-        };
-        evs.push(ctx.status_event(next_status, stop_reason.clone(), &ts));
-        let mut commit = HarnessCommit {
-            events: evs,
-            run: HarnessRunUpdate {
-                state: Some("cancelled".to_owned()),
-                release_lease: true,
-                ..Default::default()
-            },
-            tool_calls: call_writes,
-            wake_parent_run: ctx.is_child,
-            cancel_children: if !ctx.is_child && !cancel_child_ids.is_empty() {
-                CancelChildrenMode::UnsettledFromTurn
-            } else {
-                CancelChildrenMode::None
-            },
-            cancel_child_thread_ids: cancel_child_ids,
-            ..Default::default()
-        };
-        ctx.apply_status_to_commit(&mut commit, next_status, stop_reason, next_status == "idle");
+        let error = events::session_mcp_error(
+            &failure.error_type,
+            &failure.message,
+            "terminal",
+            &failure.server_name,
+            &ts,
+        );
+        let commit = build_terminal_failure_commit(ctx, error, None, None, false, &ts);
         self.commit(lease, commit).await?;
         Ok(())
     }

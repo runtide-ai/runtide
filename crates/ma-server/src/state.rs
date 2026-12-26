@@ -11,6 +11,8 @@ use ma_store::blob::BlobStore;
 use ma_store::kms::Kms;
 use tokio::sync::watch;
 
+use crate::config::WorkerLaunchConfig;
+use crate::isolation::IsolationGuard;
 use crate::mcp_oauth::OAuthRuntimeConfig;
 use crate::middleware::PreAuthLimiter;
 use crate::runtime_settings::RuntimeSettings;
@@ -105,6 +107,10 @@ pub struct AppState {
     pub harnesses: Arc<HarnessRegistry>,
     /// Deployment defaults for workspace-overridable runtime settings.
     pub runtime_settings_defaults: RuntimeSettings,
+    /// Process-level isolation profile marker guard.
+    pub isolation_guard: Arc<IsolationGuard>,
+    /// Environment worker auto-launch settings.
+    pub worker_launch: WorkerLaunchConfig,
 }
 
 impl AppState {
@@ -128,6 +134,8 @@ impl AppState {
             oauth_runtime: OAuthRuntimeConfig::default(),
             harnesses: Arc::new(HarnessRegistry::new()),
             runtime_settings_defaults: RuntimeSettings::default(),
+            isolation_guard: Arc::new(IsolationGuard::default()),
+            worker_launch: WorkerLaunchConfig::default(),
         }
     }
 }
@@ -148,6 +156,8 @@ impl fmt::Debug for AppState {
             .field("oauth_runtime", &self.oauth_runtime)
             .field("harnesses", &self.harnesses)
             .field("runtime_settings_defaults", &self.runtime_settings_defaults)
+            .field("isolation_guard", &self.isolation_guard)
+            .field("worker_launch", &self.worker_launch)
             .finish()
     }
 }

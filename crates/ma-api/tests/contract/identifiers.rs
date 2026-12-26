@@ -7,10 +7,11 @@ use ma_api::ids::{IdPrefix, new_id};
 use std::collections::BTreeSet;
 
 /// Every family with the prefix literal clients see in API payloads.
-const PREFIXES: [(IdPrefix, &str); 30] = [
+const PREFIXES: [(IdPrefix, &str); 32] = [
     (IdPrefix::Workspace, "ws"),
     (IdPrefix::ApiKey, "key"),
     (IdPrefix::Principal, "prin"),
+    (IdPrefix::Grant, "grnt"),
     (IdPrefix::ModelAttempt, "matt"),
     (IdPrefix::EnvironmentKey, "envkey"),
     (IdPrefix::SessionToken, "stok"),
@@ -38,6 +39,7 @@ const PREFIXES: [(IdPrefix, &str); 30] = [
     (IdPrefix::TunnelCertificate, "tcrt"),
     (IdPrefix::UserProfile, "uprof"),
     (IdPrefix::UserProfileEnrollment, "upe"),
+    (IdPrefix::WorkerLaunch, "launch"),
 ];
 
 fn generated(prefix: IdPrefix, pinned: &str) -> String {

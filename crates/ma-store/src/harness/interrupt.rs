@@ -2,11 +2,54 @@
 
 //! Turn-scoped interrupt polling for active harness runs.
 
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 use time::OffsetDateTime;
 
 use super::INTERRUPT_PENDING_CONFLICT;
 use crate::{Store, StoreError};
+
+const THREAD_INTERRUPT_LIFECYCLE_SQL: &str = "\
+SELECT e.type FROM session_events e \
+WHERE e.workspace_id = $1 AND e.session_id = $2 AND e.seq >= $3 \
+  AND ( \
+      (e.thread_id = $4 AND e.type IN ( \
+          'user.interrupt', \
+          'session.status_running', 'session.status_idle', 'session.status_terminated', \
+          'session.thread_status_running', 'session.thread_status_idle', \
+          'session.thread_status_terminated' \
+      )) \
+      OR (e.type = 'user.interrupt' \
+          AND e.data->>'session_thread_id' IS NULL \
+          AND EXISTS ( \
+              SELECT 1 FROM session_threads pt \
+              WHERE pt.workspace_id = e.workspace_id \
+                AND pt.session_id = e.session_id \
+                AND pt.id = e.thread_id \
+                AND pt.parent_thread_id IS NULL \
+          )) \
+  ) \
+  AND NOT ( \
+      e.type IN ('session.status_idle', 'session.thread_status_idle') \
+      AND COALESCE(e.data->'stop_reason'->>'type', '') = 'requires_action' \
+  ) \
+ORDER BY e.seq DESC LIMIT 1";
+
+async fn latest_thread_interrupt_event(
+    conn: &mut PgConnection,
+    workspace_id: &str,
+    session_id: &str,
+    thread_id: &str,
+    turn_start_seq: i64,
+) -> Result<Option<String>, StoreError> {
+    sqlx::query_scalar(THREAD_INTERRUPT_LIFECYCLE_SQL)
+        .bind(workspace_id)
+        .bind(session_id)
+        .bind(turn_start_seq)
+        .bind(thread_id)
+        .fetch_optional(conn)
+        .await
+        .map_err(Into::into)
+}
 
 pub(crate) async fn check_thread_active_and_interrupt_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -34,37 +77,13 @@ pub(crate) async fn check_thread_active_and_interrupt_tx(
     if !starting_running {
         return Ok(());
     }
-    let last_lifecycle: Option<String> = sqlx::query_scalar(
-        "SELECT e.type FROM session_events e \
-         WHERE e.workspace_id = $1 AND e.session_id = $2 AND e.seq >= $3 \
-           AND ( \
-               (e.thread_id = $4 AND e.type IN ( \
-                   'user.interrupt', \
-                   'session.status_running', 'session.status_idle', 'session.status_terminated', \
-                   'session.thread_status_running', 'session.thread_status_idle', \
-                   'session.thread_status_terminated' \
-               )) \
-               OR (e.type = 'user.interrupt' \
-                   AND e.data->>'session_thread_id' IS NULL \
-                   AND EXISTS ( \
-                       SELECT 1 FROM session_threads pt \
-                       WHERE pt.workspace_id = e.workspace_id \
-                         AND pt.session_id = e.session_id \
-                         AND pt.id = e.thread_id \
-                         AND pt.parent_thread_id IS NULL \
-                   )) \
-           ) \
-           AND NOT ( \
-               e.type IN ('session.status_idle', 'session.thread_status_idle') \
-               AND COALESCE(e.data->'stop_reason'->>'type', '') = 'requires_action' \
-           ) \
-         ORDER BY e.seq DESC LIMIT 1",
+    let last_lifecycle = latest_thread_interrupt_event(
+        &mut *tx,
+        workspace_id,
+        session_id,
+        thread_id,
+        turn_start_seq,
     )
-    .bind(workspace_id)
-    .bind(session_id)
-    .bind(turn_start_seq)
-    .bind(thread_id)
-    .fetch_optional(&mut **tx)
     .await?;
     if last_lifecycle.as_deref() == Some("user.interrupt") {
         return Err(StoreError::Conflict(INTERRUPT_PENDING_CONFLICT.to_owned()));
@@ -109,37 +128,13 @@ impl Store {
         turn_start_seq: i64,
     ) -> Result<bool, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        let latest: Option<String> = sqlx::query_scalar(
-            "SELECT e.type FROM session_events e \
-             WHERE e.workspace_id = $1 AND e.session_id = $2 AND e.seq >= $3 \
-               AND ( \
-                   (e.thread_id = $4 AND e.type IN ( \
-                       'user.interrupt', \
-                       'session.status_running', 'session.status_idle', 'session.status_terminated', \
-                       'session.thread_status_running', 'session.thread_status_idle', \
-                       'session.thread_status_terminated' \
-                   )) \
-                   OR (e.type = 'user.interrupt' \
-                       AND e.data->>'session_thread_id' IS NULL \
-                       AND EXISTS ( \
-                           SELECT 1 FROM session_threads pt \
-                           WHERE pt.workspace_id = e.workspace_id \
-                             AND pt.session_id = e.session_id \
-                             AND pt.id = e.thread_id \
-                             AND pt.parent_thread_id IS NULL \
-                       )) \
-               ) \
-               AND NOT ( \
-                   e.type IN ('session.status_idle', 'session.thread_status_idle') \
-                   AND COALESCE(e.data->'stop_reason'->>'type', '') = 'requires_action' \
-               ) \
-             ORDER BY e.seq DESC LIMIT 1",
+        let latest = latest_thread_interrupt_event(
+            &mut conn,
+            workspace_id,
+            session_id,
+            thread_id,
+            turn_start_seq,
         )
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(turn_start_seq)
-        .bind(thread_id)
-        .fetch_optional(&mut *conn)
         .await?;
         Ok(latest.as_deref() == Some("user.interrupt"))
     }

@@ -1,14 +1,12 @@
 {
   "complexity_allows": {
     "crates/ma-api/src/sessions.rs": 1,
-    "crates/ma-server/src/config/env.rs": 1,
     "crates/ma-server/src/handlers/sse.rs": 2,
     "crates/ma-server/src/metrics.rs": 1,
     "crates/ma-server/src/middleware/auth.rs": 1,
     "crates/ma-server/src/middleware/mod.rs": 2,
     "crates/ma-server/src/observability.rs": 1,
     "crates/ma-server/src/router.rs": 1,
-    "crates/ma-server/src/serve.rs": 2,
     "crates/ma-store/src/deployments.rs": 1,
     "crates/ma-store/src/harness.rs": 2,
     "crates/ma-store/src/sessions/events.rs": 1,
@@ -19,7 +17,6 @@
     "crates/ma-worker/src/sandbox/container/cli.rs": 1
   },
   "files": {
-    "crates/ma-api/src/resources/deployments.rs": 543,
     "crates/ma-api/src/sessions.rs": 1288,
     "crates/ma-harness/src/model.rs": 692,
     "crates/ma-server/src/handlers/admin.rs": 911,
@@ -29,7 +26,6 @@
     "crates/ma-server/src/middleware/auth.rs": 766,
     "crates/ma-server/src/observability.rs": 717,
     "crates/ma-server/src/router.rs": 615,
-    "crates/ma-server/src/serve.rs": 619,
     "crates/ma-server/tests/api_resources.rs": 2384,
     "crates/ma-server/tests/deployments.rs": 1605,
     "crates/ma-server/tests/harness_recovery_faults.rs": 1856,
@@ -51,11 +47,8 @@
     "crates/ma-store/src/identity.rs": 866,
     "crates/ma-store/src/kms.rs": 750,
     "crates/ma-store/src/lib.rs": 574,
-    "crates/ma-store/src/memory.rs": 803,
-    "crates/ma-store/src/outbox.rs": 525,
     "crates/ma-store/src/sessions/events.rs": 676,
-    "crates/ma-store/src/sessions/lifecycle.rs": 752,
-    "crates/ma-store/src/sessions/resources.rs": 667,
+    "crates/ma-store/src/sessions/lifecycle.rs": 636,
     "crates/ma-store/src/tunnels.rs": 600,
     "crates/ma-store/src/usage.rs": 839,
     "crates/ma-store/src/vaults.rs": 1452,

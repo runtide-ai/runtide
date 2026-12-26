@@ -15,8 +15,8 @@ use crate::config::{AcpHarnessTransportConfig, Config};
 /// Builds the server harness registry from the pinned native driver plus configured ACP drivers.
 pub fn load(config: &Config) -> Result<Arc<HarnessRegistry>, String> {
     let mut registry = HarnessRegistry::new();
-    let production = config.deployment_profile == "production";
-    for harness in &config.acp_harnesses {
+    let production = config.http.is_production();
+    for harness in &config.harness.acp_harnesses {
         let transport = match &harness.transport {
             AcpHarnessTransportConfig::Stdio {
                 command,

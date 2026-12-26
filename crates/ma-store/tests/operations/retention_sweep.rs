@@ -21,8 +21,9 @@ async fn archived_session_backdated(
     days: i64,
 ) -> Result<String, String> {
     let session_id = create_session(store, workspace_id, agent_id, env_id).await;
+    let access = super::support::access::SharedAccessFixture::new(workspace_id, "test");
     store
-        .archive_session(workspace_id, &session_id, "test")
+        .authorized_archive_session(&access.as_access(), &session_id)
         .await
         .map_err(|error| error.to_string())?;
     sqlx::query(
@@ -321,8 +322,9 @@ async fn replay_deletion_tombstones_removes_sentinels_and_resurrected_sessions()
             .map_err(|error| error.to_string())?;
         let (agent_id, env_id) = seed_agent_and_environment(&store, &workspace_id).await;
         let session_id = create_session(&store, &workspace_id, &agent_id, &env_id).await;
+        let access = super::support::access::SharedAccessFixture::new(&workspace_id, "test");
         store
-            .delete_session(&workspace_id, &session_id, "test")
+            .authorized_delete_session(&access.as_access(), &session_id)
             .await
             .map_err(|error| error.to_string())?;
         let before: i64 = sqlx::query_scalar(

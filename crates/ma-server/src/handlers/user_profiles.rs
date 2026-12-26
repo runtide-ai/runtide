@@ -24,6 +24,7 @@ use ma_api::resources::{
     UserProfileType,
 };
 use ma_domain::AuthContext;
+use ma_store::attribution::ResourceAttribution;
 use ma_store::user_profiles::{
     NewUserProfile, UserProfileListFilters, UserProfileRow, UserProfileUpdate,
 };
@@ -98,7 +99,7 @@ pub(crate) async fn create(
             &new_id(IdPrefix::UserProfile),
             context.workspace_id.as_str(),
             &input,
-            &actor(&context),
+            ResourceAttribution::from_context(&context),
         )
         .await?;
     Ok(Json(render_user_profile(&row)?))

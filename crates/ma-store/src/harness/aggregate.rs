@@ -333,27 +333,48 @@ fn aggregate_status_event(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Inputs for finalizing thread, child-cancellation, and session aggregate
+/// state at the end of a `commit_harness` transaction.
+pub(crate) struct SessionCommitFinalize<'a> {
+    pub(crate) lease: &'a HarnessLease,
+    pub(crate) primary_thread: &'a str,
+    pub(crate) session_status: &'a str,
+    pub(crate) session_stop_reason: Option<&'a Value>,
+    pub(crate) session_usage: &'a Value,
+    pub(crate) thread_update: Option<&'a HarnessThreadUpdate>,
+    pub(crate) session_update: HarnessSessionUpdate,
+    pub(crate) usage_delta: Option<&'a Value>,
+    pub(crate) cancel_children: CancelChildrenMode,
+    pub(crate) cancel_child_thread_ids: &'a [String],
+    pub(crate) wake_parent_run: bool,
+    pub(crate) recompute_session_aggregate: bool,
+    pub(crate) new_count: usize,
+    pub(crate) now: OffsetDateTime,
+}
+
 pub(crate) async fn finalize_commit_session_tx(
     tx: &mut Transaction<'_, Postgres>,
-    lease: &HarnessLease,
-    primary_thread: &str,
-    session_status: &str,
-    session_stop_reason: Option<&Value>,
-    session_usage: &Value,
-    thread_update: Option<&HarnessThreadUpdate>,
-    session_update: HarnessSessionUpdate,
-    usage_delta: Option<&Value>,
-    cancel_children: CancelChildrenMode,
-    cancel_child_thread_ids: &[String],
-    wake_parent_run: bool,
-    recompute_session_aggregate: bool,
-    new_count: usize,
+    finalize: SessionCommitFinalize<'_>,
     next_seq: &mut i64,
     outcomes: &mut Vec<Value>,
     rows: &mut Vec<SessionEventRow>,
-    now: OffsetDateTime,
 ) -> Result<(String, usize), StoreError> {
+    let SessionCommitFinalize {
+        lease,
+        primary_thread,
+        session_status,
+        session_stop_reason,
+        session_usage,
+        thread_update,
+        session_update,
+        usage_delta,
+        cancel_children,
+        cancel_child_thread_ids,
+        wake_parent_run,
+        recompute_session_aggregate,
+        new_count,
+        now,
+    } = finalize;
     if let Some(update) = thread_update {
         apply_thread_update_tx(
             tx,

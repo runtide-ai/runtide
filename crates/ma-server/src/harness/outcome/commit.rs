@@ -11,8 +11,13 @@ use serde_json::Value;
 
 use super::super::subagent::ThreadContext;
 use super::super::support::new_event;
+use super::super::transitions::push_budget_idle_events;
 use super::super::{HarnessError, HarnessRuntime};
 use super::judge::JudgeReport;
+
+fn is_budget_stop(stop_reason: &Value) -> bool {
+    stop_reason.get("type").and_then(Value::as_str) == Some("budget_reached")
+}
 
 pub(super) struct OutcomeEnd {
     pub(super) outcome_id: String,
@@ -36,9 +41,13 @@ impl HarnessRuntime {
         cancel_children: bool,
         ts: &str,
     ) -> Result<(), HarnessError> {
-        commit
-            .events
-            .push(ctx.status_event("idle", Some(stop_reason.clone()), ts));
+        if is_budget_stop(&stop_reason) {
+            push_budget_idle_events(ctx, &mut commit.events, stop_reason.clone(), ts);
+        } else {
+            commit
+                .events
+                .push(ctx.status_event("idle", Some(stop_reason.clone()), ts));
+        }
         ctx.apply_status_to_commit(&mut commit, "idle", Some(stop_reason), true);
         commit.run = HarnessRunUpdate {
             state: Some(run_state.to_owned()),
@@ -63,11 +72,14 @@ impl HarnessRuntime {
         cancel_children: bool,
         ts: &str,
     ) -> Result<(), HarnessError> {
+        let mut events = vec![outcome_end_event(&end, ts)];
+        if is_budget_stop(&stop_reason) {
+            push_budget_idle_events(ctx, &mut events, stop_reason.clone(), ts);
+        } else {
+            events.push(ctx.status_event("idle", Some(stop_reason.clone()), ts));
+        }
         let mut commit = HarnessCommit {
-            events: vec![
-                outcome_end_event(&end, ts),
-                ctx.status_event("idle", Some(stop_reason.clone()), ts),
-            ],
+            events,
             usage_ledger: end.ledger,
             run: HarnessRunUpdate {
                 state: Some(run_state.to_owned()),

@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Integration tests for shared global IP classification.
+//! Integration tests for shared global IP classification, the authorization
+//! core, and worker launch domain rules.
 
 #![allow(clippy::expect_used)]
 
 use std::net::IpAddr;
+
+#[path = "ip_global/authorization/mod.rs"]
+mod authorization;
+
+#[path = "ip_global/worker_launch.rs"]
+mod worker_launch;
 
 use ma_domain::net::is_global_ip;
 use ma_domain::outcome::{is_outcome_feedback_message, outcome_feedback_text};

@@ -5,6 +5,12 @@
 use axum::Json;
 use axum::extract::{Extension, State};
 use ma_api::format_timestamp;
+use ma_api::sharing::SharingCapabilities;
+use ma_domain::authorization::{
+    BUILTIN_EDITOR_ROLE, BUILTIN_MANAGER_ROLE, BUILTIN_OPERATOR_ROLE, BUILTIN_VIEWER_ROLE,
+    IsolationProfile, MAX_ACTIVE_GRANTS_PER_GRANTEE, MAX_ACTIVE_GRANTS_PER_RESOURCE, ResourceType,
+    SubjectType,
+};
 use ma_domain::identity::{Permission, Role};
 use ma_domain::{Principal, Scope};
 use serde_json::{Value, json};
@@ -31,13 +37,46 @@ fn principal_json(access: &ma_store::membership::WorkspaceAccess) -> Value {
     })
 }
 
-fn capabilities_json(role: Option<Role>, admin_scope: bool, archived: bool) -> Value {
+fn sharing_capabilities(profile: IsolationProfile) -> SharingCapabilities {
+    SharingCapabilities {
+        resource_types: ResourceType::ALL
+            .iter()
+            .map(|resource_type| resource_type.as_str().to_owned())
+            .collect(),
+        grantee_types: vec![
+            SubjectType::Principal.as_str().to_owned(),
+            SubjectType::WorkspaceMembers.as_str().to_owned(),
+        ],
+        roles: vec![
+            BUILTIN_VIEWER_ROLE.to_owned(),
+            BUILTIN_OPERATOR_ROLE.to_owned(),
+            BUILTIN_EDITOR_ROLE.to_owned(),
+            BUILTIN_MANAGER_ROLE.to_owned(),
+        ],
+        workspace_members_grants: !profile.is_strict(),
+        max_active_grants_per_resource: MAX_ACTIVE_GRANTS_PER_RESOURCE,
+        max_active_grants_per_grantee: MAX_ACTIVE_GRANTS_PER_GRANTEE,
+    }
+}
+
+fn capabilities_json(
+    profile: IsolationProfile,
+    role: Option<Role>,
+    admin_scope: bool,
+    archived: bool,
+    worker_launch_enabled: bool,
+) -> Value {
     let manage = |permission: Permission| {
         !archived && admin_scope && role.is_some_and(|role| role.allows(permission))
     };
     json!({
         "manage_members": manage(Permission::PrincipalManage),
         "manage_workspace": manage(Permission::WorkspaceAdmin),
+        "isolation_profile": profile.as_str(),
+        "isolation_read_path_enforced": true,
+        "sees_others_resources": matches!(profile, IsolationProfile::WorkspaceShared),
+        "sharing": sharing_capabilities(profile),
+        "worker_launch": {"enabled": worker_launch_enabled},
     })
 }
 
@@ -46,6 +85,8 @@ pub(crate) async fn get_context(
     State(state): State<AppState>,
     Extension(auth): Extension<ContextAuth>,
 ) -> ApiResult<Json<Value>> {
+    let profile = state.isolation_guard.local_profile();
+    let worker_launch_enabled = state.worker_launch.enabled;
     match auth {
         ContextAuth::Oidc { user, access: None } => Ok(Json(json!({
             "type": "context",
@@ -57,7 +98,7 @@ pub(crate) async fn get_context(
             },
             "workspace": Value::Null,
             "principal": Value::Null,
-            "capabilities": capabilities_json(None, false, false),
+            "capabilities": capabilities_json(profile, None, false, false, worker_launch_enabled),
         }))),
         ContextAuth::Oidc {
             user,
@@ -75,7 +116,13 @@ pub(crate) async fn get_context(
                 },
                 "workspace": workspace_json(&access.workspace),
                 "principal": principal_json(&access),
-                "capabilities": capabilities_json(role, true, archived),
+                "capabilities": capabilities_json(
+                    profile,
+                    role,
+                    true,
+                    archived,
+                    worker_launch_enabled
+                ),
             })))
         }
         ContextAuth::WorkspaceApiKey(context) => {
@@ -104,7 +151,13 @@ pub(crate) async fn get_context(
                 "user": Value::Null,
                 "workspace": workspace_json(&access.workspace),
                 "principal": principal_json(&access),
-                "capabilities": capabilities_json(role, admin_scope, false),
+                "capabilities": capabilities_json(
+                    profile,
+                    role,
+                    admin_scope,
+                    false,
+                    worker_launch_enabled
+                ),
             })))
         }
     }

@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use ma_harness::StoredEvent;
+use ma_harness::driver::DriverAttemptRef;
 use ma_harness::events;
 use ma_harness::provider::ProviderFailure;
 use ma_store::harness::{
-    CancelChildrenMode, HarnessAttemptWrite, HarnessCommit, HarnessLease, HarnessRunUpdate,
-    HarnessSessionUpdate, HarnessToolCallRow,
+    HarnessAttemptWrite, HarnessCommit, HarnessLease, HarnessRunUpdate, HarnessToolCallRow,
 };
 use serde_json::{Value, json};
 
-use super::history::HarnessHistory;
+use super::history::{HarnessHistory, stored_event};
 use super::outcome::current_lost_outcome_evaluation;
 use super::subagent::ThreadContext;
 use super::support::{
-    completed_call, has_unhandled_interrupt_for_thread, model_usage, new_event, tool_result_event,
+    completed_call, find_canonical_result, find_user_result, has_unhandled_interrupt_for_thread,
+    is_open_call, model_usage, new_event, tool_result_event, tool_result_event_from_content,
 };
-use super::{HarnessError, HarnessRuntime, INTERRUPTED_RESULT};
+use super::transitions::{build_interrupt_cancel_commit, build_terminal_failure_commit};
+use super::{HarnessError, HarnessRuntime, INTERRUPTED_RESULT, UNKNOWN_TOOL_RESULT};
 
 pub(super) mod child_wake;
 pub(super) mod confirmations;
@@ -74,30 +77,25 @@ impl HarnessRuntime {
         Ok(RecoveryAction::NoChanges)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn abort_interrupted_stream(
         &self,
         lease: &HarnessLease,
         ctx: &ThreadContext,
         open_calls: &[HarnessToolCallRow],
-        start_id: &str,
-        attempt_id: &str,
-        provider_id: &str,
-        wire_model: &str,
-        manifest: &Value,
+        attempt_ref: &DriverAttemptRef,
         usage: Option<&ma_harness::model::ModelUsage>,
     ) -> Result<(), HarnessError> {
         let ts_end = events::now_timestamp();
         let usage_value = model_usage(usage);
         let usage_delta = usage.map(|_| usage_value.clone());
-        let end = events::model_request_end(start_id, true, &usage_value, &ts_end);
+        let end = events::model_request_end(&attempt_ref.start_id, true, &usage_value, &ts_end);
         let mut end_events = vec![new_event(end)];
         let attempt = HarnessAttemptWrite {
-            id: attempt_id.to_owned(),
-            start_event_id: start_id.to_owned(),
-            provider_id: provider_id.to_owned(),
-            wire_model: wire_model.to_owned(),
-            request_manifest: manifest.clone(),
+            id: attempt_ref.attempt_id.clone(),
+            start_event_id: attempt_ref.start_id.clone(),
+            provider_id: attempt_ref.provider_id.clone(),
+            wire_model: attempt_ref.wire_model.clone(),
+            request_manifest: attempt_ref.manifest.clone(),
             state: "aborted".to_owned(),
             provider_state: json!({}),
             usage: usage_value,
@@ -122,32 +120,151 @@ impl HarnessRuntime {
                 id,
             ));
         }
-        let (next_status, stop_reason) = if ctx.is_child {
-            ("terminated", Some(Value::Null))
-        } else {
-            ("idle", Some(events::stop_reason("end_turn")))
-        };
-        end_events.push(ctx.status_event(next_status, stop_reason.clone(), &ts_end));
-        let mut commit = HarnessCommit {
-            events: end_events,
+        let commit = build_interrupt_cancel_commit(
+            ctx,
+            end_events,
+            call_writes,
+            cancel_child_ids,
+            vec![attempt],
             usage_delta,
-            run: HarnessRunUpdate {
-                state: Some("cancelled".to_owned()),
-                release_lease: true,
-                ..Default::default()
-            },
-            attempts: vec![attempt],
-            tool_calls: call_writes,
-            wake_parent_run: ctx.is_child,
-            cancel_children: if !ctx.is_child && !cancel_child_ids.is_empty() {
-                CancelChildrenMode::UnsettledFromTurn
+            &ts_end,
+        );
+        self.commit(lease, commit).await?;
+        Ok(())
+    }
+
+    pub(super) async fn cancel_after_interrupt(
+        &self,
+        lease: &HarnessLease,
+        ctx: &ThreadContext,
+    ) -> Result<(), HarnessError> {
+        let event_rows: Vec<StoredEvent> = self
+            .store
+            .load_all_session_events(&lease.workspace_id, &lease.session_id)
+            .await?
+            .into_iter()
+            .map(stored_event)
+            .collect();
+        let open_calls: Vec<HarnessToolCallRow> = self
+            .store
+            .list_session_tool_calls(&lease.workspace_id, &lease.session_id)
+            .await?
+            .into_iter()
+            .filter(|call| call.thread_id == lease.thread_id && is_open_call(&call.state))
+            .collect();
+        self.cancel_for_interrupt(lease, ctx, &open_calls, &event_rows)
+            .await
+    }
+
+    pub(super) async fn cancel_after_interrupt_from_history(
+        &self,
+        lease: &HarnessLease,
+        ctx: &ThreadContext,
+        history: &mut HarnessHistory,
+    ) -> Result<(), HarnessError> {
+        history.refresh_events(&self.store, lease).await?;
+        let open_calls: Vec<HarnessToolCallRow> = self
+            .store
+            .list_session_tool_calls(&lease.workspace_id, &lease.session_id)
+            .await?
+            .into_iter()
+            .filter(|call| call.thread_id == lease.thread_id && is_open_call(&call.state))
+            .collect();
+        self.cancel_for_interrupt(lease, ctx, &open_calls, history.events())
+            .await
+    }
+
+    pub(super) async fn cancel_for_interrupt(
+        &self,
+        lease: &HarnessLease,
+        ctx: &ThreadContext,
+        open_calls: &[HarnessToolCallRow],
+        event_rows: &[StoredEvent],
+    ) -> Result<(), HarnessError> {
+        let ts = events::now_timestamp();
+        let mut evs = Vec::new();
+        let mut call_writes = Vec::new();
+        let mut cancel_child_ids = Vec::new();
+        let mut work_to_stop: Option<String> = None;
+        for call in open_calls {
+            if let Some(result_id) = find_canonical_result(event_rows, &call.tool_use_id) {
+                call_writes.push(completed_call(
+                    &call.tool_use_id,
+                    &call.family,
+                    &call.name,
+                    result_id.to_owned(),
+                ));
+                continue;
+            }
+            if call.state != "pending_confirmation"
+                && call.family != "subagent"
+                && let Some(result) = find_user_result(event_rows, call)
+            {
+                let is_error = result
+                    .data
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let draft =
+                    tool_result_event_from_content(call, result.data.get("content"), is_error, &ts);
+                let id = draft.id.clone();
+                evs.push(new_event(draft));
+                call_writes.push(completed_call(
+                    &call.tool_use_id,
+                    &call.family,
+                    &call.name,
+                    id,
+                ));
+                continue;
+            }
+            if let Some(child_id) = &call.child_thread_id {
+                cancel_child_ids.push(child_id.clone());
+            }
+            if let Some(work_id) = &call.work_id {
+                work_to_stop = Some(work_id.clone());
+            }
+            let result_text = if call.family == "mcp" && call.state == "dispatched" {
+                UNKNOWN_TOOL_RESULT
             } else {
-                CancelChildrenMode::None
-            },
-            cancel_child_thread_ids: cancel_child_ids,
-            ..Default::default()
-        };
-        ctx.apply_status_to_commit(&mut commit, next_status, stop_reason, next_status == "idle");
+                INTERRUPTED_RESULT
+            };
+            let draft = tool_result_event(call, result_text, true, &ts);
+            let id = draft.id.clone();
+            evs.push(new_event(draft));
+            call_writes.push(completed_call(
+                &call.tool_use_id,
+                &call.family,
+                &call.name,
+                id,
+            ));
+        }
+        if let Some(work_id) = work_to_stop {
+            let needed_elsewhere = self
+                .store
+                .other_threads_need_work(&lease.workspace_id, &lease.session_id, &lease.thread_id)
+                .await?;
+            if !needed_elsewhere {
+                let _ = self
+                    .store
+                    .stop_environment_work(
+                        &lease.workspace_id,
+                        &ctx.session.environment_id,
+                        &work_id,
+                        true,
+                        None,
+                    )
+                    .await;
+            }
+        }
+        let commit = build_interrupt_cancel_commit(
+            ctx,
+            evs,
+            call_writes,
+            cancel_child_ids,
+            Vec::new(),
+            None,
+            &ts,
+        );
         self.commit(lease, commit).await?;
         Ok(())
     }
@@ -175,43 +292,8 @@ impl HarnessRuntime {
         failure: &ProviderFailure,
     ) -> Result<(), HarnessError> {
         let ts = events::now_timestamp();
-        let (next_status, stop_reason) = if ctx.is_child {
-            ("idle", Some(events::stop_reason("retries_exhausted")))
-        } else {
-            ("terminated", Some(Value::Null))
-        };
-        let evs = vec![
-            new_event(events::session_error(
-                &failure.error_type,
-                &failure.message,
-                "terminal",
-                &ts,
-            )),
-            ctx.status_event(next_status, stop_reason.clone(), &ts),
-        ];
-        let mut commit = HarnessCommit {
-            events: evs,
-            run: HarnessRunUpdate {
-                state: Some("failed".to_owned()),
-                release_lease: true,
-                ..Default::default()
-            },
-            wake_parent_run: ctx.is_child,
-            cancel_children: if !ctx.is_child && ctx.is_multiagent {
-                CancelChildrenMode::AllActive
-            } else {
-                CancelChildrenMode::None
-            },
-            ..Default::default()
-        };
-        ctx.apply_status_to_commit(&mut commit, next_status, stop_reason, next_status == "idle");
-        if !ctx.is_child && ctx.is_multiagent {
-            commit.session = Some(HarnessSessionUpdate {
-                status: Some("terminated".to_owned()),
-                stop_reason: Some(Value::Null),
-                usage: None,
-            });
-        }
+        let error = events::session_error(&failure.error_type, &failure.message, "terminal", &ts);
+        let commit = build_terminal_failure_commit(ctx, error, None, None, false, &ts);
         self.commit(lease, commit).await?;
         Ok(())
     }

@@ -80,6 +80,18 @@ pub fn status_idle(stop_reason: Value, timestamp: &str) -> EventDraft {
     draft("session.status_idle", map)
 }
 
+/// Canonical session event type emitted for cumulative session usage snapshots.
+pub const SESSION_USAGE_EVENT_TYPE: &str = "session.usage";
+
+/// Builds `session.usage` with the cumulative session usage snapshot.
+#[must_use]
+pub fn session_usage(usage: &Value, timestamp: &str) -> EventDraft {
+    let id = new_id(IdPrefix::Event);
+    let mut map = base_event(SESSION_USAGE_EVENT_TYPE, id, timestamp);
+    map.insert("usage".to_owned(), usage.clone());
+    draft(SESSION_USAGE_EVENT_TYPE, map)
+}
+
 /// Builds `session.status_terminated`.
 #[must_use]
 pub fn status_terminated(timestamp: &str) -> EventDraft {
@@ -378,6 +390,28 @@ pub fn data_str<'a>(data: &'a Value, field: &str) -> Option<&'a str> {
 #[must_use]
 pub fn stop_reason(kind: &str) -> Value {
     json!({"type": kind})
+}
+
+/// Maps a model finish reason onto the Managed Agents session stop reason.
+///
+/// Content-filter and explicit `refusal` finishes map to `{"type": "refusal"}`;
+/// all other normal turn completions map to `{"type": "end_turn"}`.
+#[must_use]
+pub fn stop_reason_for_finish(finish: &crate::model::FinishDetails) -> Value {
+    let is_refusal = finish.reason == crate::model::FinishReason::ContentFilter
+        || matches!(
+            &finish.reason,
+            crate::model::FinishReason::Other(raw) if raw.eq_ignore_ascii_case("refusal")
+        )
+        || finish
+            .raw
+            .as_deref()
+            .is_some_and(|raw| raw.eq_ignore_ascii_case("refusal"));
+    if is_refusal {
+        stop_reason("refusal")
+    } else {
+        stop_reason("end_turn")
+    }
 }
 
 /// Builds a requires_action stop reason.

@@ -541,6 +541,8 @@ struct UpdateLimitsRequest {
     monthly_token_budget: Option<i64>,
     #[serde(default)]
     max_active_sessions: Option<i32>,
+    #[serde(default)]
+    max_active_workers: Option<i32>,
 }
 
 fn workspace_limits_json(workspace_id: &str, row: Option<&WorkspaceLimits>) -> Value {
@@ -550,6 +552,7 @@ fn workspace_limits_json(workspace_id: &str, row: Option<&WorkspaceLimits>) -> V
         "requests_per_minute": row.and_then(|limits| limits.requests_per_minute),
         "monthly_token_budget": row.and_then(|limits| limits.monthly_token_budget),
         "max_active_sessions": row.and_then(|limits| limits.max_active_sessions),
+        "max_active_workers": row.and_then(|limits| limits.max_active_workers),
         "updated_at": row.map(|limits| format_timestamp(limits.updated_at)),
     })
 }
@@ -574,6 +577,7 @@ async fn write_limits(
                 requests_per_minute: request.requests_per_minute,
                 monthly_token_budget: request.monthly_token_budget,
                 max_active_sessions: request.max_active_sessions,
+                max_active_workers: request.max_active_workers,
             },
             actor,
         )

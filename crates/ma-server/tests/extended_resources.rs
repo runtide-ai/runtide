@@ -22,12 +22,32 @@ mod dream_executor_fencing;
 mod dream_executor_support;
 #[path = "extended_resources/equal_created_at_cursor.rs"]
 mod equal_created_at_cursor;
+#[path = "extended_resources/launcher_api.rs"]
+mod launcher_api;
+#[path = "extended_resources/launcher_api_flows.rs"]
+mod launcher_api_flows;
+#[path = "extended_resources/launcher_api_metrics.rs"]
+mod launcher_api_metrics;
+#[path = "extended_resources/launcher_contract.rs"]
+mod launcher_contract;
 #[path = "extended_resources/secret_issuance_idempotency.rs"]
 mod secret_issuance_idempotency;
+#[path = "extended_resources/session_effective_tools.rs"]
+mod session_effective_tools;
+#[path = "../../../tests/support/mod.rs"]
+mod support;
 #[path = "extended_resources/tunnels.rs"]
 mod tunnels;
 #[path = "extended_resources/user_profile_enrollment.rs"]
 mod user_profile_enrollment;
+#[path = "extended_resources/worker_launch.rs"]
+mod worker_launch;
+#[path = "extended_resources/worker_launch_admin.rs"]
+mod worker_launch_admin;
+#[path = "extended_resources/worker_launch_admission.rs"]
+mod worker_launch_admission;
+#[path = "extended_resources/worker_launch_support.rs"]
+mod worker_launch_support;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 

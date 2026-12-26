@@ -14,6 +14,7 @@ use bytes::Bytes;
 use ma_api::ApiError;
 use ma_api::ids::{IdPrefix, new_id};
 use ma_domain::AuthContext;
+use ma_store::attribution::ResourceAttribution;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -258,7 +259,7 @@ pub(crate) async fn create(
             &bundle.blob_key,
             bundle.size_bytes,
             &bundle.sha256,
-            &actor(&context),
+            ResourceAttribution::from_context(&context),
         )
         .await;
     let (skill, _version) = match created {

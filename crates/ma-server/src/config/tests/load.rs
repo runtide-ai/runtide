@@ -10,6 +10,7 @@ use super::super::load::{
     ENV_CONFIG_FILE, build_loaded_config, log_format_from_env_and_file_with, resolve_config_file,
 };
 use super::super::*;
+use super::env_consts::*;
 use super::lookup;
 use super::production_config_pairs;
 
@@ -35,14 +36,14 @@ kms_master_key = "file-kms-secret"
     let loaded =
         build_loaded_config(Some(config_file), ValueSource::File, env).expect("loaded config");
     assert_eq!(
-        loaded.config.database_url.expose_secret(),
+        loaded.config.database.url.expose_secret(),
         "postgres://file:file-secret@db/runtide"
     );
     assert_eq!(
-        loaded.config.bind_addr,
+        loaded.config.http.bind_addr,
         "127.0.0.1:9100".parse().expect("bind addr")
     );
-    assert_eq!(loaded.config.max_connections, 12);
+    assert_eq!(loaded.config.database.max_connections, 12);
     assert_eq!(loaded.source("database_url"), ValueSource::File);
     assert_eq!(loaded.source("bind_addr"), ValueSource::Env);
     assert_eq!(loaded.source("max_connections"), ValueSource::File);
@@ -53,7 +54,7 @@ kms_master_key = "file-kms-secret"
         Some(Path::new("/etc/runtide/runtide.toml"))
     );
     assert_eq!(loaded.config_file_source, ValueSource::File);
-    assert_eq!(loaded.config.max_connections, 12);
+    assert_eq!(loaded.config.database.max_connections, 12);
 }
 
 #[test]
@@ -74,11 +75,15 @@ anthropic_base_url = "https://file-anthropic.example.test"
     ]);
     let loaded =
         build_loaded_config(Some(config_file), ValueSource::File, env).expect("loaded config");
-    assert_eq!(loaded.config.server_base_url, "https://env.example.test");
+    assert_eq!(
+        loaded.config.http.server_base_url,
+        "https://env.example.test"
+    );
     assert_eq!(loaded.source("server_base_url"), ValueSource::Env);
     assert_eq!(
         loaded
             .config
+            .providers
             .anthropic_api_key
             .as_ref()
             .map(|key| key.expose_secret()),
@@ -86,7 +91,7 @@ anthropic_base_url = "https://file-anthropic.example.test"
     );
     assert_eq!(loaded.source("anthropic_api_key"), ValueSource::Env);
     assert_eq!(
-        loaded.config.anthropic_base_url,
+        loaded.config.providers.anthropic_base_url,
         "https://env-anthropic.example.test"
     );
     assert_eq!(loaded.source("anthropic_base_url"), ValueSource::Env);
@@ -105,7 +110,7 @@ bind_addr = "   "
     let loaded =
         build_loaded_config(Some(config_file), ValueSource::File, |_| None).expect("loaded config");
     assert_eq!(
-        loaded.config.bind_addr,
+        loaded.config.http.bind_addr,
         "127.0.0.1:8080".parse().expect("addr")
     );
     assert_eq!(loaded.source("bind_addr"), ValueSource::Default);
@@ -215,16 +220,16 @@ async fn load_detailed_reads_explicit_file_and_layers_environment() {
         .await
         .expect("load config");
     assert_eq!(
-        loaded.config.database_url.expose_secret(),
+        loaded.config.database.url.expose_secret(),
         "postgres://env:secret@db/runtide"
     );
     assert_eq!(loaded.source("database_url"), ValueSource::Env);
     assert_eq!(
-        loaded.config.bind_addr,
+        loaded.config.http.bind_addr,
         "127.0.0.1:9000".parse().expect("addr")
     );
     assert_eq!(loaded.source("bind_addr"), ValueSource::File);
-    assert_eq!(loaded.config.max_connections, 17);
+    assert_eq!(loaded.config.database.max_connections, 17);
     assert_eq!(loaded.source("max_connections"), ValueSource::Env);
     assert_eq!(loaded.config_file_source, ValueSource::Cli);
     let _ = tokio::fs::remove_dir_all(&root).await;

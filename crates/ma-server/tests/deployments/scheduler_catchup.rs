@@ -10,6 +10,9 @@ use ma_server::deployment_scheduler::{
 };
 use time::Duration;
 
+#[path = "run_ownership.rs"]
+mod run_ownership;
+
 async fn tick(
     server: &TestServer,
     kms: &LocalKms,
@@ -304,6 +307,7 @@ async fn scheduler_failure_behavior_continues_then_stops_on_auto_pause() {
                 requests_per_minute: None,
                 monthly_token_budget: None,
                 max_active_sessions: Some(0),
+                max_active_workers: None,
             },
             "test",
         )

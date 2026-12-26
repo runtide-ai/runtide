@@ -88,8 +88,100 @@ pub enum WebRuntimeConfigError {
     InvalidSearchEndpoint(String),
 }
 
+/// Domain allow/block filter extracted from typed `web_fetch` / `web_search` tool config.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebDomainFilter {
+    /// If non-empty, only hosts matching one of these domains are permitted.
+    pub allowed_domains: Vec<String>,
+    /// Hosts matching any of these domains are denied.
+    pub blocked_domains: Vec<String>,
+}
+
+impl WebDomainFilter {
+    /// Extracts the domain filter configured for `tool_name` (`web_fetch` or `web_search`)
+    /// inside an agent snapshot's `agent_toolset_20260401` entry.
+    #[must_use]
+    pub fn from_agent_snapshot(snapshot: &Value, tool_name: &str) -> Self {
+        let Some(tools) = snapshot.get("tools").and_then(Value::as_array) else {
+            return Self::default();
+        };
+        let Some(toolset) = tools.iter().find(|entry| {
+            entry.get("type").and_then(Value::as_str) == Some("agent_toolset_20260401")
+        }) else {
+            return Self::default();
+        };
+        let Some(configs) = toolset.get("configs").and_then(Value::as_array) else {
+            return Self::default();
+        };
+        let Some(config) = configs
+            .iter()
+            .find(|entry| entry.get("name").and_then(Value::as_str) == Some(tool_name))
+        else {
+            return Self::default();
+        };
+        Self {
+            allowed_domains: extract_domain_list(config.get("allowed_domains")),
+            blocked_domains: extract_domain_list(config.get("blocked_domains")),
+        }
+    }
+
+    /// Returns whether `host` is permitted by this domain filter.
+    #[must_use]
+    pub fn allows_host(&self, host: &str) -> bool {
+        let normalized = normalize_domain(host);
+        if normalized.is_empty() {
+            return false;
+        }
+        if !self.allowed_domains.is_empty()
+            && !self
+                .allowed_domains
+                .iter()
+                .any(|pattern| host_matches_domain(&normalized, pattern))
+        {
+            return false;
+        }
+        if self
+            .blocked_domains
+            .iter()
+            .any(|pattern| host_matches_domain(&normalized, pattern))
+        {
+            return false;
+        }
+        true
+    }
+}
+
+fn extract_domain_list(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(normalize_domain)
+                .filter(|item| !item.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn normalize_domain(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches("*.").trim_end_matches('/');
+    let host = trimmed.split('/').next().unwrap_or(trimmed);
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    if host == domain {
+        return true;
+    }
+    host.len() > domain.len()
+        && host.ends_with(domain)
+        && host.as_bytes()[host.len() - domain.len() - 1] == b'.'
+}
+
 /// Effective per-operation web limits resolved for one workspace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebExecutionLimits {
     /// Per-operation timeout.
     pub timeout: Duration,
@@ -97,6 +189,8 @@ pub struct WebExecutionLimits {
     pub fetch_max_bytes: usize,
     /// Maximum redirects followed by one fetch.
     pub fetch_max_redirects: usize,
+    /// Optional per-tool domain allow/block filter from the agent snapshot.
+    pub domain_filter: WebDomainFilter,
 }
 
 /// Canonical result of one web tool execution.
@@ -128,10 +222,7 @@ pub struct WebRuntime {
 impl WebRuntime {
     /// Builds a web runtime from the typed server configuration.
     pub fn from_config(config: &Config) -> Result<Self, WebRuntimeConfigError> {
-        Self::new(
-            config.web.clone(),
-            config.deployment_profile == "production",
-        )
+        Self::new(config.web.clone(), config.http.is_production())
     }
 
     /// Builds a web runtime from explicit configuration.
@@ -154,18 +245,12 @@ impl WebRuntime {
         Ok(Self { production, config })
     }
 
-    /// Executes one web tool call using the runtime's deployment limits.
-    pub async fn execute(&self, tool: &str, input: &Value) -> WebCallResult {
-        let limits = self.default_limits();
-        self.execute_with_limits(tool, input, limits).await
-    }
-
     /// Executes one web tool call using effective per-workspace limits.
     pub async fn execute_with_limits(
         &self,
         tool: &str,
         input: &Value,
-        limits: WebExecutionLimits,
+        limits: &WebExecutionLimits,
     ) -> WebCallResult {
         let outcome = match tool {
             "web_fetch" => self.fetch(input, limits).await,
@@ -184,6 +269,12 @@ impl WebRuntime {
         }
     }
 
+    /// Executes one web tool call using the runtime's deployment limits.
+    pub async fn execute(&self, tool: &str, input: &Value) -> WebCallResult {
+        let limits = self.default_limits();
+        self.execute_with_limits(tool, input, &limits).await
+    }
+
     /// Returns deployment-default execution limits.
     #[must_use]
     pub fn default_limits(&self) -> WebExecutionLimits {
@@ -191,6 +282,7 @@ impl WebRuntime {
             timeout: Duration::from_secs(self.config.timeout_seconds.max(1)),
             fetch_max_bytes: self.config.fetch_max_bytes,
             fetch_max_redirects: self.config.fetch_max_redirects,
+            domain_filter: WebDomainFilter::default(),
         }
     }
 
@@ -209,6 +301,7 @@ impl WebRuntime {
             fetch_max_redirects: overrides
                 .web_fetch_max_redirects
                 .unwrap_or(base.fetch_max_redirects),
+            domain_filter: base.domain_filter,
         }
     }
 }

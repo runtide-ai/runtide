@@ -1,85 +1,85 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
-
 use ma_harness::StoredEvent;
+use ma_harness::driver::DriverStepOutput;
 use ma_harness::events;
 use ma_harness::policy::ToolCatalog;
-use ma_harness::provider::ModelOutput;
-use ma_harness::thinking::ThinkingContentBlock;
+use ma_harness::step_commit::output_event_drafts;
 use ma_store::harness::{
-    ChildThreadSpawn, HarnessCommit, HarnessLease, HarnessMcpToolStateWrite, HarnessRunUpdate,
-    HarnessToolCallWrite,
+    ChildThreadSpawn, HarnessAttemptWrite, HarnessCommit, HarnessLease, HarnessMcpToolStateWrite,
+    HarnessRunUpdate, HarnessToolCallWrite,
 };
 use ma_store::sessions::NewSessionEvent;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use self::tool_calls::{PendingWebCall, ToolCallState, collect_tool_calls};
+use self::tool_calls::{PendingMcpCall, PendingWebCall, ToolCallState, collect_tool_calls};
 use super::mcp_exposure::McpThreadExposure;
 use super::subagent::{ThreadContext, child_completion_events};
 use super::support::{completed_call, model_usage, new_event, requires_action_reason};
+use super::transitions::build_requires_action_park_commit;
 use super::{ENVIRONMENT_UNAVAILABLE, HarnessError, HarnessRuntime, StepRuntimeSettings};
-
-mod commit;
-pub(super) use self::commit::ModelOutputCommit;
-use self::commit::completed_attempt;
-pub(super) use self::commit::output_events;
 
 pub(super) mod mcp_retry_gate;
 pub(super) mod tool_calls;
 
+pub(super) struct ModelStepContext<'a> {
+    pub(super) lease: &'a HarnessLease,
+    pub(super) ctx: &'a ThreadContext,
+    pub(super) tools: &'a ToolCatalog,
+    pub(super) step: DriverStepOutput,
+    pub(super) mcp_exposure: Option<&'a McpThreadExposure>,
+    pub(super) runtime_settings: StepRuntimeSettings,
+    pub(super) history_events: &'a [StoredEvent],
+}
+
+fn completed_attempt(step: &DriverStepOutput, usage_value: Value) -> HarnessAttemptWrite {
+    let provider_state = serde_json::to_value(&step.output.provider_message)
+        .map(|message| json!({"message": message}))
+        .unwrap_or_else(|_| json!({}));
+    HarnessAttemptWrite {
+        id: step.attempt.attempt_id.clone(),
+        start_event_id: step.attempt.start_id.clone(),
+        provider_id: step.attempt.provider_id.clone(),
+        wire_model: step.attempt.wire_model.clone(),
+        request_manifest: step.attempt.manifest.clone(),
+        state: "completed".to_owned(),
+        provider_state,
+        usage: usage_value,
+        error: None,
+    }
+}
+
 impl HarnessRuntime {
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn commit_model_output(
         &self,
-        lease: &HarnessLease,
-        ctx: &ThreadContext,
-        tools: &ToolCatalog,
-        route: &(&str, &str),
-        start_id: &str,
-        attempt_id: &str,
-        manifest: &Value,
-        output: ModelOutput,
-        thinking_event_id: Option<String>,
-        thinking_blocks: Vec<ThinkingContentBlock>,
-        message_event_id: Option<String>,
-        invalid_tool_inputs: &HashMap<String, String>,
-        mcp_exposure: Option<&McpThreadExposure>,
-        runtime_settings: StepRuntimeSettings,
-        history_events: &[StoredEvent],
+        commit: ModelStepContext<'_>,
     ) -> Result<bool, HarnessError> {
-        let commit = ModelOutputCommit {
-            lease,
-            ctx,
-            tools,
-            provider_id: route.0,
-            wire_model: route.1,
-            start_id,
-            attempt_id,
-            manifest,
-            output,
-            thinking_event_id,
-            thinking_blocks,
-            message_event_id,
-            invalid_tool_inputs,
-            mcp_exposure,
-            runtime_settings,
-            history_events,
-        };
         Box::pin(self.commit_output(&commit)).await
     }
 
-    async fn commit_output(&self, commit: &ModelOutputCommit<'_>) -> Result<bool, HarnessError> {
+    async fn commit_output(&self, commit: &ModelStepContext<'_>) -> Result<bool, HarnessError> {
         let ts = events::now_timestamp();
-        let mut evs = output_events(
-            &commit.output,
-            commit.thinking_event_id.as_deref(),
-            &commit.thinking_blocks,
+        let mut evs: Vec<NewSessionEvent> = output_event_drafts(
+            &commit.step.output,
+            commit.step.thinking_event_id.as_deref(),
+            &commit.step.thinking_blocks,
             commit.runtime_settings.thinking_content,
-            commit.message_event_id.as_deref(),
+            commit.step.message_event_id.as_deref(),
+            &ts,
+        )
+        .into_iter()
+        .map(new_event)
+        .collect();
+        let mut state = collect_tool_calls(
+            commit.tools,
+            &commit.ctx.thread.id,
+            &commit.ctx.thread.agent_snapshot,
+            &commit.step,
+            commit.mcp_exposure,
+            commit.history_events,
+            &mut evs,
             &ts,
         );
-        let mut state = collect_tool_calls(commit, &mut evs, &ts);
         self.dispatch_allowed_builtin_calls(commit, &mut evs, &mut state, &ts)
             .await?;
         let (spawns, spawn_evs) = self
@@ -128,7 +128,7 @@ impl HarnessRuntime {
 
     async fn dispatch_allowed_builtin_calls(
         &self,
-        commit: &ModelOutputCommit<'_>,
+        commit: &ModelStepContext<'_>,
         evs: &mut Vec<NewSessionEvent>,
         state: &mut ToolCallState,
         ts: &str,
@@ -175,7 +175,7 @@ impl HarnessRuntime {
     #[allow(clippy::too_many_arguments)]
     async fn persist_model_output_commit(
         &self,
-        commit: &ModelOutputCommit<'_>,
+        commit: &ModelStepContext<'_>,
         mut evs: Vec<NewSessionEvent>,
         spawn_evs: Vec<NewSessionEvent>,
         spawns: Vec<ChildThreadSpawn>,
@@ -183,12 +183,12 @@ impl HarnessRuntime {
         mcp_tool_state: Option<HarnessMcpToolStateWrite>,
         ts: &str,
     ) -> Result<(), HarnessError> {
-        let usage_value = model_usage(commit.output.usage.as_ref());
-        let end = events::model_request_end(commit.start_id, false, &usage_value, ts);
+        let usage_value = model_usage(commit.step.output.usage.as_ref());
+        let end = events::model_request_end(&commit.step.attempt.start_id, false, &usage_value, ts);
         evs.push(new_event(end));
         evs.extend(spawn_evs);
         let usage_delta = usage_value.clone();
-        let attempt = completed_attempt(commit, usage_value);
+        let attempt = completed_attempt(&commit.step, usage_value);
         let has_spawns = !spawns.is_empty();
         self.commit(
             commit.lease,
@@ -215,84 +215,48 @@ impl HarnessRuntime {
 
     async fn execute_allowed_web_calls(
         &self,
-        commit: &ModelOutputCommit<'_>,
+        commit: &ModelStepContext<'_>,
         calls: Vec<PendingWebCall>,
     ) -> Result<bool, HarnessError> {
         for call in calls {
-            let outcome = Box::pin(self.execute_web_call_fenced(
-                commit.lease,
-                &call.name,
-                call.input,
-                commit.runtime_settings.overrides,
-            ))
-            .await?;
-            let Some(execution) = outcome else {
-                self.cancel_after_interrupt(commit.lease, commit.ctx)
-                    .await?;
+            if !self
+                .execute_and_commit_web_call(
+                    commit.lease,
+                    commit.ctx,
+                    &call.id,
+                    &call.name,
+                    call.input,
+                    commit.runtime_settings.overrides,
+                )
+                .await?
+            {
                 return Ok(false);
-            };
-            let result = events::agent_tool_result_blocks(
-                &call.id,
-                &execution.content,
-                execution.is_error,
-                &events::now_timestamp(),
-            );
-            let result_id = result.id.clone();
-            self.commit(
-                commit.lease,
-                HarnessCommit {
-                    events: vec![new_event(result)],
-                    tool_calls: vec![completed_call(&call.id, "web", &call.name, result_id)],
-                    ..Default::default()
-                },
-            )
-            .await?;
+            }
         }
         Ok(true)
     }
 
     async fn execute_allowed_mcp_calls(
         &self,
-        commit: &ModelOutputCommit<'_>,
-        calls: Vec<tool_calls::PendingMcpCall>,
+        commit: &ModelStepContext<'_>,
+        calls: Vec<PendingMcpCall>,
     ) -> Result<bool, HarnessError> {
-        let effective_session = commit.ctx.effective_session_for_thread();
         for call in calls {
-            let outcome = Box::pin(self.execute_mcp_call_fenced(
-                commit.lease,
-                &effective_session,
-                &call.server_name,
-                &call.tool_name,
-                call.input,
-                commit.runtime_settings.overrides,
-            ))
-            .await?;
-            let Some((content, is_error)) = outcome else {
-                self.cancel_after_interrupt(commit.lease, commit.ctx)
-                    .await?;
+            if !self
+                .execute_and_commit_mcp_call(
+                    commit.lease,
+                    commit.ctx,
+                    &call.id,
+                    &call.composed_name,
+                    &call.server_name,
+                    &call.tool_name,
+                    call.input,
+                    commit.runtime_settings.overrides,
+                )
+                .await?
+            {
                 return Ok(false);
-            };
-            let result = events::agent_mcp_tool_result(
-                &call.id,
-                &content,
-                is_error,
-                &events::now_timestamp(),
-            );
-            let result_id = result.id.clone();
-            self.commit(
-                commit.lease,
-                HarnessCommit {
-                    events: vec![new_event(result)],
-                    tool_calls: vec![completed_call(
-                        &call.id,
-                        "mcp",
-                        &call.composed_name,
-                        result_id,
-                    )],
-                    ..Default::default()
-                },
-            )
-            .await?;
+            }
         }
         Ok(true)
     }
@@ -300,7 +264,7 @@ impl HarnessRuntime {
     #[allow(clippy::too_many_arguments)]
     async fn commit_server_output(
         &self,
-        commit: &ModelOutputCommit<'_>,
+        commit: &ModelStepContext<'_>,
         evs: Vec<NewSessionEvent>,
         spawn_evs: Vec<NewSessionEvent>,
         spawns: Vec<ChildThreadSpawn>,
@@ -336,20 +300,9 @@ impl HarnessRuntime {
             return Ok(false);
         }
         if !blocking_ids.is_empty() {
-            let reason = requires_action_reason(&blocking_ids);
             let run_state = waiting_run_state(has_pending_confirmation, has_custom);
-            let mut park_commit = HarnessCommit {
-                events: vec![commit.ctx.status_event("idle", Some(reason.clone()), ts)],
-                run: HarnessRunUpdate {
-                    state: Some(run_state.to_owned()),
-                    release_lease: true,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            commit
-                .ctx
-                .apply_status_to_commit(&mut park_commit, "idle", Some(reason), true);
+            let park_commit =
+                build_requires_action_park_commit(commit.ctx, &blocking_ids, run_state, ts);
             self.commit(commit.lease, park_commit).await?;
             return Ok(false);
         }
@@ -368,7 +321,7 @@ impl HarnessRuntime {
     #[allow(clippy::too_many_arguments)]
     async fn commit_terminal_output(
         &self,
-        commit: &ModelOutputCommit<'_>,
+        commit: &ModelStepContext<'_>,
         mut evs: Vec<NewSessionEvent>,
         spawn_evs: Vec<NewSessionEvent>,
         spawns: Vec<ChildThreadSpawn>,
@@ -385,16 +338,16 @@ impl HarnessRuntime {
             has_custom,
             ..
         } = state;
-        let usage_value = model_usage(commit.output.usage.as_ref());
+        let usage_value = model_usage(commit.step.output.usage.as_ref());
         evs.push(new_event(events::model_request_end(
-            commit.start_id,
+            &commit.step.attempt.start_id,
             false,
             &usage_value,
             ts,
         )));
         evs.extend(spawn_evs);
         let usage_delta = usage_value.clone();
-        let attempt = completed_attempt(commit, usage_value);
+        let attempt = completed_attempt(&commit.step, usage_value);
         let has_spawns = !spawns.is_empty();
         let mut hcommit = HarnessCommit {
             usage_delta: Some(usage_delta),
@@ -446,11 +399,12 @@ impl HarnessRuntime {
                 )
                 .await;
         } else {
-            let reason = events::stop_reason("end_turn");
+            let reason = events::stop_reason_for_finish(&commit.step.output.finish);
             if commit.ctx.is_child {
                 evs.extend(child_completion_events(
                     commit.ctx,
-                    &commit.output.texts,
+                    &commit.step.output.texts,
+                    reason.clone(),
                     ts,
                 ));
                 hcommit.wake_parent_run = true;

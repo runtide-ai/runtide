@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Vaults and envelope-encrypted credentials.
-
+use crate::kms::{Kms, field_aad, open, seal};
+use crate::{Store, StoreError};
 use serde_json::{Map, Value};
 use sqlx::FromRow;
 use time::OffsetDateTime;
 use zeroize::Zeroizing;
-
-use crate::kms::{Kms, field_aad, open, seal};
-use crate::{Store, StoreError};
 
 const CREDENTIAL_COLUMNS: &str = "id, workspace_id, vault_id, display_name, metadata, auth_type, \
     auth_public, secret_nonce, secret_ciphertext, secret_dek_version, archived_at, \
@@ -170,17 +168,18 @@ impl Store {
         workspace_id: &str,
         display_name: &str,
         metadata: &Value,
-        actor: &str,
+        actor: impl Into<crate::attribution::ResourceAttribution>,
     ) -> Result<VaultRow, StoreError> {
         if metadata.as_object().is_some_and(|object| object.len() > 16) {
             return Err(StoreError::Invalid(
                 "metadata must contain at most 16 pairs".to_owned(),
             ));
         }
+        let attribution: crate::attribution::ResourceAttribution = actor.into();
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let row = sqlx::query_as::<_, VaultRow>(
-            "INSERT INTO vaults (id, workspace_id, display_name, metadata) \
-             VALUES ($1, $2, $3, $4) \
+            "INSERT INTO vaults (id, workspace_id, display_name, metadata, created_by_principal_id) \
+             VALUES ($1, $2, $3, $4, $5) \
              RETURNING id, workspace_id, display_name, metadata, archived_at, \
                        created_at, updated_at",
         )
@@ -188,12 +187,13 @@ impl Store {
         .bind(workspace_id)
         .bind(display_name)
         .bind(metadata)
+        .bind(attribution.created_by_principal_id())
         .fetch_one(&mut *tx)
         .await?;
         self.append_audit(
             &mut tx,
             workspace_id,
-            actor,
+            &attribution.audit_actor,
             "vault.create",
             Some("vault"),
             Some(id),

@@ -10,7 +10,7 @@ use ma_harness::provider::extract_model_output;
 use ma_harness::thinking::{ThinkingContentBlock, ThinkingContentPolicy};
 use serde_json::{Value, json};
 
-use crate::harness::model::output_events;
+use ma_harness::step_commit::output_event_drafts as output_events;
 
 const TS: &str = "2026-01-02T03:04:05.678Z";
 

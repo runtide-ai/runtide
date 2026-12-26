@@ -273,6 +273,18 @@ pub(crate) async fn poll(
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let header_value = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let environment_key_id = match &context.principal {
+        ma_domain::Principal::EnvironmentKey { id } => Some(id.as_str()),
+        _ => None,
+    };
+    let attribution = ma_store::worker_launch::WorkerPollAttribution {
+        environment_key_id,
+        launch_request_id_header: header_value("x-runtide-launch-request-id"),
+        worker_type: header_value("x-runtide-worker-type"),
+        sandbox_provider: header_value("x-runtide-sandbox-provider"),
+        runtime_version: header_value("x-runtide-runtime-version"),
+    };
     let deadline = Instant::now() + Duration::from_millis(u64::try_from(block_ms).unwrap_or(0));
     let mut notifications = if block_ms > 0 {
         state.store.subscribe_environment_work().await.ok()
@@ -283,10 +295,11 @@ pub(crate) async fn poll(
         let poll_started = Instant::now();
         let polled = state
             .store
-            .poll_environment_work(
+            .poll_environment_work_attributed(
                 context.workspace_id.as_str(),
                 &environment_id,
                 worker_id,
+                &attribution,
                 reclaim_older_than_ms,
             )
             .await?;

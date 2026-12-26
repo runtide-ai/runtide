@@ -33,6 +33,7 @@ pub mod policy;
 pub mod provider;
 pub mod registry;
 pub mod retry;
+pub mod step_commit;
 pub mod thinking;
 pub mod truncation;
 

@@ -226,7 +226,10 @@ one `GET /v1/sessions/{session_id}/events/stream` subscription per session befor
 message and stops timing when the `session.status_idle` or `session.status_terminated` status event
 arrives on that stream, so it issues no session-status polling.
 The script prints p50/p95/p99/max, throughput, `client_cpu_seconds`, and `client_cpu_percent` as
-JSON. Use `--processes N` to run independent keep-alive load-generator processes when one client
+JSON. Unless `--no-cleanup` is given, the JSON also includes a `cleanup` object with `attempted`,
+`failed`, and `errors` entries (`type`, optional HTTP `status`, and `count`) so session deletion
+failures are reported instead of discarded; cleanup failures do not change load-phase metrics.
+Use `--processes N` to run independent keep-alive load-generator processes when one client
 process would otherwise become the bottleneck. Record the server build, replica count, Postgres
 pool settings, and `/metrics` counters with every result.
 

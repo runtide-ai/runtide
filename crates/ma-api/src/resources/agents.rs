@@ -15,7 +15,7 @@ use super::agent_tools::{
 };
 use super::common::{
     deserialize_null_default_string, invalid, reject_unknown_keys, require_limited_string,
-    require_non_empty, require_object, validate_metadata,
+    require_non_empty, require_object, validate_execution_identity, validate_metadata,
 };
 use super::multiagent::validate_multiagent;
 
@@ -165,11 +165,11 @@ pub fn validate_mcp_servers(servers: &[Value]) -> Result<(), ApiError> {
     for (index, server) in servers.iter().enumerate() {
         let path = format!("mcp_servers[{index}]");
         let object = require_object(server, &path)?;
-        reject_unknown_keys(object, &["type", "name", "url"], &path)?;
         let kind = require_non_empty(object, "type", &path)?;
         if kind != "url" {
             return Err(invalid(format!("{path}.type {kind:?} is not supported")));
         }
+        reject_unknown_keys(object, &["type", "name", "url"], &path)?;
         require_limited_string(object, "name", &path, 255, true)?;
         require_limited_string(object, "url", &path, 2048, true)?;
         let name = object
@@ -233,11 +233,11 @@ pub fn validate_skills(skills: &[Value]) -> Result<(), ApiError> {
     for (index, skill) in skills.iter().enumerate() {
         let path = format!("skills[{index}]");
         let object = require_object(skill, &path)?;
-        reject_unknown_keys(object, &["type", "skill_id", "version"], &path)?;
         let kind = require_non_empty(object, "type", &path)?;
         if !matches!(kind.as_str(), "anthropic" | "custom") {
             return Err(invalid(format!("{path}.type {kind:?} is not supported")));
         }
+        reject_unknown_keys(object, &["type", "skill_id", "version"], &path)?;
         require_limited_string(object, "skill_id", &path, 64, true)?;
         match object.get("version") {
             None | Some(Value::Null) => {}
@@ -280,6 +280,9 @@ pub struct CreateAgentRequest {
     /// Optional multiagent configuration.
     #[serde(default)]
     pub multiagent: Option<Value>,
+    /// Optional execution identity (`service_account` only; cloud identities are rejected).
+    #[serde(default)]
+    pub execution_identity: Option<Value>,
 }
 
 impl CreateAgentRequest {
@@ -301,7 +304,8 @@ impl CreateAgentRequest {
         validate_mcp_servers(&self.mcp_servers)?;
         validate_agent_mcp_references(&self.tools, &self.mcp_servers)?;
         validate_skills(&self.skills)?;
-        validate_multiagent(self.multiagent.as_ref())
+        validate_multiagent(self.multiagent.as_ref())?;
+        validate_execution_identity(self.execution_identity.as_ref(), "execution_identity")
     }
 }
 
@@ -339,6 +343,9 @@ pub struct UpdateAgentRequest {
     /// New multiagent configuration; `null` clears.
     #[serde(default)]
     pub multiagent: Present<Value>,
+    /// Optional execution identity (`service_account` or `null`).
+    #[serde(default)]
+    pub execution_identity: Present<Value>,
 }
 
 impl UpdateAgentRequest {
@@ -390,6 +397,12 @@ impl UpdateAgentRequest {
         }
         if let Some(multiagent) = &self.multiagent.value {
             validate_multiagent(Some(multiagent))?;
+        }
+        if self.execution_identity.present {
+            validate_execution_identity(
+                self.execution_identity.value.as_ref(),
+                "execution_identity",
+            )?;
         }
         Ok(())
     }

@@ -48,6 +48,7 @@ async fn workspace_limits_ttl_cache_hides_remote_writes_and_local_writes_invalid
                     requests_per_minute: Some(7),
                     monthly_token_budget: Some(700),
                     max_active_sessions: Some(7),
+                    max_active_workers: None,
                 },
                 "test",
             )
@@ -92,6 +93,7 @@ async fn workspace_limits_ttl_cache_hides_remote_writes_and_local_writes_invalid
                     requests_per_minute: Some(1),
                     monthly_token_budget: Some(0),
                     max_active_sessions: Some(0),
+                    max_active_workers: None,
                 },
                 "test",
             )
@@ -138,6 +140,7 @@ async fn workspace_limits_ttl_cache_hides_remote_writes_and_local_writes_invalid
                     requests_per_minute: Some(1_000),
                     monthly_token_budget: Some(1_000_000),
                     max_active_sessions: Some(7),
+                    max_active_workers: None,
                 },
                 "test",
             )

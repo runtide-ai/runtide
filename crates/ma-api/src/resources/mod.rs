@@ -2,6 +2,7 @@
 
 //! Request bodies and validation rules for the resource endpoints.
 
+mod agent_tool_web;
 mod agent_tools;
 mod agents;
 mod common;
@@ -31,7 +32,7 @@ pub use agents::{
 pub use common::{
     AGENT_MEMORY_BETA, DREAMING_BETA, ListParams, MANAGED_AGENTS_BETA, MCP_TUNNELS_BETA,
     PINNED_SDK_ANTHROPIC_VERSION, SUPPORTED_ANTHROPIC_VERSION, format_timestamp,
-    is_supported_anthropic_version,
+    is_supported_anthropic_version, validate_async_tools, validate_execution_identity,
 };
 pub use complete::{
     CompleteMetadata, CompleteRequest, CompleteResponse, MAX_COMPLETE_USER_ID_CHARS,

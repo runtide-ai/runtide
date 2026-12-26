@@ -7,7 +7,9 @@ use ma_store::harness::{HarnessCommit, HarnessSessionUpdate, HarnessThreadUpdate
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 
-use super::{default_agent_config, seed_workspace, session_lifecycle, setup, unique};
+use super::{
+    default_agent_config, seed_workspace, session_lifecycle, setup, shared_access, unique,
+};
 
 #[path = "session_active/support.rs"]
 mod support;
@@ -149,14 +151,15 @@ async fn status_transitions_accumulate_only_running_intervals() {
     assert_active_within_duration(&terminated);
 
     // Repeated terminal-adjacent archive writes never add active time.
+    let access = shared_access(&workspace_id);
     let archived = store
-        .archive_session(&workspace_id, &session_id, "test")
+        .authorized_archive_session(&access.as_access(), &session_id)
         .await
         .expect("archive terminated");
     assert_eq!(archived.active_seconds, terminated.active_seconds);
     assert!(archived.archived_at.is_some());
     let rearchived = store
-        .archive_session(&workspace_id, &session_id, "test")
+        .authorized_archive_session(&access.as_access(), &session_id)
         .await
         .expect("repeat archive terminated");
     assert_eq!(rearchived.active_seconds, terminated.active_seconds);
@@ -275,8 +278,9 @@ async fn archive_closes_running_interval_without_changing_status_and_is_idempote
         .active_since
         .expect("running child interval");
 
+    let access = shared_access(&workspace_id);
     let archived = store
-        .archive_session(&workspace_id, &session_id, "test")
+        .authorized_archive_session(&access.as_access(), &session_id)
         .await
         .expect("archive running session");
     assert_eq!(archived.status, "running");
@@ -321,7 +325,7 @@ async fn archive_closes_running_interval_without_changing_status_and_is_idempote
     );
 
     let second = store
-        .archive_session(&workspace_id, &session_id, "test")
+        .authorized_archive_session(&access.as_access(), &session_id)
         .await
         .expect("repeat archive");
     assert_eq!(second.active_seconds, archived.active_seconds);
@@ -566,8 +570,9 @@ async fn multiagent_session_active_counts_union_not_thread_sum() {
         .active_since
         .expect("running child interval");
 
+    let access = shared_access(&workspace_id);
     let child = store
-        .archive_session_thread(&workspace_id, &session_id, &child_id, "test")
+        .authorized_archive_session_thread(&access.as_access(), &session_id, &child_id)
         .await
         .expect("archive child");
     assert_eq!(child.status, "terminated");
@@ -692,9 +697,11 @@ async fn concurrent_transitions_settle_active_interval_once() {
         .await
         .expect("second running interval");
     backdate_running_session(&store, &workspace_id, &session_id, 8).await;
+    let fixture = shared_access(&workspace_id);
+    let access = fixture.as_access();
     let (archive_a, archive_b) = tokio::join!(
-        store.archive_session(&workspace_id, &session_id, "test"),
-        store.archive_session(&workspace_id, &session_id, "test"),
+        store.authorized_archive_session(&access, &session_id),
+        store.authorized_archive_session(&access, &session_id),
     );
     let archive_a = archive_a.expect("archive a");
     let archive_b = archive_b.expect("archive b");
@@ -736,9 +743,10 @@ async fn active_accounting_is_workspace_scoped() {
             .await,
         Err(ma_store::StoreError::NotFound)
     ));
+    let other_access = shared_access(&other_workspace);
     assert!(matches!(
         store
-            .archive_session(&other_workspace, &session_id, "test")
+            .authorized_archive_session(&other_access.as_access(), &session_id)
             .await,
         Err(ma_store::StoreError::NotFound)
     ));

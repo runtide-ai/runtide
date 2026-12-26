@@ -8,6 +8,7 @@ use ma_api::ids::{IdPrefix, new_id};
 use ma_api::resources::{CreateAgentRequest, ListParams, UpdateAgentRequest, normalize_model};
 use ma_domain::AuthContext;
 use ma_store::agents::AgentUpdate;
+use ma_store::attribution::ResourceAttribution;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -63,6 +64,7 @@ pub(crate) async fn create(
         "skills": request.skills,
         "metadata": Value::Object(request.metadata),
         "multiagent": request.multiagent.unwrap_or(Value::Null),
+        "execution_identity": {"type": "service_account"},
     });
     let harnesses = &state.harnesses;
     let record = state
@@ -71,7 +73,7 @@ pub(crate) async fn create(
             &new_id(IdPrefix::Agent),
             context.workspace_id.as_str(),
             &config,
-            &actor(&context),
+            ResourceAttribution::from_context(&context),
             |harness_id, harness_version, cfg| {
                 validate_agent_harness_config(harnesses, harness_id, harness_version, cfg)
             },

@@ -6,7 +6,7 @@ use super::ConfigError;
 use super::load::LoadedConfig;
 use super::schema::spec_for_env;
 
-mod rows;
+pub(super) mod rows;
 
 use rows::build_rows;
 
@@ -15,14 +15,6 @@ fn display_config_file(loaded: &LoadedConfig) -> String {
         .config_file
         .as_ref()
         .map_or_else(|| "none".to_owned(), |path| path.display().to_string())
-}
-
-fn missing_list(names: &[(&'static str, bool)]) -> Vec<&'static str> {
-    names
-        .iter()
-        .filter(|(_, present)| !*present)
-        .map(|(name, _)| *name)
-        .collect()
 }
 
 fn explain_notes(loaded: &LoadedConfig) -> Vec<String> {
@@ -38,23 +30,19 @@ fn explain_notes(loaded: &LoadedConfig) -> Vec<String> {
                 .to_owned(),
         ),
     }
-    if config.kms_provider == "local" {
+    if config.storage.kms_provider == "local" {
         notes.push(
             "kms_provider=local is development-only; production requires MA_KMS_PROVIDER=vault with MA_VAULT_ADDR, MA_VAULT_TOKEN, and MA_VAULT_TRANSIT_KEY"
                 .to_owned(),
         );
-        if config.kms_master_key.is_none() {
+        if !config.storage.missing_kms_env_vars().is_empty() {
             notes.push(
                 "MA_KMS_MASTER_KEY (or `kms_master_key`) is required when MA_KMS_PROVIDER=local; startup fails without it"
                     .to_owned(),
             );
         }
     } else {
-        let missing = missing_list(&[
-            ("MA_VAULT_ADDR", config.vault_addr.is_some()),
-            ("MA_VAULT_TOKEN", config.vault_token.is_some()),
-            ("MA_VAULT_TRANSIT_KEY", config.vault_transit_key.is_some()),
-        ]);
+        let missing = config.storage.missing_kms_env_vars();
         if !missing.is_empty() {
             notes.push(format!(
                 "vault KMS is missing {}; set them in the environment or config file",
@@ -62,21 +50,13 @@ fn explain_notes(loaded: &LoadedConfig) -> Vec<String> {
             ));
         }
     }
-    if config.blob_backend == "local" {
+    if config.storage.blob_backend == "local" {
         notes.push(format!(
             "local blob backend stores objects under `{}`; ensure the directory exists and is writable by the server or set MA_BLOB_DIR",
-            config.blob_dir
+            config.storage.blob_dir
         ));
     } else {
-        let missing = missing_list(&[
-            ("MA_S3_ENDPOINT", config.s3_endpoint.is_some()),
-            ("MA_S3_BUCKET", config.s3_bucket.is_some()),
-            ("MA_S3_ACCESS_KEY_ID", config.s3_access_key_id.is_some()),
-            (
-                "MA_S3_SECRET_ACCESS_KEY",
-                config.s3_secret_access_key.is_some(),
-            ),
-        ]);
+        let missing = config.storage.missing_blob_env_vars();
         if !missing.is_empty() {
             notes.push(format!(
                 "s3 blob backend is missing {}; set them in the environment or config file",
@@ -85,7 +65,8 @@ fn explain_notes(loaded: &LoadedConfig) -> Vec<String> {
         }
     }
     if config
-        .model_providers
+        .providers
+        .profiles
         .iter()
         .any(|provider| provider.catalog.is_some())
     {
@@ -95,7 +76,8 @@ fn explain_notes(loaded: &LoadedConfig) -> Vec<String> {
         );
     }
     if !config
-        .model_providers
+        .providers
+        .profiles
         .iter()
         .any(|provider| provider.api_key.is_some())
     {
@@ -104,13 +86,13 @@ fn explain_notes(loaded: &LoadedConfig) -> Vec<String> {
                 .to_owned(),
         );
     }
-    if config.auto_migrate {
+    if config.database.auto_migrate {
         notes.push(
             "MA_AUTO_MIGRATE=true applies migrations at startup; use only in development and run `ma-server migrate` in production"
                 .to_owned(),
         );
     }
-    if config.deployment_profile == "production" {
+    if config.http.is_production() {
         notes.push(
             "production profile requires vault KMS, s3 blobs, https endpoints, MA_DATABASE_BACKGROUND_URL, and MA_AUTO_MIGRATE=false; run `ma-server doctor` for connectivity checks"
                 .to_owned(),

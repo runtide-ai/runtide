@@ -195,9 +195,12 @@ ARCH_ALLOWED_WORKSPACE_DEPS = {
     "ma-harness": ({"ma-api", "ma-domain", "ma-tls"}, set()),
     "ma-provider": ({"ma-harness"}, set()),
     "ma-worker": ({"ma-api", "ma-domain", "ma-tls"}, set()),
+    "ma-worker-launcher": ({"ma-api", "ma-domain", "ma-tls"}, set()),
     "ma-server": (
         {"ma-api", "ma-domain", "ma-tls", "ma-store", "ma-harness", "ma-provider"},
-        {"ma-worker"},
+        # ma-worker and ma-worker-launcher are test-only clients for the real
+        # server/worker and server/launcher HTTP contract suites.
+        {"ma-worker", "ma-worker-launcher"},
     ),
 }
 

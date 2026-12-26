@@ -244,6 +244,12 @@ impl ApiError {
         Self::RateLimit(message.into()).with_error_code(code)
     }
 
+    /// Builds a coded `503 api_error` for unavailable runtime state.
+    #[must_use]
+    pub fn unavailable_for_code(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Unavailable(message.into()).with_error_code(code)
+    }
+
     /// Serializes this error into the envelope returned to clients.
     pub fn envelope(&self) -> ErrorEnvelope {
         let details = match self {

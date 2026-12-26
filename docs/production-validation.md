@@ -60,6 +60,7 @@ rendering (`runtide.validateValues`) for equivalent invalid values.
 | Component | Setting | Required production value |
 | --- | --- | --- |
 | Server | `MA_DEPLOYMENT_PROFILE` | `production` |
+| Server | `MA_ISOLATION_PROFILE` | `workspace_shared` or the selected deployment profile (`owner_scoped` / `owner_scoped_strict`); startup compares it with the database marker and refuses a weaker profile without the explicit `--allow-isolation-profile-relaxation` flag |
 | Server | `MA_AUTO_MIGRATE` | `false` (migrations run separately or via chart hook) |
 | Server | `MA_KMS_PROVIDER` | `vault` |
 | Server | `MA_VAULT_ADDR` | `https://...` Vault Transit address |
@@ -236,6 +237,18 @@ bash scripts/validate-production-deployment.sh \
   --output evidence/validation-k8s-$(date -u +%Y%m%dT%H%M%SZ).txt
 ```
 
+`--server-url` (and the `scripts/upgrade-runtide.sh` canary probe) calls `GET /healthz` and
+`GET /readyz`. When the URL is the public ingress host, that ingress must route both `/healthz` and
+`/readyz`; the chart's default public Ingress paths now include `/v1`, `/user-profiles`, `/healthz`,
+and `/readyz` (not catch-all `/`) so these checks keep working without exposing `/metrics` or
+`/internal/launcher/**`. If the custom Ingress does not route health endpoints or you do not want
+them public, run the script/workflow against a `kubectl -n runtide port-forward svc/runtide 8080:8080`
+loopback HTTP URL (`http://127.0.0.1:8080` is accepted for local port-forward tunnels) and record
+that port-forward in the evidence. If worker auto-launch is enabled, also verify the production
+private HTTPS route backing `launcher.apiUrl` (only `/internal/launcher/**` to the server Service;
+not the public Ingress) with a bearer `/internal/launcher/snapshot?limit=1` request as described in
+[`helm.md`](helm.md); a public `/healthz` 200 does not prove that route.
+
 The script reads the chart-labeled Deployments, referenced ConfigMaps/Secrets, PDBs, Service
 endpoints, and effective container env/args. It checks:
 
@@ -372,7 +385,9 @@ The script enables `migrations.enabled=true` so the chart's pre-install/pre-upgr
 `ma-server migrate` with `MA_DATABASE_MIGRATE_URL` before Deployments roll, continuously probes
 `/healthz` and `/readyz` during the upgrade (default interval 1s, allowed failures `0`), waits for
 server and worker rollouts, verifies the migration Job succeeded and captures its logs, checks
-`readyReplicas >= 2` and at least two ready Service endpoints, and writes evidence.
+`readyReplicas >= 2` and at least two ready Service endpoints, and writes evidence. `--server-url`
+must reach `/healthz` and `/readyz`: use the ingress host with those paths routed (the chart default
+does) or a local `kubectl port-forward` loopback URL when public health endpoints are not exposed.
 
 Acceptance evidence for the upgrade run:
 

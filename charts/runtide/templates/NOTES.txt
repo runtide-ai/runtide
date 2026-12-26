@@ -9,8 +9,30 @@ Before starting pods:
   MA_WORKER_ENVIRONMENT_KEY (plus MA_KMS_MASTER_KEY only for the development profile
   with MA_KMS_PROVIDER=local). In the production profile the server/worker database,
   Vault token, and S3 credential keys are required and pods fail to start if absent.
+{{- if .Values.launcher.enabled }}
+  When launcher.enabled is true, add MA_WORKER_LAUNCH_CREDENTIAL holding EXACTLY ONE
+  plaintext ma_lau_... value (the launcher rejects sha256 digests and multi-line files);
+  it is mounted read-only and never rendered into a ConfigMap. The shared default key
+  cannot hold two lines for append-then-roll rotation: for zero-downtime rotation use
+  separate server.workerLaunch.credentialSecret.key and launcher.credentialSecret.key
+  entries (server key may hold old+new lines, launcher key exactly one plaintext line),
+  or accept a brief launcher stop/rotation window; see docs/helm.md and docs/upgrade.md.
+{{- else if .Values.server.workerLaunch.enabled }}
+  When server.workerLaunch.enabled is true, add MA_WORKER_LAUNCH_CREDENTIAL holding one
+  plaintext ma_lau_... value or sha256:<64 hex> digest per line; it is mounted read-only
+  and never rendered into a ConfigMap.
+{{- end }}
 {{- else }}
 - secrets.create is true: verify every non-empty secret key in values is populated.
+{{- if .Values.launcher.enabled }}
+  Set values.secrets.values.MA_WORKER_LAUNCH_CREDENTIAL to EXACTLY ONE plaintext ma_lau_...
+  value (the launcher rejects sha256 digests and multi-line files); the shared default key
+  cannot hold two lines for append-then-roll rotation (use separate server/launcher keys or
+  accept a brief stop/rotation window; see docs/helm.md).
+{{- else if .Values.server.workerLaunch.enabled }}
+  Set values.secrets.values.MA_WORKER_LAUNCH_CREDENTIAL to one plaintext ma_lau_... value or
+  sha256:<64 hex> digest per line.
+{{- end }}
 {{- end }}
 - Set worker.environmentId to an environment id (env_...) and set worker.serverUrl.
 - Run `ma-server migrate` as a pre-deploy step with the same database/KMS settings,
@@ -19,6 +41,34 @@ Before starting pods:
   sandbox provider, and an https worker.serverUrl. When the runtime daemon runs on the node,
   enable worker.runtimeSocket and use a matching hostPath work root owned by 10001:10001
   (`hostPathType: Directory`).
+{{- if .Values.server.workerLaunch.enabled }}
+- Environment worker auto-launch is enabled on the server (default profile
+  {{ .Values.server.workerLaunch.defaultProfile | quote }}). Ensure the launcher profile set
+  includes that profile and the mounted credential Secret key is populated.
+{{- end }}
+{{- if .Values.launcher.enabled }}
+- The worker launcher is enabled with {{ .Values.launcher.replicaCount }} replica(s). Keep every
+  replica's launcher.profiles identical and ensure they include
+  {{ .Values.server.workerLaunch.defaultProfile | quote }}; each replica needs a writable
+  workRoot volume ({{ .Values.launcher.workRoot | quote }}). Do not route /internal/launcher/**
+  through the public Ingress or edge; NetworkPolicy is L3/L4 only.
+{{- if eq .Values.deploymentProfile "production" }}
+- REQUIRED private launcher route: launcher.apiUrl is
+  {{ include "runtide.launcherApiUrl" . | quote }}. It must be a reachable PRIVATE HTTPS
+  route/gateway (VPN/private LB) that forwards ONLY /internal/launcher/** to the server
+  Service. The chart does not create this route; it must NOT be the public Ingress host
+  (server.publicBaseUrl is public), and a 200 from the public server /healthz does not prove
+  launcher reachability. Verify from the launcher network with a bearer credential against
+  /internal/launcher/snapshot?limit=1 (200 JSON expected; see docs/helm.md).
+{{- end }}
+- Roll the server and launcher Deployments after changing the credential Secret because the
+  credential is read at startup; do not rely on append-then-roll with the shared default key
+  for the launcher (it requires exactly one line).
+{{- end }}
+{{- if and .Values.server.workerLaunch.enabled (not .Values.launcher.enabled) }}
+- WARNING: server.workerLaunch.enabled is true but launcher.enabled is false; no in-cluster
+  launcher will claim launches unless an external launcher client is configured.
+{{- end }}
 {{- if not .Values.worker.environmentId }}
 - WARNING: worker.environmentId is empty; the worker will fail validation until set.
 {{- end }}

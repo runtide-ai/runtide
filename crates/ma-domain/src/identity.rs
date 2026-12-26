@@ -279,6 +279,48 @@ pub enum ErrorCode {
     OwnerBootstrapRequired,
     /// Per-user user-level request rate limit exceeded.
     UserRateLimited,
+    /// The local isolation profile is weaker than the database marker.
+    IsolationProfileStale,
+    /// The isolation profile marker state cannot be confirmed.
+    IsolationProfileUnavailable,
+    /// Visible resource lacks the `share` action for share management or transfer.
+    ResourceNotShared,
+    /// Ordinary member is not eligible to claim an owner-null resource.
+    ClaimNotAllowed,
+    /// Grant grantee is malformed, unknown, or not active in the Workspace.
+    InvalidGrantee,
+    /// Grant role reference is unknown or unsupported for the resource type or grantee.
+    InvalidRoleRef,
+    /// Grant expiry timestamp is malformed or not in the future.
+    InvalidExpiresAt,
+    /// Active grant limit per resource or grantee was exceeded.
+    GrantLimitExceeded,
+    /// `workspace_members` grants are forbidden on owned resources in the strict profile.
+    WorkspaceMembersGrantForbidden,
+    /// Ownership management requires an owned resource; claim the resource first.
+    ResourceNotOwned,
+    /// Claim was attempted on an already owned or orphaned resource.
+    ResourceAlreadyOwned,
+    /// Transfer target is malformed, inactive, or ineligible.
+    InvalidTransferTarget,
+    /// Worker auto-launch is disabled in this deployment.
+    WorkerLaunchDisabled,
+    /// Requested worker desired state is not `running` or `stopped`.
+    WorkerDesiredStateInvalid,
+    /// Launcher profile name is malformed.
+    WorkerProfileInvalid,
+    /// Per-Workspace active auto-launched worker cap reached.
+    WorkerActiveQuotaExceeded,
+    /// Global launch request queue bound reached.
+    WorkerLaunchQueueFull,
+    /// Worker launch churn rate lane rejected the request.
+    WorkerLaunchRateLimited,
+    /// Worker launch admission lock timed out; retryable.
+    WorkerLaunchContended,
+    /// Worker retry requested while desired state is stopped.
+    WorkerDesiredStopped,
+    /// The target Environment is archived.
+    EnvironmentArchived,
 }
 
 impl ErrorCode {
@@ -299,6 +341,27 @@ impl ErrorCode {
             Self::OwnerInvitationNotAllowed => "owner_invitation_not_allowed",
             Self::OwnerBootstrapRequired => "owner_bootstrap_required",
             Self::UserRateLimited => "user_rate_limited",
+            Self::IsolationProfileStale => "isolation_profile_stale",
+            Self::IsolationProfileUnavailable => "isolation_profile_unavailable",
+            Self::ResourceNotShared => "resource_not_shared",
+            Self::ClaimNotAllowed => "claim_not_allowed",
+            Self::InvalidGrantee => "invalid_grantee",
+            Self::InvalidRoleRef => "invalid_role_ref",
+            Self::InvalidExpiresAt => "invalid_expires_at",
+            Self::GrantLimitExceeded => "grant_limit_exceeded",
+            Self::WorkspaceMembersGrantForbidden => "workspace_members_grant_forbidden",
+            Self::ResourceNotOwned => "resource_not_owned",
+            Self::ResourceAlreadyOwned => "resource_already_owned",
+            Self::InvalidTransferTarget => "invalid_transfer_target",
+            Self::WorkerLaunchDisabled => "worker_launch_disabled",
+            Self::WorkerDesiredStateInvalid => "worker_desired_state_invalid",
+            Self::WorkerProfileInvalid => "worker_profile_invalid",
+            Self::WorkerActiveQuotaExceeded => "worker_active_quota_exceeded",
+            Self::WorkerLaunchQueueFull => "worker_launch_queue_full",
+            Self::WorkerLaunchRateLimited => "worker_launch_rate_limited",
+            Self::WorkerLaunchContended => "worker_launch_contended",
+            Self::WorkerDesiredStopped => "worker_desired_stopped",
+            Self::EnvironmentArchived => "environment_archived",
         }
     }
 }

@@ -421,6 +421,22 @@ impl Store {
         .bind(principal_id)
         .execute(&mut *tx)
         .await?;
+        let actor_user_id = crate::sharing::actor_user_id(
+            &mut tx,
+            &workspace_id,
+            authority.principal_id.as_deref(),
+        )
+        .await?;
+        crate::sharing::revoke_grants_for_removed_principal_tx(
+            self,
+            &mut tx,
+            &workspace_id,
+            principal_id,
+            authority.principal_id.as_deref(),
+            actor_user_id.as_deref(),
+            &authority.audit_actor,
+        )
+        .await?;
         self.append_audit_with_details(
             &mut tx,
             &workspace_id,

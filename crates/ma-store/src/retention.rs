@@ -40,6 +40,8 @@ pub const DEFAULT_SESSION_TOKEN_RETENTION_DAYS: i64 = 7;
 /// deleted regardless of age. Retention must exceed the longest running work
 /// lifetime and stopping grace so recent run history remains queryable.
 pub const DEFAULT_ENVIRONMENT_WORK_RETENTION_DAYS: i64 = 30;
+/// Default retention in days for terminal non-current launches and revoked launch credentials.
+pub const DEFAULT_WORKER_LAUNCH_HISTORY_RETENTION_DAYS: i64 = 30;
 /// Default rows considered per bounded retention/tombstone batch.
 pub const DEFAULT_RETENTION_BATCH: i64 = 100;
 /// Default maximum attempts before a tombstone stops being claimed.
@@ -63,6 +65,8 @@ pub struct RetentionPolicy {
     pub session_token_days: i64,
     /// Days after terminal state before stopped work rows are deleted.
     pub environment_work_days: i64,
+    /// Days after terminal state before terminal non-current launches and revoked launch credentials are deleted.
+    pub worker_launch_history_days: i64,
 }
 
 impl Default for RetentionPolicy {
@@ -74,6 +78,7 @@ impl Default for RetentionPolicy {
             environment_work_worker_days: DEFAULT_ENVIRONMENT_WORK_WORKER_RETENTION_DAYS,
             session_token_days: DEFAULT_SESSION_TOKEN_RETENTION_DAYS,
             environment_work_days: DEFAULT_ENVIRONMENT_WORK_RETENTION_DAYS,
+            worker_launch_history_days: DEFAULT_WORKER_LAUNCH_HISTORY_RETENTION_DAYS,
         }
     }
 }
@@ -84,6 +89,8 @@ impl RetentionPolicy {
     #[must_use]
     pub fn from_overrides(overrides: &Value) -> Self {
         let defaults = Self::default();
+        let launch_key = "worker_launch_history_days";
+        let launch = override_days(overrides, launch_key, defaults.worker_launch_history_days);
         Self {
             session_metadata_days: override_days(
                 overrides,
@@ -111,6 +118,7 @@ impl RetentionPolicy {
                 "environment_work_days",
                 defaults.environment_work_days,
             ),
+            worker_launch_history_days: launch,
         }
     }
 }
@@ -141,6 +149,12 @@ pub struct RetentionSweepResult {
     pub session_tokens_deleted: u64,
     /// Terminal (`stopped`) `environment_work` rows deleted.
     pub terminal_work_deleted: u64,
+    /// Terminal non-current launch rows deleted.
+    pub worker_launches_deleted: u64,
+    /// Revoked launch-bound environment credentials deleted.
+    pub worker_launch_credentials_deleted: u64,
+    /// Expired worker launch rate-lane windows deleted.
+    pub worker_rate_lane_windows_deleted: u64,
 }
 
 impl RetentionSweepResult {
@@ -154,6 +168,9 @@ impl RetentionSweepResult {
             && self.work_workers_deleted == 0
             && self.session_tokens_deleted == 0
             && self.terminal_work_deleted == 0
+            && self.worker_launches_deleted == 0
+            && self.worker_launch_credentials_deleted == 0
+            && self.worker_rate_lane_windows_deleted == 0
     }
 }
 
@@ -320,6 +337,14 @@ impl Store {
             "session_events" => {
                 Self::ensure_session_retention_eligible_tx(tx, &row.workspace_id, &row.resource_id)
                     .await?;
+                crate::outbox_lock::lock_event_outbox_rows_tx(
+                    tx,
+                    crate::outbox_lock::OutboxRowsLock::Session {
+                        workspace_id: &row.workspace_id,
+                        session_id: &row.resource_id,
+                    },
+                )
+                .await?;
                 sqlx::query("DELETE FROM event_outbox WHERE workspace_id = $1 AND session_id = $2")
                     .bind(&row.workspace_id)
                     .bind(&row.resource_id)
@@ -336,6 +361,14 @@ impl Store {
             "session" => {
                 Self::ensure_session_retention_eligible_tx(tx, &row.workspace_id, &row.resource_id)
                     .await?;
+                crate::outbox_lock::lock_event_outbox_rows_tx(
+                    tx,
+                    crate::outbox_lock::OutboxRowsLock::Session {
+                        workspace_id: &row.workspace_id,
+                        session_id: &row.resource_id,
+                    },
+                )
+                .await?;
                 sqlx::query("DELETE FROM event_outbox WHERE workspace_id = $1 AND session_id = $2")
                     .bind(&row.workspace_id)
                     .bind(&row.resource_id)
@@ -413,6 +446,13 @@ impl Store {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+            crate::outbox_lock::lock_event_outbox_rows_tx(
+                &mut tx,
+                crate::outbox_lock::OutboxRowsLock::TombstonedSessionRows {
+                    workspace_id: &workspace_id,
+                },
+            )
+            .await?;
             sqlx::query(
                 "DELETE FROM event_outbox AS o \
                  USING deletion_tombstones AS t \

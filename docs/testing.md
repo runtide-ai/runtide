@@ -82,6 +82,78 @@ container image build/scan, and secrets scan) still require PR CI before merge.
   state preservation, oldest-first batch limits, idempotent repeats, per-workspace policy
   overrides, index/EXPLAIN plan checks, and forced-RLS workspace scope);
   `crates/ma-server/tests/retention_lifecycle.rs` covers the HTTP lifecycle.
+- `crates/ma-store/tests/operations/worker_launch/` covers Environment worker launch storage and
+  the state machine against real PostgreSQL: migrations 0062–0064 schema/CHECK/index/auth-function/
+  grant assertions and forced workspace plus launcher-plane RLS (including launcher-lane
+  read-only presence and manual-key invisibility); desired-state CRUD, equivalence, profile
+  supersede, and concurrent writers; claim/lease/reclaim/release and stale-token fencing;
+  deterministic backoff, failure threshold, retry, and persisted counters; launch-credential
+  presence attribution, labels, manual-vs-auto isolation, failed-launch revival (both cleanup
+  holder orderings driven by explicit row locks), presence expiry sweeps, cleanup-only claims and
+  blocked replacements; environment/workspace archive gates and delete cascades; per-Workspace
+  and global admission caps, shared advisory-lock contention, concurrent claims, and churn
+  rate-lane isolation; launch credential issue/rotate/revoke; and bounded retention of launch
+  history, revoked launch credentials, rate-lane windows, and idle presence rows. Time-dependent
+  cases backdate explicit timestamps rather than sleeping. `crates/ma-domain/tests/ip_global/worker_launch.rs`
+  covers the domain launch types and deterministic backoff curve offline. The extension HTTP
+  contract lives in `crates/ma-server/tests/extended_resources/worker_launch*.rs`: literal route and
+  method contract, exact `worker-desired-state`/`worker-status` response keys, strict body and
+  profile validation, `Idempotency-Key` replay and key-reuse conflict, disabled write routes,
+  environment-key/session-token rejection, cross-Workspace and unknown Environment `404`s,
+  environment/workspace archive conflicts, observed-worker and launch projection fields,
+  `capabilities.worker_launch`, `max_active_workers` admin limits, desired-state audit rows,
+  concurrent revision serialization, per-Workspace active caps and slot reuse, global queue bound
+  in a dedicated temporary database, idempotent and failed-launch retry admission/counter clearing,
+  and the churn rate lane across environment create/delete, desired-state, and retry writes
+  (including another Workspace's independence and explicit timestamp backdating for window
+  rollover). `crates/ma-server/src/config/tests/worker_launch.rs` covers defaults, bounds,
+  lease clamping and the lease >= 2 * presence startup cross-check offline;
+  `crates/ma-server/src/config/tests/worker_launch_credentials.rs` covers launcher credential
+  plaintext/`sha256` parsing, stable labels, duplicate/malformed/empty rejection, file mode
+  `0600`/symlink/regular-file checks, constant-time digest comparison over every accepted digest,
+  source precedence, startup validation, and secret-redacted `config check`/doctor output. The
+  internal launcher HTTP tests live in `crates/ma-server/tests/extended_resources/launcher_api*.rs`:
+  closed operation set and method contract, `ma_lau_`/Workspace/session credential separation,
+  missing/malformed content type and strict bodies, disabled-plane `launch_disabled`, `no-store`
+  headers, claim limit clamp and lease identity, claim→credential issue/rotate→report→snapshot
+  flows with cache/presence semantics, lease loss/reclaim/expiry fencing, `unknown_profile`
+  terminal cleanup over `stopped` and `failed` rows, failure backoff threshold, snapshot
+  pagination/cursor/limit clamp, global-cap headroom, doctor stuck-launch stats, `/metrics`
+  counters/gauges (including claim/report-derived transition and backoff metrics), and a restricted
+  non-superuser application-role test asserting the launcher lane sees only its five RLS policies
+  (manual keys invisible, presence read-only, no Environment or audit reads). The background
+  presence-sweep loop is not wired in this build, so `runtide_worker_launch_presence_expired_total`
+  and its test trigger are deferred with that wiring; doctor's Workspaces-at-cap statistic is also
+  deferred because the launcher-lane RLS cannot read `workspace_limits`.
+- `crates/ma-worker-launcher` tests (`cargo test -p ma-worker-launcher --locked`) are offline and
+  deterministic, driving time with explicit `OffsetDateTime` values and sequencing concurrency with
+  channels or queued fakes rather than sleeping. They cover configuration precedence (`--config`,
+  `MA_LAUNCHER_*`, file, defaults), profile and placeholder validation (including
+  `production` + `local` rejection and credential argv/env rejection), plaintext
+  credential-file parsing and `0600`/symlink/regular-file checks, deterministic placeholder
+  rendering and label safety, `local-process` and `external-spec` providers against stub
+  executables (labels, argv, no shell, inspect/remove/list), the reconcile loop (claims, credential
+  issue/rotation, lease renewal cadence, adoption, backoff timers, cleanup-only reports, lease
+  loss, shutdown release), reaper complete-snapshot paging/bounds and incomplete-snapshot skips,
+  startup work-root adoption and unknown-directory retention, probe `/healthz`/`/metrics`, and
+  internal client request/response mapping against a scripted HTTP server.
+- The real server/launcher contract test lives in
+  `crates/ma-server/tests/extended_resources/launcher_contract.rs` and uses `ma-worker-launcher` as
+  a dev-dependency only. It serves the real axum router on a loopback listener and drives the real
+  `LauncherClient`: `PUT` desired state → internal claim → credential issue → `worker_started`
+  report → snapshot → launch-credential `work.poll` with `anthropic-worker-id` →
+  `worker-status`/snapshot `online` → `progress`. The isolated temporary database keeps the flow
+  independent of other suites.
+
+Launcher and server/launcher contract commands:
+
+```sh
+cargo test -p ma-worker-launcher --locked
+cargo test -p ma-server --test extended_resources launcher
+cargo test -p ma-server --test extended_resources launcher_contract
+cargo test -p ma-server --test extended_resources worker_launch
+cargo test -p ma-server --lib config::tests::worker_launch
+```
 
 ## Identity and workspace test gates
 
@@ -95,11 +167,18 @@ through `MA_DATABASE_URL` and fails with an explicit message when it is missing;
 | Offline lint, docs, and hygiene | `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --all-features -- -D warnings`; `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`; `bash scripts/check-doc-drift.sh`; `bash scripts/check-test-hygiene.sh`; `bash scripts/check-license-headers.sh`; `bash scripts/check-env-example.sh`; `python3 scripts/check-dependency-hygiene.py` | No database or network; formatting, lints, rustdoc, documentation drift, test placement, headers, documented environment variables, and dependency hygiene. `make check` bundles these with the local test mode. |
 | Tenancy foundation | `cargo test -p ma-store --test tenancy_foundation` | Real PostgreSQL; migration `0054`-`0056` schema/backfill/reconciliation, first-login identity resolution creating only a global user (no workspace/principal), old-JIT-absent and `0056` cutover checks, global-table privilege boundary, forced RLS on workspace-owned tables, membership/invitation/owner guards, security-definer grants, and failure/rollback paths. |
 | Identity RBAC and admin flows | `cargo test -p ma-server --test identity_rbac` | Real PostgreSQL; OIDC/human identity behavior, Workspace selection and membership enforcement, owner-only archive endpoint audit/idempotence and archived access-gate/invitation precedence matrix, deterministic archive vs new-session/turn/work/member-role-invitation write races, invitation/member/admin routes (including invitation idempotency rejection), owner-role immutability, scope/capability checks, audit behavior, and rate/idempotency contract for identity routes. |
+| Worker launch extension and launcher API | `cargo test -p ma-server --test extended_resources worker_launch`; `cargo test -p ma-server --test extended_resources launcher`; `cargo test -p ma-server --lib config::tests::worker_launch` | Real PostgreSQL for the three extension routes (exact response fields, idempotency replay, validation/error codes, auth rejection, workspace isolation, archive gates, status/observed-worker projection, capabilities, admin `max_active_workers`, audit, concurrency, admission caps/queue/retry/churn rate lane and window rollover) and the internal `/internal/launcher/**` routes (closed operation set, bearer separation, lease/credential/report/snapshot flows, cleanup claims, snapshot cursor/limit, restricted-role launcher-lane RLS negatives, metrics, and doctor stuck-launch stats); offline config defaults/bounds/lease clamp/cross-variable ratio and launcher credential file/constant-time parsing tests. |
 | Archived worker and scheduler behavior | `cargo test -p ma-server --test work_queue_credentials`; `cargo test -p ma-server --test deployments` | Real PostgreSQL; archived environment-key poll HTTP `200` JSON `null` without long-poll, in-flight ack/heartbeat/stop/session-token tool results, denied new work/harness claims, and skipped scheduled deployment runs with continued pending-run sweep. |
 | OIDC identity scope | `cargo test -p ma-store --test oidc_identity_scope` | Real PostgreSQL; migration `0021` workspace-scoped legacy OIDC lookup isolation and existing-mapping retention. |
 | Extended resources secret issuance | `cargo test -p ma-server --test extended_resources secret_issuance` | Real PostgreSQL; secret-issuance idempotency rejection and behavior for tunnel token reveal/rotate, user-profile enrollment URLs, and environment-key issuance routes. |
 | User-profile enrollment consumption | `cargo test -p ma-server --test extended_resources user_profile_enrollment` | Real PostgreSQL; public GET/POST enrollment consumption without API credentials, no-store headers and pre-auth limiting, uniform `404 not_found_error` for malformed/unknown/expired/archived/consumed tokens, atomic concurrent completion, completion audit rows, and unchanged profile/trust grants. |
 | Dream executor | `cargo test -p ma-server --test extended_resources dream` | Real PostgreSQL; scripted provider routes verify pending→running→completed with a new `/dream.md` output memory store, audit and usage ledger rows, bounded memory-store/session inputs and truncation, missing/archived input failures, empty/oversized output failures, provider retry exhaustion, workspace budget short-circuit, lease renewal/reclaim/exhaustion and stale-generation fencing, cancel and workspace-archive races without orphan output, and workspace isolation. |
+| Dream execution authorization and derived ownership | `cargo test -p ma-store --test operations dream_execution_authz`; `cargo test -p ma-server --test identity_rbac dream_`; `cargo test -p ma-server --test deployments run_ownership`; `cargo test -p ma-server --test extended_resources dream_` | Real PostgreSQL; Dream create `view` authorization across the three profiles (owner, non-owner, role and `workspace_members` grants, service account, admin override/break-glass, 404 versus 403, archived visibility-first rejection, and no Dream row on failure); executor creator re-check for a revoked grant, removed membership, disabled human and service creators, creator-null over owner-null versus owned inputs, revocation checked before input validation, zero model resolutions/usage/output, `dream_authorization_failed` plus `authorization_revoked` audit in the fenced terminal transaction, and in-flight completion after a passing re-check; Dream output memory stores inherit the Dream owner and creator (including owner-null and post-transfer) and deployment run sessions inherit the deployment owner and creator for manual and scheduled runs with owner-scoped 404 and owner-null stability; stale/unavailable isolation marker guards skip claims and leave Dreams pending, and a claimed lease abandons without input reads/model calls until the guard matches again. |
+| Isolation profile marker | `cargo test -p ma-store --test operations isolation_profile` | Real PostgreSQL; first-start insert, equal no-op, monotonic tightening, refusal to weaken without the flag, explicit relaxation with `previous_profile`/`relaxed_at`/`recorded_at`, concurrent startups never regressing the marker, restored-marker startup comparison, and runtime-role access across workspace contexts. |
+ | Isolation profile guard and context | `cargo test -p ma-server --lib isolation`; `cargo test -p ma-server --test identity_rbac isolation_profile` | Deterministic injected-time guard tests for matched, immediate stale, immediate weaker-marker unavailable, single-failure grace, two failures, 15-second grace, and success recovery; real PostgreSQL HTTP tests for protected/503 coded responses, `/readyz`/`/healthz`/`/metrics`, context capabilities, and env-key/session-token/public-enrollment exemptions. A guard constructed without a heartbeat is initially matched only for the 15-second grace window; long-running tests that expect protected requests to stay healthy should refresh it with a matched observation. |
+| Structured authorization audit | `cargo test -p ma-store --test operations authorization_audit` | Real PostgreSQL; legacy rows readable with null structured columns and `success` outcome, structured allow/deny rows with all columns populated independently of `details`, transaction writes, and workspace isolation. |
+| Resource sharing, transfer, and claim | `cargo test -p ma-store --test operations authorization_sharing`; `cargo test -p ma-server --test identity_rbac sharing_` | Real PostgreSQL; grant limits (64 per resource, 256 per grantee) enforced before insert with no side effects, concurrent creations serialized by the Workspace row lock, grantee-revocation and orphaned-resource-enumeration query plans, and HTTP coverage of the five literal share/transfer/claim prefixes: idempotent `PUT`, role change, idempotent `DELETE` with re-grant, owner-null share view with `claim` capability, transfer keeping creator attribution and grants, claim and orphan rules, every registered `error_code`, grant/transfer/claim/member-removal audit, `owner_scoped` admin override, `owner_scoped_strict` break-glass and `workspace_members` refusal, archived-Workspace precedence, and the `sharing` capability block per profile. |
+| Owner-scoped privacy resource authorization | `cargo test -p ma-domain --test ip_global authorization`; `cargo test -p ma-store --test operations authorization_sessions_files`; `cargo test -p ma-store --test operations authorization_memory_dreams_deployments`; `cargo test -p ma-server --test identity_rbac authorization`; `cargo test -p ma-server --test sessions_events`; `cargo test -p ma-server --test api_resources`; `cargo test -p ma-server --test extended_resources dream`; `cargo test -p ma-server --test deployments` | Real PostgreSQL; policy `explain`/`list_access` reasons and `decide` consistency; subjects (owner, same-Workspace member roles, service account, human-bound and OIDC principals, `workspace_members` and built-in role grantees, `owner_scoped` implicit admin override, `owner_scoped_strict` break-glass valid/invalid headers, cross-Workspace, removed member, legacy canonical service key, viewer owner RBAC denial) across all three profiles; list set filtering with cursor/limit pagination on the filtered set; bypass negatives for session events, SSE open/replay/`Last-Event-ID`, threads and thread streams, session resources, file metadata/content, memory stores/memories/versions, dreams, deployments, and deployment runs; `404` vs `403` semantics; same-transaction grant revocation on archive/delete; structured audit coverage for override, break-glass, grant allow, visible denial, list audit once per request with filter context, and no audits for owner self, owner-null normal access, or invisible `404`; `EXPLAIN` owner list indexes for sessions, files, memory stores, dreams, deployments, and deployment-run joins, grant lookup/active unique index, grant grantee index for revocation, and no full scan of privacy tables for scoped lists; raw Dream executor and deployment scheduler regressions. |
 
 The `tenancy_foundation` suite includes the migration, role/grant, RLS, concurrency, invitation,
 membership, owner-guard, old-JIT-absent, and `0056` cutover coverage listed in
@@ -107,6 +186,20 @@ membership, owner-guard, old-JIT-absent, and `0056` cutover coverage listed in
 archived access matrix, and deterministic archive/write races; `work_queue_credentials` and
 `deployments` cover archived worker polling/in-flight settlement and scheduler skipping; and
 `oidc_identity_scope` covers the legacy migration `0021` workspace-scoped OIDC mapping isolation.
+Session mount, attachment isolation, and artifact ownership coverage runs with
+`cargo test -p ma-store --test operations authorization_session_artifacts`,
+`cargo test -p ma-server --test identity_rbac authorization` (which includes the `session_mounts`,
+`mount_audit`, `deployment_mounts`, `session_attach_auth`, `session_attachment_reads`, and
+`worker_invariants` modules), plus `sessions_events` and `deployments` for mount CRUD and
+deployment run regressions. These real-PostgreSQL tests cover session create and attach target
+authorization across profiles (file/read-only memory `view`, writable memory `use`, roles,
+`workspace_members`, service accounts, admin override, strict break-glass, cross-Workspace
+`404`/`403`, archived/duplicate/mixed inputs, and no side effects on failure), target audit rows,
+deployment resource configuration targets, shared-session attachment filtering and `404` with
+immediate grant changes and embedded session responses, session artifact ownership inheritance
+(owner, owner-null, non-owner invisibility, worker actor never owning), shared memory-store write
+owner stability, and worker/session-token allowlist, raw hydration, git-credential, and
+environment-key queue invariance across all three profiles.
 Keep the migration and role tests on real PostgreSQL; unit mocks are not evidence for RLS,
 SECURITY DEFINER grants, or concurrent locking.
 Record fresh-schema and upgrade/backfill results, the `0054`-`0056` migration order/checksum

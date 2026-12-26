@@ -3,17 +3,17 @@
 //! Deployment run list and get endpoints.
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
-use ma_api::ApiError;
-use ma_domain::AuthContext;
+use axum::extract::{Path, State};
+use ma_api::{ApiError, format_timestamp};
 use ma_store::deployments::{DeploymentRunListFilters, DeploymentRunRow};
-use serde_json::Value;
+use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::authz::PrivacyRead;
 use crate::error::{ApiFailure, ApiResult};
 use crate::extract::ApiRawQuery;
-use crate::handlers::{list_body_nullable_next, parse_timestamp_param, require_read};
+use crate::handlers::{list_body_nullable_next, parse_timestamp_param};
 use crate::middleware::{decode_cursor, encode_page_cursor};
 use crate::render;
 use crate::state::AppState;
@@ -74,10 +74,9 @@ fn split_run_page(
 /// `GET /v1/deployment_runs`
 pub(crate) async fn list(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyRead(caller): PrivacyRead,
     ApiRawQuery(query): ApiRawQuery,
 ) -> ApiResult<Json<Value>> {
-    require_read(&context)?;
     let mut limit = None;
     let mut page = None;
     let mut filters = DeploymentRunListFilters::default();
@@ -111,9 +110,25 @@ pub(crate) async fn list(
     let (after_created_at, after_id) = decode_composite_cursor(page.as_deref())?;
     filters.after_created_at = after_created_at;
     filters.after_id = after_id;
+    let audit_details = caller.is_owner_scoped().then(|| {
+        json!({
+            "operation": "deployment_run_list",
+            "deployment_id": filters.deployment_id,
+            "trigger_type": filters.trigger_type,
+            "has_error": filters.has_error,
+            "created_gte": filters.created_gte.map(format_timestamp),
+            "created_gt": filters.created_gt.map(format_timestamp),
+            "created_lte": filters.created_lte.map(format_timestamp),
+            "created_lt": filters.created_lt.map(format_timestamp),
+            "after_created_at": filters.after_created_at.map(format_timestamp),
+            "after_id": filters.after_id,
+            "limit": limit,
+        })
+    });
+    let access = caller.access();
     let rows = state
         .store
-        .list_deployment_runs(context.workspace_id.as_str(), &filters, limit + 1)
+        .authorized_list_deployment_runs(&access, &filters, limit + 1, audit_details.as_ref())
         .await?;
     let (rows, next_page) = split_run_page(rows, limit);
     let data = rows.iter().map(render::deployment_run).collect();
@@ -123,13 +138,13 @@ pub(crate) async fn list(
 /// `GET /v1/deployment_runs/{deployment_run_id}`
 pub(crate) async fn get(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyRead(caller): PrivacyRead,
     Path(deployment_run_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_read(&context)?;
+    let access = caller.access();
     let row = state
         .store
-        .get_deployment_run(context.workspace_id.as_str(), &deployment_run_id)
+        .authorized_get_deployment_run(&access, &deployment_run_id)
         .await?;
     Ok(Json(render::deployment_run(&row)))
 }

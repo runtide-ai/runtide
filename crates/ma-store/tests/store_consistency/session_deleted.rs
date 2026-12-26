@@ -57,16 +57,17 @@ async fn delete_session_emits_canonical_sentinel_and_rejects_later_writes() {
         thread_id: None,
         outcome: None,
     };
+    let access = shared_access(&workspace_id);
     assert!(matches!(
         store
-            .delete_session_with_event(&workspace_id, &session_id, &invalid_event, "test")
+            .authorized_delete_session_with_event(&access.as_access(), &session_id, &invalid_event)
             .await,
         Err(StoreError::Invalid(_))
     ));
     assert!(store.get_session(&workspace_id, &session_id).await.is_ok());
 
     let deleted = store
-        .delete_session(&workspace_id, &session_id, "test")
+        .authorized_delete_session(&access.as_access(), &session_id)
         .await
         .expect("delete session");
     assert_eq!(deleted, session_id);
@@ -139,7 +140,7 @@ async fn delete_session_emits_canonical_sentinel_and_rejects_later_writes() {
 
     assert!(matches!(
         store
-            .delete_session(&workspace_id, &session_id, "test")
+            .authorized_delete_session(&access.as_access(), &session_id)
             .await,
         Err(StoreError::NotFound)
     ));
@@ -206,8 +207,9 @@ async fn delete_terminated_session_emits_high_seq_sentinel() {
     .fetch_one(store.pool())
     .await
     .expect("max seq");
+    let access = shared_access(&workspace_id);
     store
-        .delete_session(&workspace_id, &session_id, "test")
+        .authorized_delete_session(&access.as_access(), &session_id)
         .await
         .expect("delete terminated session");
     let seq: i64 = sqlx::query_scalar(
@@ -242,8 +244,10 @@ async fn delete_session_serializes_with_concurrent_append() {
         thread_id: None,
         outcome: None,
     };
+    let fixture = shared_access(&workspace_id);
+    let access = fixture.as_access();
     let (deleted, appended) = tokio::join!(
-        store.delete_session(&workspace_id, &session_id, "test"),
+        store.authorized_delete_session(&access, &session_id),
         store.append_events(
             &workspace_id,
             &session_id,

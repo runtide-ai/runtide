@@ -7,8 +7,8 @@ use serde_json::{Map, Value, json};
 
 use crate::error::ApiError;
 use crate::resources::{
-    normalize_model, validate_agent_mcp_references, validate_mcp_servers, validate_skills,
-    validate_tools,
+    normalize_model, validate_agent_mcp_references, validate_async_tools,
+    validate_execution_identity, validate_mcp_servers, validate_skills, validate_tools,
 };
 
 /// Maximum metadata pairs on a session.
@@ -217,7 +217,6 @@ pub fn parse_agent_reference(value: &Value) -> Result<AgentReference, ApiError> 
 
 /// Validated session resource parameters.
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct SessionResourceParams {
     /// Resource type: `file`, `memory_store`, or `github_repository`.
     #[serde(rename = "type")]
@@ -246,6 +245,11 @@ pub struct SessionResourceParams {
     /// Optional branch or commit checkout.
     #[serde(default)]
     pub checkout: Option<Value>,
+    /// Extra unknown fields captured so unsupported resource types fail with a
+    /// clear `resource type ... is not supported` message while supported types
+    /// still reject unknown keys.
+    #[serde(flatten, default)]
+    pub extra: Map<String, Value>,
 }
 
 impl std::fmt::Debug for SessionResourceParams {
@@ -316,6 +320,21 @@ fn validate_github_url(url: &str) -> Result<(), ApiError> {
 impl SessionResourceParams {
     /// Validates the resource parameters against its discriminated shape.
     pub fn validate(&self) -> Result<(), ApiError> {
+        if !matches!(
+            self.kind.as_str(),
+            "file" | "memory_store" | "github_repository"
+        ) {
+            return Err(invalid(format!(
+                "resource type {:?} is not supported",
+                self.kind
+            )));
+        }
+        if let Some(key) = self.extra.keys().next() {
+            return Err(invalid(format!(
+                "unknown field {key:?} for {} resource",
+                self.kind
+            )));
+        }
         match self.kind.as_str() {
             "file" => {
                 if self.memory_store_id.is_some()
@@ -464,6 +483,12 @@ pub struct CreateSessionRequest {
     /// Initial events (`user.message` / `user.define_outcome`).
     #[serde(default)]
     pub initial_events: Option<Vec<Value>>,
+    /// Optional execution identity (`service_account` or `null`).
+    #[serde(default)]
+    pub execution_identity: Option<Value>,
+    /// Optional async tools toggle (`disabled` or `null`; `enabled` is rejected).
+    #[serde(default)]
+    pub async_tools: Option<Value>,
 }
 
 impl CreateSessionRequest {
@@ -512,6 +537,8 @@ impl CreateSessionRequest {
                 }
             }
         }
+        validate_execution_identity(self.execution_identity.as_ref(), "execution_identity")?;
+        validate_async_tools(self.async_tools.as_ref(), "async_tools")?;
         Ok(())
     }
 }
@@ -566,6 +593,12 @@ pub struct UpdateSessionRequest {
     /// Mid-session agent tools/mcp_servers update.
     #[serde(default)]
     pub agent: Present<Value>,
+    /// Optional execution identity (`service_account` or `null`).
+    #[serde(default)]
+    pub execution_identity: Present<Value>,
+    /// Optional async tools toggle (`disabled` or `null`; `enabled` is rejected).
+    #[serde(default)]
+    pub async_tools: Present<Value>,
 }
 
 /// Validated update-session changes.
@@ -643,6 +676,15 @@ impl UpdateSessionRequest {
             if let Some(servers) = servers {
                 update.mcp_servers = Some(servers.clone());
             }
+        }
+        if self.execution_identity.present {
+            validate_execution_identity(
+                self.execution_identity.value.as_ref(),
+                "execution_identity",
+            )?;
+        }
+        if self.async_tools.present {
+            validate_async_tools(self.async_tools.value.as_ref(), "async_tools")?;
         }
         Ok(update)
     }

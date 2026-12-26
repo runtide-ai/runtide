@@ -702,3 +702,99 @@ fn extended_resource_identifier_prefixes_match_pinned_examples() {
         assert!(new_id(prefix).starts_with(expected));
     }
 }
+
+#[test]
+fn launcher_wire_types_reject_unknown_fields_and_round_trip_timestamps() {
+    use ma_api::launcher::{ClaimsRequestBody, ReportResponseWire, parse_timestamp};
+
+    let parsed: ClaimsRequestBody =
+        serde_json::from_str(r#"{"limit": 18446744073709551615, "lease_owner": "l1"}"#)
+            .expect("parse claims");
+    assert_eq!(parsed.limit, Some(i64::MAX));
+    assert_eq!(parsed.lease_owner.as_deref(), Some("l1"));
+
+    assert!(serde_json::from_str::<ClaimsRequestBody>(r#"{"extra": 1}"#).is_err());
+    assert!(serde_json::from_str::<ClaimsRequestBody>(r#"{"limit": 1.5}"#).is_err());
+
+    let ts = parse_timestamp("2026-12-26T10:00:00Z").expect("ts");
+    let response = ReportResponseWire {
+        state: "provisioning".to_owned(),
+        attempt_count: 1,
+        consecutive_failures: 0,
+        next_attempt_at: None,
+        lease_ttl_seconds: 60,
+        lease_expires_at: Some(ts),
+        lease_generation: 1,
+        cleanup_required: false,
+        last_error_code: None,
+        last_error_message: None,
+    };
+    let encoded = serde_json::to_value(&response).expect("encode");
+    assert_eq!(encoded["lease_expires_at"], "2026-12-26T10:00:00.000Z");
+    assert!(encoded["next_attempt_at"].is_null());
+    let decoded: ReportResponseWire = serde_json::from_value(encoded).expect("decode");
+    assert_eq!(decoded, response);
+}
+
+#[test]
+fn launcher_wire_debug_output_redacts_plaintext_secrets() {
+    use ma_api::launcher::{
+        ClaimedLaunchWire, CredentialRequestBody, CredentialResponseWire, ReportRequestBody,
+        parse_timestamp,
+    };
+    let ts = parse_timestamp("2026-12-26T10:00:00Z").expect("ts");
+    let report = ReportRequestBody {
+        lease_token: "ma_lau_lease_secret".to_owned(),
+        event: "worker_started".to_owned(),
+        worker_id: Some("worker-1".to_owned()),
+        provider_ref: None,
+        error_code: None,
+        error_message: None,
+    };
+    let request = CredentialRequestBody {
+        lease_token: "ma_lau_lease_secret".to_owned(),
+        worker_id: Some("worker-1".to_owned()),
+        rotate: Some(false),
+    };
+    let claimed = ClaimedLaunchWire {
+        launch_request_id: "launch_1".to_owned(),
+        workspace_id: "ws_1".to_owned(),
+        environment_id: "env_1".to_owned(),
+        revision: 1,
+        profile: "default".to_owned(),
+        state: "provisioning".to_owned(),
+        cleanup_only: false,
+        worker_id: None,
+        provider_ref: None,
+        lease_token: "ma_lau_lease_secret".to_owned(),
+        lease_owner: Some("launcher-1".to_owned()),
+        lease_generation: 1,
+        lease_ttl_seconds: 60,
+        lease_expires_at: Some(ts),
+        next_attempt_at: None,
+        attempt_count: 1,
+        consecutive_failures: 0,
+        last_error_code: None,
+        last_error_message: None,
+        credential_active: false,
+        labels: std::collections::BTreeMap::new(),
+    };
+    let response = CredentialResponseWire {
+        launch_request_id: "launch_1".to_owned(),
+        credential_id: "launchcred_1".to_owned(),
+        environment_key: "ma_env_worker_secret".to_owned(),
+        environment_id: "env_1".to_owned(),
+        revoked_credential_id: None,
+        issued_at: ts,
+    };
+    for rendered in [
+        format!("{report:?}"),
+        format!("{request:?}"),
+        format!("{claimed:?}"),
+        format!("{response:?}"),
+    ] {
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(!rendered.contains("ma_lau_lease_secret"), "{rendered}");
+        assert!(!rendered.contains("ma_env_worker_secret"), "{rendered}");
+    }
+}

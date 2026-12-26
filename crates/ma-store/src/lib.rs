@@ -10,8 +10,10 @@
 
 pub mod agents;
 mod api_key_writes;
+pub mod attribution;
 pub mod audit;
 pub mod authority;
+pub mod authorization;
 pub mod blob;
 pub mod dek;
 pub mod deployments;
@@ -25,6 +27,7 @@ pub mod identity;
 pub mod identity_global;
 pub mod invitation;
 mod invitation_lifecycle;
+pub mod isolation;
 pub mod kms;
 pub mod membership;
 pub mod memory;
@@ -32,15 +35,20 @@ mod memory_tx;
 mod mutation_guard;
 mod notifications;
 pub mod outbox;
+mod outbox_lock;
 mod pagination;
 mod pool_config;
 mod previews;
 pub mod principal;
 mod principal_writes;
+pub mod resource_access;
+mod resource_audit;
+mod resource_gate;
 pub mod retention;
 pub mod rls;
 mod schema;
 pub mod sessions;
+pub mod sharing;
 pub mod skills;
 mod store_error;
 pub mod tunnels;
@@ -48,6 +56,7 @@ pub mod usage;
 pub mod user_profiles;
 pub mod vaults;
 pub mod work;
+pub mod worker_launch;
 mod workspace_limits_cache;
 
 pub use workspace_limits_cache::{

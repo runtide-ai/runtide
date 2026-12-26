@@ -41,7 +41,7 @@
   "crates/ma-store/src/kms.rs": 298,
   "crates/ma-store/src/lib.rs": 2,
   "crates/ma-store/src/notifications.rs": 25,
-  "crates/ma-store/src/outbox.rs": 55,
+  "crates/ma-store/src/outbox.rs": 2,
   "crates/ma-store/src/previews.rs": 75,
   "crates/ma-store/src/retention.rs": 32,
   "crates/ma-store/src/rls.rs": 20,

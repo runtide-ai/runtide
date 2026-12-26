@@ -1098,9 +1098,8 @@ async fn deployment_scheduler_fires_dedupes_and_auto_pauses() {
         .set_workspace_limits(
             &server.workspace_id,
             WorkspaceLimitsUpdate {
-                requests_per_minute: None,
-                monthly_token_budget: None,
                 max_active_sessions: Some(0),
+                ..Default::default()
             },
             "test",
         )

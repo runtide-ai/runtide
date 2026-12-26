@@ -31,6 +31,8 @@ async fn debug_redacts_secret_bearing_dependencies() {
         oauth_runtime: OAuthRuntimeConfig::default(),
         harnesses: Arc::new(HarnessRegistry::new()),
         runtime_settings_defaults: RuntimeSettings::default(),
+        isolation_guard: Arc::new(IsolationGuard::default()),
+        worker_launch: WorkerLaunchConfig::default(),
     };
     let debug = format!("{state:?}");
     for secret in [

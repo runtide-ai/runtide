@@ -3,187 +3,41 @@
 //! Deployment endpoints.
 
 use axum::Json;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Path, State};
 use ma_api::ApiError;
 use ma_api::ids::{IdPrefix, new_id};
 use ma_api::resources::{CreateDeploymentRequest, UpdateDeploymentRequest, parse_deployment_agent};
-use ma_api::sessions::SessionResourceParams;
-use ma_domain::AuthContext;
-use ma_store::deployments::{
-    DeploymentListFilters, DeploymentResourceSecretInput, DeploymentUpdate, NewDeployment,
-};
+use ma_store::deployments::{DeploymentListFilters, DeploymentUpdate, NewDeployment};
 use serde_json::{Value, json};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
+use crate::authz::{PrivacyRead, PrivacyWrite};
 use crate::error::{ApiFailure, ApiResult};
 use crate::extract::{ApiJson, ApiRawQuery};
-use crate::handlers::{
-    actor, list_body_nullable_next, page_limit, parse_timestamp_param, require_read, require_write,
-};
-use crate::middleware::{decode_cursor, encode_page_cursor};
+use crate::handlers::session_resources::to_store_input;
+use crate::handlers::{list_body_nullable_next, page_limit, parse_timestamp_param};
 use crate::render;
 use crate::state::AppState;
 
-fn parse_bool(value: &str, field: &str) -> Result<bool, ApiFailure> {
-    match value {
-        "true" | "1" => Ok(true),
-        "false" | "0" => Ok(false),
-        _ => Err(ApiFailure(ApiError::InvalidRequest(format!(
-            "{field} must be a boolean"
-        )))),
-    }
-}
+mod support;
 
-fn invalid(message: impl Into<String>) -> ApiFailure {
-    ApiFailure(ApiError::InvalidRequest(message.into()))
-}
-
-fn cursor_timestamp(value: OffsetDateTime) -> String {
-    value
-        .format(&Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
-}
-
-fn decode_composite_cursor(
-    page: Option<&str>,
-) -> Result<(Option<OffsetDateTime>, Option<String>), ApiFailure> {
-    let Some(raw) = decode_cursor(page)? else {
-        return Ok((None, None));
-    };
-    let Some((timestamp, id)) = raw.split_once('|') else {
-        return Err(invalid("invalid page cursor"));
-    };
-    if id.is_empty() {
-        return Err(invalid("invalid page cursor"));
-    }
-    let created_at =
-        OffsetDateTime::parse(timestamp, &Rfc3339).map_err(|_| invalid("invalid page cursor"))?;
-    Ok((Some(created_at), Some(id.to_owned())))
-}
-
-fn split_deployment_page<T>(
-    mut rows: Vec<T>,
-    limit: i64,
-    key_of: impl Fn(&T) -> (OffsetDateTime, &str),
-) -> (Vec<T>, Option<String>) {
-    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
-    if rows.len() > limit_usize {
-        rows.truncate(limit_usize);
-        let next = rows.last().map(|row| {
-            let (created_at, id) = key_of(row);
-            encode_page_cursor(&format!("{}|{id}", cursor_timestamp(created_at)))
-        });
-        (rows, next)
-    } else {
-        (rows, None)
-    }
-}
-
-fn to_secret_inputs(pairs: Vec<(i32, String)>) -> Vec<DeploymentResourceSecretInput> {
-    pairs
-        .into_iter()
-        .map(|(resource_index, token)| DeploymentResourceSecretInput {
-            resource_index,
-            token,
-        })
-        .collect()
-}
-
-async fn resolve_agent(
-    state: &AppState,
-    workspace_id: &str,
-    selector: &ma_api::resources::DeploymentAgentSelector,
-) -> ApiResult<(String, i32)> {
-    let record = match selector.version {
-        Some(version) => {
-            state
-                .store
-                .get_agent_version(workspace_id, &selector.id, version)
-                .await?
-        }
-        None => state.store.get_agent(workspace_id, &selector.id).await?,
-    };
-    if record.archived_at.is_some() {
-        return Err(invalid("agent is archived"));
-    }
-    Ok((record.id, record.version))
-}
-
-async fn validate_environment(
-    state: &AppState,
-    workspace_id: &str,
-    environment_id: &str,
-) -> ApiResult<()> {
-    let row = state
-        .store
-        .get_environment(workspace_id, environment_id)
-        .await?;
-    if row.archived_at.is_some() {
-        return Err(invalid("environment is archived"));
-    }
-    Ok(())
-}
-
-async fn validate_vaults(
-    state: &AppState,
-    workspace_id: &str,
-    vault_ids: &[String],
-) -> ApiResult<()> {
-    for vault_id in vault_ids {
-        let row = state.store.get_vault(workspace_id, vault_id).await?;
-        if row.archived_at.is_some() {
-            return Err(invalid(format!("vault {vault_id} is archived")));
-        }
-    }
-    Ok(())
-}
-
-async fn validate_resource_dependencies(
-    state: &AppState,
-    workspace_id: &str,
-    resources: &[SessionResourceParams],
-) -> ApiResult<()> {
-    for resource in resources {
-        match resource.kind.as_str() {
-            "file" => {
-                let file_id = resource
-                    .file_id
-                    .as_deref()
-                    .ok_or_else(|| invalid("file_id is required"))?;
-                let _ = state.store.get_file(workspace_id, file_id).await?;
-            }
-            "memory_store" => {
-                let store_id = resource
-                    .memory_store_id
-                    .as_deref()
-                    .ok_or_else(|| invalid("memory_store_id is required"))?;
-                let row = state.store.get_memory_store(workspace_id, store_id).await?;
-                if row.archived_at.is_some() {
-                    return Err(invalid(format!("memory store {store_id} is archived")));
-                }
-            }
-            "github_repository" => {}
-            other => return Err(invalid(format!("resource type {other:?} is not supported"))),
-        }
-    }
-    Ok(())
-}
+use support::{
+    decode_composite_cursor, invalid, parse_bool, resolve_agent, split_deployment_page,
+    to_secret_inputs, validate_environment, validate_vaults,
+};
 
 /// `POST /v1/deployments`
 pub(crate) async fn create(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyWrite(caller): PrivacyWrite,
     ApiJson(request): ApiJson<CreateDeploymentRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_write(&context)?;
     request.validate()?;
-    let workspace_id = context.workspace_id.as_str();
+    let workspace_id = caller.workspace_id();
     let selector = parse_deployment_agent(&request.agent)?;
     let (agent_id, agent_version) = resolve_agent(&state, workspace_id, &selector).await?;
     validate_environment(&state, workspace_id, &request.environment_id).await?;
     validate_vaults(&state, workspace_id, &request.vault_ids).await?;
-    validate_resource_dependencies(&state, workspace_id, &request.resources).await?;
+    let resource_inputs: Vec<_> = request.resources.iter().map(to_store_input).collect();
     let input = NewDeployment {
         name: request.name.clone(),
         description: request.description.clone(),
@@ -200,14 +54,16 @@ pub(crate) async fn create(
             .map(|schedule| (schedule.expression.clone(), schedule.timezone.clone())),
         resource_secrets: to_secret_inputs(request.resource_secrets()),
     };
+    let access = caller.access();
     let row = state
         .store
-        .create_deployment(
+        .authorized_create_deployment(
+            &access,
             &new_id(IdPrefix::Deployment),
-            workspace_id,
             &input,
+            &resource_inputs,
             state.kms.as_ref(),
-            &actor(&context),
+            caller.attribution(),
         )
         .await?;
     Ok(Json(render::deployment(&row)))
@@ -216,10 +72,9 @@ pub(crate) async fn create(
 /// `GET /v1/deployments`
 pub(crate) async fn list(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyRead(caller): PrivacyRead,
     ApiRawQuery(query): ApiRawQuery,
 ) -> ApiResult<Json<Value>> {
-    require_read(&context)?;
     let mut limit = None;
     let mut page = None;
     let mut filters = DeploymentListFilters::default();
@@ -264,9 +119,23 @@ pub(crate) async fn list(
     let (after_created_at, after_id) = decode_composite_cursor(page.as_deref())?;
     filters.after_created_at = after_created_at;
     filters.after_id = after_id;
+    let audit_details = caller.is_owner_scoped().then(|| {
+        json!({
+            "operation": "list",
+            "include_archived": filters.include_archived,
+            "agent_id": filters.agent_id,
+            "status": filters.status,
+            "created_gte": filters.created_gte.map(ma_api::format_timestamp),
+            "created_lte": filters.created_lte.map(ma_api::format_timestamp),
+            "after_created_at": filters.after_created_at.map(ma_api::format_timestamp),
+            "after_id": filters.after_id,
+            "limit": limit,
+        })
+    });
+    let access = caller.access();
     let rows = state
         .store
-        .list_deployments(context.workspace_id.as_str(), &filters, limit + 1)
+        .authorized_list_deployments(&access, &filters, limit + 1, audit_details.as_ref())
         .await?;
     let (rows, next_page) =
         split_deployment_page(rows, limit, |row| (row.created_at, row.id.as_str()));
@@ -277,13 +146,13 @@ pub(crate) async fn list(
 /// `GET /v1/deployments/{deployment_id}`
 pub(crate) async fn get(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyRead(caller): PrivacyRead,
     Path(deployment_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_read(&context)?;
+    let access = caller.access();
     let row = state
         .store
-        .get_deployment(context.workspace_id.as_str(), &deployment_id)
+        .authorized_get_deployment(&access, &deployment_id)
         .await?;
     Ok(Json(render::deployment(&row)))
 }
@@ -291,14 +160,14 @@ pub(crate) async fn get(
 /// `POST /v1/deployments/{deployment_id}`
 pub(crate) async fn update(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyWrite(caller): PrivacyWrite,
     Path(deployment_id): Path<String>,
     ApiJson(request): ApiJson<UpdateDeploymentRequest>,
 ) -> ApiResult<Json<Value>> {
-    require_write(&context)?;
     request.validate()?;
-    let workspace_id = context.workspace_id.as_str();
+    let workspace_id = caller.workspace_id();
     let mut update = DeploymentUpdate::default();
+    let mut resource_targets = Vec::new();
     if request.name.present {
         update.name = request.name.value.clone();
     }
@@ -343,7 +212,7 @@ pub(crate) async fn update(
     if request.resources.present {
         match &request.resources.value {
             Some(resources) => {
-                validate_resource_dependencies(&state, workspace_id, resources).await?;
+                resource_targets = resources.iter().map(to_store_input).collect();
                 update.resources = Some((
                     Value::Array(request.resource_configs().unwrap_or_default()),
                     to_secret_inputs(request.resource_secrets()),
@@ -364,14 +233,15 @@ pub(crate) async fn update(
                 .map(|schedule| (schedule.expression.clone(), schedule.timezone.clone())),
         );
     }
+    let access = caller.access();
     let row = state
         .store
-        .update_deployment(
-            workspace_id,
+        .authorized_update_deployment(
+            &access,
             &deployment_id,
             &update,
+            &resource_targets,
             state.kms.as_ref(),
-            &actor(&context),
         )
         .await?;
     Ok(Json(render::deployment(&row)))
@@ -380,17 +250,13 @@ pub(crate) async fn update(
 /// `POST /v1/deployments/{deployment_id}/archive`
 pub(crate) async fn archive(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyWrite(caller): PrivacyWrite,
     Path(deployment_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_write(&context)?;
+    let access = caller.access();
     let row = state
         .store
-        .archive_deployment(
-            context.workspace_id.as_str(),
-            &deployment_id,
-            &actor(&context),
-        )
+        .authorized_archive_deployment(&access, &deployment_id)
         .await?;
     Ok(Json(render::deployment(&row)))
 }
@@ -398,17 +264,13 @@ pub(crate) async fn archive(
 /// `POST /v1/deployments/{deployment_id}/pause`
 pub(crate) async fn pause(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyWrite(caller): PrivacyWrite,
     Path(deployment_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_write(&context)?;
+    let access = caller.access();
     let row = state
         .store
-        .pause_deployment(
-            context.workspace_id.as_str(),
-            &deployment_id,
-            &actor(&context),
-        )
+        .authorized_pause_deployment(&access, &deployment_id)
         .await?;
     Ok(Json(render::deployment(&row)))
 }
@@ -416,17 +278,13 @@ pub(crate) async fn pause(
 /// `POST /v1/deployments/{deployment_id}/unpause`
 pub(crate) async fn unpause(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyWrite(caller): PrivacyWrite,
     Path(deployment_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_write(&context)?;
+    let access = caller.access();
     let row = state
         .store
-        .unpause_deployment(
-            context.workspace_id.as_str(),
-            &deployment_id,
-            &actor(&context),
-        )
+        .authorized_unpause_deployment(&access, &deployment_id)
         .await?;
     Ok(Json(render::deployment(&row)))
 }
@@ -434,24 +292,15 @@ pub(crate) async fn unpause(
 /// `POST /v1/deployments/{deployment_id}/run`
 pub(crate) async fn run(
     State(state): State<AppState>,
-    Extension(context): Extension<AuthContext>,
+    PrivacyWrite(caller): PrivacyWrite,
     Path(deployment_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    require_write(&context)?;
-    let workspace_id = context.workspace_id.as_str();
-    let deployment = state
-        .store
-        .get_deployment(workspace_id, &deployment_id)
-        .await?;
-    if deployment.archived_at.is_some() || deployment.status != "active" {
-        return Err(ApiFailure(ApiError::Conflict(format!(
-            "Deployment {deployment_id} is not active"
-        ))));
-    }
+    let workspace_id = caller.workspace_id();
     let run_id = new_id(IdPrefix::DeploymentRun);
-    let pending = state
+    let access = caller.access();
+    let (deployment, pending) = state
         .store
-        .begin_manual_deployment_run(workspace_id, &deployment_id, &run_id, deployment.revision)
+        .authorized_begin_manual_deployment_run(&access, &deployment_id, &run_id)
         .await?;
     let finalized = crate::deployments::execute_deployment_run(
         &state.store,
@@ -459,7 +308,7 @@ pub(crate) async fn run(
         workspace_id,
         &deployment,
         &pending,
-        &actor(&context),
+        caller.actor(),
     )
     .await?;
     Ok(Json(render::deployment_run(&finalized)))

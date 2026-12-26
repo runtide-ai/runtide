@@ -96,7 +96,7 @@ async fn create_two_server_agent(
 async fn primary_thread_id(server: &TestServer, session_id: &str) -> String {
     server
         .store
-        .list_session_threads(&server.workspace_id, session_id, None, 1)
+        .list_session_threads(&server.workspace_id, session_id, &[], None, 1)
         .await
         .expect("session threads")
         .into_iter()

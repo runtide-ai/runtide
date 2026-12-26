@@ -49,7 +49,12 @@ that full RTO evidence also covers blob restore, KMS recovery, and service valid
 
 - **Postgres database**: workspaces, credentials hashes, resources, events, outbox and retention
   state, deletion tombstones, work queue, harness state, audit rows, idempotency cache, and
-  `_sqlx_migrations`. Dump and restore the whole database, not individual workspace-owned tables.
+  `_sqlx_migrations`. Environment worker auto-launch state is ordinary database state and is
+  restored with the same dump: `environment_worker_desired_state`, `environment_worker_launches`,
+  `workspace_rate_lane_windows`, launch-bound `environment_keys` rows (including
+  `launch_request_id` and revocation timestamps), presence attribution/label columns on
+  `environment_work_workers`, and `workspace_limits.max_active_workers`. Dump and restore the whole
+  database, not individual workspace-owned tables.
 - **Encryption key material**: the `MA_KMS_MASTER_KEY` value used with the local KMS (development)
   or the production Vault Transit configuration and key metadata. Workspace data encryption keys
   (DEKs) are stored wrapped in Postgres; losing the master key makes encrypted vault credentials
@@ -61,14 +66,30 @@ that full RTO evidence also covers blob restore, KMS recovery, and service valid
   `MA_BLOB_BACKEND=s3`. Files and skill zip bundles are referenced by database rows. Enable bucket
   versioning or keep an independent blob backup copy so blob recovery can be paired with a chosen
   database recovery point.
+- **Deployment isolation profile marker**: `deployment_isolation_profile` is a single deployment-global
+  row (no workspace id, no RLS) installed by migration `0061`; it is part of database state and must
+  be preserved with the rest of the database. It records the effective `MA_ISOLATION_PROFILE`
+  (`workspace_shared`, `owner_scoped`, or `owner_scoped_strict`), `previous_profile`, `recorded_at`,
+  and, after an explicit relaxation, `relaxed_at`. A restored backup or PITR snapshot restores the
+  marker as database fact: if the restored marker is stricter than the started server's
+  `MA_ISOLATION_PROFILE`, startup refuses unless the explicit
+  `--allow-isolation-profile-relaxation` serve flag is supplied, and the marker is never silently
+  regressed. Profile relaxation metadata lives in the marker and structured operational logs, not
+  in the workspace-scoped `audit_log`.
 - **Deletion tombstones**: `deletion_tombstones` rows present in a dump are replayed by the restore
   script and `ma-server replay-tombstones` (including deleting matching `session_deleted_events`
   sentinels). A dump taken before a later deletion does not contain that deletion's tombstone, so
   restoring it can resurrect rows deleted after the snapshot. To cover post-snapshot deletions,
   restore to a point after the deletion (PITR) or reconcile against an operator-held tombstone
   export; keep tombstones current before relying on a logical snapshot for deletion guarantees.
-- **Deployment configuration**: the environment values needed to start the server. Do not copy
-  `.env` into backups.
+- **Deployment configuration**: the environment values needed to start the server and any
+  launcher. Do not copy `.env` into backups. Launcher credentials (`ma_lau_...`) are deployment
+  configuration, not database state: `ma-server` stores only startup-loaded SHA-256 digests in
+  memory and `ma-worker-launcher` reads a plaintext mode-`0600`-or-stricter file, so neither
+  credential nor profile TOML is restored by a database restore; keep the server credential file
+  and launcher credential file (or Helm Secret) paired with the deployment and rotate them through
+  their own procedure. The launcher work root (`/var/lib/runtide/launcher`) is local transient
+  state and is not backed up.
 
 ## Complete backup sets
 
@@ -275,6 +296,14 @@ scripts/restore-postgres.sh \
 - `PG_DOCKER_CONTAINER=<container>` uses `docker exec` for `pg_restore`/`psql` when local tools are
   unavailable.
 
+Before restoring the database, stop every launcher (for example scale the launcher Deployment to
+zero) if provider resources must stay still, and keep it stopped until the database restore and
+server startup checks pass. A restored database resumes reconciliation when the launcher starts;
+desired state and launch history are authoritative over any in-flight local action or work-root
+file. Remove or clean the launcher work root only after confirming provider resources can be
+rediscovered (for example via `external-spec` `list_args`); the launcher's startup recovery and
+complete-snapshot reaper otherwise adopt live rows and stop stale ones.
+
 After restoring the database:
 
 1. Restore the matching blob copy into the configured `MA_BLOB_DIR` or target S3 bucket. Blob
@@ -298,6 +327,19 @@ After restoring the database:
    - session event listing and SSE tail (`?replay=1`) return the expected history;
    - a vault credential metadata read succeeds and a known credential-backed operation works,
      confirming the restored KMS key can unwrap the workspace DEK.
+
+   For worker auto-launch, verify the restored desired/launch rows through
+   `GET /v1/runtide/environments/{id}/worker-status` and, only after confirming the server's
+   credential file matches the launcher's (or the shared Helm Secret), start the launcher and
+   watch `/healthz` and lease/claim activity. Restoring a dump or PITR point from before a launch
+   credential or launcher credential rotation can resurrect previously revoked launch-bound
+   environment keys, exactly as it resurrects revoked API keys; rotate those environment keys with
+   `DELETE /v1/runtide/admin/environments/{id}/keys/{key_id}` (or `worker-retry` where
+   appropriate) and rotate the launcher credential file before resuming launcher traffic. The
+   server's accepted credential file does not need to change for restored launch keys;
+   `environment_keys` rows carry only hashes and metadata, while the plaintext `ma_lau_...`
+   credential lives in deployment configuration and must be rotated if it may have been exposed
+   or its old hash is no longer in the server file.
 
 ## Deletion tombstone replay
 
@@ -475,9 +517,13 @@ resources.
 ## Rolling back
 
 Migrations are append-only and not auto-reversed. To return to an earlier schema, stop the server,
-restore the matching database dump and blob copy from before the upgrade into a new target
-database, verify the restore, switch the server to the restored target, and start the earlier
-binary with the same KMS configuration; do not attempt to downgrade a live database in place.
+worker, and any launcher, restore the matching database dump and blob copy from before the upgrade
+into a new target database, verify the restore, switch the server to the restored target, and start
+the earlier binary with the same KMS configuration; do not attempt to downgrade a live database in
+place. A server binary rollback that leaves the `0062`-`0064` schema in place is non-destructive:
+desired rows are inert, no launcher claims occur, and existing launch-bound environment keys keep
+working as ordinary environment keys; deleting the new tables loses launch history and credential
+attribution.
 
 ## Remaining production infrastructure work
 

@@ -26,7 +26,7 @@ impl WebRuntime {
     pub(super) async fn fetch(
         &self,
         input: &Value,
-        limits: WebExecutionLimits,
+        limits: &WebExecutionLimits,
     ) -> Result<Vec<Value>, WebToolError> {
         let raw = input
             .get("url")
@@ -72,11 +72,18 @@ impl WebRuntime {
     async fn fetch_with_redirects(
         &self,
         start: Url,
-        limits: WebExecutionLimits,
+        limits: &WebExecutionLimits,
     ) -> Result<FetchedPage, WebToolError> {
         let mut current = start;
         let mut redirects = 0usize;
         loop {
+            let host = current.host_str().unwrap_or_default();
+            if !limits.domain_filter.allows_host(host) {
+                return Err(WebToolError::new(
+                    WebToolErrorCode::UrlNotAllowed,
+                    "target domain is not allowed by tool configuration",
+                ));
+            }
             let target = self.resolve_target(&current, limits.timeout).await?;
             let client = self.build_client(&target, limits.timeout)?;
             let mut response = client

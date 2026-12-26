@@ -6,15 +6,16 @@ use std::path::PathBuf;
 use super::super::file::ConfigFile;
 use super::super::load::build_loaded_config;
 use super::super::*;
+use super::env_consts::*;
 use super::lookup;
 
 #[test]
 fn thinking_content_defaults_to_disabled_with_default_limit() {
     let config = Config::from_source(lookup(&[(ENV_DATABASE_URL, "postgres://db/runtide")]))
         .expect("config");
-    assert!(!config.thinking_content_enabled);
+    assert!(!config.harness.thinking_content_enabled);
     assert_eq!(
-        config.thinking_content_max_bytes,
+        config.harness.thinking_content_max_bytes,
         DEFAULT_THINKING_CONTENT_MAX_BYTES
     );
     assert_eq!(
@@ -33,8 +34,8 @@ fn thinking_content_parses_enabled_and_bounded_limits() {
             (ENV_THINKING_CONTENT_MAX_BYTES, "1024"),
         ]))
         .expect("config");
-        assert!(config.thinking_content_enabled, "{enabled}");
-        assert_eq!(config.thinking_content_max_bytes, 1024);
+        assert!(config.harness.thinking_content_enabled, "{enabled}");
+        assert_eq!(config.harness.thinking_content_max_bytes, 1024);
         assert_eq!(
             config.thinking_content_policy(),
             ma_harness::ThinkingContentPolicy {
@@ -49,7 +50,7 @@ fn thinking_content_parses_enabled_and_bounded_limits() {
             (ENV_THINKING_CONTENT_ENABLED, disabled),
         ]))
         .expect("config");
-        assert!(!config.thinking_content_enabled, "{disabled}");
+        assert!(!config.harness.thinking_content_enabled, "{disabled}");
     }
     let max = Config::from_source(lookup(&[
         (ENV_DATABASE_URL, "postgres://db/runtide"),
@@ -57,13 +58,13 @@ fn thinking_content_parses_enabled_and_bounded_limits() {
         (ENV_THINKING_CONTENT_MAX_BYTES, "1048576"),
     ]))
     .expect("max limit config");
-    assert_eq!(max.thinking_content_max_bytes, 1_048_576);
+    assert_eq!(max.harness.thinking_content_max_bytes, 1_048_576);
     let minimal = Config::from_source(lookup(&[
         (ENV_DATABASE_URL, "postgres://db/runtide"),
         (ENV_THINKING_CONTENT_MAX_BYTES, "1024"),
     ]))
     .expect("min limit config");
-    assert_eq!(minimal.thinking_content_max_bytes, 1024);
+    assert_eq!(minimal.harness.thinking_content_max_bytes, 1024);
 }
 
 #[test]
@@ -99,7 +100,7 @@ fn thinking_content_rejects_invalid_switch_and_out_of_range_limit() {
     }
     let mut config = Config::from_source(lookup(&[(ENV_DATABASE_URL, "postgres://db/runtide")]))
         .expect("config");
-    config.thinking_content_max_bytes = 512;
+    config.harness.thinking_content_max_bytes = 512;
     let error = config.validate_runtime().expect_err("startup range check");
     assert!(matches!(
         error,
@@ -119,8 +120,8 @@ fn thinking_content_config_file_keys_and_report_load() {
     .expect("config file");
     let loaded =
         build_loaded_config(Some(config_file), ValueSource::File, |_| None).expect("loaded config");
-    assert!(loaded.config.thinking_content_enabled);
-    assert_eq!(loaded.config.thinking_content_max_bytes, 2048);
+    assert!(loaded.config.harness.thinking_content_enabled);
+    assert_eq!(loaded.config.harness.thinking_content_max_bytes, 2048);
     assert_eq!(loaded.source("thinking_content_enabled"), ValueSource::File);
     assert_eq!(
         loaded.source("thinking_content_max_bytes"),

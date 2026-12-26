@@ -125,17 +125,171 @@ Migrations are append-only and have no automatic down migrations.
    has a protocol change that requires strict server-before-worker ordering, upgrade the server
    image/values first, wait for `/readyz` and rollout completion, then roll the worker.
 
-Migrations `0024`-`0042`, `0059`-`0060` create or drop indexes with `CONCURRENTLY` in single-statement
-`-- no-transaction` files; run one migrator at a time because a second migrator waiting on the
-advisory lock can deadlock with a concurrent index build. If a concurrent index migration fails,
-inspect `pg_index.indisvalid`, remove any invalid index with `DROP INDEX CONCURRENTLY`, and re-run
-`ma-server migrate` (create migrations omit `IF NOT EXISTS` so invalid leftovers fail loudly);
-migration versions are append-only and have no down migrations. Migrations `0039` and `0043`-`0046` drop
-constraints with a brief metadata-only `ACCESS EXCLUSIVE` table lock, split into small table groups;
-apply them in a low-traffic window.
+Migrations `0024`-`0042`, `0059`-`0060`, and `0063`-`0064` create or drop indexes with `CONCURRENTLY`
+in single-statement `-- no-transaction` files; run one migrator at a time because a second migrator
+waiting on the advisory lock can deadlock with a concurrent index build. If a concurrent index
+migration fails, inspect `pg_index.indisvalid`, remove any invalid index with `DROP INDEX
+CONCURRENTLY`, and re-run `ma-server migrate` (create migrations omit `IF NOT EXISTS` so invalid
+leftovers fail loudly); migration versions are append-only and have no down migrations.
+
+Environment worker auto-launch migrations `0062`-`0064` are expand-only and compatible with the
+previous server binary: `0062` adds the desired-state/launch/churn-lane tables, nullable
+`environment_keys.launch_request_id`, the presence attribution/label columns, nullable
+`workspace_limits.max_active_workers`, the launcher-plane RLS policies, and the replaced
+`runtide_authenticate_environment_key` (keeping its first three output columns); `0063` and `0064`
+each carry one `CREATE INDEX CONCURRENTLY` on `environment_keys` in a `-- no-transaction` file,
+because that table is on the worker poll path. Apply all three with `ma-server migrate`, roll the
+server with `MA_WORKER_LAUNCH_ENABLED=false`, configure `MA_WORKER_LAUNCH_CREDENTIAL_FILE` (or the
+development-only inline credential), start the launcher/clients, and then enable the plane. A failed
+concurrent index build leaves an invalid index; drop it with `DROP INDEX CONCURRENTLY` and re-run
+`ma-server migrate`. Rolling the server binary back leaves the new tables/columns/indexes unused
+by the older binary: desired rows are inert, no claims happen, and any already-issued launch
+credential keeps working as a plain environment key. Deleting the new tables is destructive and
+loses launch history and credential attribution; an older binary never writes `launch_request_id`,
+so new attribution exists only on credentials issued while the newer binary ran.
+
+Enable and disable order: after the three migrations and a server roll with
+`MA_WORKER_LAUNCH_ENABLED=false`, provision the private launcher HTTPS route/gateway (production
+`launcher.apiUrl` must be reachable and forward only `/internal/launcher/**` to the server Service;
+the chart does not create it and the public Ingress must not expose that path) and the launcher
+credential file, start the launcher (with a homogeneous profile set containing the server's
+`MA_WORKER_LAUNCH_DEFAULT_PROFILE`), then set `MA_WORKER_LAUNCH_ENABLED=true` and roll the server
+again. To disable, first roll the server with `MA_WORKER_LAUNCH_ENABLED=false` (writes return
+`worker_launch_disabled`/`launch_disabled`, no new claims are issued), then scale the launcher down:
+on shutdown it sends `release` for managed leases and stops provider resources that are terminal or
+have `stop_on_release=true` (default `true` for `external-spec`, `false` for `local-process`).
+Already-issued launch credentials remain valid ordinary environment keys, desired state and launch
+history stay in the database, and no destructive schema change is required. Rotate launcher
+credentials with the file procedure under "Configuration and key-material changes". In Helm, the
+server credential key can hold multiple plaintext/`sha256` lines and supports append-then-roll
+without downtime, but the launcher credential file must contain exactly one plaintext `ma_lau_...`
+line: the shared default `MA_WORKER_LAUNCH_CREDENTIAL` key cannot hold two lines while the launcher
+is running. For zero-downtime rotation configure separate server and launcher Secret keys/Secrets
+(server key holds old+new lines; launcher key holds one line) and follow
+[`helm.md`](helm.md); otherwise stop/scale the launcher to zero, replace the shared key with the
+single new plaintext credential, roll server/launcher, and accept a brief launcher-API interruption
+(already-issued worker credentials keep working). Roll both Deployments after rotation because they
+read the credential file at startup (the chart does not restart pods on Secret changes).
+Single-launcher is the default topology; homogeneous multi-replica launchers claim through
+server-issued leases and may roll one replica at a time, but every replica must carry the identical
+profile set, each replica needs its own work-root volume (do not share a single-writer PVC), and
+`external-spec` provider discovery should be configured (`list_args`) so adoption and reaping do not
+depend on one pod's local work root.
+
+Migrations `0039` and `0043`-`0046` drop constraints with a brief metadata-only `ACCESS EXCLUSIVE`
+table lock, split into small table groups; apply them in a low-traffic window.
 
 If a migration is explicitly documented as stop-the-world in the release notes, stop both server
 and worker replicas before running it and start them again afterward.
+
+## Deployment isolation profile and marker
+
+`MA_ISOLATION_PROFILE` (`workspace_shared` default, `owner_scoped`, or `owner_scoped_strict`) is
+deployment startup configuration validated before serving. Every value is valid in every deployment
+profile; an invalid value fails startup and `config check`/`doctor`. The profile is not a Workspace
+runtime setting and cannot be changed through any API or PATCH route.
+
+Migration `0061_runtime_authorization_core.sql` creates the single-row deployment-global
+`deployment_isolation_profile` marker (`id = 1`, `profile`, `previous_profile`, `recorded_at`,
+`relaxed_at`). It is owned by the migration role, has no RLS policy, grants `PUBLIC` nothing, and
+grants runtime roles only `SELECT`, `INSERT`, and `UPDATE`. Startup reconciles the local profile
+with the marker using the application connection role:
+
+- marker absent: insert the local profile;
+- local stricter than the marker: atomically advance the marker under a row lock and record the
+  prior profile in `previous_profile` and the time in `recorded_at`; concurrent starters cannot
+  regress the marker;
+- local equal to the marker: continue normally;
+- local weaker than the marker: refuse to start unless the explicit global
+  `--allow-isolation-profile-relaxation` serve flag is supplied. With the flag, the marker records
+  `previous_profile`, `relaxed_at`, and `recorded_at`, and startup emits a structured operational
+  log with the previous/new profile and reason. Relaxation is deliberately excluded from the
+  workspace-scoped `audit_log` because startup has no workspace id and cannot be triggered through
+  any runtime API.
+
+Each `ma-server` replica then heartbeats the marker (2-second interval, 5-second read timeout)
+using the background database role. A confirmed marker stricter than the replica's local profile
+(`local < marker`) fails closed immediately: `/readyz` returns `503`, the
+`runtide_isolation_profile_matches_db_marker` metric becomes `0`, and protected human and Workspace
+API-key `/v1/**` requests return `503 api_error` with
+`error.details.error_code = "isolation_profile_stale"` until the replica is restarted with a
+matching profile. A marker read failure never fails open: one transient failure keeps the previous
+matching observation, while two consecutive failures or 15 seconds without a successful matching
+read (whichever comes first) fail closed as `isolation_profile_unavailable` until a successful read
+confirms a match. A confirmed marker weaker than the local profile (for example an external
+ database change) becomes unavailable immediately with `isolation_profile_unavailable` and an
+ operational log. Worker environment-key routes, session-token routes, public enrollment routes,
+ `/healthz`, and `/metrics` are exempt from this additional guard; `/readyz` is not exempt and
+ returns 503 while stale or unavailable to drain the replica. The heartbeat reads
+ the marker with the background database role (`MA_DATABASE_BACKGROUND_URL`, or `MA_DATABASE_URL`
+ when unset): a background-role or marker-read failure drains `/readyz` and fails protected
+ human/Workspace-key requests closed after the grace window, but the exempt environment-key and
+ session-token data-plane traffic keeps its own capability/claim and database-failure semantics
+ without the additional isolation guard error.
+
+Two-step rollout for changing the isolation profile:
+
+1. Roll out binaries that understand the marker and run the heartbeat while keeping
+   `MA_ISOLATION_PROFILE` at the current profile. Wait until every serving replica runs that binary.
+2. Change `MA_ISOLATION_PROFILE` to the stricter profile and roll restart. Any lagging replica
+   still configured for the older profile observes the stricter marker, becomes unready, and fails
+   protected requests closed until it is restarted.
+
+Mixing a binary that does not enforce the marker heartbeat with a stricter marker is forbidden;
+ complete step 1 before advancing the profile in step 2. A restored backup or PITR snapshot restores
+ its marker as database fact, and the same startup comparison applies: a restored marker stricter
+ than the environment profile fails startup unless `--allow-isolation-profile-relaxation` is supplied.
+
+Relaxation with Helm uses the server `extraArgs` value, for example a one-rollout override:
+`helm upgrade --reuse-values --set server.isolationProfile=workspace_shared --set 'server.extraArgs={--allow-isolation-profile-relaxation}' ...`
+(or the equivalent values file). After the relaxing replica starts, remove
+`--allow-isolation-profile-relaxation` and roll again so the steady-state Deployment does not retain
+the relaxation flag. The flag is only valid on the serve invocation; combining it with an
+administrative subcommand fails with a clear CLI error.
+
+Current behavior scope: this release enforces the marker, startup/relaxation rules, heartbeat
+fail-closed guard, readiness/metrics exposure, context capabilities, and owner-scoped
+authorization for sessions, files, memory stores/memories/versions, dreams, and
+deployments/deployment runs (including implicit admin override and strict break-glass).
+Context capabilities report `isolation_read_path_enforced: true` and `sees_others_resources`
+(`true` in `workspace_shared`, `false` in the owner-scoped profiles), and startup no longer emits
+an unenforced-read-path warning. Worker environment-key, session-token, and claim-bound paths keep
+their existing capability and claim semantics. Sharing, transfer, and claim routes,
+their `sharing` context capability, and member-removal/principal-disable grant revocation are wired
+in this release. Dream creation validates `view` on every referenced input memory store and
+session before persisting the Dream (invisible inputs `404` with no Dream row; visible lacking the
+action `403`; archived memory stores keep `400` after visibility is settled), and the Dream
+executor re-checks the recorded creator's access to every input after claiming its lease and
+before reading inputs or calling the model (active non-disabled human member, non-disabled service
+account, or null creator over owner-null inputs only, under the current profile). A failed re-check
+fails the Dream with `dream_authorization_failed`, zero usage, no output, and an
+`authorization_revoked` `dream_executor` audit in the same fence; a passed re-check lets in-flight
+work complete normally. Dream executor ticks also skip claims—and already claimed leases abandon
+without input reads, model calls, or results—while the process isolation guard cannot confirm a
+matching database marker, so Dreams remain pending/running until a match is observed. A completed
+Dream's output memory store inherits the Dream's owner pair and recorded creator, and a deployment
+run session inherits the deployment's owner pair and
+recorded creator instead of the scheduler or invoking actor; owner-null parents produce owner-null
+children and executors/schedulers/workers never own resources. Session creation and resource
+attachment validate each file and memory-store target against the caller (file and `read_only`
+memory mounts require `view`; `read_write` and default memory mounts require `use`; invisible
+targets are `404`, visible targets lacking the action are `403`, no session or resource row is
+written on failure) and deployment resource configuration validates the same targets on create and
+resource replacement. In owner-scoped profiles, session resource lists, point reads, and embedded
+session `resources` arrays require independent target `view` for file and memory-store attachments
+(hidden attachments are filtered, point reads return `404`, GitHub attachments follow session
+visibility); target grants apply immediately and session grants never cascade. Files and memory
+stores created for a session inherit the session's owner pair and recorded creator through the
+store-layer `session_artifact_attribution` helper, workers/executors/schedulers never become
+owners, and writes into an existing shared memory store with `use` keep that store's owner and
+creator unchanged. Worker environment-key queue routes and claim-bound session-token allowlists,
+fencing, and raw hydration keep their existing semantics in all three profiles. Accepted
+boundaries: already-open SSE streams are not proactively terminated on grant revocation or member
+removal (revocation is request-granularity for new requests, reconnects, and list/get); there is
+no session-scoped output artifact route; sharing a session does not cascade grants to attached
+resources; background execution re-checks use the recorded principal without key-level provenance;
+and existing attachments remain claim-bound for worker hydration until removed. Default
+`workspace_shared` behavior is unchanged.
 
 ## Automated zero-downtime upgrade
 
@@ -212,11 +366,11 @@ migration, restore the pre-upgrade database/blob backup and previous image toget
   ```
   Verify `/readyz`, rollout completion, and unchanged/expected image digests after rollback. Do not
   run destructive down migrations.
-- **Full restore rollback for an incompatible migration.** Stop the server and worker, restore the
-  matching database dump and blob copy from before the upgrade, and start the previous image with
-  the same KMS/blob configuration and original key material. Do not edit `_sqlx_migrations` or
-  apply reverse SQL by hand. Follow [`backup-restore.md`](backup-restore.md) and record the restore
-  drill evidence.
+- **Full restore rollback for an incompatible migration.** Stop the server, worker, and any
+  launcher, restore the matching database dump and blob copy from before the upgrade, and start the
+  previous image with the same KMS/blob configuration and original key material. Do not edit
+  `_sqlx_migrations` or apply reverse SQL by hand. Follow [`backup-restore.md`](backup-restore.md)
+  and record the restore drill evidence.
 - Blob objects are content-addressed; restore the blob store atomically with the database dump.
 - Keep `MA_KMS_MASTER_KEY` (development local KMS) or the Vault Transit key/token configuration
   (production profile) unchanged across a rollback. Losing the key that wrapped workspace DEKs
@@ -262,6 +416,27 @@ migration, restore the pre-upgrade database/blob backup and previous image toget
   `https` (or loopback `http`) and expect redirects to be refused. Migration
   `0021_oidc_principal_workspace_scope.sql` scopes OIDC subject mappings per workspace and preserves
   existing mappings; review the pre-upgrade migration check before rolling out.
+- **Launcher credentials (`MA_WORKER_LAUNCH_*`).** Launcher credentials use the distinct
+  `ma_lau_...` family and are deployment configuration, not database state. Provide them through
+  `MA_WORKER_LAUNCH_CREDENTIAL_FILE` (preferred): a regular, non-symlink file with mode `0600` or
+  stricter containing one plaintext `ma_lau_...` value (43 url-safe characters after the prefix) or
+  pre-hashed `sha256:<64 hex>` digest per line; blank lines are ignored and malformed, empty, or
+  duplicate entries fail startup. `MA_WORKER_LAUNCH_CREDENTIAL` is development-only and rejected in
+  the production deployment profile. `MA_WORKER_LAUNCH_ENABLED=true` requires at least one source.
+  The server keeps only SHA-256 digests plus stable labels (`default`, `credential-2`, ...) in memory
+  and never stores or logs plaintext. For server-only deployments, rotate without downtime by
+  appending the new credential line to the server file, rolling the server (the old and new digests
+  are both accepted), switching launcher clients to the new credential, removing the old line, and
+  rolling the server again. When the chart launcher is enabled, its credential file must contain
+  exactly one plaintext `ma_lau_...` line (no `sha256:` digest and no multi-line file), so the shared
+  default `MA_WORKER_LAUNCH_CREDENTIAL` key cannot use append-then-roll: use separate server and
+  launcher Secret keys/Secrets (server key may hold old+new lines, launcher key one plaintext line)
+  for zero-downtime rotation, or stop the launcher, replace the shared key with the single new
+  line, roll the server/launcher, and accept the brief interruption. No launcher API route rotates
+  credentials. If a pre-PITR backup is restored, previously revoked launch credentials can reappear
+  exactly like revoked API keys; rotate the credential file before resuming launcher traffic. In
+  Helm, changing the launcher credential Secret requires rolling both the server and launcher
+  Deployments; validate the new file modes and rollback path before resuming claims.
 - **Changing KMS provider or key material.** Existing workspace DEKs are wrapped by the configured
   KEK. Moving from `MA_KMS_PROVIDER=local` to `vault`, rotating a Vault Transit key, or changing
   `MA_KMS_MASTER_KEY` without re-wrapping the stored DEKs makes existing ciphertext unreadable. The
@@ -332,9 +507,28 @@ and external Postgres/S3/Vault services.
    kubectl rollout status deployment/runtide-server -n runtide
    kubectl rollout status deployment/runtide-worker -n runtide
    ```
+   When `launcher.enabled=true`, watch the launcher rollout as well and confirm every replica
+   carries the same profile ConfigMap and the server default profile:
+   ```sh
+   kubectl rollout status deployment/runtide-launcher -n runtide
+   ```
+   Changing the launcher credential Secret requires rolling both the server and launcher
+   Deployments (the credential file is read at startup); the shared default key cannot hold two
+   lines for append-then-roll with the launcher enabled (use separate server/launcher keys or a
+   brief stop/rotation window; see [`helm.md`](helm.md)). Keep `/internal/launcher/**` and
+   `/metrics` out of the public Ingress/edge during upgrades; NetworkPolicy is L3/L4 only and cannot
+   filter by path. Production `launcher.apiUrl` must point at the private HTTPS route/gateway
+   forwarding only `/internal/launcher/**` to the server Service (the chart does not create it); a
+   public `/healthz` 200 does not verify that route.
 5. Verify `/healthz`, `/readyz`, a known workspace API request, and worker claim activity. Run
    `scripts/validate-production-deployment.sh --mode k8s --k8s-namespace runtide
    --k8s-release runtide --server-url https://runtide.example.internal` and attach the output.
+   The chart's default public Ingress paths are now explicit `/v1`, `/user-profiles`, `/healthz`,
+   and `/readyz` (not catch-all `/`). Before upgrading a deployment with a custom ingress values
+   file, replace any covering `/` path with these explicit paths (or keep `/healthz`/`/readyz`
+   reachable via `kubectl port-forward` for the scripts); `/metrics` and `/internal/launcher/**`
+   must stay off the public Ingress. Rendering fails whenever `ingress.enabled=true` and an ingress
+   path covers `/internal/launcher` or `/metrics`.
 6. If the release contains an incompatible migration and a rollback is needed, restore the backup as
    described in "Rollback" and reinstall the previous chart/image. For compatible migrations use
    `helm rollback` or `scripts/upgrade-runtide.sh rollback` and re-verify readiness.

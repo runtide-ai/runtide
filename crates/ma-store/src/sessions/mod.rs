@@ -10,20 +10,27 @@ use time::OffsetDateTime;
 
 use crate::StoreError;
 
+mod authorized;
 mod deleted;
+mod event_seq;
 mod events;
 mod lifecycle;
 mod outcome;
 pub mod projection;
+mod resource_read;
+mod resource_targets;
+mod resource_writes;
 mod resources;
 pub(crate) mod routing;
 mod snapshot;
 mod status;
+mod thread_archive;
 mod threads;
 mod update;
 mod util;
 
 pub use deleted::SESSION_DELETED_EVENT_TYPE;
+pub(crate) use resource_targets::ResourceTargetAuth;
 use snapshot::resolve_session_agent;
 pub(crate) use status::{SessionStatusWrite, archive_session_row_tx, transition_session_status_tx};
 pub use threads::thread_cursor_key;

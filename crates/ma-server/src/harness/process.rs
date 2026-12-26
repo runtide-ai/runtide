@@ -7,8 +7,7 @@ use ma_harness::events;
 use ma_harness::policy::ToolCatalog;
 use ma_store::StoreError;
 use ma_store::harness::{
-    CancelChildrenMode, ClaimedRun, HarnessAttemptWrite, HarnessCommit, HarnessLease,
-    HarnessRunUpdate, HarnessSessionUpdate, HarnessThreadUpdate, HarnessToolCallRow,
+    ClaimedRun, HarnessAttemptWrite, HarnessCommit, HarnessLease, HarnessToolCallRow,
     INTERRUPT_PENDING_CONFLICT,
 };
 use serde_json::{Value, json};
@@ -16,9 +15,11 @@ use serde_json::{Value, json};
 use super::history::HarnessHistory;
 use super::host::ServerHarnessHost;
 use super::mcp_exposure::McpThreadExposure;
+use super::model::ModelStepContext;
 use super::recovery::RecoveryAction;
 use super::subagent::ThreadContext;
-use super::support::{is_open_call, model_usage, new_event, park_state, route_result_parts};
+use super::support::{is_open_call, model_usage, new_event, park_state};
+use super::transitions::{build_budget_reached_commit, build_terminal_failure_commit};
 use super::{HarnessError, HarnessRuntime, StepRuntimeSettings};
 
 mod step;
@@ -259,39 +260,8 @@ impl HarnessRuntime {
         message: &str,
     ) -> Result<(), HarnessError> {
         let ts = events::now_timestamp();
-        let (next_status, stop_reason) = if ctx.is_child {
-            ("idle", Some(events::stop_reason("retries_exhausted")))
-        } else {
-            ("terminated", Some(Value::Null))
-        };
-        let err = events::session_error("model_request_failed_error", message, "terminal", &ts);
-        let evs = vec![
-            new_event(err),
-            ctx.status_event(next_status, stop_reason.clone(), &ts),
-        ];
-        let mut commit = HarnessCommit {
-            events: evs,
-            run: HarnessRunUpdate {
-                state: Some("failed".to_owned()),
-                release_lease: true,
-                ..Default::default()
-            },
-            wake_parent_run: ctx.is_child,
-            cancel_children: if !ctx.is_child && ctx.is_multiagent {
-                CancelChildrenMode::AllActive
-            } else {
-                CancelChildrenMode::None
-            },
-            ..Default::default()
-        };
-        ctx.apply_status_to_commit(&mut commit, next_status, stop_reason, next_status == "idle");
-        if !ctx.is_child && ctx.is_multiagent {
-            commit.session = Some(HarnessSessionUpdate {
-                status: Some("terminated".to_owned()),
-                stop_reason: Some(Value::Null),
-                usage: None,
-            });
-        }
+        let error = events::session_error("model_request_failed_error", message, "terminal", &ts);
+        let commit = build_terminal_failure_commit(ctx, error, None, None, false, &ts);
         self.commit(lease, commit).await?;
         Ok(())
     }
@@ -348,52 +318,8 @@ impl HarnessRuntime {
             return Ok(false);
         }
         let ts = events::now_timestamp();
-        if ctx.is_child {
-            let budget = events::stop_reason("budget_reached");
-            let mut commit = HarnessCommit {
-                events: vec![ctx.status_event("terminated", None, &ts)],
-                run: HarnessRunUpdate {
-                    state: Some("cancelled".to_owned()),
-                    release_lease: true,
-                    ..Default::default()
-                },
-                wake_parent_run: true,
-                ..Default::default()
-            };
-            ctx.apply_status_to_commit(&mut commit, "terminated", Some(budget), false);
-            self.commit(lease, commit).await?;
-            return Ok(true);
-        }
-        let reason = events::stop_reason("budget_reached");
-        let idle = events::status_idle(reason.clone(), &ts);
-        self.commit(
-            lease,
-            HarnessCommit {
-                events: vec![new_event(idle)],
-                session: Some(HarnessSessionUpdate {
-                    status: Some("idle".to_owned()),
-                    stop_reason: Some(reason.clone()),
-                    usage: None,
-                }),
-                thread: Some(HarnessThreadUpdate {
-                    status: Some("idle".to_owned()),
-                    stop_reason: Some(reason),
-                    snapshot_usage: true,
-                }),
-                cancel_children: if ctx.is_multiagent {
-                    CancelChildrenMode::AllActive
-                } else {
-                    CancelChildrenMode::None
-                },
-                run: HarnessRunUpdate {
-                    state: Some("completed".to_owned()),
-                    release_lease: true,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        )
-        .await?;
+        let commit = build_budget_reached_commit(ctx, &ts);
+        self.commit(lease, commit).await?;
         Ok(true)
     }
 
@@ -411,23 +337,15 @@ impl HarnessRuntime {
     ) -> Result<bool, HarnessError> {
         match outcome {
             DriverStepOutcome::Completed(step) => {
-                Box::pin(self.commit_model_output(
+                Box::pin(self.commit_model_output(ModelStepContext {
                     lease,
                     ctx,
                     tools,
-                    &route_result_parts(&step.attempt.provider_id, &step.attempt.wire_model),
-                    &step.attempt.start_id,
-                    &step.attempt.attempt_id,
-                    &step.attempt.manifest,
-                    step.output,
-                    step.thinking_event_id,
-                    step.thinking_blocks,
-                    step.message_event_id,
-                    &step.invalid_tool_inputs,
+                    step: *step,
                     mcp_exposure,
                     runtime_settings,
-                    history.events(),
-                ))
+                    history_events: history.events(),
+                }))
                 .await
             }
             DriverStepOutcome::InterruptedBeforeAttempt => {
@@ -437,16 +355,11 @@ impl HarnessRuntime {
                 Ok(false)
             }
             DriverStepOutcome::InterruptedAttempt(interrupted) => {
-                let attempt = &interrupted.attempt;
                 self.abort_interrupted_stream(
                     lease,
                     ctx,
                     open_calls,
-                    &attempt.start_id,
-                    &attempt.attempt_id,
-                    &attempt.provider_id,
-                    &attempt.wire_model,
-                    &attempt.manifest,
+                    &interrupted.attempt,
                     interrupted.usage.as_ref(),
                 )
                 .await?;

@@ -7,6 +7,7 @@
 
 #![cfg_attr(test, allow(clippy::expect_used, clippy::panic, clippy::unwrap_used))]
 
+pub(crate) mod authz;
 pub mod config;
 pub mod deployment_scheduler;
 pub mod deployments;
@@ -17,6 +18,7 @@ pub(crate) mod extract;
 pub(crate) mod fence_monitor;
 pub(crate) mod handlers;
 pub mod harness;
+pub mod isolation;
 pub mod logging;
 pub mod mcp_oauth;
 pub mod metrics;
@@ -28,6 +30,7 @@ pub mod runtime_settings;
 pub mod session_fanout;
 pub mod startup;
 pub mod state;
+pub mod wiring;
 
 pub use middleware::{OidcClaims, OidcError, OidcVerifier, PreAuthLimiter};
 pub use router::{
@@ -47,6 +50,10 @@ pub fn default_models_client() -> std::sync::Arc<ma_provider::ModelsClient> {
 #[cfg(test)]
 #[path = "render/tests.rs"]
 mod render_tests;
+
+#[cfg(test)]
+#[path = "isolation/tests.rs"]
+mod isolation_guard_tests;
 
 #[cfg(test)]
 pub(crate) fn test_state(store: ma_store::Store) -> AppState {

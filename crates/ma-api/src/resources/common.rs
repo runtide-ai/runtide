@@ -189,3 +189,41 @@ pub(super) fn require_limited_string(
         Some(_) => Err(invalid(format!("{path}.{field} must be a string"))),
     }
 }
+
+/// Validates an optional `execution_identity` object.
+///
+/// Accepts omitted, `null`, or `{"type": "service_account"}`; rejects cloud-only
+/// identities such as `aws_role` with a stable `invalid_request_error`.
+pub fn validate_execution_identity(value: Option<&Value>, path: &str) -> Result<(), ApiError> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    let object = require_object(value, path)?;
+    let kind = require_non_empty(object, "type", path)?;
+    if kind != "service_account" {
+        return Err(invalid(format!("{path}.type {kind:?} is not supported")));
+    }
+    reject_unknown_keys(object, &["type"], path)
+}
+
+/// Validates an optional `async_tools` configuration object.
+///
+/// Accepts omitted, `null`, or `{"type": "disabled"}`; rejects `"enabled"` with a
+/// stable `invalid_request_error` until async tool execution is supported.
+pub fn validate_async_tools(value: Option<&Value>, path: &str) -> Result<(), ApiError> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    if value.is_null() {
+        return Ok(());
+    }
+    let object = require_object(value, path)?;
+    let kind = require_non_empty(object, "type", path)?;
+    if kind != "disabled" {
+        return Err(invalid(format!("{path}.type {kind:?} is not supported")));
+    }
+    reject_unknown_keys(object, &["type"], path)
+}
