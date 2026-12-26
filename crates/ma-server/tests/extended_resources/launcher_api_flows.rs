@@ -325,14 +325,15 @@ async fn claim_credential_report_snapshot_end_to_end() {
             Some("launch_lease_lost"),
         );
 
-        sqlx::query(
+        let backdated = sqlx::query(
             "UPDATE environment_worker_launches \
-             SET lease_expires_at = now() - interval '2 seconds' WHERE id = $1",
+             SET lease_expires_at = TIMESTAMPTZ '2000-01-01T00:00:00Z' WHERE id = $1",
         )
         .bind(&launch_id)
         .execute(context.store.pool())
         .await
         .expect("backdate lease");
+        assert_eq!(backdated.rows_affected(), 1, "lease row must be backdated");
         let (status, _, body) = launcher_post(
             &router,
             &reports_uri,

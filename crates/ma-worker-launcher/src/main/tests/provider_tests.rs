@@ -48,11 +48,20 @@ fn resource() -> ProviderResource {
 }
 
 fn local_stub() -> &'static str {
-    r#"#!/bin/sh
-printf '%s\n' "$@" > "$STUB_ARGS_FILE"
-env > "$STUB_ENV_FILE"
-if [ -n "$STUB_SLEEP" ]; then exec sleep 30; fi
-exit "${STUB_EXIT_CODE:-0}"
+    r#"#!/usr/bin/env python3
+import os
+import sys
+import time
+
+with open(os.environ["STUB_ARGS_FILE"], "w", encoding="utf-8") as handle:
+    for arg in sys.argv[1:]:
+        handle.write(f"{arg}\n")
+with open(os.environ["STUB_ENV_FILE"], "w", encoding="utf-8") as handle:
+    for key, value in os.environ.items():
+        handle.write(f"{key}={value}\n")
+if os.environ.get("STUB_SLEEP"):
+    time.sleep(30)
+sys.exit(int(os.environ.get("STUB_EXIT_CODE", "0")))
 "#
 }
 
