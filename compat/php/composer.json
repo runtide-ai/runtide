@@ -5,7 +5,7 @@
     "license": "Apache-2.0",
     "require": {
         "php": "^8.1",
-        "anthropic-ai/sdk": "1.22.0",
+        "anthropic-ai/sdk": "1.25.0",
         "guzzlehttp/guzzle": "^7.9"
     }
 }
