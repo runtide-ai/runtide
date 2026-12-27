@@ -1,8 +1,53 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Cursor-paginated list envelopes.
+//! Cursor-paginated list envelopes and page-size bounds.
 
 use serde::{Deserialize, Serialize};
+
+use crate::ApiError;
+
+/// Bounds for a cursor-paginated endpoint's `limit` query parameter.
+///
+/// Each endpoint declares its own documented range. Omitting `limit` resolves
+/// to `default`, values above `max` clamp to `max`, and zero or non-numeric
+/// values are rejected as `400 invalid_request_error`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageLimit {
+    default: u32,
+    max: u32,
+}
+
+impl PageLimit {
+    /// Standard collection bounds: default `20`, maximum `100`.
+    pub const STANDARD: Self = Self {
+        default: 20,
+        max: 100,
+    };
+
+    /// Environment work-queue bounds: default `20`, maximum `1000`.
+    pub const WORK: Self = Self {
+        default: 20,
+        max: 1000,
+    };
+
+    /// Resolves an optional parsed `limit` to this endpoint's clamped page size.
+    pub fn clamp(self, limit: Option<u32>) -> i64 {
+        i64::from(limit.unwrap_or(self.default).clamp(1, self.max))
+    }
+
+    /// Parses a raw `limit` query value and clamps it to this endpoint's bounds.
+    pub fn parse(self, value: &str) -> Result<i64, ApiError> {
+        let parsed = value
+            .parse::<u32>()
+            .map_err(|_| ApiError::InvalidRequest("invalid limit".to_owned()))?;
+        if parsed == 0 {
+            return Err(ApiError::InvalidRequest(
+                "limit must be at least 1".to_owned(),
+            ));
+        }
+        Ok(self.clamp(Some(parsed)))
+    }
+}
 
 /// List envelope shared by every collection endpoint.
 ///

@@ -4,11 +4,14 @@
 //! recorded (so the retry really executes), concurrent requests sharing a key
 //! must execute once, and keys are scoped per workspace.
 
+use common::Auth;
 use ma_store::Store;
 
 use super::*;
 
 const CREATE_STORE_BODY: &str = "/v1/memory_stores";
+/// Path recorded by idempotency storage after the `/v1` router prefix is stripped.
+const STORE_CLAIM_PATH: &str = "/memory_stores";
 
 async fn setup_with_store() -> (Router, Store, String, String) {
     let context = common::TestContext::connect(SetupOptions::new(true, 1024 * 1024)).await;
@@ -134,6 +137,78 @@ async fn a_server_error_is_not_recorded_so_the_retry_executes_the_request() {
         count(&storage.store, "files", &storage.workspace_id).await,
         1,
         "replay must not execute the handler again"
+    );
+}
+
+#[tokio::test]
+async fn expired_in_progress_claim_is_replaced_by_the_next_request() {
+    let (router, store, workspace_id, key) = setup_with_store().await;
+    sqlx::query(
+        "INSERT INTO idempotency_keys \
+         (workspace_id, key, method, path, request_hash, status_code, response_body, expires_at) \
+         VALUES ($1, 'expired-in-progress', 'POST', $2, $3, 0, $4, now() - interval '1 second')",
+    )
+    .bind(&workspace_id)
+    .bind(STORE_CLAIM_PATH)
+    .bind(b"stale-request-hash".as_slice())
+    .bind(json!("stale-claim-token"))
+    .execute(store.pool())
+    .await
+    .expect("insert expired in-progress claim");
+
+    let (status, created) = common::send(
+        &router,
+        "POST",
+        CREATE_STORE_BODY,
+        Auth::ApiKey(&key),
+        Some(json!({"name": "after-expired-claim"})),
+        &[("idempotency-key", "expired-in-progress")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(count(&store, "memory_stores", &workspace_id).await, 1);
+    let recorded = idempotency_rows(&store, &workspace_id, "expired-in-progress").await;
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].0, 200);
+    assert_eq!(recorded[0].1["id"], created["id"]);
+}
+
+#[tokio::test]
+async fn live_in_progress_claim_rejects_a_different_payload() {
+    let (router, store, workspace_id, key) = setup_with_store().await;
+    sqlx::query(
+        "INSERT INTO idempotency_keys \
+         (workspace_id, key, method, path, request_hash, status_code, response_body, expires_at) \
+         VALUES ($1, 'live-in-progress', 'POST', $2, $3, 0, $4, now() + interval '60 seconds')",
+    )
+    .bind(&workspace_id)
+    .bind(STORE_CLAIM_PATH)
+    .bind(b"in-flight-request-hash".as_slice())
+    .bind(json!("live-claim-token"))
+    .execute(store.pool())
+    .await
+    .expect("insert live in-progress claim");
+
+    let (status, body) = common::send(
+        &router,
+        "POST",
+        CREATE_STORE_BODY,
+        Auth::ApiKey(&key),
+        Some(json!({"name": "different-payload"})),
+        &[("idempotency-key", "live-in-progress")],
+    )
+    .await;
+    common::assert_error(
+        status,
+        StatusCode::CONFLICT,
+        &body,
+        "conflict_error",
+        "idempotency key reused with a different request",
+    );
+    assert_eq!(
+        count(&store, "memory_stores", &workspace_id).await,
+        0,
+        "a conflicting payload must not execute the handler"
     );
 }
 

@@ -1,21 +1,65 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Multiagent per-thread context, delegation planning, and child settlement helpers (ADR 0045).
+//! Multiagent per-thread context, orchestration execution, and child settlement helpers
+//! (ADR 0045 / ADR 0072).
 
-use ma_api::ids::{IdPrefix, new_id};
-use ma_harness::events::{self, EMPTY_SUBAGENT_RESULT_PLACEHOLDER, truncate_delegation_text};
-use ma_harness::policy::{is_coordinator_snapshot, resolved_roster_members};
+pub(super) mod dispatch;
+
+use std::collections::{HashMap, HashSet};
+
+use ma_domain::multiagent::{
+    LIST_AGENTS_TOOL, SEND_TO_AGENT_TOOL, SPAWN_INLINE_AGENT_TOOL, SessionMultiagent,
+};
+use ma_harness::events::{
+    self, EMPTY_SUBAGENT_RESULT_PLACEHOLDER, format_delegation_result_json,
+    truncate_delegation_text,
+};
 use ma_store::harness::{
-    ChildDelegationState, ChildThreadSpawn, HarnessCommit, HarnessSessionUpdate,
-    HarnessThreadUpdate, HarnessToolCallRow, HarnessToolCallWrite, MultiagentQuota,
+    ChildDelegationState, ChildThreadDispatch, ChildThreadSummary, HarnessCommit,
+    HarnessSessionUpdate, HarnessThreadUpdate, HarnessToolCallRow, MultiagentQuota,
 };
 use ma_store::sessions::{NewSessionEvent, SessionRow, SessionThreadRow};
 use serde_json::Value;
 
-use super::model::tool_calls::{PendingDelegationCall, ToolCallState};
+use self::dispatch::{
+    MAX_LIST_AGENTS_THREADS, execute_list_agents, plan_send_to_agent_call,
+    plan_spawn_inline_agent_call,
+};
+use super::model::tool_calls::{PendingDelegationCall, PendingListAgentsCall, ToolCallState};
 use super::recovery::open_calls::{OpenCallSettlement, record_completed_result};
 use super::support::{completed_call, new_event};
 use super::{HarnessError, HarnessRuntime};
+
+/// Borrowed session view whose `agent_snapshot` is the executing thread's own snapshot.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EffectiveSession<'a> {
+    session: &'a SessionRow,
+    agent_snapshot: &'a Value,
+}
+
+impl<'a> EffectiveSession<'a> {
+    fn new(session: &'a SessionRow, agent_snapshot: &'a Value) -> Self {
+        Self {
+            session,
+            agent_snapshot,
+        }
+    }
+
+    /// Returns the executing thread's own agent snapshot.
+    pub(crate) fn agent_snapshot(&self) -> &'a Value {
+        self.agent_snapshot
+    }
+
+    /// Returns the owning workspace ID of the underlying session.
+    pub(crate) fn workspace_id(&self) -> &'a str {
+        self.session.workspace_id.as_str()
+    }
+
+    /// Returns the attached vault IDs of the underlying session.
+    pub(crate) fn vault_ids(&self) -> &'a [String] {
+        &self.session.vault_ids
+    }
+}
 
 /// Executing thread context for one claimed harness run cycle.
 #[derive(Debug, Clone)]
@@ -34,7 +78,15 @@ impl ThreadContext {
         thread: SessionThreadRow,
         primary_thread_id: String,
     ) -> Self {
-        let is_multiagent = is_coordinator_snapshot(&session.agent_snapshot);
+        let is_multiagent =
+            match SessionMultiagent::from_optional_json(session.agent_snapshot.get("multiagent")) {
+                Ok(Some(multiagent)) => multiagent.subagents_enabled(),
+                Ok(None) => false,
+                // Legacy coordinator or corrupted non-null multiagent must never silently
+                // downgrade to single-agent status events; admission terminates fail-closed
+                // using thread-scoped status events.
+                Err(_) => true,
+            };
         let is_child = thread.parent_thread_id.is_some();
         let agent_name = thread
             .agent_snapshot
@@ -53,15 +105,22 @@ impl ThreadContext {
         }
     }
 
-    /// Returns a session view whose `agent_snapshot` is the executing thread's own snapshot.
-    pub(super) fn effective_session_for_thread(&self) -> SessionRow {
-        let mut view = self.session.clone();
-        view.agent_snapshot = self.thread.agent_snapshot.clone();
-        view
+    /// Returns the executing thread's own agent snapshot.
+    pub(super) fn effective_agent_snapshot(&self) -> &Value {
+        &self.thread.agent_snapshot
+    }
+
+    /// Borrows the session with the executing thread's `agent_snapshot` overlaid.
+    pub(super) fn effective_session(&self) -> EffectiveSession<'_> {
+        EffectiveSession::new(&self.session, &self.thread.agent_snapshot)
+    }
+
+    pub(super) fn uses_thread_status_events(&self) -> bool {
+        self.is_multiagent || self.is_child
     }
 
     pub(super) fn effective_status(&self) -> &str {
-        if self.is_multiagent {
+        if self.uses_thread_status_events() {
             &self.thread.status
         } else {
             &self.session.status
@@ -69,7 +128,7 @@ impl ThreadContext {
     }
 
     pub(super) fn effective_stop_reason(&self) -> Option<&Value> {
-        if self.is_multiagent {
+        if self.uses_thread_status_events() {
             self.thread.stop_reason.as_ref()
         } else {
             self.session.stop_reason.as_ref()
@@ -86,17 +145,13 @@ impl ThreadContext {
     }
 
     /// Builds canonical lifecycle status event(s) for transitioning this thread to `next_status`.
-    ///
-    /// Single-agent sessions emit only `session.status_*` (preserving wire parity); multiagent
-    /// sessions emit `session.thread_status_*` and let `commit_harness` emit aggregate
-    /// `session.status_*` on the primary thread when the aggregate changes.
     pub(super) fn status_event(
         &self,
         next_status: &str,
         stop_reason: Option<Value>,
         ts: &str,
     ) -> NewSessionEvent {
-        let mut draft = if self.is_multiagent {
+        let mut draft = if self.uses_thread_status_events() {
             match next_status {
                 "running" => events::thread_status_running(&self.thread.id, &self.agent_name, ts),
                 "rescheduling" => {
@@ -128,10 +183,6 @@ impl ThreadContext {
     }
 
     /// Populates thread/session status fields on a [`HarnessCommit`] for a thread transition.
-    ///
-    /// Both single-agent and multiagent sessions update the executing thread row so
-    /// `GET /threads` reports live `status`/`usage`/`stats`; single-agent sessions also update
-    /// session status and keep `session.status_*` event parity.
     pub(super) fn apply_status_to_commit(
         &self,
         commit: &mut HarnessCommit,
@@ -144,7 +195,7 @@ impl ThreadContext {
             stop_reason: stop_reason.clone(),
             snapshot_usage,
         });
-        if self.is_multiagent {
+        if self.uses_thread_status_events() {
             commit.recompute_session_aggregate = true;
         } else {
             commit.session = Some(HarnessSessionUpdate {
@@ -154,107 +205,6 @@ impl ThreadContext {
             });
         }
     }
-}
-
-/// Planned child thread spawn produced from a validated `delegate_to_agent` call.
-pub(super) struct PlannedDelegation {
-    pub(super) spawn: ChildThreadSpawn,
-    pub(super) events: Vec<NewSessionEvent>,
-    pub(super) tool_call: HarnessToolCallWrite,
-}
-
-/// Validates one `delegate_to_agent` call against the session roster and quotas, returning
-/// the atomic spawn spec and strict official thread events or a bounded tool error message.
-pub(super) fn plan_delegation_call(
-    ctx: &ThreadContext,
-    tool_use_id: &str,
-    input: &Value,
-    active_count: &mut i64,
-    total_count: &mut i64,
-    quota: MultiagentQuota,
-    ts: &str,
-) -> Result<PlannedDelegation, String> {
-    if ctx.is_child {
-        return Err("Subagent threads cannot delegate to other agents (depth limit 1).".to_owned());
-    }
-    let Some(obj) = input.as_object() else {
-        return Err("delegate_to_agent input must be a JSON object.".to_owned());
-    };
-    let Some(agent_id) = obj
-        .get("agent_id")
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-    else {
-        return Err("delegate_to_agent requires a non-empty string agent_id.".to_owned());
-    };
-    let Some(message) = obj.get("message").and_then(Value::as_str) else {
-        return Err("delegate_to_agent requires a string message.".to_owned());
-    };
-    let members = resolved_roster_members(&ctx.session.agent_snapshot);
-    let Some(member) = members.into_iter().find(|entry| entry.id == agent_id) else {
-        return Err(format!(
-            "Agent {agent_id:?} is not in this coordinator's roster."
-        ));
-    };
-    if *active_count + 1 > quota.max_concurrent_threads {
-        return Err(format!(
-            "Concurrent subagent limit ({}) reached for this session.",
-            quota.max_concurrent_threads
-        ));
-    }
-    if *total_count + 1 > quota.max_threads_per_session {
-        return Err(format!(
-            "Maximum subagent threads per session ({}) reached.",
-            quota.max_threads_per_session
-        ));
-    }
-
-    let bounded_message = truncate_delegation_text(message);
-    let child_thread_id = new_id(IdPrefix::Thread);
-
-    let mut created = events::thread_created(&child_thread_id, &member.name, ts);
-    created.thread_id = Some(ctx.primary_thread_id.clone());
-
-    let mut sent =
-        events::thread_message_sent(&child_thread_id, Some(&member.name), &bounded_message, ts);
-    sent.thread_id = Some(ctx.primary_thread_id.clone());
-
-    let mut received =
-        events::thread_message_received(&ctx.primary_thread_id, None, &bounded_message, ts);
-    received.thread_id = Some(child_thread_id.clone());
-    let input_event_id = received.id.clone();
-
-    let mut running = events::thread_status_running(&child_thread_id, &member.name, ts);
-    running.thread_id = Some(child_thread_id.clone());
-
-    *active_count += 1;
-    *total_count += 1;
-
-    Ok(PlannedDelegation {
-        spawn: ChildThreadSpawn {
-            child_thread_id: child_thread_id.clone(),
-            spawn_tool_use_id: tool_use_id.to_owned(),
-            agent_snapshot: member.snapshot,
-            input_event_id,
-        },
-        events: vec![
-            new_event(created),
-            new_event(sent),
-            new_event(received),
-            new_event(running),
-        ],
-        tool_call: HarnessToolCallWrite {
-            tool_use_id: tool_use_id.to_owned(),
-            family: "subagent".to_owned(),
-            name: ma_harness::policy::DELEGATE_TO_AGENT_TOOL.to_owned(),
-            state: "waiting_thread".to_owned(),
-            work_id: None,
-            claim_generation: None,
-            result_event_id: None,
-            mcp_snapshot_sha256: None,
-            child_thread_id: Some(child_thread_id),
-        },
-    })
 }
 
 /// Builds the official events emitted when a child thread finishes a turn.
@@ -342,13 +292,23 @@ pub(super) fn settle_subagent_open_call(
             );
             return None;
         }
-        let text = state
+        if stop_type == Some("budget_reached") {
+            record_completed_result(
+                call,
+                "Subagent thread stopped because the workspace token budget was reached.",
+                true,
+                ts,
+                settlement,
+            );
+            return None;
+        }
+        let raw_text = state
             .result_text
             .as_deref()
             .filter(|text| !text.is_empty())
-            .map(truncate_delegation_text)
-            .unwrap_or_else(|| EMPTY_SUBAGENT_RESULT_PLACEHOLDER.to_owned());
-        record_completed_result(call, &text, false, ts, settlement);
+            .unwrap_or(EMPTY_SUBAGENT_RESULT_PLACEHOLDER);
+        let payload = format_delegation_result_json(&state.thread_id, &state.agent_name, raw_text);
+        record_completed_result(call, &payload, false, ts, settlement);
         return None;
     }
     if !state.has_active_run {
@@ -365,6 +325,51 @@ pub(super) fn settle_subagent_open_call(
 }
 
 impl HarnessRuntime {
+    /// Executes synchronous `list_agents` calls without parking the parent thread.
+    pub(super) async fn execute_list_agents_calls(
+        &self,
+        lease: &ma_store::harness::HarnessLease,
+        ctx: &ThreadContext,
+        evs: &mut Vec<NewSessionEvent>,
+        state: &mut ToolCallState,
+        ts: &str,
+    ) -> Result<(), HarnessError> {
+        if state.allow_list_agents.is_empty() {
+            return Ok(());
+        }
+        let (children, total) = self
+            .store
+            .list_non_archived_child_threads(
+                &lease.workspace_id,
+                &lease.session_id,
+                MAX_LIST_AGENTS_THREADS,
+            )
+            .await?;
+        let pending_list: Vec<PendingListAgentsCall> = std::mem::take(&mut state.allow_list_agents);
+        for pending in pending_list {
+            evs.push(new_event(pending.draft));
+            let (text, is_error) = match execute_list_agents(
+                &ctx.session.agent_snapshot,
+                &pending.input,
+                &children,
+                total,
+            ) {
+                Ok(json_text) => (json_text, false),
+                Err(error_text) => (error_text, true),
+            };
+            let result = events::agent_tool_result(&pending.id, &text, is_error, ts);
+            let result_id = result.id.clone();
+            evs.push(new_event(result));
+            state.writes.push(completed_call(
+                &pending.id,
+                "subagent",
+                LIST_AGENTS_TOOL,
+                result_id,
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) async fn plan_delegation_calls(
         &self,
         lease: &ma_store::harness::HarnessLease,
@@ -373,7 +378,7 @@ impl HarnessRuntime {
         state: &mut ToolCallState,
         ts: &str,
         quota: MultiagentQuota,
-    ) -> Result<(Vec<ChildThreadSpawn>, Vec<NewSessionEvent>), HarnessError> {
+    ) -> Result<(Vec<ChildThreadDispatch>, Vec<NewSessionEvent>), HarnessError> {
         if state.allow_delegations.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -381,23 +386,58 @@ impl HarnessRuntime {
             .store
             .count_session_multiagent_usage(&lease.workspace_id, &lease.session_id)
             .await?;
-        let mut spawns = Vec::new();
-        let mut spawn_evs = Vec::new();
+        let needs_child_lookup = state.allow_delegations.iter().any(|call| {
+            call.name == SEND_TO_AGENT_TOOL
+                && call
+                    .input
+                    .get("session_thread_id")
+                    .is_some_and(|v| !v.is_null())
+        });
+        let children_by_id: HashMap<String, ChildThreadSummary> = if needs_child_lookup {
+            let (children, _) = self
+                .store
+                .list_non_archived_child_threads(&lease.workspace_id, &lease.session_id, 1000)
+                .await?;
+            children
+                .into_iter()
+                .map(|item| (item.thread_id.clone(), item))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let mut resumed_in_step = HashSet::new();
+        let mut dispatches = Vec::new();
+        let mut dispatch_evs = Vec::new();
         let pending_list: Vec<PendingDelegationCall> = std::mem::take(&mut state.allow_delegations);
         for pending in pending_list {
             evs.push(new_event(pending.draft));
-            match plan_delegation_call(
-                ctx,
-                &pending.id,
-                &pending.input,
-                &mut active,
-                &mut total,
-                quota,
-                ts,
-            ) {
+            let planned = match pending.name.as_str() {
+                SEND_TO_AGENT_TOOL => plan_send_to_agent_call(
+                    ctx,
+                    &pending.id,
+                    &pending.input,
+                    &children_by_id,
+                    &mut resumed_in_step,
+                    &mut active,
+                    &mut total,
+                    quota,
+                    ts,
+                ),
+                SPAWN_INLINE_AGENT_TOOL => plan_spawn_inline_agent_call(
+                    ctx,
+                    &pending.id,
+                    &pending.input,
+                    &mut active,
+                    &mut total,
+                    quota,
+                    ts,
+                ),
+                other => Err(format!("Unsupported orchestration tool {other:?}.")),
+            };
+            match planned {
                 Ok(planned) => {
-                    spawns.push(planned.spawn);
-                    spawn_evs.extend(planned.events);
+                    dispatches.push(planned.dispatch);
+                    dispatch_evs.extend(planned.events);
                     state.writes.push(planned.tool_call);
                 }
                 Err(error_message) => {
@@ -407,12 +447,12 @@ impl HarnessRuntime {
                     state.writes.push(completed_call(
                         &pending.id,
                         "subagent",
-                        ma_harness::policy::DELEGATE_TO_AGENT_TOOL,
+                        &pending.name,
                         result_id,
                     ));
                 }
             }
         }
-        Ok((spawns, spawn_evs))
+        Ok((dispatches, dispatch_evs))
     }
 }

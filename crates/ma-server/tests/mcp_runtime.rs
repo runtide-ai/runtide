@@ -23,9 +23,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::Router;
 use axum::http::StatusCode;
-use common::{Auth, KMS_KEY, ServedTestServer as TestServer, SetupOptions};
+use common::{KMS_KEY, ServedTestServer as TestServer, SetupOptions, key_send};
 use ma_api::ids::{IdPrefix, new_id};
 use ma_harness::model::{
     FinishDetails, FinishEvent, FinishReason, ModelEventStream as EventStream,
@@ -46,18 +45,8 @@ async fn setup() -> TestServer {
     TestServer::connect(SetupOptions::new(true, 4 * 1024 * 1024)).await
 }
 
-async fn send(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    api_key: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    common::send(router, method, uri, Auth::ApiKey(api_key), body, &[]).await
-}
-
 async fn create_agent(server: &TestServer, name: &str, mcp_url: &str, tools: Value) -> String {
-    let (status, agent) = send(
+    let (status, agent) = key_send(
         &server.router,
         "POST",
         "/v1/agents",
@@ -79,7 +68,7 @@ async fn create_agent(server: &TestServer, name: &str, mcp_url: &str, tools: Val
 }
 
 async fn create_environment(server: &TestServer) -> String {
-    let (status, environment) = send(
+    let (status, environment) = key_send(
         &server.router,
         "POST",
         "/v1/environments",
@@ -100,7 +89,7 @@ async fn create_vault_with_credential(
     token: &str,
     mcp_server_url: &str,
 ) -> String {
-    let (status, vault) = send(
+    let (status, vault) = key_send(
         &server.router,
         "POST",
         "/v1/vaults",
@@ -110,7 +99,7 @@ async fn create_vault_with_credential(
     .await;
     assert_eq!(status, StatusCode::OK, "{vault}");
     let vault_id = vault["id"].as_str().expect("vault id").to_owned();
-    let (status, credential) = send(
+    let (status, credential) = key_send(
         &server.router,
         "POST",
         &format!("/v1/vaults/{vault_id}/credentials"),
@@ -135,7 +124,7 @@ async fn create_session(
     env_id: &str,
     vault_ids: Vec<String>,
 ) -> String {
-    let (status, session) = send(
+    let (status, session) = key_send(
         &server.router,
         "POST",
         "/v1/sessions",
@@ -156,7 +145,7 @@ async fn create_session(
 }
 
 async fn events(server: &TestServer, session_id: &str) -> Vec<Value> {
-    let (status, listing) = send(
+    let (status, listing) = key_send(
         &server.router,
         "GET",
         &format!("/v1/sessions/{session_id}/events?limit=100"),
@@ -169,7 +158,7 @@ async fn events(server: &TestServer, session_id: &str) -> Vec<Value> {
 }
 
 async fn send_event(server: &TestServer, session_id: &str, event: Value) {
-    let (status, response) = send(
+    let (status, response) = key_send(
         &server.router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),

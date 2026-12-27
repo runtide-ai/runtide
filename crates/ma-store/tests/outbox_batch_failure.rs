@@ -2,8 +2,8 @@
 
 //! Focused regression tests for outbox batch marking: a failed batch mark must
 //! fall back to per-row marks without burning retry attempts on rows whose
-//! individual marks succeed, and processed rows must emit exactly one
-//! notification. Each test runs against a fresh temporary database.
+//! individual marks succeed, and processed rows must be marked exactly once and
+//! never claimed again. Each test runs against a fresh temporary database.
 
 #![allow(
     clippy::disallowed_methods,
@@ -13,14 +13,9 @@
 )]
 
 use std::error::Error;
-use std::time::Duration;
 
 use ma_store::Store;
-use ma_store::outbox::OUTBOX_NOTIFICATION_CHANNEL;
-use serde_json::Value;
-use sqlx::postgres::PgListener;
 use time::OffsetDateTime;
-use tokio::time::timeout;
 
 #[path = "../../../tests/support/mod.rs"]
 mod support;
@@ -69,32 +64,6 @@ async fn seed_outbox_rows(store: &Store, count: usize) -> TestResult<(String, Ve
     Ok((workspace_id, ids))
 }
 
-async fn collect_notifications(
-    listener: &mut PgListener,
-    expected: usize,
-) -> TestResult<Vec<Value>> {
-    let mut payloads = Vec::with_capacity(expected);
-    for _ in 0..expected {
-        let notification = timeout(Duration::from_secs(2), listener.recv())
-            .await
-            .map_err(|_| "timed out waiting for outbox notification")??;
-        payloads.push(serde_json::from_str::<Value>(notification.payload())?);
-    }
-    Ok(payloads)
-}
-
-async fn assert_no_notification(listener: &mut PgListener) -> TestResult {
-    match timeout(Duration::from_millis(300), listener.recv()).await {
-        Err(_) => Ok(()),
-        Ok(Ok(notification)) => Err(format!(
-            "unexpected extra outbox notification: {}",
-            notification.payload()
-        )
-        .into()),
-        Ok(Err(error)) => Err(format!("outbox listener error: {error}").into()),
-    }
-}
-
 async fn row_state(
     store: &Store,
     id: i64,
@@ -123,9 +92,6 @@ async fn batch_mark_failure_falls_back_per_row_without_burning_attempts() {
         let store = connect_migrated(&url).await?;
         let (workspace_id, ids) = seed_outbox_rows(&store, 3).await?;
         let target_id = ids[1];
-
-        let mut listener = PgListener::connect(&url).await?;
-        listener.listen(OUTBOX_NOTIFICATION_CHANNEL).await?;
 
         // Fail only the processed-mark update for one row so the batch UPDATE
         // aborts while the per-row fallback marks for other rows can succeed
@@ -201,33 +167,16 @@ async fn batch_mark_failure_falls_back_per_row_without_burning_attempts() {
             "unexpected failure message: {message}"
         );
 
-        let payloads = collect_notifications(&mut listener, 2).await?;
-        let mut notified_ids: Vec<i64> = payloads
-            .iter()
-            .map(|payload| {
-                payload["outbox_id"]
-                    .as_i64()
-                    .ok_or_else(|| "notification missing outbox_id".to_owned())
-            })
-            .collect::<Result<_, _>>()?;
-        notified_ids.sort_unstable();
-        let mut expected_ids = vec![ids[0], ids[2]];
-        expected_ids.sort_unstable();
+        let still_pending: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM event_outbox WHERE workspace_id = $1 AND processed_at IS NULL",
+        )
+        .bind(&workspace_id)
+        .fetch_one(store.pool())
+        .await?;
         ensure!(
-            notified_ids == expected_ids,
-            "expected notifications for {expected_ids:?}, got {notified_ids:?}"
+            still_pending == 1,
+            "only the triggered row must stay pending, {still_pending} pending"
         );
-        for payload in &payloads {
-            ensure!(
-                payload["workspace_id"].as_str() == Some(workspace_id.as_str()),
-                "notification workspace mismatch: {payload}"
-            );
-            ensure!(
-                payload["event_id"].is_string() && payload["event_type"].is_string(),
-                "notification payload missing contract fields: {payload}"
-            );
-        }
-        assert_no_notification(&mut listener).await?;
 
         sqlx::query("DROP TRIGGER outbox_fail_mark_test ON event_outbox")
             .execute(store.pool())
@@ -249,13 +198,10 @@ async fn batch_mark_failure_falls_back_per_row_without_burning_attempts() {
 }
 
 #[tokio::test]
-async fn batch_processing_notifies_each_processed_row_once() {
-    with_temp_database("runtide_outbox_notify_once", |url| async move {
+async fn batch_processing_marks_each_row_once_and_never_reclaims() {
+    with_temp_database("runtide_outbox_mark_once", |url| async move {
         let store = connect_migrated(&url).await?;
         let (workspace_id, ids) = seed_outbox_rows(&store, 3).await?;
-
-        let mut listener = PgListener::connect(&url).await?;
-        listener.listen(OUTBOX_NOTIFICATION_CHANNEL).await?;
 
         let result = store.process_event_outbox_batch("worker-batch", 10).await?;
         ensure!(
@@ -274,40 +220,11 @@ async fn batch_processing_notifies_each_processed_row_once() {
             ensure!(attempts == 1, "row {id} attempts {attempts} != 1");
         }
 
-        let payloads = collect_notifications(&mut listener, 3).await?;
-        let mut notified_ids: Vec<i64> = payloads
-            .iter()
-            .map(|payload| {
-                payload["outbox_id"]
-                    .as_i64()
-                    .ok_or_else(|| "notification missing outbox_id".to_owned())
-            })
-            .collect::<Result<_, _>>()?;
-        notified_ids.sort_unstable();
-        let mut expected_ids = ids.clone();
-        expected_ids.sort_unstable();
-        ensure!(
-            notified_ids == expected_ids,
-            "expected notifications for {expected_ids:?}, got {notified_ids:?}"
-        );
-        for payload in &payloads {
-            ensure!(
-                payload["workspace_id"].as_str() == Some(workspace_id.as_str()),
-                "notification workspace mismatch: {payload}"
-            );
-            ensure!(
-                payload["event_seq"].as_i64().is_some(),
-                "notification payload missing event_seq: {payload}"
-            );
-        }
-        assert_no_notification(&mut listener).await?;
-
         let again = store.process_event_outbox_batch("worker-batch", 10).await?;
         ensure!(
             again.claimed == 0 && again.processed == 0 && again.failed == 0,
             "processed rows were claimed again: {again:?}"
         );
-        assert_no_notification(&mut listener).await?;
 
         sqlx::query("DELETE FROM event_outbox WHERE workspace_id = $1")
             .bind(&workspace_id)

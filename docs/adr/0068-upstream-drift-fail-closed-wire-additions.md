@@ -3,6 +3,7 @@
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0002](0002-wire-contract-and-conventions.md), [ADR 0004](0004-events-and-state.md), [ADR 0044](0044-server-side-web-tools.md), [ADR 0045](0045-multiagent-coordinator-and-subagent-threads.md), [`docs/compatibility.md`](../compatibility.md), [`docs/roadmap.md`](../roadmap.md)
+- **Amended by**: [ADR 0072](0072-multiagent-20261001-and-inline-subagents.md) (implements `multiagent_20261001` subagents and inline threads while keeping `workflows` and `advisor` fail-closed; tightens clause 4 so `web_search` path suffixes fail closed with `400` until path-prefix runtime enforcement is implemented)
 
 ## Context
 

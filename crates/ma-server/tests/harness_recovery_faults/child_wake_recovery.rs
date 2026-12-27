@@ -33,7 +33,7 @@ async fn parent_recovery_retries_child_wake_after_transient_failure() {
         let route = MockRoute::new(vec![
             MockReply::Tools {
                 calls: vec![(
-                    "delegate_to_agent".to_owned(),
+                    "send_to_agent".to_owned(),
                     json!({"agent_id": child_agent, "message": "work"}),
                 )],
             },
@@ -88,8 +88,11 @@ async fn parent_recovery_retries_child_wake_after_transient_failure() {
         drain_bounded(&harness, &env.workspace_id).await?;
         let rows = event_rows(&env.store, &env.workspace_id, &session_id).await?;
         let results = data_of(&rows, "agent.tool_result");
+        let payload: serde_json::Value = serde_json::from_str(&text_at(results[0]))?;
         ensure!(
-            results.len() == 1 && text_at(results[0]) == "child-once",
+            results.len() == 1
+                && payload["session_thread_id"] == child
+                && payload["result"] == "child-once",
             "child result must settle on the parent: {results:?}"
         );
         ensure!(
@@ -113,7 +116,7 @@ async fn parent_recovery_failure_stays_reclaimable_instead_of_parking_forever() 
         let route = MockRoute::new(vec![
             MockReply::Tools {
                 calls: vec![(
-                    "delegate_to_agent".to_owned(),
+                    "send_to_agent".to_owned(),
                     json!({"agent_id": child_agent, "message": "work"}),
                 )],
             },
@@ -201,8 +204,11 @@ async fn parent_recovery_failure_stays_reclaimable_instead_of_parking_forever() 
         drain_bounded(&harness, &env.workspace_id).await?;
         let rows = event_rows(&env.store, &env.workspace_id, &session_id).await?;
         let results = data_of(&rows, "agent.tool_result");
+        let payload: serde_json::Value = serde_json::from_str(&text_at(results[0]))?;
         ensure!(
-            results.len() == 1 && text_at(results[0]) == "child-later",
+            results.len() == 1
+                && payload["session_thread_id"] == child
+                && payload["result"] == "child-later",
             "parent must settle the child result: {results:?}"
         );
         ensure!(

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,10 +7,11 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use super::support::{MockStdio, mock_script};
 use crate::acp::{
-    AcpContextUsage, AcpOpenRequest, AcpPermissionMode, AcpStepEvent, AcpStepStream,
-    AcpStreamMapper, AcpTransport, AcpTransportError, ContentBlock, DEFAULT_STDIO_IDLE_TTL_SECONDS,
-    PooledStdioAcpTransport, SessionUpdate, StdioAcpConfig, TextContent,
+    AcpContextUsage, AcpOpenRequest, AcpStepEvent, AcpStepStream, AcpStreamMapper, AcpTransport,
+    AcpTransportError, ContentBlock, PooledStdioAcpTransport, SessionUpdate, StdioAcpConfig,
+    TextContent,
 };
 use crate::model::FinishReason;
 
@@ -30,8 +30,6 @@ static FIXTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Args: `mode`, request-log path, pid-file path. Every inbound frame is appended to the log as a
 /// JSON line; sessions are multiplexed in one process and routed by `sessionId`.
 const POOL_MOCK: &str = r#"
-import json, os, sys
-
 mode, log_path, pid_path = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(pid_path, "w") as handle:
     handle.write(str(os.getpid()))
@@ -40,10 +38,6 @@ log = open(log_path, "a")
 def emit(obj):
     log.write(json.dumps(obj) + "\n")
     log.flush()
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
 
 def reply_update(sid, update):
     send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": update}})
@@ -210,24 +204,13 @@ fn fixture(mode: &str, label: &str) -> Fixture {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create fixture dir");
-    let config = StdioAcpConfig {
-        command: "/usr/bin/python3".to_owned(),
-        args: vec![
-            "-c".to_owned(),
-            POOL_MOCK.to_owned(),
-            mode.to_owned(),
-            dir.join("requests.jsonl").display().to_string(),
-            dir.join("agent.pid").display().to_string(),
-        ],
-        env: BTreeMap::new(),
-        cwd: dir.display().to_string(),
-        permission_mode: AcpPermissionMode::Deny,
-        max_processes: 1,
-        max_sessions_per_process: 8,
-        idle_ttl_seconds: DEFAULT_STDIO_IDLE_TTL_SECONDS,
-        ephemeral: false,
-        shared_trusted_execution_domain: false,
-    };
+    let log_path = dir.join("requests.jsonl").display().to_string();
+    let pid_path = dir.join("agent.pid").display().to_string();
+    let config = MockStdio::python(&mock_script(POOL_MOCK))
+        .args(&[mode, log_path.as_str(), pid_path.as_str()])
+        .cwd(&dir)
+        .sessions_per_process(8)
+        .build();
     Fixture { dir, config }
 }
 

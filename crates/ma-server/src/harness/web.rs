@@ -6,7 +6,6 @@ use ma_harness::StoredEvent;
 use ma_harness::events;
 use ma_harness::policy::{EvaluatedPermission, ToolCatalog, is_web_tool_name};
 use ma_store::harness::{HarnessCommit, HarnessLease, HarnessToolCallRow};
-use ma_store::sessions::SessionRow;
 use serde_json::Value;
 
 use super::subagent::ThreadContext;
@@ -21,7 +20,8 @@ impl HarnessRuntime {
     pub(super) async fn execute_web_call_fenced(
         &self,
         lease: &HarnessLease,
-        agent_snapshot: &Value,
+        primary_snapshot: &Value,
+        child_snapshot: Option<&Value>,
         name: &str,
         input: Value,
         overrides: RuntimeSettingsOverrides,
@@ -30,8 +30,11 @@ impl HarnessRuntime {
             match &self.web {
                 Some(runtime) => {
                     let mut limits = runtime.effective_limits(overrides);
-                    limits.domain_filter =
-                        WebDomainFilter::from_agent_snapshot(agent_snapshot, name);
+                    limits.domain_filter = WebDomainFilter::from_thread_snapshots(
+                        primary_snapshot,
+                        child_snapshot,
+                        name,
+                    );
                     runtime.execute_with_limits(name, &input, &limits).await
                 }
                 None => error_result(
@@ -51,7 +54,7 @@ impl HarnessRuntime {
 
     pub(super) fn revalidate_confirmed_web(
         &self,
-        session: &SessionRow,
+        snapshot: &Value,
         call: &HarnessToolCallRow,
         event_row: Option<&StoredEvent>,
     ) -> Result<ConfirmedWebCall, String> {
@@ -65,7 +68,7 @@ impl HarnessRuntime {
         if !is_web_tool_name(&name) {
             return Err("web tool name is no longer valid".to_owned());
         }
-        let catalog = ToolCatalog::from_snapshot(&session.agent_snapshot);
+        let catalog = ToolCatalog::from_snapshot(snapshot);
         if catalog.permission(&name) == EvaluatedPermission::Deny {
             return Err("web tool is no longer enabled".to_owned());
         }
@@ -92,7 +95,8 @@ impl HarnessRuntime {
     ) -> Result<bool, HarnessError> {
         let outcome = Box::pin(self.execute_web_call_fenced(
             lease,
-            &ctx.thread.agent_snapshot,
+            &ctx.session.agent_snapshot,
+            ctx.is_child.then_some(&ctx.thread.agent_snapshot),
             name,
             input,
             overrides,

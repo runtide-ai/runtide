@@ -12,6 +12,9 @@ use crate::authorization::{ResourceTarget, push_access_scope, push_resource_id_f
 use crate::resource_access::{ResourceAccess, revoke_resource_grants_tx};
 use crate::{Store, StoreError};
 
+const FILE_COLUMNS: &str = "id, workspace_id, filename, mime_type, size_bytes, sha256, \
+    blob_key, downloadable, created_at";
+
 /// Stored file metadata.
 #[derive(Debug, Clone, FromRow)]
 pub struct FileRow {
@@ -52,14 +55,13 @@ impl Store {
         let attribution = actor.into();
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let resolved = resolve_privacy_attribution(&mut tx, workspace_id, &attribution).await?;
-        let row = sqlx::query_as::<_, FileRow>(
+        let row = sqlx::query_as::<_, FileRow>(&format!(
             "INSERT INTO files \
              (id, workspace_id, filename, mime_type, size_bytes, sha256, blob_key, \
               owner_subject_type, owner_subject_id, created_by_principal_id) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-             RETURNING id, workspace_id, filename, mime_type, size_bytes, sha256, blob_key, \
-                       downloadable, created_at",
-        )
+             RETURNING {FILE_COLUMNS}"
+        ))
         .bind(id)
         .bind(workspace_id)
         .bind(filename)
@@ -90,11 +92,9 @@ impl Store {
     /// Fetches one file record for internal capability callers.
     pub async fn get_file(&self, workspace_id: &str, id: &str) -> Result<FileRow, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        sqlx::query_as::<_, FileRow>(
-            "SELECT id, workspace_id, filename, mime_type, size_bytes, sha256, blob_key, \
-                    downloadable, created_at \
-             FROM files WHERE workspace_id = $1 AND id = $2",
-        )
+        sqlx::query_as::<_, FileRow>(&format!(
+            "SELECT {FILE_COLUMNS} FROM files WHERE workspace_id = $1 AND id = $2"
+        ))
         .bind(workspace_id)
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -291,11 +291,10 @@ async fn delete_file_tx(
     actor: &str,
     revoked_by_principal_id: Option<&str>,
 ) -> Result<FileRow, StoreError> {
-    let row = sqlx::query_as::<_, FileRow>(
+    let row = sqlx::query_as::<_, FileRow>(&format!(
         "DELETE FROM files WHERE workspace_id = $1 AND id = $2 \
-         RETURNING id, workspace_id, filename, mime_type, size_bytes, sha256, blob_key, \
-                   downloadable, created_at",
-    )
+         RETURNING {FILE_COLUMNS}"
+    ))
     .bind(workspace_id)
     .bind(id)
     .fetch_optional(&mut **tx)

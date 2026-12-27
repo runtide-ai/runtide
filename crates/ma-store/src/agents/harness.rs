@@ -6,8 +6,9 @@ use serde_json::Value;
 use sqlx::FromRow;
 
 use super::{
-    AgentJoinedRow, AgentRecord, AgentUpdate, parse_roster_input, referenced_ids,
-    resolve_roster_tx, validate_mcp_references,
+    AgentJoinedRow, AgentRecord, AgentRowLock, AgentUpdate, LockedAgent, create_referenced_ids,
+    lock_agent_row_tx, parse_create_multiagent, resolve_create_multiagent_tx,
+    validate_mcp_references,
 };
 use crate::attribution::ResourceAttribution;
 use crate::{Store, StoreError};
@@ -66,36 +67,24 @@ impl Store {
         F: FnOnce(&str, i32, &Value) -> Result<(), String>,
     {
         let attribution = actor.into();
-        let multiagent = config.get("multiagent").filter(|value| !value.is_null());
-        let roster_entries = multiagent.map(parse_roster_input).transpose()?;
+        let multiagent_spec = parse_create_multiagent(config.get("multiagent"))?;
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let mut locked_members = std::collections::HashMap::new();
-        if let Some(entries) = roster_entries.as_deref() {
-            for member_id in referenced_ids(entries) {
-                if let Some((latest_version, archived_at)) =
-                    sqlx::query_as::<_, (i32, Option<time::OffsetDateTime>)>(
-                        "SELECT latest_version, archived_at FROM agents \
-                     WHERE workspace_id = $1 AND id = $2 FOR KEY SHARE",
-                    )
-                    .bind(workspace_id)
-                    .bind(&member_id)
-                    .fetch_optional(&mut *tx)
-                    .await?
+        if let Some(spec) = &multiagent_spec {
+            for member_id in create_referenced_ids(spec) {
+                if let Some(row) =
+                    lock_agent_row_tx(&mut tx, workspace_id, &member_id, AgentRowLock::KeyShare)
+                        .await?
                 {
-                    locked_members.insert(
-                        member_id,
-                        super::LockedAgent {
-                            latest_version,
-                            archived_at,
-                        },
-                    );
+                    locked_members.insert(member_id, row);
                 }
             }
         }
         let mut resolved_config = config.clone();
-        if let Some(entries) = roster_entries.as_deref() {
+        if let Some(spec) = &multiagent_spec {
             let resolved =
-                resolve_roster_tx(&mut tx, workspace_id, id, 1, entries, &locked_members).await?;
+                resolve_create_multiagent_tx(&mut tx, workspace_id, id, 1, spec, &locked_members)
+                    .await?;
             if let Some(object) = resolved_config.as_object_mut() {
                 object.insert("multiagent".to_owned(), resolved);
             }
@@ -291,15 +280,11 @@ impl Store {
     {
         let harness_id = validate_harness_pair(harness_id, harness_version)?;
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        let lock: Option<(i32, Option<time::OffsetDateTime>)> = sqlx::query_as(
-            "SELECT latest_version, archived_at FROM agents \
-             WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
-        )
-        .bind(workspace_id)
-        .bind(agent_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((latest_version, archived_at)) = lock else {
+        let Some(LockedAgent {
+            latest_version,
+            archived_at,
+        }) = lock_agent_row_tx(&mut tx, workspace_id, agent_id, AgentRowLock::Update).await?
+        else {
             return Err(StoreError::NotFound);
         };
         if archived_at.is_some() {

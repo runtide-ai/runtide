@@ -13,7 +13,7 @@ async fn session_sse_immediate_preview_is_received_without_delay() {
     let (router, store, _workspace, key) = setup().await;
     let (agent_id, environment_id) = create_agent_and_environment(&router, &key).await;
     let session_id = create_session(&router, &key, &agent_id, &environment_id).await;
-    let response = raw_send(
+    let response = key_raw_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events/stream?event_deltas[]=agent.message"),
@@ -53,7 +53,7 @@ async fn terminated_session_rejects_appended_events_and_duplicate_ids_conflict()
         "type": "user.message",
         "content": [{"type": "text", "text": "original"}]
     }]});
-    let (status, first) = send(
+    let (status, first) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -62,7 +62,7 @@ async fn terminated_session_rejects_appended_events_and_duplicate_ids_conflict()
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{first}");
-    let (status, replay) = send(
+    let (status, replay) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -72,7 +72,7 @@ async fn terminated_session_rejects_appended_events_and_duplicate_ids_conflict()
     .await;
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(replay["data"][0]["id"], explicit_id);
-    let (status, changed_type) = send(
+    let (status, changed_type) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -84,7 +84,7 @@ async fn terminated_session_rejects_appended_events_and_duplicate_ids_conflict()
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{changed_type}");
-    let (status, changed_payload) = send(
+    let (status, changed_payload) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -106,7 +106,7 @@ async fn terminated_session_rejects_appended_events_and_duplicate_ids_conflict()
         .set_session_status(&workspace, &session_id, "terminated", None, "test")
         .await
         .expect("terminated");
-    let (status, rejected) = send(
+    let (status, rejected) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -122,7 +122,7 @@ async fn session_sse_preview_frames_use_schema_order_and_filter() {
     let (router, store, _workspace, key) = setup().await;
     let (agent_id, environment_id) = create_agent_and_environment(&router, &key).await;
     let session_id = create_session(&router, &key, &agent_id, &environment_id).await;
-    let response = raw_send(
+    let response = key_raw_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events/stream?event_deltas[]=agent.message"),
@@ -209,7 +209,7 @@ async fn session_sse_preview_frames_use_schema_order_and_filter() {
     assert_eq!(second.data["delta"]["index"], 1);
     assert_eq!(second.data["delta"]["content"]["text"], "second");
     // The duplicate event_start for the same event id is suppressed.
-    let (status, _) = send(
+    let (status, _) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -229,7 +229,7 @@ async fn session_updated_event_streams_live_replays_and_resumes() {
     let session_id = create_session(&router, &key, &agent_id, &environment_id).await;
 
     // Open a tailing stream, then update the session.
-    let response = raw_send(
+    let response = key_raw_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events/stream"),
@@ -242,7 +242,7 @@ async fn session_updated_event_streams_live_replays_and_resumes() {
     let mut stream = response.into_body().into_data_stream();
     let mut buffer = String::new();
 
-    let (status, updated) = send(
+    let (status, updated) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}"),
@@ -260,7 +260,7 @@ async fn session_updated_event_streams_live_replays_and_resumes() {
     let live_id = live.data["id"].as_str().expect("event id").to_owned();
     let live_seq: i64 = live.id.as_deref().expect("id line").parse().expect("seq");
 
-    let (status, updated) = send(
+    let (status, updated) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}"),
@@ -283,7 +283,7 @@ async fn session_updated_event_streams_live_replays_and_resumes() {
     drop(stream);
 
     // Replay from the start returns both events in sequence order with ids.
-    let response = raw_send(
+    let response = key_raw_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events/stream?replay=1"),
@@ -321,7 +321,7 @@ async fn session_updated_event_streams_live_replays_and_resumes() {
 
     // Last-Event-ID resumes strictly after the acknowledged sequence.
     let last_event_id = live_seq.to_string();
-    let response = raw_send(
+    let response = key_raw_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events/stream"),
@@ -413,7 +413,7 @@ async fn open_stream(
     impl tokio_stream::Stream<Item = Result<Bytes, axum::Error>> + Unpin + use<>,
     String,
 ) {
-    let response = raw_send(router, "GET", uri, key, None, &[]).await;
+    let response = key_raw_send(router, "GET", uri, key, None, &[]).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "text/event-stream");
     (response.into_body().into_data_stream(), String::new())
@@ -450,7 +450,7 @@ async fn live_session_and_thread_streams_receive_session_deleted_then_eof() {
     .await;
 
     // A pre-delete event is delivered to matching live subscribers first.
-    let (status, sent) = send(
+    let (status, sent) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -469,7 +469,7 @@ async fn live_session_and_thread_streams_receive_session_deleted_then_eof() {
     assert_eq!(live_primary.data["id"], event_id);
     assert_eq!(live_primary.id.as_deref(), Some("1"));
 
-    let (status, deleted) = send(
+    let (status, deleted) = key_send(
         &router,
         "DELETE",
         &format!("/v1/sessions/{session_id}"),
@@ -511,7 +511,7 @@ async fn live_session_and_thread_streams_receive_session_deleted_then_eof() {
             &[][..],
         ),
     ] {
-        let response = raw_send(&router, "GET", &uri, &key, None, headers).await;
+        let response = key_raw_send(&router, "GET", &uri, &key, None, headers).await;
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
             .await
@@ -549,7 +549,7 @@ async fn delete_terminated_session_records_sentinel_and_is_not_repeatable() {
     .await
     .expect("max seq");
 
-    let (status, deleted) = send(
+    let (status, deleted) = key_send(
         &router,
         "DELETE",
         &format!("/v1/sessions/{session_id}"),
@@ -558,7 +558,7 @@ async fn delete_terminated_session_records_sentinel_and_is_not_repeatable() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
-    let (status, repeated) = send(
+    let (status, repeated) = key_send(
         &router,
         "DELETE",
         &format!("/v1/sessions/{session_id}"),
@@ -608,7 +608,7 @@ async fn session_deleted_is_not_client_sendable_and_delete_is_workspace_scoped()
             "id": "sevt_other"
         }, {"type": "session.deleted"}]}),
     ] {
-        let (status, rejected) = send(
+        let (status, rejected) = key_send(
             &router,
             "POST",
             &format!("/v1/sessions/{session_id}/events"),
@@ -624,7 +624,7 @@ async fn session_deleted_is_not_client_sendable_and_delete_is_workspace_scoped()
             "not sendable",
         );
     }
-    let (status, forged_rows): (StatusCode, Value) = send(
+    let (status, forged_rows): (StatusCode, Value) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events"),
@@ -639,7 +639,7 @@ async fn session_deleted_is_not_client_sendable_and_delete_is_workspace_scoped()
         "rejected event batch must not partially write"
     );
 
-    let (status, foreign_delete) = send(
+    let (status, foreign_delete) = key_send(
         &other_router,
         "DELETE",
         &format!("/v1/sessions/{session_id}"),
@@ -654,7 +654,7 @@ async fn session_deleted_is_not_client_sendable_and_delete_is_workspace_scoped()
         "not_found_error",
         "resource not found",
     );
-    let (status, still_there) = send(
+    let (status, still_there) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}"),
@@ -663,7 +663,7 @@ async fn session_deleted_is_not_client_sendable_and_delete_is_workspace_scoped()
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{still_there}");
-    let (status, missing_delete): (StatusCode, Value) = send(
+    let (status, missing_delete): (StatusCode, Value) = key_send(
         &router,
         "DELETE",
         "/v1/sessions/sesn_missing_delete",
@@ -686,7 +686,7 @@ async fn session_deleted_is_not_client_sendable_and_delete_is_workspace_scoped()
             .expect("sentinel count");
     assert_eq!(count, 0);
 
-    let (status, deleted) = send(
+    let (status, deleted) = key_send(
         &router,
         "DELETE",
         &format!("/v1/sessions/{session_id}"),
@@ -720,7 +720,7 @@ async fn deletion_terminates_stream_through_fallback_poll() {
     let (agent_id, environment_id) = create_agent_and_environment(&router, &key).await;
     let session_id = create_session(&router, &key, &agent_id, &environment_id).await;
 
-    let response = raw_send(
+    let response = key_raw_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events/stream"),
@@ -733,7 +733,7 @@ async fn deletion_terminates_stream_through_fallback_poll() {
     let mut stream = response.into_body().into_data_stream();
     let mut buffer = String::new();
 
-    let (status, deleted) = send(
+    let (status, deleted) = key_send(
         &router,
         "DELETE",
         &format!("/v1/sessions/{session_id}"),

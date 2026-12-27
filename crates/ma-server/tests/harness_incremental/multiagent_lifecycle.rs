@@ -33,7 +33,7 @@ async fn child_failure_and_midflight_archive_settle_parent_with_errors_not_termi
         "ResilientCoord",
         "SYS_RESILIENT",
         json!([]),
-        Some(json!({"type": "coordinator", "agents": [failing, slow]})),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [failing, slow]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let env_id = create_environment(&router, &admin_key).await;
@@ -60,12 +60,12 @@ async fn child_failure_and_midflight_archive_settle_parent_with_errors_not_termi
                 MultiReply::Tools(vec![
                     (
                         "f1".to_owned(),
-                        "delegate_to_agent".to_owned(),
+                        "send_to_agent".to_owned(),
                         json!({"agent_id": failing, "message": "fail"}),
                     ),
                     (
                         "s1".to_owned(),
-                        "delegate_to_agent".to_owned(),
+                        "send_to_agent".to_owned(),
                         json!({"agent_id": slow, "message": "archive me"}),
                     ),
                 ]),
@@ -196,7 +196,7 @@ async fn quotas_and_targeted_primary_interrupt_cascade_only_unsettled_children()
         "QuotaCoord",
         "SYS_QCOORD",
         json!([]),
-        Some(json!({"type": "coordinator", "agents": [sub]})),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [sub]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let env_id = create_environment(&router, &admin_key).await;
@@ -223,24 +223,24 @@ async fn quotas_and_targeted_primary_interrupt_cascade_only_unsettled_children()
                 MultiReply::Tools(vec![
                     (
                         "q1".to_owned(),
-                        "delegate_to_agent".to_owned(),
+                        "send_to_agent".to_owned(),
                         json!({"agent_id": sub, "message": "first"}),
                     ),
                     (
                         "q2".to_owned(),
-                        "delegate_to_agent".to_owned(),
+                        "send_to_agent".to_owned(),
                         json!({"agent_id": sub, "message": "second over concurrent"}),
                     ),
                 ]),
                 MultiReply::Text("turn 1 done".to_owned()),
                 MultiReply::Tools(vec![(
                     "q3".to_owned(),
-                    "delegate_to_agent".to_owned(),
+                    "send_to_agent".to_owned(),
                     json!({"agent_id": sub, "message": "will be interrupted"}),
                 )]),
                 MultiReply::Tools(vec![(
                     "q4".to_owned(),
-                    "delegate_to_agent".to_owned(),
+                    "send_to_agent".to_owned(),
                     json!({"agent_id": sub, "message": "over total"}),
                 )]),
                 MultiReply::Text("turn 3 handled quota".to_owned()),
@@ -367,7 +367,7 @@ async fn session_termination_terminates_idle_requires_action_child_with_one_even
         "TermAskCoord",
         "SYS_TERM_ASK_COORD",
         json!([]),
-        Some(json!({"type": "coordinator", "agents": [child]})),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [child]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let env_id = create_environment(&router, &admin_key).await;
@@ -391,7 +391,7 @@ async fn session_termination_terminates_idle_requires_action_child_with_one_even
             "SYS_TERM_ASK_COORD",
             vec![MultiReply::Tools(vec![(
                 "term_del".to_owned(),
-                "delegate_to_agent".to_owned(),
+                "send_to_agent".to_owned(),
                 json!({"agent_id": child, "message": "run bash"}),
             )])],
         ),
@@ -479,7 +479,7 @@ async fn retryable_model_errors_emit_thread_and_aggregate_rescheduled_events() {
         "RetryCoord",
         "SYS_RETRY_COORD",
         json!([]),
-        Some(json!({"type": "coordinator", "agents": [sub]})),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [sub]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let env_id = create_environment(&router, &admin_key).await;
@@ -505,7 +505,7 @@ async fn retryable_model_errors_emit_thread_and_aggregate_rescheduled_events() {
                 MultiReply::RetryableError("temporary coordinator error".to_owned()),
                 MultiReply::Tools(vec![(
                     "retry_del".to_owned(),
-                    "delegate_to_agent".to_owned(),
+                    "send_to_agent".to_owned(),
                     json!({"agent_id": sub, "message": "recover"}),
                 )]),
                 MultiReply::Text("coordinator retried".to_owned()),

@@ -14,7 +14,8 @@ use crate::Store;
 use crate::StoreError;
 use crate::attribution::ResourceAttribution;
 use crate::authorization::{ResourceTarget, push_access_scope, push_resource_id_filter};
-use crate::resource_access::{PointAuth, ResourceAccess, authorize_point_tx};
+use crate::resource_access::ResourceAccess;
+use crate::resource_access::resource_authorization::{PointAuth, authorize_point_tx};
 use crate::resource_gate::resource_access_exists;
 
 async fn validate_dream_input_ref_tx(

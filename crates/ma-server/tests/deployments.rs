@@ -15,7 +15,7 @@ mod equal_created_at_cursor;
 #[path = "deployments/scheduler_catchup.rs"]
 mod scheduler_catchup;
 use axum::http::StatusCode;
-use common::{Auth, KMS_KEY, SetupOptions, TestServer};
+use common::{KMS_KEY, SetupOptions, TestServer, srv_key_send};
 use ma_api::format_timestamp;
 use ma_server::deployment_scheduler::{
     run_deployment_scheduler_tick_for_workspace, scheduled_fire_time,
@@ -26,16 +26,6 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 async fn setup() -> TestServer {
     TestServer::connect(SetupOptions::new(true, 1024 * 1024)).await
-}
-
-async fn send(
-    server: &TestServer,
-    method: &str,
-    uri: &str,
-    key: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    common::send(&server.router, method, uri, Auth::ApiKey(key), body, &[]).await
 }
 
 fn utc(value: &str) -> OffsetDateTime {
@@ -50,7 +40,7 @@ struct Dependencies {
 
 async fn seed_dependencies(server: &TestServer) -> Dependencies {
     let key = server.admin_key.as_str();
-    let (status, agent) = send(
+    let (status, agent) = srv_key_send(
         server,
         "POST",
         "/v1/agents",
@@ -60,7 +50,7 @@ async fn seed_dependencies(server: &TestServer) -> Dependencies {
     .await;
     assert_eq!(status, StatusCode::OK, "{agent}");
     let agent_id = agent["id"].as_str().expect("agent id").to_owned();
-    let (status, environment) = send(
+    let (status, environment) = srv_key_send(
         server,
         "POST",
         "/v1/environments",
@@ -73,7 +63,7 @@ async fn seed_dependencies(server: &TestServer) -> Dependencies {
         .as_str()
         .expect("environment id")
         .to_owned();
-    let (status, vault) = send(
+    let (status, vault) = srv_key_send(
         server,
         "POST",
         "/v1/vaults",
@@ -118,7 +108,7 @@ fn deployment_body(deps: &Dependencies) -> Value {
 }
 
 async fn create_deployment(server: &TestServer, body: Value) -> Value {
-    let (status, created) = send(
+    let (status, created) = srv_key_send(
         server,
         "POST",
         "/v1/deployments?beta=true",
@@ -137,7 +127,7 @@ async fn deployments_crud_state_machine_and_validation() {
     let key = server.admin_key.clone();
     let deps = seed_dependencies(&server).await;
 
-    let (status, created) = send(
+    let (status, created) = srv_key_send(
         &server,
         "POST",
         "/v1/deployments",
@@ -167,7 +157,7 @@ async fn deployments_crud_state_machine_and_validation() {
         "deployment response leaked resource token"
     );
 
-    let (status, fetched) = send(
+    let (status, fetched) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployments/{deployment_id}?beta=true"),
@@ -178,7 +168,7 @@ async fn deployments_crud_state_machine_and_validation() {
     assert_eq!(status, StatusCode::OK, "{fetched}");
     assert_eq!(fetched["id"], deployment_id);
 
-    let (status, updated) = send(
+    let (status, updated) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}"),
@@ -201,7 +191,7 @@ async fn deployments_crud_state_machine_and_validation() {
     // The memory store does not exist, so dependency validation rejects the update.
     assert_eq!(status, StatusCode::NOT_FOUND, "{updated}");
 
-    let (status, updated) = send(
+    let (status, updated) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}"),
@@ -236,7 +226,7 @@ async fn deployments_crud_state_machine_and_validation() {
         .expect("upcoming");
     assert!(!upcoming.is_empty() && upcoming.len() <= 5);
 
-    let (status, rejected) = send(
+    let (status, rejected) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}"),
@@ -246,7 +236,7 @@ async fn deployments_crud_state_machine_and_validation() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
 
-    let (status, restored) = send(
+    let (status, restored) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}"),
@@ -257,7 +247,7 @@ async fn deployments_crud_state_machine_and_validation() {
     assert_eq!(status, StatusCode::OK, "{restored}");
     assert_eq!(restored["vault_ids"], json!([deps.vault_id]));
 
-    let (status, paused) = send(
+    let (status, paused) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/pause"),
@@ -269,7 +259,7 @@ async fn deployments_crud_state_machine_and_validation() {
     assert_eq!(paused["status"], "paused");
     assert_eq!(paused["paused_reason"], json!({"type": "manual"}));
 
-    let (status, again) = send(
+    let (status, again) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/pause"),
@@ -279,7 +269,7 @@ async fn deployments_crud_state_machine_and_validation() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{again}");
 
-    let (status, unpaused) = send(
+    let (status, unpaused) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/unpause"),
@@ -291,7 +281,7 @@ async fn deployments_crud_state_machine_and_validation() {
     assert_eq!(unpaused["status"], "active");
     assert!(unpaused["paused_reason"].is_null());
 
-    let (status, again) = send(
+    let (status, again) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/unpause"),
@@ -302,7 +292,7 @@ async fn deployments_crud_state_machine_and_validation() {
     assert_eq!(status, StatusCode::CONFLICT, "{again}");
 
     // Pausing and archiving a dependency makes unpause fail readiness.
-    let (status, paused) = send(
+    let (status, paused) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/pause"),
@@ -311,7 +301,7 @@ async fn deployments_crud_state_machine_and_validation() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{paused}");
-    let (status, _) = send(
+    let (status, _) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/vaults/{}/archive", deps.vault_id),
@@ -320,7 +310,7 @@ async fn deployments_crud_state_machine_and_validation() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, not_ready) = send(
+    let (status, not_ready) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/unpause"),
@@ -336,7 +326,7 @@ async fn deployments_crud_state_machine_and_validation() {
         "{not_ready}"
     );
 
-    let (status, archived) = send(
+    let (status, archived) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/archive"),
@@ -354,7 +344,7 @@ async fn deployments_crud_state_machine_and_validation() {
         "archived deployments have no upcoming runs"
     );
 
-    let (status, again) = send(
+    let (status, again) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/archive"),
@@ -364,7 +354,7 @@ async fn deployments_crud_state_machine_and_validation() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{again}");
 
-    let (status, conflict) = send(
+    let (status, conflict) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}"),
@@ -374,7 +364,7 @@ async fn deployments_crud_state_machine_and_validation() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
 
-    let (status, conflict) = send(
+    let (status, conflict) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/run"),
@@ -387,25 +377,29 @@ async fn deployments_crud_state_machine_and_validation() {
     // Validation failures on create.
     let mut invalid = deployment_body(&deps);
     invalid["budget"] = json!({"max_tokens": 5});
-    let (status, body) = send(&server, "POST", "/v1/deployments", &key, Some(invalid)).await;
+    let (status, body) =
+        srv_key_send(&server, "POST", "/v1/deployments", &key, Some(invalid)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
     let mut invalid = deployment_body(&deps);
     invalid["initial_events"] = json!([
         {"type": "system.message", "content": [{"type": "text", "text": "early"}]}
     ]);
-    let (status, body) = send(&server, "POST", "/v1/deployments", &key, Some(invalid)).await;
+    let (status, body) =
+        srv_key_send(&server, "POST", "/v1/deployments", &key, Some(invalid)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
     let mut invalid = deployment_body(&deps);
     invalid["schedule"] = json!({"type": "cron", "expression": "0 9 * *", "timezone": "UTC"});
-    let (status, body) = send(&server, "POST", "/v1/deployments", &key, Some(invalid)).await;
+    let (status, body) =
+        srv_key_send(&server, "POST", "/v1/deployments", &key, Some(invalid)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
     let mut invalid = deployment_body(&deps);
     invalid["schedule"] =
         json!({"type": "cron", "expression": "0 9 * * *", "timezone": "Mars/Base"});
-    let (status, body) = send(&server, "POST", "/v1/deployments", &key, Some(invalid)).await;
+    let (status, body) =
+        srv_key_send(&server, "POST", "/v1/deployments", &key, Some(invalid)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
@@ -417,7 +411,7 @@ async fn deployment_runs_manual_session_and_filters() {
     let created = create_deployment(&server, deployment_body(&deps)).await;
     let deployment_id = created["id"].as_str().expect("deployment id").to_owned();
 
-    let (status, run) = send(
+    let (status, run) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/run"),
@@ -438,7 +432,7 @@ async fn deployment_runs_manual_session_and_filters() {
     assert_eq!(run["agent"]["version"], 1);
     assert!(run["created_at"].is_string());
 
-    let (status, session) = send(
+    let (status, session) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/sessions/{session_id}"),
@@ -454,7 +448,7 @@ async fn deployment_runs_manual_session_and_filters() {
     assert!(session["resources"][0].get("authorization_token").is_none());
     assert!(!session.to_string().contains("ghp_secret_deployment_token"));
 
-    let (status, events) = send(
+    let (status, events) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/sessions/{session_id}/events"),
@@ -472,7 +466,7 @@ async fn deployment_runs_manual_session_and_filters() {
     assert!(event_types.contains(&"user.message"), "{events}");
     assert!(event_types.contains(&"system.message"), "{events}");
 
-    let (status, sessions) = send(
+    let (status, sessions) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/sessions?deployment_id={deployment_id}"),
@@ -484,7 +478,7 @@ async fn deployment_runs_manual_session_and_filters() {
     assert_eq!(sessions["data"].as_array().expect("data").len(), 1);
     assert_eq!(sessions["data"][0]["id"], session_id);
 
-    let (status, sessions) = send(
+    let (status, sessions) = srv_key_send(
         &server,
         "GET",
         "/v1/sessions?deployment_id=depl_missing",
@@ -496,7 +490,7 @@ async fn deployment_runs_manual_session_and_filters() {
     assert_eq!(sessions["data"], json!([]));
 
     // Manual run while paused is rejected with 409.
-    let (status, _) = send(
+    let (status, _) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/pause"),
@@ -505,7 +499,7 @@ async fn deployment_runs_manual_session_and_filters() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, paused_run) = send(
+    let (status, paused_run) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/run"),
@@ -514,7 +508,7 @@ async fn deployment_runs_manual_session_and_filters() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{paused_run}");
-    let (status, _) = send(
+    let (status, _) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/unpause"),
@@ -525,7 +519,7 @@ async fn deployment_runs_manual_session_and_filters() {
     assert_eq!(status, StatusCode::OK);
 
     // Archiving a dependency produces a failed run record with HTTP 200.
-    let (status, _) = send(
+    let (status, _) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/environments/{}/archive", deps.environment_id),
@@ -534,7 +528,7 @@ async fn deployment_runs_manual_session_and_filters() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, failed) = send(
+    let (status, failed) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/run"),
@@ -547,7 +541,7 @@ async fn deployment_runs_manual_session_and_filters() {
     assert_eq!(failed["error"]["type"], "environment_archived_error");
     assert!(failed["error"]["message"].is_string());
     // Manual failures do not auto-pause.
-    let (status, deployment) = send(
+    let (status, deployment) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployments/{deployment_id}"),
@@ -558,7 +552,7 @@ async fn deployment_runs_manual_session_and_filters() {
     assert_eq!(status, StatusCode::OK, "{deployment}");
     assert_eq!(deployment["status"], "active");
 
-    let (status, listed) = send(
+    let (status, listed) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployment_runs?deployment_id={deployment_id}"),
@@ -573,7 +567,7 @@ async fn deployment_runs_manual_session_and_filters() {
     assert_eq!(data[1]["id"], run_id);
     assert!(listed["next_page"].is_null());
 
-    let (status, page) = send(
+    let (status, page) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployment_runs?deployment_id={deployment_id}&limit=1"),
@@ -584,7 +578,7 @@ async fn deployment_runs_manual_session_and_filters() {
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(page["data"].as_array().expect("page").len(), 1);
     let next = page["next_page"].as_str().expect("next page").to_owned();
-    let (status, page_two) = send(
+    let (status, page_two) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployment_runs?deployment_id={deployment_id}&limit=1&page={next}"),
@@ -596,7 +590,7 @@ async fn deployment_runs_manual_session_and_filters() {
     assert_eq!(page_two["data"].as_array().expect("page").len(), 1);
     assert!(page_two["next_page"].is_null());
 
-    let (status, errors) = send(
+    let (status, errors) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployment_runs?deployment_id={deployment_id}&has_error=true"),
@@ -609,7 +603,7 @@ async fn deployment_runs_manual_session_and_filters() {
     assert_eq!(data.len(), 1);
     assert_eq!(data[0]["error"]["type"], "environment_archived_error");
 
-    let (status, successes) = send(
+    let (status, successes) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployment_runs?deployment_id={deployment_id}&has_error=false"),
@@ -620,7 +614,7 @@ async fn deployment_runs_manual_session_and_filters() {
     assert_eq!(status, StatusCode::OK, "{successes}");
     assert_eq!(successes["data"].as_array().expect("successes").len(), 1);
 
-    let (status, scheduled) = send(
+    let (status, scheduled) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployment_runs?deployment_id={deployment_id}&trigger_type=schedule"),
@@ -631,7 +625,7 @@ async fn deployment_runs_manual_session_and_filters() {
     assert_eq!(status, StatusCode::OK, "{scheduled}");
     assert_eq!(scheduled["data"], json!([]));
 
-    let (status, future) = send(
+    let (status, future) = srv_key_send(
         &server,
         "GET",
         "/v1/deployment_runs?created_at%5Bgte%5D=2999-01-01T00:00:00Z",
@@ -642,7 +636,7 @@ async fn deployment_runs_manual_session_and_filters() {
     assert_eq!(status, StatusCode::OK, "{future}");
     assert_eq!(future["data"], json!([]));
 
-    let (status, fetched) = send(
+    let (status, fetched) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployment_runs/{run_id}"),
@@ -653,7 +647,7 @@ async fn deployment_runs_manual_session_and_filters() {
     assert_eq!(status, StatusCode::OK, "{fetched}");
     assert_eq!(fetched["id"], run_id);
 
-    let (status, missing) = send(
+    let (status, missing) = srv_key_send(
         &server,
         "GET",
         "/v1/deployment_runs/drun_missing",
@@ -663,7 +657,7 @@ async fn deployment_runs_manual_session_and_filters() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
 
-    let (status, unknown_deployment) = send(
+    let (status, unknown_deployment) = srv_key_send(
         &server,
         "GET",
         "/v1/deployment_runs?deployment_id=depl_missing",
@@ -681,7 +675,7 @@ async fn deployment_runs_manual_session_and_filters() {
         "/v1/deployment_runs?page=not-a-cursor",
         "/v1/deployment_runs?unknown=1",
     ] {
-        let (status, body) = send(&server, "GET", uri, &key, None).await;
+        let (status, body) = srv_key_send(&server, "GET", uri, &key, None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
     }
 }
@@ -703,7 +697,7 @@ async fn deployments_list_filters_pagination_and_workspace_isolation() {
     let second_id = second["id"].as_str().expect("id").to_owned();
     let third_id = third["id"].as_str().expect("id").to_owned();
 
-    let (status, page) = send(
+    let (status, page) = srv_key_send(
         &server,
         "GET",
         "/v1/deployments?limit=2&beta=true",
@@ -714,7 +708,7 @@ async fn deployments_list_filters_pagination_and_workspace_isolation() {
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(page["data"].as_array().expect("data").len(), 2);
     let next = page["next_page"].as_str().expect("next page").to_owned();
-    let (status, page_two) = send(
+    let (status, page_two) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployments?limit=2&page={next}"),
@@ -737,7 +731,7 @@ async fn deployments_list_filters_pagination_and_workspace_isolation() {
     expected.sort();
     assert_eq!(seen, expected);
 
-    let (status, filtered) = send(
+    let (status, filtered) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployments?agent_id={}", deps.agent_id),
@@ -748,7 +742,7 @@ async fn deployments_list_filters_pagination_and_workspace_isolation() {
     assert_eq!(status, StatusCode::OK, "{filtered}");
     assert_eq!(filtered["data"].as_array().expect("data").len(), 3);
 
-    let (status, empty) = send(
+    let (status, empty) = srv_key_send(
         &server,
         "GET",
         "/v1/deployments?agent_id=agent_missing",
@@ -759,11 +753,12 @@ async fn deployments_list_filters_pagination_and_workspace_isolation() {
     assert_eq!(status, StatusCode::OK, "{empty}");
     assert_eq!(empty["data"], json!([]));
 
-    let (status, active) = send(&server, "GET", "/v1/deployments?status=active", &key, None).await;
+    let (status, active) =
+        srv_key_send(&server, "GET", "/v1/deployments?status=active", &key, None).await;
     assert_eq!(status, StatusCode::OK, "{active}");
     assert_eq!(active["data"].as_array().expect("data").len(), 3);
 
-    let (status, conflict) = send(
+    let (status, conflict) = srv_key_send(
         &server,
         "GET",
         "/v1/deployments?status=active&include_archived=true",
@@ -773,7 +768,7 @@ async fn deployments_list_filters_pagination_and_workspace_isolation() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{conflict}");
 
-    let (status, _) = send(
+    let (status, _) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{second_id}/archive"),
@@ -782,10 +777,11 @@ async fn deployments_list_filters_pagination_and_workspace_isolation() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, without_archived) = send(&server, "GET", "/v1/deployments", &key, None).await;
+    let (status, without_archived) =
+        srv_key_send(&server, "GET", "/v1/deployments", &key, None).await;
     assert_eq!(status, StatusCode::OK, "{without_archived}");
     assert_eq!(without_archived["data"].as_array().expect("data").len(), 2);
-    let (status, with_archived) = send(
+    let (status, with_archived) = srv_key_send(
         &server,
         "GET",
         "/v1/deployments?include_archived=true",
@@ -803,7 +799,7 @@ async fn deployments_list_filters_pagination_and_workspace_isolation() {
     assert_eq!(archived["status"], "active");
     assert!(archived["archived_at"].is_string());
 
-    let (status, future) = send(
+    let (status, future) = srv_key_send(
         &server,
         "GET",
         "/v1/deployments?created_at%5Bgte%5D=2999-01-01T00:00:00Z",
@@ -821,14 +817,14 @@ async fn deployments_list_filters_pagination_and_workspace_isolation() {
         "/v1/deployments?page=not-a-cursor",
         "/v1/deployments?unknown=1",
     ] {
-        let (status, body) = send(&server, "GET", uri, &key, None).await;
+        let (status, body) = srv_key_send(&server, "GET", uri, &key, None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
     }
 
     // Cross-workspace isolation for deployment and run endpoints.
     let other = setup().await;
     let other_key = other.admin_key.clone();
-    let (status, body) = send(
+    let (status, body) = srv_key_send(
         &other,
         "GET",
         &format!("/v1/deployments/{first_id}"),
@@ -837,7 +833,7 @@ async fn deployments_list_filters_pagination_and_workspace_isolation() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    let (status, body) = send(
+    let (status, body) = srv_key_send(
         &other,
         "POST",
         &format!("/v1/deployments/{first_id}/run"),
@@ -846,7 +842,7 @@ async fn deployments_list_filters_pagination_and_workspace_isolation() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    let (status, body) = send(
+    let (status, body) = srv_key_send(
         &other,
         "GET",
         &format!("/v1/deployment_runs?deployment_id={first_id}"),
@@ -856,7 +852,7 @@ async fn deployments_list_filters_pagination_and_workspace_isolation() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"], json!([]));
-    let (status, body) = send(&other, "GET", "/v1/deployments", &other_key, None).await;
+    let (status, body) = srv_key_send(&other, "GET", "/v1/deployments", &other_key, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"], json!([]));
 }
@@ -913,7 +909,7 @@ async fn deployment_scheduler_fires_dedupes_and_auto_pauses() {
     assert_eq!(summary.failed, 0, "{summary:?}");
     assert_eq!(summary.auto_paused, 0, "{summary:?}");
 
-    let (status, runs) = send(
+    let (status, runs) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployment_runs?deployment_id={deployment_id}"),
@@ -933,7 +929,7 @@ async fn deployment_scheduler_fires_dedupes_and_auto_pauses() {
         .as_str()
         .expect("session id")
         .to_owned();
-    let (status, session) = send(
+    let (status, session) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/sessions/{session_id}"),
@@ -944,7 +940,7 @@ async fn deployment_scheduler_fires_dedupes_and_auto_pauses() {
     assert_eq!(status, StatusCode::OK, "{session}");
     assert_eq!(session["deployment_id"], deployment_id);
 
-    let (status, refreshed) = send(
+    let (status, refreshed) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployments/{deployment_id}"),
@@ -975,7 +971,7 @@ async fn deployment_scheduler_fires_dedupes_and_auto_pauses() {
     .await
     .expect("second tick");
     assert_eq!(summary.fired, 0, "{summary:?}");
-    let (status, runs) = send(
+    let (status, runs) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployment_runs?deployment_id={deployment_id}"),
@@ -987,7 +983,7 @@ async fn deployment_scheduler_fires_dedupes_and_auto_pauses() {
     assert_eq!(runs["data"].as_array().expect("runs").len(), 1);
 
     // Archiving preserves last_run_at and empties upcoming runs.
-    let (status, archived) = send(
+    let (status, archived) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/archive"),
@@ -1000,7 +996,7 @@ async fn deployment_scheduler_fires_dedupes_and_auto_pauses() {
     assert_eq!(archived["schedule"]["upcoming_runs_at"], json!([]));
 
     // Fatal scheduled failures auto-pause the deployment.
-    let (status, env) = send(
+    let (status, env) = srv_key_send(
         &server,
         "POST",
         "/v1/environments",
@@ -1010,7 +1006,7 @@ async fn deployment_scheduler_fires_dedupes_and_auto_pauses() {
     .await;
     assert_eq!(status, StatusCode::OK, "{env}");
     let env_id = env["id"].as_str().expect("env id").to_owned();
-    let (status, vault) = send(
+    let (status, vault) = srv_key_send(
         &server,
         "POST",
         "/v1/vaults",
@@ -1032,7 +1028,7 @@ async fn deployment_scheduler_fires_dedupes_and_auto_pauses() {
     });
     let fatal = create_deployment(&server, fatal_body).await;
     let fatal_id = fatal["id"].as_str().expect("fatal id").to_owned();
-    let (status, _) = send(
+    let (status, _) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/environments/{env_id}/archive"),
@@ -1054,7 +1050,7 @@ async fn deployment_scheduler_fires_dedupes_and_auto_pauses() {
     .expect("fatal tick");
     assert_eq!(summary.failed, 1, "{summary:?}");
     assert_eq!(summary.auto_paused, 1, "{summary:?}");
-    let (status, paused) = send(
+    let (status, paused) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployments/{fatal_id}"),
@@ -1069,7 +1065,7 @@ async fn deployment_scheduler_fires_dedupes_and_auto_pauses() {
         json!({"type": "error", "error": {"type": "environment_archived_error"}})
     );
     // Rate-limited scheduled failures record the error but do not auto-pause.
-    let (status, healthy_env) = send(
+    let (status, healthy_env) = srv_key_send(
         &server,
         "POST",
         "/v1/environments",
@@ -1116,7 +1112,7 @@ async fn deployment_scheduler_fires_dedupes_and_auto_pauses() {
     .expect("rate-limited tick");
     assert_eq!(summary.failed, 1, "{summary:?}");
     assert_eq!(summary.auto_paused, 0, "{summary:?}");
-    let (status, still_active) = send(
+    let (status, still_active) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployments/{rate_id}"),
@@ -1127,7 +1123,7 @@ async fn deployment_scheduler_fires_dedupes_and_auto_pauses() {
     assert_eq!(status, StatusCode::OK, "{still_active}");
     assert_eq!(still_active["status"], "active");
     assert!(still_active["paused_reason"].is_null());
-    let (status, runs) = send(
+    let (status, runs) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployment_runs?deployment_id={rate_id}"),
@@ -1150,11 +1146,12 @@ async fn deployments_dependency_validation_update_branches_and_failure_records()
     // Missing file resources are rejected at create/update validation.
     let mut with_file = deployment_body(&deps);
     with_file["resources"] = json!([{"type": "file", "file_id": "file_missing"}]);
-    let (status, body) = send(&server, "POST", "/v1/deployments", &key, Some(with_file)).await;
+    let (status, body) =
+        srv_key_send(&server, "POST", "/v1/deployments", &key, Some(with_file)).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
     // Existing memory stores are accepted; archived stores are rejected on update.
-    let (status, memory_store) = send(
+    let (status, memory_store) = srv_key_send(
         &server,
         "POST",
         "/v1/memory_stores",
@@ -1179,7 +1176,7 @@ async fn deployments_dependency_validation_update_branches_and_failure_records()
         .as_str()
         .expect("deployment id")
         .to_owned();
-    let (status, _) = send(
+    let (status, _) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/memory_stores/{memory_store_id}/archive"),
@@ -1188,7 +1185,7 @@ async fn deployments_dependency_validation_update_branches_and_failure_records()
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, body) = send(
+    let (status, body) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{memory_deployment_id}"),
@@ -1199,7 +1196,7 @@ async fn deployments_dependency_validation_update_branches_and_failure_records()
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
     // Create a second environment for update coverage.
-    let (status, environment) = send(
+    let (status, environment) = srv_key_send(
         &server,
         "POST",
         "/v1/environments",
@@ -1212,7 +1209,7 @@ async fn deployments_dependency_validation_update_branches_and_failure_records()
 
     let deployment = create_deployment(&server, deployment_body(&deps)).await;
     let deployment_id = deployment["id"].as_str().expect("deployment id").to_owned();
-    let (status, updated) = send(
+    let (status, updated) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}"),
@@ -1233,7 +1230,7 @@ async fn deployments_dependency_validation_update_branches_and_failure_records()
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{updated}");
 
-    let (status, updated) = send(
+    let (status, updated) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}"),
@@ -1252,7 +1249,7 @@ async fn deployments_dependency_validation_update_branches_and_failure_records()
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["environment_id"], second_environment_id);
 
-    let (status, body) = send(
+    let (status, body) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}"),
@@ -1261,7 +1258,7 @@ async fn deployments_dependency_validation_update_branches_and_failure_records()
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    let (status, body) = send(
+    let (status, body) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}"),
@@ -1270,7 +1267,7 @@ async fn deployments_dependency_validation_update_branches_and_failure_records()
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    let (status, body) = send(
+    let (status, body) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}"),
@@ -1281,7 +1278,7 @@ async fn deployments_dependency_validation_update_branches_and_failure_records()
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
     // Archived agents are rejected on create.
-    let (status, agent) = send(
+    let (status, agent) = srv_key_send(
         &server,
         "POST",
         "/v1/agents",
@@ -1291,7 +1288,7 @@ async fn deployments_dependency_validation_update_branches_and_failure_records()
     .await;
     assert_eq!(status, StatusCode::OK, "{agent}");
     let archived_agent_id = agent["id"].as_str().expect("agent id").to_owned();
-    let (status, _) = send(
+    let (status, _) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/agents/{archived_agent_id}/archive"),
@@ -1302,7 +1299,7 @@ async fn deployments_dependency_validation_update_branches_and_failure_records()
     assert_eq!(status, StatusCode::OK);
     let mut archived_agent_body = deployment_body(&deps);
     archived_agent_body["agent"] = json!(archived_agent_id);
-    let (status, body) = send(
+    let (status, body) = srv_key_send(
         &server,
         "POST",
         "/v1/deployments",
@@ -1316,7 +1313,7 @@ async fn deployments_dependency_validation_update_branches_and_failure_records()
         "/v1/deployments?limit=42&include_archived=false&created_at%5Blte%5D=2999-01-01T00:00:00Z",
         "/v1/deployments?limit=not-a-number",
     ] {
-        let (status, body) = send(&server, "GET", uri, &key, None).await;
+        let (status, body) = srv_key_send(&server, "GET", uri, &key, None).await;
         if uri.contains("limit=not") {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
         } else {
@@ -1345,7 +1342,7 @@ async fn deployments_dependency_validation_update_branches_and_failure_records()
             .expect("delete secrets");
         })
         .await;
-    let (status, failed) = send(
+    let (status, failed) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{secret_deployment_id}/run"),
@@ -1371,7 +1368,7 @@ async fn deployments_dependency_validation_update_branches_and_failure_records()
             .expect("corrupt events");
         })
         .await;
-    let (status, failed) = send(
+    let (status, failed) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{secret_deployment_id}/run"),
@@ -1398,7 +1395,7 @@ async fn deployments_dependency_validation_update_branches_and_failure_records()
             .expect("corrupt resources");
         })
         .await;
-    let (status, failed) = send(
+    let (status, failed) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{secret_deployment_id}/run"),
@@ -1456,7 +1453,7 @@ async fn deployment_archived_dependencies_run_filters_and_global_tick() {
     let kms = LocalKms::new(KMS_KEY);
 
     // Archived environment and vault reject create.
-    let (status, env) = send(
+    let (status, env) = srv_key_send(
         &server,
         "POST",
         "/v1/environments",
@@ -1466,7 +1463,7 @@ async fn deployment_archived_dependencies_run_filters_and_global_tick() {
     .await;
     assert_eq!(status, StatusCode::OK, "{env}");
     let archived_env_id = env["id"].as_str().expect("env id").to_owned();
-    let (status, _) = send(
+    let (status, _) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/environments/{archived_env_id}/archive"),
@@ -1477,10 +1474,10 @@ async fn deployment_archived_dependencies_run_filters_and_global_tick() {
     assert_eq!(status, StatusCode::OK);
     let mut body = deployment_body(&deps);
     body["environment_id"] = json!(archived_env_id);
-    let (status, error) = send(&server, "POST", "/v1/deployments", &key, Some(body)).await;
+    let (status, error) = srv_key_send(&server, "POST", "/v1/deployments", &key, Some(body)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
 
-    let (status, vault) = send(
+    let (status, vault) = srv_key_send(
         &server,
         "POST",
         "/v1/vaults",
@@ -1490,7 +1487,7 @@ async fn deployment_archived_dependencies_run_filters_and_global_tick() {
     .await;
     assert_eq!(status, StatusCode::OK, "{vault}");
     let archived_vault_id = vault["id"].as_str().expect("vault id").to_owned();
-    let (status, _) = send(
+    let (status, _) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/vaults/{archived_vault_id}/archive"),
@@ -1501,12 +1498,12 @@ async fn deployment_archived_dependencies_run_filters_and_global_tick() {
     assert_eq!(status, StatusCode::OK);
     let mut body = deployment_body(&deps);
     body["vault_ids"] = json!([archived_vault_id]);
-    let (status, error) = send(&server, "POST", "/v1/deployments", &key, Some(body)).await;
+    let (status, error) = srv_key_send(&server, "POST", "/v1/deployments", &key, Some(body)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
 
     let deployment = create_deployment(&server, deployment_body(&deps)).await;
     let deployment_id = deployment["id"].as_str().expect("id").to_owned();
-    let (status, error) = send(
+    let (status, error) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}"),
@@ -1515,7 +1512,7 @@ async fn deployment_archived_dependencies_run_filters_and_global_tick() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
-    let (status, error) = send(
+    let (status, error) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}"),
@@ -1525,7 +1522,7 @@ async fn deployment_archived_dependencies_run_filters_and_global_tick() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
 
-    let (status, memory) = send(
+    let (status, memory) = srv_key_send(
         &server,
         "POST",
         "/v1/memory_stores",
@@ -1535,7 +1532,7 @@ async fn deployment_archived_dependencies_run_filters_and_global_tick() {
     .await;
     assert_eq!(status, StatusCode::OK, "{memory}");
     let memory_id = memory["id"].as_str().expect("memory id").to_owned();
-    let (status, updated) = send(
+    let (status, updated) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}"),
@@ -1546,7 +1543,7 @@ async fn deployment_archived_dependencies_run_filters_and_global_tick() {
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["resources"][0]["type"], "memory_store");
 
-    let (status, run) = send(
+    let (status, run) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/run"),
@@ -1556,7 +1553,7 @@ async fn deployment_archived_dependencies_run_filters_and_global_tick() {
     .await;
     assert_eq!(status, StatusCode::OK, "{run}");
     let run_id = run["id"].as_str().expect("run id").to_owned();
-    let (status, filtered) = send(
+    let (status, filtered) = srv_key_send(
         &server,
         "GET",
         "/v1/deployment_runs?beta=true&created_at%5Bgt%5D=2000-01-01T00:00:00Z&created_at%5Blt%5D=2999-01-01T00:00:00Z&created_at%5Blte%5D=2999-01-01T00:00:00Z",
@@ -1573,7 +1570,7 @@ async fn deployment_archived_dependencies_run_filters_and_global_tick() {
             .any(|item| item["id"] == run_id.as_str()),
         "{filtered}"
     );
-    let (status, error) = send(
+    let (status, error) = srv_key_send(
         &server,
         "GET",
         "/v1/deployment_runs?created_at%5Bgt%5D=bad",
@@ -1582,7 +1579,7 @@ async fn deployment_archived_dependencies_run_filters_and_global_tick() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
-    let (status, error) = send(
+    let (status, error) = srv_key_send(
         &server,
         "GET",
         "/v1/deployments?created_at%5Bgte%5D=bad",

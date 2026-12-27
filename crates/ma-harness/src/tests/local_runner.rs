@@ -3,25 +3,20 @@
 //! Embedded `local-runner` loop: multi-turn tool execution, permission gates, HITL
 //! confirmation, cancellation, durable replay, and compaction checkpoints.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use futures_util::stream;
 use serde_json::{Value, json};
 
+use super::support::{OnEmpty, RouteIdentity, ScriptedReply, ScriptedRoute};
 use crate::StoredEvent;
 use crate::driver::{CompactionTrigger, DriverCompaction, HarnessHost};
 use crate::local_runner::{
     AgentRunner, ConfirmationDecision, ConfirmationHandler, InMemoryHost, RunOutcome,
     ToolConfirmationRequest, ToolExecutionResult, ToolExecutor, UsageKind,
 };
-use crate::model::{
-    FinishDetails, FinishEvent, FinishReason, ModelEventStream, ModelStreamEvent, ModelUsage,
-    TextDeltaEvent, TextEndEvent, TextStartEvent, ToolCallEvent,
-};
-use crate::provider::{ModelProviderRoute, ModelRequest, ProviderFailure, ToolCallOutput};
+use crate::model::ModelUsage;
+use crate::provider::{ModelProviderRoute, ProviderFailure, ToolCallOutput};
 use crate::step_commit::{ToolFamily, revalidate_confirmed_tool};
 
 mod confirmations;
@@ -30,139 +25,32 @@ mod orphan_tools;
 
 const THREAD: &str = "thread_local";
 
-/// One scripted assistant reply for the local loop.
-#[derive(Clone)]
-enum Reply {
-    /// Text-only assistant turn.
-    Text(String),
-    /// Assistant turn that calls one tool.
-    Tool { name: String, input: Value },
-    /// Terminal provider failure.
-    Fail(ProviderFailure),
+/// Builds the local-loop scripted route: `scripted`/`scripted://local` identity that
+/// fails once its queued replies drain.
+fn scripted_route(replies: Vec<ScriptedReply>) -> Arc<ScriptedRoute> {
+    ScriptedRoute::with_identity(
+        RouteIdentity {
+            provider_id: "scripted",
+            route: "scripted://local",
+            wire_model: "scripted-model",
+        },
+        OnEmpty::Fail("scripted route has no remaining replies"),
+        ModelUsage {
+            input_tokens: Some(20),
+            output_tokens: Some(5),
+            cache_read_input_tokens: Some(0),
+            cache_write_input_tokens: Some(0),
+        },
+        replies,
+    )
 }
 
-fn tool(name: &str, input: Value) -> Reply {
-    Reply::Tool {
-        name: name.to_owned(),
-        input,
-    }
+fn tool(name: &str, input: Value) -> ScriptedReply {
+    ScriptedReply::tool(name, input)
 }
 
-fn text(body: &str) -> Reply {
-    Reply::Text(body.to_owned())
-}
-
-struct ScriptedRoute {
-    replies: Mutex<VecDeque<Reply>>,
-    calls: AtomicUsize,
-    requests: Mutex<Vec<Arc<ModelRequest>>>,
-}
-
-impl ScriptedRoute {
-    fn new(replies: Vec<Reply>) -> Arc<Self> {
-        Arc::new(Self {
-            replies: Mutex::new(replies.into()),
-            calls: AtomicUsize::new(0),
-            requests: Mutex::new(Vec::new()),
-        })
-    }
-
-    fn calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
-    }
-
-    fn requests(&self) -> Vec<Arc<ModelRequest>> {
-        self.requests.lock().expect("requests lock").clone()
-    }
-}
-
-fn exhausted() -> ProviderFailure {
-    ProviderFailure {
-        message: "scripted route has no remaining replies".to_owned(),
-        retryable: false,
-        retry_after: None,
-        error_type: "model_request_failed_error".to_owned(),
-        context_overflow: false,
-    }
-}
-
-#[async_trait]
-impl ModelProviderRoute for ScriptedRoute {
-    fn provider_id(&self) -> &str {
-        "scripted"
-    }
-
-    fn route(&self) -> &str {
-        "scripted://local"
-    }
-
-    fn wire_model(&self) -> &str {
-        "scripted-model"
-    }
-
-    async fn stream(
-        &self,
-        request: Arc<ModelRequest>,
-    ) -> Result<ModelEventStream, ProviderFailure> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.requests.lock().expect("requests lock").push(request);
-        let reply = self
-            .replies
-            .lock()
-            .expect("replies lock")
-            .pop_front()
-            .ok_or_else(exhausted)?;
-        let mut events = Vec::new();
-        let mut tool_calls = false;
-        match reply {
-            Reply::Fail(failure) => return Err(failure),
-            Reply::Text(body) => events.extend([
-                ModelStreamEvent::TextStart(TextStartEvent {
-                    id: "t0".to_owned(),
-                    native: None,
-                }),
-                ModelStreamEvent::TextDelta(TextDeltaEvent {
-                    id: "t0".to_owned(),
-                    text: body,
-                    native: None,
-                }),
-                ModelStreamEvent::TextEnd(TextEndEvent {
-                    id: "t0".to_owned(),
-                    text: None,
-                    native: None,
-                }),
-            ]),
-            Reply::Tool { name, input } => {
-                tool_calls = true;
-                events.push(ModelStreamEvent::ToolCall(ToolCallEvent {
-                    id: "call_0".to_owned(),
-                    name,
-                    namespace: None,
-                    input,
-                    provider_executed: None,
-                    native: None,
-                }));
-            }
-        }
-        events.push(ModelStreamEvent::Finish(FinishEvent {
-            finish: FinishDetails::new(if tool_calls {
-                FinishReason::ToolCalls
-            } else {
-                FinishReason::Stop
-            }),
-            usage: Some(ModelUsage {
-                input_tokens: Some(20),
-                output_tokens: Some(5),
-                cache_read_input_tokens: Some(0),
-                cache_write_input_tokens: Some(0),
-            }),
-            message: None,
-            native: None,
-        }));
-        Ok(ModelEventStream::new(stream::iter(
-            events.into_iter().map(Ok),
-        )))
-    }
+fn text(body: &str) -> ScriptedReply {
+    ScriptedReply::text(body)
 }
 
 /// Executor that records every executed call name.
@@ -267,7 +155,7 @@ fn model_usage_entries(host: &InMemoryHost) -> Vec<UsageKind> {
 
 #[tokio::test]
 async fn multi_turn_run_executes_tools_then_completes() {
-    let route = ScriptedRoute::new(vec![
+    let route = scripted_route(vec![
         tool("read", json!({"file_path": "notes.txt"})),
         text("notes.txt read complete"),
     ]);
@@ -326,7 +214,7 @@ async fn multi_turn_run_executes_tools_then_completes() {
 
 #[tokio::test]
 async fn disabled_tool_is_denied_without_reaching_the_executor() {
-    let route = ScriptedRoute::new(vec![
+    let route = scripted_route(vec![
         tool("read", json!({"file_path": "notes.txt"})),
         text("read is unavailable"),
     ]);
@@ -373,7 +261,7 @@ async fn cancellation_before_run_and_resume_interrupts_the_loop() {
     let executor = RecordingExecutor::new();
 
     // Fresh run.
-    let route = ScriptedRoute::new(vec![tool("read", json!({"file_path": "a"}))]);
+    let route = scripted_route(vec![tool("read", json!({"file_path": "a"}))]);
     let host = Arc::new(InMemoryHost::new(
         Arc::clone(&route) as Arc<dyn ModelProviderRoute>
     ));
@@ -392,7 +280,7 @@ async fn cancellation_before_run_and_resume_interrupts_the_loop() {
     assert_eq!(event_types(&host.events()), vec!["user.message".to_owned()]);
 
     // Resume over a persisted log with output still pending.
-    let route = ScriptedRoute::new(vec![tool("read", json!({"file_path": "a"})), text("done")]);
+    let route = scripted_route(vec![tool("read", json!({"file_path": "a"})), text("done")]);
     let host = Arc::new(InMemoryHost::new(
         Arc::clone(&route) as Arc<dyn ModelProviderRoute>
     ));
@@ -432,8 +320,8 @@ async fn failed_run_closes_the_event_state_machine_and_resume_continues() {
         error_type: "model_request_failed_error".to_owned(),
         context_overflow: false,
     };
-    let route = ScriptedRoute::new(vec![
-        Reply::Fail(failure.clone()),
+    let route = scripted_route(vec![
+        ScriptedReply::Fail(failure.clone()),
         text("recovered after failure"),
     ]);
     let host = Arc::new(InMemoryHost::new(
@@ -517,7 +405,7 @@ async fn failed_run_closes_the_event_state_machine_and_resume_continues() {
 
 #[tokio::test]
 async fn preview_frames_stream_during_a_normal_run() {
-    let route = ScriptedRoute::new(vec![text("streamed answer")]);
+    let route = scripted_route(vec![text("streamed answer")]);
     let host = Arc::new(InMemoryHost::new(
         Arc::clone(&route) as Arc<dyn ModelProviderRoute>
     ));
@@ -552,7 +440,7 @@ async fn preview_frames_stream_during_a_normal_run() {
 #[tokio::test]
 async fn durable_replay_resumes_from_the_persisted_event_log() {
     let executor = RecordingExecutor::new();
-    let first_route = ScriptedRoute::new(vec![tool("read", json!({"file_path": "notes.txt"}))]);
+    let first_route = scripted_route(vec![tool("read", json!({"file_path": "notes.txt"}))]);
     let first_host = Arc::new(InMemoryHost::new(
         Arc::clone(&first_route) as Arc<dyn ModelProviderRoute>
     ));
@@ -579,7 +467,7 @@ async fn durable_replay_resumes_from_the_persisted_event_log() {
     );
 
     // A fresh host over the restored log finishes without repeating the tool call.
-    let second_route = ScriptedRoute::new(vec![text("notes.txt read complete")]);
+    let second_route = scripted_route(vec![text("notes.txt read complete")]);
     let second_host = Arc::new(InMemoryHost::with_events(
         persisted.clone(),
         Arc::clone(&second_route) as Arc<dyn ModelProviderRoute>,
@@ -620,7 +508,7 @@ async fn durable_replay_resumes_from_the_persisted_event_log() {
 
 #[tokio::test]
 async fn in_memory_host_persists_compaction_checkpoint_and_usage() {
-    let route = ScriptedRoute::new(Vec::new());
+    let route = scripted_route(Vec::new());
     let host = InMemoryHost::new(Arc::clone(&route) as Arc<dyn ModelProviderRoute>);
 
     host.commit_compaction(DriverCompaction {

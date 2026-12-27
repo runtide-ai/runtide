@@ -21,6 +21,33 @@ pub enum WorkState {
 }
 
 impl WorkState {
+    /// All lifecycle states in declaration order.
+    pub const ALL: [Self; 5] = [
+        Self::Queued,
+        Self::Starting,
+        Self::Active,
+        Self::Stopping,
+        Self::Stopped,
+    ];
+
+    /// Canonical database and wire string for this state.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Starting => "starting",
+            Self::Active => "active",
+            Self::Stopping => "stopping",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    /// Parses a canonical state string, returning `None` for unknown values.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|state| state.as_str() == value)
+    }
+
     /// Returns `true` when a work item may move from `self` to `next`.
     ///
     /// `Starting` and `Active` may return to `Queued` when a claim's lease

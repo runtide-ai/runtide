@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Top-level worker configuration validation.
+//! Top-level worker configuration validation, plus the URL and environment-value checks shared
+//! by the provider-specific config modules.
+
+use url::{Host, Url};
 
 use super::*;
 
@@ -144,5 +147,74 @@ impl WorkerConfig {
             ));
         }
         Ok(())
+    }
+}
+
+/// Parses a boolean environment value, accepting either casing and surrounding spaces.
+pub(crate) fn parse_bool(name: &str, value: &str) -> Result<bool, ConfigError> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(ConfigError::Invalid(format!(
+            "invalid {name} value {value:?}: expected true or false"
+        ))),
+    }
+}
+
+/// URL parts that neither the worker `base_url` nor the Kubernetes API URL may carry.
+pub(crate) enum UrlPart {
+    /// User info in the authority.
+    Credentials,
+    /// A query string.
+    Query,
+    /// A fragment.
+    Fragment,
+}
+
+/// Reports the first disallowed URL part, in the order both URL validators report them.
+///
+/// The Kubernetes API URL check collapses [`UrlPart::Query`] and [`UrlPart::Fragment`] into one
+/// message and additionally rejects a path; the worker `base_url` check reports each part with
+/// its own message and allows any path.
+pub(crate) fn first_disallowed_url_part(url: &Url) -> Option<UrlPart> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Some(UrlPart::Credentials);
+    }
+    if url.query().is_some() {
+        return Some(UrlPart::Query);
+    }
+    url.fragment().is_some().then_some(UrlPart::Fragment)
+}
+
+/// True when the URL host is the local machine: the `localhost` name or a loopback address.
+pub(crate) fn is_loopback_host(url: &Url) -> bool {
+    matches!(
+        url.host(),
+        Some(Host::Domain(domain)) if domain.eq_ignore_ascii_case("localhost")
+    ) || matches!(url.host(), Some(Host::Ipv4(ip)) if ip.is_loopback())
+        || matches!(url.host(), Some(Host::Ipv6(ip)) if ip.is_loopback())
+}
+
+/// How the deployment profile treats a URL scheme.
+pub(crate) enum SchemeVerdict {
+    /// `https`, or `http` where the profile allows it.
+    Accepted,
+    /// `http` while the production profile requires `https`.
+    PlaintextInProduction,
+    /// `http` aimed at a host that is not loopback.
+    PlaintextOffLoopback,
+    /// Neither `http` nor `https`.
+    Unsupported,
+}
+
+/// Applies the scheme/profile rule shared by both URL validators: `https` is always accepted and
+/// `http` only outside production on a loopback host.
+pub(crate) fn classify_scheme(url: &Url, profile: DeploymentProfile) -> SchemeVerdict {
+    match url.scheme() {
+        "https" => SchemeVerdict::Accepted,
+        "http" if profile == DeploymentProfile::Production => SchemeVerdict::PlaintextInProduction,
+        "http" if is_loopback_host(url) => SchemeVerdict::Accepted,
+        "http" => SchemeVerdict::PlaintextOffLoopback,
+        _ => SchemeVerdict::Unsupported,
     }
 }

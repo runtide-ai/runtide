@@ -88,13 +88,22 @@ pub enum WebRuntimeConfigError {
     InvalidSearchEndpoint(String),
 }
 
-/// Domain allow/block filter extracted from typed `web_fetch` / `web_search` tool config.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct DomainRuleLayer {
+    allowed_domains: Vec<String>,
+    blocked_domains: Vec<String>,
+}
+
+/// Host-level domain allow/block filter extracted from typed `web_fetch` / `web_search` tool
+/// config, with optional narrowing layers for multiagent child threads (ADR 0072).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WebDomainFilter {
     /// If non-empty, only hosts matching one of these domains are permitted.
     pub allowed_domains: Vec<String>,
     /// Hosts matching any of these domains are denied.
     pub blocked_domains: Vec<String>,
+    /// Optional child-thread narrowing layers; a host is allowed iff every layer allows it.
+    extra_layers: Vec<DomainRuleLayer>,
 }
 
 impl WebDomainFilter {
@@ -120,55 +129,117 @@ impl WebDomainFilter {
             return Self::default();
         };
         Self {
-            allowed_domains: extract_domain_list(config.get("allowed_domains")),
-            blocked_domains: extract_domain_list(config.get("blocked_domains")),
+            allowed_domains: extract_allowed_domains(config.get("allowed_domains")),
+            blocked_domains: extract_blocked_domains(config.get("blocked_domains")),
+            extra_layers: Vec::new(),
         }
     }
 
-    /// Returns whether `host` is permitted by this domain filter.
+    /// Builds a layered host filter from the primary snapshot and an optional child snapshot
+    /// so child threads can only narrow—never widen—the primary agent's host rules.
+    #[must_use]
+    pub fn from_thread_snapshots(
+        primary_snapshot: &Value,
+        child_snapshot: Option<&Value>,
+        tool_name: &str,
+    ) -> Self {
+        let mut filter = Self::from_agent_snapshot(primary_snapshot, tool_name);
+        if let Some(child) = child_snapshot {
+            let child_filter = Self::from_agent_snapshot(child, tool_name);
+            filter.extra_layers.push(DomainRuleLayer {
+                allowed_domains: child_filter.allowed_domains,
+                blocked_domains: child_filter.blocked_domains,
+            });
+        }
+        filter
+    }
+
+    /// Returns whether `host` is permitted by every layer of this domain filter.
     #[must_use]
     pub fn allows_host(&self, host: &str) -> bool {
-        let normalized = normalize_domain(host);
+        let normalized = normalize_host(host);
         if normalized.is_empty() {
             return false;
         }
-        if !self.allowed_domains.is_empty()
-            && !self
-                .allowed_domains
-                .iter()
-                .any(|pattern| host_matches_domain(&normalized, pattern))
-        {
+        if !layer_allows_host(&normalized, &self.allowed_domains, &self.blocked_domains) {
             return false;
         }
-        if self
-            .blocked_domains
-            .iter()
-            .any(|pattern| host_matches_domain(&normalized, pattern))
-        {
-            return false;
-        }
-        true
+        self.extra_layers.iter().all(|layer| {
+            layer_allows_host(&normalized, &layer.allowed_domains, &layer.blocked_domains)
+        })
     }
 }
 
-fn extract_domain_list(value: Option<&Value>) -> Vec<String> {
+fn layer_allows_host(
+    normalized_host: &str,
+    allowed_domains: &[String],
+    blocked_domains: &[String],
+) -> bool {
+    if !allowed_domains.is_empty()
+        && !allowed_domains
+            .iter()
+            .any(|pattern| host_matches_domain(normalized_host, pattern))
+    {
+        return false;
+    }
+    if blocked_domains
+        .iter()
+        .any(|pattern| host_matches_domain(normalized_host, pattern))
+    {
+        return false;
+    }
+    true
+}
+
+/// Preserves any entry containing `/` (without stripping the path) so a pre-existing stored
+/// path-suffix allowlist entry fails closed and never widens access to the whole host.
+fn extract_allowed_domains(value: Option<&Value>) -> Vec<String> {
     value
         .and_then(Value::as_array)
         .map(|items| {
             items
                 .iter()
                 .filter_map(Value::as_str)
-                .map(normalize_domain)
+                .map(|raw| {
+                    let trimmed = raw.trim().trim_start_matches("*.");
+                    if trimmed.contains('/') {
+                        trimmed.to_ascii_lowercase()
+                    } else {
+                        normalize_host(trimmed)
+                    }
+                })
                 .filter(|item| !item.is_empty())
                 .collect()
         })
         .unwrap_or_default()
 }
 
-fn normalize_domain(raw: &str) -> String {
-    let trimmed = raw.trim().trim_start_matches("*.").trim_end_matches('/');
-    let host = trimmed.split('/').next().unwrap_or(trimmed);
-    host.trim_end_matches('.').to_ascii_lowercase()
+/// Extracts and normalizes the host prefix before `/` so any pre-existing stored path-suffix
+/// blocklist entry conservatively blocks the entire host.
+fn extract_blocked_domains(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|raw| {
+                    let trimmed = raw.trim().trim_start_matches("*.").trim_end_matches('/');
+                    let host = trimmed.split('/').next().unwrap_or(trimmed);
+                    normalize_host(host)
+                })
+                .filter(|item| !item.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Normalizes a runtime hostname (trim, strip optional wildcard prefix and trailing dot, lowercase).
+fn normalize_host(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches("*.")
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 
 fn host_matches_domain(host: &str, domain: &str) -> bool {

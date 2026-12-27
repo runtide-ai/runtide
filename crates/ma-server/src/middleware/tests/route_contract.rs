@@ -3,7 +3,7 @@
 use axum::http::{HeaderMap, HeaderValue};
 use ma_api::MANAGED_AGENTS_BETA;
 
-use crate::middleware::auth::validate_headers;
+use super::validate_headers;
 
 fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
     let mut map = HeaderMap::new();

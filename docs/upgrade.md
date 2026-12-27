@@ -125,6 +125,12 @@ Migrations are append-only and have no automatic down migrations.
    has a protocol change that requires strict server-before-worker ordering, upgrade the server
    image/values first, wait for `/readyz` and rollout completion, then roll the worker.
 
+Migration `0065_harness_claim_fairness_indexes.sql` is expand-only: it adds two partial
+`harness_runs` claim indexes in a transactional migration with no table, column, RLS, grant, or
+`0010` index changes, and is compatible with the previous server binary. Apply it with
+`ma-server migrate` before rolling the server so unscoped harness claims use the new indexed
+round-robin query.
+
 Migrations `0024`-`0042`, `0059`-`0060`, and `0063`-`0064` create or drop indexes with `CONCURRENTLY`
 in single-statement `-- no-transaction` files; run one migrator at a time because a second migrator
 waiting on the advisory lock can deadlock with a concurrent index build. If a concurrent index
@@ -466,11 +472,15 @@ docker compose --profile app run --rm migrate
 docker compose --profile app up -d server
 ```
 
-The worker profile requires an environment id/key created against the server:
+The `worker` profile starts `ma-worker-launcher`; the server enables worker auto-launch by default
+in the Compose quickstart (`MA_WORKER_LAUNCH_ENABLED=true`) and the launcher creates per-launch
+worker credentials automatically. The direct one-environment worker remains available under the
+`worker-direct` profile when needed:
 
 ```sh
+docker compose --profile app --profile worker up -d launcher
 MA_WORKER_ENVIRONMENT_ID=env_... MA_WORKER_ENVIRONMENT_KEY=ma_env_... \
-  docker compose --profile app --profile worker up -d
+  docker compose --profile app --profile worker-direct up -d worker
 ```
 
 Compose remains the local development path (ADR 0018); production deployments use the Helm chart

@@ -235,7 +235,9 @@ pub(crate) fn session_at(
     let end = row.archived_at.unwrap_or(now);
     let elapsed = (end - row.created_at).as_seconds_f64().max(0.0);
     let active_end = row.archived_at.map_or(now, |archived| now.min(archived));
-    let live = row.active_since.filter(|_| row.status == "running");
+    let live = row
+        .active_since
+        .filter(|_| row.status == ma_domain::SessionStatus::Running.as_str());
     let live = live.map_or(0.0, |since| (active_end - since).as_seconds_f64().max(0.0));
     let mut agent = row.agent_snapshot.clone();
     if let Some(object) = agent.as_object_mut() {
@@ -371,6 +373,7 @@ pub(crate) fn session_thread(row: &SessionThreadRow) -> Value {
         "status": row.status,
         "agent": agent,
         "parent_thread_id": row.parent_thread_id,
+        "workflow_run_id": row.workflow_run_id,
         "created_at": format_timestamp(row.created_at),
         "updated_at": format_timestamp(row.updated_at),
         "archived_at": row.archived_at.map(format_timestamp),

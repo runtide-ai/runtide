@@ -31,13 +31,7 @@ fn reaper_ignore_reason(state: &ManagerState, report: &ReapedSandbox) -> Option<
     if entry.session_id != report.session_id {
         return Some(ReaperIgnore::SessionMismatch);
     }
-    if matches!(
-        entry.state,
-        AttachmentState::Stopping
-            | AttachmentState::CleanupFailed
-            | AttachmentState::CleanupRetry
-            | AttachmentState::Cleaned
-    ) {
+    if entry.state.is_terminating() {
         return Some(ReaperIgnore::Inactive);
     }
     let Some(expected) = entry.instance_identity.as_deref() else {

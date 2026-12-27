@@ -75,12 +75,12 @@ fn deployment_profile_and_sandbox_provider_admission() {
         DeploymentProfile::parse("development").expect("development"),
         DeploymentProfile::Development
     );
-    assert!(DeploymentProfile::parse("staging").is_err());
+    assert!(DeploymentProfile::parse("staging").is_none());
     assert_eq!(
         SandboxProvider::parse("local").expect("local"),
         SandboxProvider::Local
     );
-    assert!(SandboxProvider::parse("docker").is_err());
+    assert!(SandboxProvider::parse("docker").is_none());
     assert_eq!(DeploymentProfile::Production.as_str(), "production");
     assert_eq!(SandboxProvider::Local.as_str(), "local");
 }
@@ -142,6 +142,55 @@ fn base_url_requires_https_in_production_and_blocks_invalid_components() {
             validate_base_url(bad, DeploymentProfile::Development).is_err(),
             "{bad} should be rejected"
         );
+    }
+}
+
+#[test]
+fn base_url_rejections_keep_their_exact_wording_and_order() {
+    let rejection = |raw: &str, profile| {
+        validate_base_url(raw, profile)
+            .err()
+            .map(|error| error.to_string())
+    };
+    for (raw, profile, expected) in [
+        ("", DeploymentProfile::Development, "base_url is required"),
+        (
+            "not a url",
+            DeploymentProfile::Development,
+            "base_url must be a valid URL",
+        ),
+        (
+            "https://user@example.test",
+            DeploymentProfile::Development,
+            "base_url must not contain credentials",
+        ),
+        (
+            "https://example.test/?x=1#frag",
+            DeploymentProfile::Development,
+            "base_url must not contain a query string",
+        ),
+        (
+            "https://example.test/#frag",
+            DeploymentProfile::Development,
+            "base_url must not contain a fragment",
+        ),
+        (
+            "http://127.0.0.1:8080",
+            DeploymentProfile::Production,
+            "base_url must use https in the production deployment profile",
+        ),
+        (
+            "http://example.test",
+            DeploymentProfile::Development,
+            "base_url may use http only for localhost in the development deployment profile",
+        ),
+        (
+            "ftp://example.test",
+            DeploymentProfile::Development,
+            "base_url must use http or https",
+        ),
+    ] {
+        assert_eq!(rejection(raw, profile).as_deref(), Some(expected), "{raw}");
     }
 }
 

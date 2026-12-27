@@ -22,8 +22,9 @@ mod vaults;
 mod tests;
 
 pub use agent_tools::{
-    BUILTIN_TOOL_NAMES, CUSTOM_TOOL_NAME_PATTERN, MCP_META_TOOL_NAMES, RESERVED_DELEGATE_TOOL_NAME,
-    is_mcp_meta_tool_name, is_valid_custom_tool_name,
+    BUILTIN_TOOL_NAMES, CUSTOM_TOOL_NAME_PATTERN, MCP_META_TOOL_NAMES,
+    RESERVED_ORCHESTRATION_TOOL_NAMES, is_mcp_meta_tool_name, is_orchestration_tool_name,
+    is_valid_custom_tool_name,
 };
 pub use agents::{
     CreateAgentRequest, UpdateAgentRequest, normalize_model, validate_agent_mcp_references,
@@ -57,7 +58,10 @@ pub use memory::{
     UpdateMemoryStoreRequest, validate_content_sha256, validate_memory_path,
     validate_memory_path_prefix,
 };
-pub use multiagent::validate_multiagent;
+pub use multiagent::{
+    MAX_AGENT_ID_CHARS, MAX_PREDEFINED_AGENTS, MULTIAGENT_TYPE_20261001,
+    validate_multiagent_create, validate_multiagent_update,
+};
 pub use skills::sanitize_skill_directory;
 pub use tunnels::{
     CreateTunnelCertificateRequest, CreateTunnelRequest, MAX_TUNNEL_CERTIFICATE_BYTES,

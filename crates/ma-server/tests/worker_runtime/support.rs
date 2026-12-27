@@ -12,8 +12,10 @@ pub(super) use std::time::Duration;
 pub(super) use async_trait::async_trait;
 pub(super) use axum::Router;
 pub(super) use axum::body::Body;
-pub(super) use axum::http::{HeaderMap, Request, StatusCode};
-pub(super) use common::{Auth, ServedTestServer as TestServer, SetupOptions};
+pub(super) use axum::http::{Request, StatusCode};
+pub(super) use common::{
+    Auth, ServedTestServer as TestServer, SetupOptions, send, send_with_headers,
+};
 pub(super) use ma_api::MANAGED_AGENTS_BETA;
 pub(super) use ma_api::ids::{IdPrefix, new_id};
 pub(super) use ma_harness::model::{
@@ -36,28 +38,6 @@ pub(super) use tower::ServiceExt;
 
 pub(super) async fn setup() -> TestServer {
     TestServer::connect(SetupOptions::new(true, 4 * 1024 * 1024)).await
-}
-
-pub(super) async fn send(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    auth: Auth<'_>,
-    body: Option<Value>,
-    headers: &[(&str, &str)],
-) -> (StatusCode, Value) {
-    common::send(router, method, uri, auth, body, headers).await
-}
-
-pub(super) async fn send_with_headers(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    auth: Auth<'_>,
-    body: Option<Value>,
-    headers: &[(&str, &str)],
-) -> (StatusCode, HeaderMap, Value) {
-    common::send_with_headers(router, method, uri, auth, body, headers).await
 }
 
 pub(super) fn multipart_request(

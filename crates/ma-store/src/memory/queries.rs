@@ -7,9 +7,10 @@ use ma_domain::authorization::{AccessScope, ResourceType};
 use sqlx::{PgConnection, Postgres, QueryBuilder};
 use time::OffsetDateTime;
 
-use super::{MemoryRow, MemoryStoreRow, MemoryVersionRow};
+use super::{MEMORY_COLUMNS, MEMORY_VERSION_COLUMNS, MemoryRow, MemoryStoreRow, MemoryVersionRow};
 use crate::StoreError;
 use crate::authorization::{ResourceTarget, push_access_scope};
+use crate::pagination::push_created_at_bounds;
 
 pub(super) async fn fetch_memory_store(
     conn: &mut PgConnection,
@@ -58,12 +59,14 @@ pub(super) async fn list_memory_stores_scoped(
     if let Some(after_id) = after_id {
         builder.push(" AND m.id < ").push_bind(after_id);
     }
-    if let Some(value) = created_gte {
-        builder.push(" AND m.created_at >= ").push_bind(value);
-    }
-    if let Some(value) = created_lte {
-        builder.push(" AND m.created_at <= ").push_bind(value);
-    }
+    push_created_at_bounds(
+        &mut builder,
+        "m.created_at",
+        created_gte,
+        None,
+        created_lte,
+        None,
+    );
     builder.push(" ORDER BY m.id DESC LIMIT ").push_bind(limit);
     builder
         .build_query_as::<MemoryStoreRow>()
@@ -78,11 +81,10 @@ pub(super) async fn get_memory_conn(
     store_id: &str,
     memory_id: &str,
 ) -> Result<Option<MemoryRow>, StoreError> {
-    sqlx::query_as::<_, MemoryRow>(
-        "SELECT id, workspace_id, memory_store_id, path, content, content_sha256, \
-                content_size_bytes, version, memory_version_id, created_at, updated_at \
-         FROM memories WHERE workspace_id = $1 AND memory_store_id = $2 AND id = $3",
-    )
+    sqlx::query_as::<_, MemoryRow>(&format!(
+        "SELECT {MEMORY_COLUMNS} \
+         FROM memories WHERE workspace_id = $1 AND memory_store_id = $2 AND id = $3"
+    ))
     .bind(workspace_id)
     .bind(store_id)
     .bind(memory_id)
@@ -99,15 +101,14 @@ pub(super) async fn list_memories_conn(
     after_id: Option<&str>,
     limit: i64,
 ) -> Result<Vec<MemoryRow>, StoreError> {
-    sqlx::query_as::<_, MemoryRow>(
-        "SELECT id, workspace_id, memory_store_id, path, content, content_sha256, \
-                content_size_bytes, version, memory_version_id, created_at, updated_at \
+    sqlx::query_as::<_, MemoryRow>(&format!(
+        "SELECT {MEMORY_COLUMNS} \
          FROM memories \
          WHERE workspace_id = $1 AND memory_store_id = $2 \
            AND ($3::text IS NULL OR starts_with(path, $3)) \
            AND ($4::text IS NULL OR id > $4) \
-         ORDER BY id ASC LIMIT $5",
-    )
+         ORDER BY id ASC LIMIT $5"
+    ))
     .bind(workspace_id)
     .bind(store_id)
     .bind(path_prefix)
@@ -129,17 +130,16 @@ pub(super) async fn list_memory_versions_conn(
     created_lte: Option<OffsetDateTime>,
     limit: i64,
 ) -> Result<Vec<MemoryVersionRow>, StoreError> {
-    sqlx::query_as::<_, MemoryVersionRow>(
-        "SELECT id, workspace_id, memory_store_id, memory_id, version, path, operation, \
-                content, content_size_bytes, content_sha256, created_at, redacted_at \
+    sqlx::query_as::<_, MemoryVersionRow>(&format!(
+        "SELECT {MEMORY_VERSION_COLUMNS} \
          FROM memory_versions \
          WHERE workspace_id = $1 AND memory_store_id = $2 \
            AND ($3::text IS NULL OR memory_id = $3) \
            AND ($4::text IS NULL OR id < $4) \
            AND ($5::timestamptz IS NULL OR created_at >= $5) \
            AND ($6::timestamptz IS NULL OR created_at <= $6) \
-         ORDER BY id DESC LIMIT $7",
-    )
+         ORDER BY id DESC LIMIT $7"
+    ))
     .bind(workspace_id)
     .bind(store_id)
     .bind(memory_id)
@@ -158,12 +158,11 @@ pub(super) async fn get_memory_version_conn(
     store_id: &str,
     version_id: &str,
 ) -> Result<Option<MemoryVersionRow>, StoreError> {
-    sqlx::query_as::<_, MemoryVersionRow>(
-        "SELECT id, workspace_id, memory_store_id, memory_id, version, path, operation, \
-                content, content_size_bytes, content_sha256, created_at, redacted_at \
+    sqlx::query_as::<_, MemoryVersionRow>(&format!(
+        "SELECT {MEMORY_VERSION_COLUMNS} \
          FROM memory_versions \
-         WHERE workspace_id = $1 AND memory_store_id = $2 AND id = $3",
-    )
+         WHERE workspace_id = $1 AND memory_store_id = $2 AND id = $3"
+    ))
     .bind(workspace_id)
     .bind(store_id)
     .bind(version_id)

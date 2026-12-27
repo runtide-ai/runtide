@@ -30,6 +30,14 @@
         "percent": 87.599
       }
     },
+    "ma-probe": {
+      "min_lines_percent": 90.5,
+      "baseline": {
+        "covered": 204,
+        "count": 224,
+        "percent": 91.071
+      }
+    },
     "ma-provider": {
       "min_lines_percent": 91.4,
       "baseline": {
@@ -88,12 +96,26 @@
   "waivers": {},
   "critical_files": {
     "crates/ma-server/src/mcp_oauth.rs": 90.0,
+    "crates/ma-server/src/mcp_oauth/parse.rs": 90.0,
+    "crates/ma-server/src/mcp_oauth/refresh.rs": 90.0,
+    "crates/ma-server/src/mcp_oauth/outbound.rs": 90.0,
+    "crates/ma-server/src/mcp_oauth/types.rs": 90.0,
     "crates/ma-server/src/handlers/vaults.rs": 90.0,
     "crates/ma-server/src/handlers/deployments.rs": 90.0,
     "crates/ma-server/src/middleware/auth.rs": 85.0,
     "crates/ma-server/src/harness/mcp_runtime.rs": 80.0,
-    "crates/ma-store/src/vaults.rs": 85.0,
-    "crates/ma-store/src/deployments.rs": 85.0,
+    "crates/ma-store/src/vaults/auth.rs": 85.0,
+    "crates/ma-store/src/vaults/credentials.rs": 85.0,
+    "crates/ma-store/src/vaults/oauth.rs": 85.0,
+    "crates/ma-store/src/vaults/vault_crud.rs": 85.0,
+    "crates/ma-store/src/deployments/crud.rs": 85.0,
+    "crates/ma-store/src/deployments/queries.rs": 85.0,
+    "crates/ma-store/src/deployments/authorized.rs": 85.0,
+    "crates/ma-store/src/deployments/run_admission.rs": 85.0,
+    "crates/ma-store/src/deployments/readiness.rs": 85.0,
+    "crates/ma-store/src/deployments/runs.rs": 85.0,
+    "crates/ma-store/src/deployments/lifecycle.rs": 85.0,
+    "crates/ma-store/src/deployments/secrets.rs": 85.0,
     "crates/ma-worker/src/sandbox/container/api.rs": 85.0
   }
 }

@@ -20,6 +20,7 @@ flowchart LR
 | Crate               | Role                                                                 |
 | ------------------- | -------------------------------------------------------------------- |
 | `crates/ma-tls`     | Shared rustls `ring` crypto-provider initialization (`ensure_crypto_provider`) used by store, harness, server, and worker libraries/binaries. |
+| `crates/ma-probe`   | Shared lightweight HTTP/1.1 probe/metrics listener server (bounded request reading, timeouts, connection limit, GET/HEAD handling, response framing) used by `ma-worker` and `ma-worker-launcher` route callbacks. |
 | `crates/ma-api`     | Wire-level JSON types: `ApiError` / `ErrorEnvelope`, prefixed identifiers (`new_id`), `ListResponse`, request DTOs and validation (`agents`, `environments`, `files`, `memory_stores`, `skills`, `vaults`, `sessions`, `work`, `deployments`, `dreams`, `tunnels`, `user_profiles`, `complete`), shared media source validation/limits and base64 helpers (ADR 0046), cron/timezone scheduling, constants (`MANAGED_AGENTS_BETA`, `DREAMING_BETA`, `MCP_TUNNELS_BETA`, `SUPPORTED_ANTHROPIC_VERSION`). |
 | `crates/ma-domain`  | Pure types: `SessionStatus` and `WorkState` transition rules; `WorkspaceId`, `Principal`, `Scope`, `Binding`, `AuthContext`; shared `net::is_global_ip` for outbound URL guards. No I/O. |
 | `crates/ma-store`   | Postgres pools (handler pool + idempotency lock pool), migrations, resource/work/credential queries, harness persistence/leases, audit log, idempotency locks, `BlobStore` on the `object_store` crate (local filesystem + S3-compatible), `Kms` trait + local KMS, AES-256-GCM envelope helpers. |
@@ -29,15 +30,16 @@ flowchart LR
 | `crates/ma-worker`  | Separate official-protocol reference worker binary/library: poll/claim/heartbeat/stop, session event streaming, hydration of files/skills/memory stores/GitHub repositories, memory write-back, and `Sandbox` tools with local (development), container, and Kubernetes Pod (production) providers (persistent claim-labeled session containers/Pods; persistent bash shell per claim via `bash`/`restart` per ADR 0050; read-only resources mirrored outside the writable workdir). |
 | `crates/ma-worker-launcher` | Separate environment worker auto-launch reconciler binary/library: `runtide-launcher.toml`/`MA_LAUNCHER_*` configuration, `ma_lau_...` credential file loading, internal `/internal/launcher/**` client, `local-process` and `external-spec` providers, reconcile/adoption/lease-renewal/reaper loop, per-launch work root, and `/healthz`/`/metrics` probe listener. It holds no Workspace data and caches no resource content; its only local state is the work root (default `/var/lib/runtide/launcher`, a writable volume when the container root filesystem is read-only), and launch thresholds stay on the server. |
 
-Dependency rule: `ma-api`, `ma-domain`, and `ma-tls` are leaves; `ma-store` depends on `ma-domain` and
-`ma-tls`; `ma-harness` owns provider-neutral model/stream types (ADR 0035) and depends on
-`ma-api`, `ma-domain`, `ma-tls`, plus the pinned `rmcp` transport; `ma-provider` depends on
-`ma-harness` and encapsulates `opencode-ai`; `ma-server` depends on `ma-api`,
-`ma-domain`, `ma-tls`, `ma-store`, `ma-harness`, and `ma-provider` (with no direct `opencode-ai` dependency);
-`ma-worker` depends on `ma-api`, `ma-domain`, `ma-tls`, and HTTP/transport crates (no server, store,
-harness, or provider dependency); `ma-worker-launcher` depends on `ma-api`, `ma-domain`, `ma-tls`,
-and HTTP/transport crates (`reqwest`, `tokio`, `toml`, `serde`, `secrecy`, `thiserror`, `clap`,
-`tracing`, `anyhow`) with no dependency on `ma-server`, `ma-store`, `ma-worker`, or provider crates.
+Dependency rule: `ma-api`, `ma-domain`, `ma-tls`, and `ma-probe` are leaves; `ma-store` depends on
+`ma-domain` and `ma-tls`; `ma-harness` owns provider-neutral model/stream types (ADR 0035) and
+depends on `ma-api`, `ma-domain`, `ma-tls`, plus the pinned `rmcp` transport; `ma-provider` depends
+on `ma-harness` and encapsulates `opencode-ai`; `ma-server` depends on `ma-api`, `ma-domain`,
+`ma-tls`, `ma-store`, `ma-harness`, and `ma-provider` (with no direct `opencode-ai` dependency);
+`ma-worker` depends on `ma-api`, `ma-domain`, `ma-tls`, `ma-probe`, and HTTP/transport crates (no
+server, store, harness, or provider dependency); `ma-worker-launcher` depends on `ma-api`,
+`ma-domain`, `ma-tls`, `ma-probe`, and HTTP/transport crates (`reqwest`, `tokio`, `toml`, `serde`,
+`secrecy`, `thiserror`, `clap`, `tracing`, `anyhow`) with no dependency on `ma-server`, `ma-store`,
+`ma-worker`, or provider crates.
 
 ## Multimodal content projection (ADR 0046)
 
@@ -367,27 +369,28 @@ same cap before persisting driver-supplied error text. Normal tool calls, succes
 canonical event schemas, and
 the existing 64 KiB model-projection tool-result truncation are unchanged.
 
-## Multiagent coordinator and session threads
+## Multiagent orchestration (`multiagent_20261001`) and session threads
 
-ADR 0045 defines the `coordinator` multiagent topology on `native@1` (`HarnessCapabilities::subagents`
-is `true`; ACP and other drivers declaring `subagents: false` reject multiagent sessions at session
-creation). Agent create/update validates the roster shape and resolves `{type:"agent",id}`/string and
-`{type:"self"}` entries against workspace agent versions in one transaction, locking referenced rows
-deterministically (`FOR KEY SHARE`, plus `FOR UPDATE` on the coordinator during updates) and
-persisting only versioned `{type:"agent",id,version}` references. An update that omits `multiagent`
-keeps the previous resolved roster (including a frozen `self` version); unresolved legacy rosters
-remain readable but fail closed at session creation, as do archived/missing/nested members,
-mixed-harness rosters, and conflicting roster skill versions. Session creation re-resolves the roster
-into full `SessionThreadAgent` definitions in `sessions.agent_snapshot.multiagent` (using the
-session-effective coordinator snapshot for `self`, including `agent_with_overrides`) while
-`SessionThread.agent` strips `multiagent`. Agent create/update and session tool overrides/updates
-strictly reject duplicate toolsets, duplicate custom or toolset config names, custom tool names
-colliding with the eight built-in tools or `delegate_to_agent`, MCP configs whose predicted
-`{server}_{tool}` flattened name equals `delegate_to_agent`, and custom names outside
-`[A-Za-z0-9_-]{1,128}` with `400 invalid_request_error`. Harness snapshot admission validates the
-same snapshot-decidable collisions fail-closed before catalog construction, and legacy snapshots
-declaring a reserved custom or MCP tool name still fail closed at session creation and on session
-tool updates.
+ADR 0045 and ADR 0072 define `multiagent_20261001` subagent orchestration on `native@1`
+(`HarnessCapabilities::subagents` is `true`; ACP and other drivers declaring `subagents: false`
+reject non-null `multiagent` sessions at session creation). Agent create/update accepts only
+`multiagent_20261001` (rejecting legacy `coordinator` with `400`), enforces strict fail-closed
+gates for `workflows` (must be `{"type": "disabled"}`) and `advisor` (defaults to `disabled`,
+rejects `enabled`), applies layered update merging in `ma-domain::multiagent`, and resolves
+`subagents.predefined_agents` entries (`string`, `{type:"agent",id,version?}`, `{type:"self"}`)
+against workspace agent versions in one transaction (`FOR KEY SHARE` in sorted id order, plus
+`FOR UPDATE` on the primary agent during updates). Historical legacy `coordinator` agent versions
+stay readable on `GET` but fail closed at session creation, harness admission, and any update that
+omits `multiagent`. Session creation expands `subagents.predefined_agents` into full
+`SessionThreadAgent` definitions in `sessions.agent_snapshot.multiagent` (using the
+session-effective snapshot for `self`, including `agent_with_overrides`) while
+`SessionThread.agent` stores either a saved `"agent"` (without `multiagent`) or an `"inline"`
+thread agent (without `id`/`version`/`multiagent`), alongside `workflow_run_id: null`. Agent
+create/update and session tool overrides/updates strictly reject duplicate toolsets, duplicate
+custom or toolset config names, custom tool names colliding with the eight built-in tools or
+reserved orchestration tools (`list_agents`, `send_to_agent`, `spawn_inline_agent`), MCP configs
+or discovered MCP tools whose raw or `{server}_{tool}` flattened name matches a reserved
+orchestration tool, and custom names outside `[A-Za-z0-9_-]{1,128}` with `400 invalid_request_error`.
 
 Threads are durable rows in `session_threads` (one primary thread plus spawned children with
 monotonic `spawn_seq`, `parent_thread_id`, `spawn_tool_use_id`, status, agent snapshot, internal
@@ -432,21 +435,32 @@ receives the outcome-unknown result, ADR 0056; other calls receive the interrupt
 stopping dispatched work, and transitioning the session to idle `end_turn` (a targeted child thread
 terminates); normal-idle interrupts remain no-ops.
 
-`native@1` exposes the server-internal `delegate_to_agent` tool only on a coordinator's primary
-thread when capabilities declare `subagents: true`. Delegation validation runs before the atomic
-mixed-call commit; invalid calls settle as error tool results without spawning. One transaction
-persists the model output, tool-use events, built-in/custom/MCP/web/subagent tool-call rows, spawned
-child rows/runs, and official thread lifecycle/message events; a failed commit rolls back completely.
-Each child is a durable `harness_runs` row with its own lease/epoch fencing, snapshot, and thread
-event context, capped by the workspace's effective `multiagent_max_concurrent_threads` (1-25,
-default `MA_MULTIAGENT_MAX_CONCURRENT_THREADS=8`) and `multiagent_max_threads_per_session`
-(1-1000, default `MA_MULTIAGENT_MAX_THREADS_PER_SESSION=64`). Parent mixed-call turns park in the
-highest-priority wait state (`waiting_confirmation` > `waiting_custom_tool` > `waiting_worker` >
-`waiting_thread`), release their lease, and settle each call independently, starting the next model
-step only after every call is terminal. Child completion emits idle/status/message events, wakes the
-parent, and settles the delegation tool result with the child's final text (bounded to 64 KiB);
-child failures emit child-stream errors and settle the parent call with a bounded error without
-terminating the parent. Recovery resolves open delegation calls from durable child state, and a
+`native@1` exposes server-internal orchestration tools (`list_agents`, `send_to_agent`, and—when
+`inline_agents` is enabled—`spawn_inline_agent`) only on a multiagent session's primary thread
+when `subagents` is enabled and capabilities declare `subagents: true`. `list_agents` executes
+synchronously before delegation planning without parking the parent thread (bounded to 100
+non-archived child threads / 64 KiB JSON). `send_to_agent` spawns a predefined agent (`agent_id`)
+or resumes an existing idle, non-archived child thread (`session_thread_id`), and
+`spawn_inline_agent` spawns a `type: "inline"` child thread inheriting primary model, system
+(unless overridden), tools, MCP servers, skills, and execution identity. Validation runs before
+the atomic mixed-call commit; invalid calls settle as error tool results without spawning. One
+transaction persists the model output, tool-use events, built-in/custom/MCP/web/subagent tool-call
+rows, spawned/resumed child rows/runs (`ChildThreadDispatch`), and official thread
+lifecycle/message events (`session.thread_created` carries `workflow_run_id: null`); a failed
+commit rolls back completely. Each child is a durable `harness_runs` row with its own lease/epoch
+fencing, snapshot, and thread event context, capped by the workspace's effective
+`multiagent_max_concurrent_threads` (1-25, default `MA_MULTIAGENT_MAX_CONCURRENT_THREADS=8`) and
+`multiagent_max_threads_per_session` (1-1000, default `MA_MULTIAGENT_MAX_THREADS_PER_SESSION=64`;
+`Resume` counts only against concurrent threads). Child `web_fetch`/`web_search` calls enforce
+layered host-level domain rules against the primary agent snapshot. Parent mixed-call turns park
+in the highest-priority wait state (`waiting_confirmation` > `waiting_custom_tool` >
+`waiting_worker` > `waiting_thread`), release their lease, and settle each call independently,
+starting the next model step only after every call is terminal. Child completion emits
+idle/status/message events, wakes the parent, and settles the orchestration tool result with
+round-scoped (`e.seq > call_seq`) bounded JSON (`session_thread_id`, `agent_name`, `result`,
+`<= 64 KiB`); child failures emit child-stream errors and settle the parent call with a bounded
+error without terminating the parent. Harness admission validates `session.agent_snapshot` for
+both primary and child runs plus child `ThreadAgent` validity. Recovery resolves open delegation calls from durable child state, and a
 parent lease loss never cancels children. Before a parent parks on active children, recovery makes
 each child run runnable with a bounded retry that logs warnings; if a child still cannot be woken,
 the recovery pass fails and the run stays reclaimable after lease expiry instead of parking the
@@ -515,12 +529,12 @@ when a reclaimed claim (generation greater than 1) replays history, open built-i
 earlier claim are not executed and are closed by server recovery with the outcome-unknown result,
 while live calls arriving after the replay execute normally. Public Work fields, canonical events,
 and the database schema are unchanged (ADR 0055). Worker
-hydration is custom-only: it loads the deduplicated union of coordinator and resolved roster custom
+hydration is custom-only: it loads the deduplicated union of primary agent and resolved predefined roster custom
 skills, skips `type: anthropic` entries (logged with only the `skill_id`), and fails closed on
 version or directory conflicts; unmodified official Python/TypeScript/Go and `ant` workers hydrate
 only top-level `session.agent.skills`. For `native@1`, each thread's step system
 prompt also appends its own resolved custom-skill catalog (`<available_skills>` with name,
-description, and `skills/<sanitized-directory>/SKILL.md`) so coordinator and child threads announce
+description, and `skills/<sanitized-directory>/SKILL.md`) so primary and child threads announce
 only their own skills; ACP drivers do not receive this catalog and keep their own skill handling. Thread `status`/`usage`/`stats` are updated
 from harness commits for both primary and child threads; usage snapshots cumulative model attempts
 on first idle/transition, `stats` is null before the first status transition, `startup_seconds`
@@ -622,8 +636,10 @@ response. `MA_WORKER_LAUNCH_ENABLED=false` returns `409 conflict_error` + `launc
 authentication. The launcher lane is non-Workspace and isolated by its five narrow RLS policies
 rather than Workspace credentials or the human/Workspace isolation guard:
 
-1. Body is buffered with a hard size cap (`MA_MAX_BODY_BYTES`, default 10 MiB); overflow returns
-   `413 request_too_large`.
+1. Every request carries a hard body size cap (`MA_MAX_BODY_BYTES`, default 10 MiB); overflow
+   returns `413 request_too_large`. The body is buffered only after the checks below have admitted
+   the request, so requests that rate limiting, header validation, authentication, or authorization
+   rejects are answered without the server reading their bodies.
 2. Managed Agents headers are validated: `anthropic-beta` must include
    `managed-agents-2026-04-01` on Managed Agents routes; `mcp-tunnels-2026-06-22` on tunnel routes;
    `dreaming-2026-04-21` or `managed-agents-2026-04-01` on dream routes; memory-store routes also
@@ -657,9 +673,14 @@ rather than Workspace credentials or the human/Workspace isolation guard:
    lane with no Workspace binding; `GET /v1/runtide/context` accepts OIDC or a Workspace API key.
 4. Handlers require the matching scope (`workspace_read`, `workspace_write`, `workspace_admin`,
    `environment_work`, or `session_claimed`).
-5. Write requests with `Idempotency-Key` acquire a Postgres advisory lock on the dedicated lock pool
-   (`MA_IDEMPOTENCY_LOCK_CONNECTIONS`), replay a matching stored response, return `409` for a
-   payload mismatch, or execute and store the response (status < 500) for 24 hours.
+5. Write requests with `Idempotency-Key` run short transactions on the dedicated lock pool
+   (`MA_IDEMPOTENCY_LOCK_CONNECTIONS`) to replay a matching live response, return `409` for a
+   payload mismatch or a concurrent in-progress claim that does not finish within the 5-second wait
+   bound, or claim the key with a 60-second leased in-progress marker (encoded with status `0` and
+   a JSON token as the body, renewed every 15 seconds while the handler runs). The handler runs
+   without holding a lock-pool connection; requests with a status below `500` finalize the row with
+   a 24-hour expiry, `5xx` responses and unstorable bodies release the claim immediately so retries
+   execute, and abandoned claims expire with the lease and are replaced on the next claim.
 
 The legacy `POST /v1/complete` route uses the same workspace monthly token-budget check as the
 harness, run after request validation and before the provider call; a reached budget returns
@@ -928,7 +949,7 @@ Every non-2xx response uses `ma_api::ApiError::envelope`. Internal error details
   caches and session-scoped pool hooks, scopes every workspace query with transaction-local
   `set_config('app.workspace_id', ..., true)` via `Store::begin_scoped_tx`/`Store::scoped_conn`,
   and routes `LISTEN`/`NOTIFY` over a direct `MA_DATABASE_LISTEN_URL` connection. Privileged
-  background workers (outbox, retention, dead-worker recovery, maintenance, deployments, dream
+  background workers (outbox, retention, harness/work reaping, maintenance, deployments, dream
   execution) use `MA_DATABASE_BACKGROUND_URL` (required in production; development falls back to `MA_DATABASE_URL`)
   under a separate BYPASSRLS role with RLS pool hooks disabled and a lazy lock pool. The background
   role bypasses RLS by design; the application role must be non-owner and non-BYPASSRLS for RLS to
@@ -1089,13 +1110,19 @@ Current behavior scope: marker reconciliation, startup relaxation rules, the hea
 guard, readiness, metrics, context capabilities, and owner-scoped authorization for all five
 privacy resource families are enforced. Every authenticated human or Workspace API-key request
 builds a request subject context (primary principal, `workspace_members` only for active human
-members, Workspace role, credential scopes, optional break-glass context); request entry resolves
-the principal kind and human membership without caching decisions. Session routes (`list`, `get`,
-events, SSE open/replay, threads, thread events and streams, session resources), file routes
-(`list`, metadata, content, delete), memory store routes (stores, memories, memory versions),
-dream routes (`list`, `get`, cancel, archive), and deployment routes (`list`, `get`, update,
-archive, pause, unpause, run, deployment-run list/get) use the shared domain policy provider and
-the single `ma-store` `AccessScope` compiler for list pushdown and scoped point reads/mutations.
+members, Workspace role, credential scopes, optional break-glass context). OIDC request
+authorization reuses the enabled `kind = "user"` principal and active membership that
+authentication validated earlier in the same request (the global user id is deterministic from
+the normalized issuer and subject); Workspace API-key authentication returns the key context,
+archived state, bound principal id and kind, and human membership activity in its single
+pre-context security-definer lookup, and request authorization reuses those same-request facts
+without another query. No authorization decision is cached across requests. Session routes
+(`list`, `get`, events, SSE open/replay, threads, thread events and streams, session resources),
+file routes (`list`, metadata, content, delete), memory store routes (stores, memories, memory
+versions), dream routes (`list`, `get`, cancel, archive), and deployment routes (`list`, `get`,
+update, archive, pause, unpause, run, deployment-run list/get) use the shared domain policy
+provider and the single `ma-store` `AccessScope` compiler for list pushdown and scoped point
+reads/mutations.
 Memory versions reuse the parent memory store predicate; deployment runs reuse the parent
 deployment predicate; worker environment-key routes and claim-bound session-token/git-credential
 routes keep their capability and claim semantics unchanged. Ownership, grants, implicit admin
@@ -1257,6 +1284,22 @@ workspace defaults).
 | `web_search_api_key` | `MA_WEB_SEARCH_API_KEY` |
 | `multiagent_max_concurrent_threads` | `MA_MULTIAGENT_MAX_CONCURRENT_THREADS` |
 | `multiagent_max_threads_per_session` | `MA_MULTIAGENT_MAX_THREADS_PER_SESSION` |
+| `worker_launch_enabled` | `MA_WORKER_LAUNCH_ENABLED` |
+| `worker_launch_credential_file` | `MA_WORKER_LAUNCH_CREDENTIAL_FILE` |
+| `worker_launch_credential` | `MA_WORKER_LAUNCH_CREDENTIAL` |
+| `worker_launch_default_profile` | `MA_WORKER_LAUNCH_DEFAULT_PROFILE` |
+| `worker_launch_max_active_per_workspace` | `MA_WORKER_LAUNCH_MAX_ACTIVE_PER_WORKSPACE` |
+| `worker_launch_global_cap` | `MA_WORKER_LAUNCH_GLOBAL_CAP` |
+| `worker_launch_queue_cap` | `MA_WORKER_LAUNCH_QUEUE_CAP` |
+| `worker_launch_failure_threshold` | `MA_WORKER_LAUNCH_FAILURE_THRESHOLD` |
+| `worker_launch_backoff_initial_ms` | `MA_WORKER_LAUNCH_BACKOFF_INITIAL_MS` |
+| `worker_launch_backoff_max_ms` | `MA_WORKER_LAUNCH_BACKOFF_MAX_MS` |
+| `worker_launch_lease_seconds` | `MA_WORKER_LAUNCH_LEASE_SECONDS` |
+| `worker_launch_presence_timeout_seconds` | `MA_WORKER_LAUNCH_PRESENCE_TIMEOUT_SECONDS` |
+| `worker_launch_sweep_seconds` | `MA_WORKER_LAUNCH_SWEEP_SECONDS` |
+| `worker_launch_sweep_batch` | `MA_WORKER_LAUNCH_SWEEP_BATCH` |
+| `worker_launch_change_limit_per_minute` | `MA_WORKER_LAUNCH_CHANGE_LIMIT_PER_MINUTE` |
+| `worker_launch_history_retention_days` | `MA_WORKER_LAUNCH_HISTORY_RETENTION_DAYS` |
 
 Example `runtide.toml`:
 
@@ -1300,7 +1343,7 @@ the command exits nonzero when any check fails.
 | --- | --- | --- | --- |
 | `MA_CONFIG_FILE` | no | `runtide.toml` if present | Optional path to the declarative TOML configuration file; overridden by `--config <path>` |
 | `MA_DATABASE_URL` | yes | — | Primary Postgres connection string (application role) |
-| `MA_DATABASE_BACKGROUND_URL` | production | primary URL | Privileged/BYPASSRLS connection string for outbox, retention, maintenance, and dead-worker recovery; required in production |
+| `MA_DATABASE_BACKGROUND_URL` | production | primary URL | Privileged/BYPASSRLS connection string for outbox, retention, maintenance, and harness/work reaping; required in production |
 | `MA_DATABASE_MIGRATE_URL` | migrate/validate | primary URL | Privileged schema-owner/BYPASSRLS connection string for `ma-server migrate` and `validate-constraints` |
 | `MA_RETENTION_INTERVAL_SECONDS` | no | `300` | Retention/tombstone sweep interval in seconds |
 | `MA_BIND_ADDR` | no | `127.0.0.1:8080` | HTTP listen address |
@@ -1380,7 +1423,7 @@ the command exits nonzero when any check fails.
 | `MA_WORKER_LAUNCH_MAX_ACTIVE_PER_WORKSPACE` / `MA_WORKER_LAUNCH_GLOBAL_CAP` / `MA_WORKER_LAUNCH_QUEUE_CAP` | no | `8` / `32` / `128` | Default per-Workspace active auto-launched worker cap (zero allowed; overridden by `workspace_limits.max_active_workers`), deployment-wide active cap enforced at claim time, and global `requested` backlog bound |
 | `MA_WORKER_LAUNCH_FAILURE_THRESHOLD` / `MA_WORKER_LAUNCH_BACKOFF_INITIAL_MS` / `MA_WORKER_LAUNCH_BACKOFF_MAX_MS` | no | `5` / `1000` / `600000` | Server-owned crash-loop failure threshold (`>=1`), initial retry delay, and delay ceiling (`>= initial`) |
 | `MA_WORKER_LAUNCH_LEASE_SECONDS` / `MA_WORKER_LAUNCH_PRESENCE_TIMEOUT_SECONDS` | no | `60` / `30` | Claim lease TTL (clamped `15..=900`) and online presence staleness bound; startup/config load rejects `LEASE_SECONDS < 2 * PRESENCE_TIMEOUT_SECONDS` naming both variables |
-| `MA_WORKER_LAUNCH_SWEEP_SECONDS` / `MA_WORKER_LAUNCH_SWEEP_BATCH` / `MA_WORKER_LAUNCH_CHANGE_LIMIT_PER_MINUTE` / `MA_WORKER_LAUNCH_HISTORY_RETENTION_DAYS` | no | `15` / `200` / `20` / `30` | Presence sweep cadence/batch bounds, per-Workspace churn-lane limit across Environment create/delete and desired-state/retry writes (independent of `requests_per_minute`), and terminal launch/revoked launch-credential retention window in days |
+| `MA_WORKER_LAUNCH_SWEEP_SECONDS` / `MA_WORKER_LAUNCH_SWEEP_BATCH` / `MA_WORKER_LAUNCH_CHANGE_LIMIT_PER_MINUTE` / `MA_WORKER_LAUNCH_HISTORY_RETENTION_DAYS` | no | `15` / `200` / `20` / `30` | Presence sweep cadence/batch bounds (parsed; the background sweep loop is not wired in this build), per-Workspace churn-lane limit across Environment create/delete and desired-state/retry writes (independent of `requests_per_minute`), and terminal launch/revoked launch-credential retention window in days |
 | `MA_WORKER_ENVIRONMENT_KEY` | worker CLI | — | Environment service key for `ma-worker` when `--environment-key-file` is not used |
 | `MA_WORKER_ID` | no | random per process | Stable worker identity (unique among concurrently live workers; `--worker-id` takes precedence). A stable identity reused after restart lets startup reconciliation remove that worker's stale session containers; empty/omitted is unique live but cannot reconcile a crashed prior process |
 | `MA_WORKER_CONCURRENCY` | no | `1` | Concurrent sandbox execution units per `ma-worker` process (global FIFO execution permit pool); one process hosts a shared attachment manager, one poll/claim loop, and the process `worker_id` |
@@ -1420,8 +1463,8 @@ claims/reports/credentials/snapshot, file-backed launcher credential digests, la
 server metrics, and audit), the native
 server-side harness (`harness_runs`/`harness_model_attempts`/`harness_tool_calls` projections,
 fenced commits, provider adapter over `opencode-ai`, scheduler, SSE preview frames, and
-server-side `web_fetch`/`web_search` execution per ADR 0044, and multiagent coordinator
-threads/delegation per ADR 0045), the
+server-side `web_fetch`/`web_search` execution per ADR 0044, and `multiagent_20261001` subagent
+threads/orchestration per ADR 0045 and ADR 0072), the
 reference worker (`ma-worker`: official protocol client, resumable event streaming, bounded
 stop-time result flush and reclaimed-claim replay suppression (ADR 0055), hydration,
 local/container/Kubernetes sandbox tools including persistent per-claim bash/`restart` (ADR 0050),

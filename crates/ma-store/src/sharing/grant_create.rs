@@ -9,21 +9,20 @@
 
 use ma_domain::ErrorCode;
 use ma_domain::authorization::{
-    Action, AuthorizationDecision, AuthorizationExplanation, MAX_ACTIVE_GRANTS_PER_GRANTEE,
+    Action, AuthorizationExplanation, MAX_ACTIVE_GRANTS_PER_GRANTEE,
     MAX_ACTIVE_GRANTS_PER_RESOURCE, ResourceType, Subject, SubjectType,
 };
 use serde_json::json;
-use sqlx::{PgConnection, Postgres, Row, Transaction};
+use sqlx::{PgConnection, Postgres, QueryBuilder, Row, Transaction};
 use time::OffsetDateTime;
 
-use super::access::{
-    commit_visible_denial, descriptor, evaluate_action, load_active_grants, share_denial_error,
-};
 use super::validation::{ValidatedShareInput, validate_share_input};
 use super::{ShareGrant, ShareGrantInput};
-use crate::resource_access::{
-    ResourceAccess, load_resource_attribution, parse_timestamp, transaction_now,
+use crate::resource_access::grant_activity::push_active_grant_filter;
+use crate::resource_access::resource_authorization::{
+    DenialKind, GateAction, GrantSelection, PointGateConfig, WorkspaceGate,
 };
+use crate::resource_access::{ResourceAccess, parse_timestamp};
 use crate::resource_audit::{MutationAudit, append_mutation_audit, mutation_reason};
 use crate::{Store, StoreError};
 
@@ -77,37 +76,44 @@ async fn check_grant_limits(
     resource_id: &str,
     input: &ValidatedShareInput,
     replacing_active: bool,
-    now: OffsetDateTime,
 ) -> Result<(), StoreError> {
     let replace = i64::from(replacing_active);
-    let resource_active: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM resource_grants \
-         WHERE workspace_id = $1 AND resource_type = $2 AND resource_id = $3 \
-           AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $4)",
-    )
-    .bind(workspace_id)
-    .bind(resource_type.as_str())
-    .bind(resource_id)
-    .bind(now)
-    .fetch_one(&mut *conn)
-    .await?;
+    let mut resource_query = QueryBuilder::<Postgres>::new(
+        "SELECT count(*) FROM resource_grants g WHERE g.workspace_id = ",
+    );
+    resource_query
+        .push_bind(workspace_id)
+        .push(" AND g.resource_type = ")
+        .push_bind(resource_type.as_str())
+        .push(" AND g.resource_id = ")
+        .push_bind(resource_id)
+        .push(" AND ");
+    push_active_grant_filter(&mut resource_query);
+    let resource_active: i64 = resource_query
+        .build_query_scalar()
+        .fetch_one(&mut *conn)
+        .await?;
     if resource_active - replace + 1 > MAX_ACTIVE_GRANTS_PER_RESOURCE as i64 {
         return Err(StoreError::invalid(
             ErrorCode::GrantLimitExceeded,
             "active grant limit per resource exceeded",
         ));
     }
-    let grantee_active: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM resource_grants \
-         WHERE workspace_id = $1 AND grantee_type = $2 AND grantee_id = $3 \
-           AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > $4)",
-    )
-    .bind(workspace_id)
-    .bind(input.grantee_type.as_str())
-    .bind(&input.grantee_id)
-    .bind(now)
-    .fetch_one(&mut *conn)
-    .await?;
+    let mut grantee_query = QueryBuilder::<Postgres>::new(
+        "SELECT count(*) FROM resource_grants g WHERE g.workspace_id = ",
+    );
+    grantee_query
+        .push_bind(workspace_id)
+        .push(" AND g.grantee_type = ")
+        .push_bind(input.grantee_type.as_str())
+        .push(" AND g.grantee_id = ")
+        .push_bind(&input.grantee_id)
+        .push(" AND ");
+    push_active_grant_filter(&mut grantee_query);
+    let grantee_active: i64 = grantee_query
+        .build_query_scalar()
+        .fetch_one(&mut *conn)
+        .await?;
     if grantee_active - replace + 1 > MAX_ACTIVE_GRANTS_PER_GRANTEE as i64 {
         return Err(StoreError::invalid(
             ErrorCode::GrantLimitExceeded,
@@ -233,7 +239,6 @@ async fn apply_share_mutation(
         context.resource_id,
         input,
         replacing_active,
-        context.now,
     )
     .await?;
     if let Some(row) = &existing {
@@ -283,50 +288,37 @@ impl Store {
         input: ShareGrantInput<'_>,
     ) -> Result<ShareGrant, StoreError> {
         let workspace_id = access.subject.workspace_id.as_str();
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        crate::mutation_guard::lock_workspace_for_mutation(&mut tx, workspace_id).await?;
-        let now = transaction_now(&mut tx).await?;
-        let attribution =
-            load_resource_attribution(&mut tx, workspace_id, resource_type, resource_id, true)
-                .await?
-                .ok_or(StoreError::NotFound)?;
-        let descriptor = descriptor(
-            workspace_id,
-            resource_type,
-            resource_id,
-            attribution.owner.clone(),
-        );
-        let grants =
-            load_active_grants(&mut tx, workspace_id, resource_type, resource_id, now).await?;
-        let explanation = evaluate_action(access, &descriptor, Action::Share, &grants, None, now);
-        match explanation.decision {
-            AuthorizationDecision::Allow => {}
-            AuthorizationDecision::NotFound => return Err(StoreError::NotFound),
-            AuthorizationDecision::Deny => {
-                return Err(commit_visible_denial(
-                    self,
-                    tx,
-                    access,
-                    &descriptor,
-                    Action::Share,
-                    &explanation,
-                    share_denial_error(&explanation, attribution.owner.as_ref()),
-                )
-                .await);
-            }
-        }
+        let mut gate = self
+            .begin_authorized_point_operation(
+                access,
+                PointGateConfig {
+                    resource_type,
+                    resource_id,
+                    action: GateAction::Fixed(Action::Share),
+                    workspace_gate: WorkspaceGate::LockForMutation,
+                    lock_resource: true,
+                    post_lock: false,
+                    grant_selection: GrantSelection::MatchingSubjects,
+                    load_creator: false,
+                    load_owner: true,
+                    denial: DenialKind::Share,
+                },
+            )
+            .await?;
+        let now = gate.auth.now;
+        let owner = gate.auth.descriptor.owner.clone();
         let validated = validate_share_input(
-            &mut tx,
+            &mut gate.tx,
             workspace_id,
             resource_type,
             access.profile,
-            attribution.owner.as_ref(),
+            owner.as_ref(),
             &input,
             now,
         )
         .await?;
         let existing = lock_existing_unrevoked_grant(
-            &mut tx,
+            &mut gate.tx,
             workspace_id,
             resource_type,
             resource_id,
@@ -340,11 +332,11 @@ impl Store {
             workspace_id,
             resource_type,
             resource_id,
-            explanation: &explanation,
+            explanation: &gate.auth.explanation,
             now,
         };
-        let grant = apply_share_mutation(&mut tx, &context, &validated, existing).await?;
-        tx.commit().await?;
+        let grant = apply_share_mutation(&mut gate.tx, &context, &validated, existing).await?;
+        gate.commit_mutation().await?;
         Ok(grant)
     }
 }

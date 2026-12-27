@@ -262,6 +262,12 @@ impl SessionLifecyclePolicy {
         }
         Ok(())
     }
+
+    /// Interval between idle reclamation sweeps: half the idle timeout, clamped to 10ms..60s.
+    pub(super) fn reap_interval(&self) -> Duration {
+        let half = self.idle_timeout / 2;
+        half.clamp(Duration::from_millis(10), Duration::from_secs(60))
+    }
 }
 
 /// Result of admission checks before creating or reusing a session container.

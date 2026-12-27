@@ -13,7 +13,7 @@ async fn mcp_references_validate_merged_updates_and_session_overrides() {
         let router = router.clone();
         let key = key.clone();
         async move {
-            let (status, agent) = send(
+            let (status, agent) = key_send(
                 &router,
                 "POST",
                 "/v1/agents",
@@ -37,7 +37,7 @@ async fn mcp_references_validate_merged_updates_and_session_overrides() {
         json!({"mcp_servers": null}),
         json!({"mcp_servers": [server.clone(), {"type": "url", "name": "extra", "url": "https://extra.example.com"}]}),
     ] {
-        let (status, rejected) = send(
+        let (status, rejected) = key_send(
             &router,
             "POST",
             &format!("/v1/agents/{agent_id}"),
@@ -47,7 +47,7 @@ async fn mcp_references_validate_merged_updates_and_session_overrides() {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
     }
-    let (status, cleared) = send(
+    let (status, cleared) = key_send(
         &router,
         "POST",
         &format!("/v1/agents/{agent_id}"),
@@ -57,7 +57,7 @@ async fn mcp_references_validate_merged_updates_and_session_overrides() {
     .await;
     assert_eq!(status, StatusCode::OK, "{cleared}");
 
-    let (status, environment) = send(
+    let (status, environment) = key_send(
         &router,
         "POST",
         "/v1/environments",
@@ -88,10 +88,10 @@ async fn mcp_references_validate_merged_updates_and_session_overrides() {
             "environment_id": environment_id
         }),
     ] {
-        let (status, rejected) = send(&router, "POST", "/v1/sessions", &key, Some(body)).await;
+        let (status, rejected) = key_send(&router, "POST", "/v1/sessions", &key, Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
     }
-    let (status, overridden) = send(
+    let (status, overridden) = key_send(
         &router,
         "POST",
         "/v1/sessions",
@@ -109,7 +109,7 @@ async fn mcp_references_validate_merged_updates_and_session_overrides() {
     .await;
     assert_eq!(status, StatusCode::OK, "{overridden}");
 
-    let (status, session) = send(
+    let (status, session) = key_send(
         &router,
         "POST",
         "/v1/sessions",
@@ -123,7 +123,7 @@ async fn mcp_references_validate_merged_updates_and_session_overrides() {
         json!({"agent": {"tools": []}}),
         json!({"agent": {"mcp_servers": []}}),
     ] {
-        let (status, rejected) = send(
+        let (status, rejected) = key_send(
             &router,
             "POST",
             &format!("/v1/sessions/{session_id}"),
@@ -133,7 +133,7 @@ async fn mcp_references_validate_merged_updates_and_session_overrides() {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
     }
-    let (status, updated) = send(
+    let (status, updated) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}"),
@@ -148,7 +148,7 @@ async fn mcp_references_validate_merged_updates_and_session_overrides() {
 async fn multiagent_roster_resolves_pins_and_fails_closed() {
     let (router, _workspace, key) = setup().await;
     let (other_router, _other_workspace, other_key) = setup().await;
-    let (status, member) = send(
+    let (status, member) = key_send(
         &router,
         "POST",
         "/v1/agents",
@@ -163,7 +163,7 @@ async fn multiagent_roster_resolves_pins_and_fails_closed() {
     assert_eq!(status, StatusCode::OK, "{member}");
     let member_id = member["id"].as_str().expect("member id").to_owned();
 
-    let (status, coordinator) = send(
+    let (status, coordinator) = key_send(
         &router,
         "POST",
         "/v1/agents",
@@ -172,8 +172,13 @@ async fn multiagent_roster_resolves_pins_and_fails_closed() {
             "name": "coordinator",
             "model": "claude-sonnet-4-6",
             "multiagent": {
-                "type": "coordinator",
-                "agents": [member_id.clone(), {"type": "self"}]
+                "type": "multiagent_20261001",
+                "subagents": {
+                    "type": "enabled",
+                    "inline_agents": {"type": "enabled"},
+                    "predefined_agents": [member_id.clone(), {"type": "self"}]
+                },
+                "workflows": {"type": "disabled"}
             }
         })),
     )
@@ -186,15 +191,21 @@ async fn multiagent_roster_resolves_pins_and_fails_closed() {
     assert_eq!(
         coordinator["multiagent"],
         json!({
-            "type": "coordinator",
-            "agents": [
-                {"type": "agent", "id": member_id, "version": 1},
-                {"type": "agent", "id": coordinator_id, "version": 1}
-            ]
+            "type": "multiagent_20261001",
+            "subagents": {
+                "type": "enabled",
+                "inline_agents": {"type": "enabled"},
+                "predefined_agents": [
+                    {"type": "agent", "id": member_id, "version": 1},
+                    {"type": "agent", "id": coordinator_id, "version": 1}
+                ]
+            },
+            "workflows": {"type": "disabled"},
+            "advisor": {"type": "disabled"}
         })
     );
 
-    let (status, frozen) = send(
+    let (status, frozen) = key_send(
         &router,
         "POST",
         &format!("/v1/agents/{coordinator_id}"),
@@ -206,15 +217,18 @@ async fn multiagent_roster_resolves_pins_and_fails_closed() {
     assert_eq!(frozen["version"], 2);
     assert_eq!(frozen["multiagent"], coordinator["multiagent"]);
 
-    let (status, rer_resolved) = send(
+    let (status, rer_resolved) = key_send(
         &router,
         "POST",
         &format!("/v1/agents/{coordinator_id}"),
         &key,
         Some(json!({
             "multiagent": {
-                "type": "coordinator",
-                "agents": [member_id.clone(), {"type": "self"}]
+                "type": "multiagent_20261001",
+                "subagents": {
+                    "type": "enabled",
+                    "predefined_agents": [member_id.clone(), {"type": "self"}]
+                }
             }
         })),
     )
@@ -222,11 +236,11 @@ async fn multiagent_roster_resolves_pins_and_fails_closed() {
     assert_eq!(status, StatusCode::OK, "{rer_resolved}");
     assert_eq!(rer_resolved["version"], 3);
     assert_eq!(
-        rer_resolved["multiagent"]["agents"][1],
+        rer_resolved["multiagent"]["subagents"]["predefined_agents"][1],
         json!({"type": "agent", "id": coordinator_id, "version": 3})
     );
 
-    let (status, fetched) = send(
+    let (status, fetched) = key_send(
         &router,
         "GET",
         &format!("/v1/agents/{coordinator_id}"),
@@ -237,7 +251,7 @@ async fn multiagent_roster_resolves_pins_and_fails_closed() {
     assert_eq!(status, StatusCode::OK, "{fetched}");
     assert_eq!(fetched["multiagent"], rer_resolved["multiagent"]);
 
-    let (status, other_member) = send(
+    let (status, other_member) = key_send(
         &other_router,
         "POST",
         "/v1/agents",
@@ -248,7 +262,7 @@ async fn multiagent_roster_resolves_pins_and_fails_closed() {
     assert_eq!(status, StatusCode::OK, "{other_member}");
     let foreign_id = other_member["id"].as_str().expect("foreign id").to_owned();
 
-    let (status, archived_member) = send(
+    let (status, archived_member) = key_send(
         &router,
         "POST",
         "/v1/agents",
@@ -261,7 +275,7 @@ async fn multiagent_roster_resolves_pins_and_fails_closed() {
         .as_str()
         .expect("archived id")
         .to_owned();
-    let (status, _) = send(
+    let (status, _) = key_send(
         &router,
         "POST",
         &format!("/v1/agents/{archived_id}/archive"),
@@ -282,7 +296,7 @@ async fn multiagent_roster_resolves_pins_and_fails_closed() {
             json!([{"type": "agent", "id": coordinator_id, "version": 1}]),
         ),
     ] {
-        let (status, rejected) = send(
+        let (status, rejected) = key_send(
             &router,
             "POST",
             "/v1/agents",
@@ -290,7 +304,11 @@ async fn multiagent_roster_resolves_pins_and_fails_closed() {
             Some(json!({
                 "name": format!("bad-{name}"),
                 "model": "claude-sonnet-4-6",
-                "multiagent": {"type": "coordinator", "agents": agents}
+                "multiagent": {
+                    "type": "multiagent_20261001",
+                    "subagents": {"type": "enabled", "predefined_agents": agents},
+                    "workflows": {"type": "disabled"}
+                }
             })),
         )
         .await;
@@ -301,7 +319,7 @@ async fn multiagent_roster_resolves_pins_and_fails_closed() {
         );
     }
 
-    let (status, environment) = send(
+    let (status, environment) = key_send(
         &router,
         "POST",
         "/v1/environments",
@@ -311,7 +329,7 @@ async fn multiagent_roster_resolves_pins_and_fails_closed() {
     .await;
     assert_eq!(status, StatusCode::OK, "{environment}");
     let environment_id = environment["id"].as_str().expect("environment id");
-    let (status, session) = send(
+    let (status, session) = key_send(
         &router,
         "POST",
         "/v1/sessions",
@@ -323,7 +341,7 @@ async fn multiagent_roster_resolves_pins_and_fails_closed() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{session}");
-    let roster = session["agent"]["multiagent"]["agents"]
+    let roster = session["agent"]["multiagent"]["subagents"]["predefined_agents"]
         .as_array()
         .expect("session roster definitions");
     assert_eq!(roster.len(), 2);
@@ -373,9 +391,9 @@ fn collision_cases() -> Vec<(Value, Value, Vec<&'static str>)> {
             vec!["tools[0].name \"bash\"", "built-in tool"],
         ),
         (
-            json!([custom_tool("delegate_to_agent")]),
+            json!([custom_tool("send_to_agent")]),
             json!([]),
-            vec!["delegate_to_agent", "reserved coordinator tool"],
+            vec!["send_to_agent", "reserved orchestration tool"],
         ),
         (
             json!([{
@@ -391,11 +409,11 @@ fn collision_cases() -> Vec<(Value, Value, Vec<&'static str>)> {
         (
             json!([{
                 "type": "mcp_toolset",
-                "mcp_server_name": "delegate",
+                "mcp_server_name": "send",
                 "configs": [{"name": "to_agent"}]
             }]),
-            json!([{"type": "url", "name": "delegate", "url": "https://example.com"}]),
-            vec!["tools[0].configs[0].name \"to_agent\"", "delegate_to_agent"],
+            json!([{"type": "url", "name": "send", "url": "https://example.com"}]),
+            vec!["tools[0].configs[0].name \"to_agent\"", "send_to_agent"],
         ),
         (
             json!([custom_tool("bad name")]),
@@ -430,7 +448,7 @@ fn valid_agent_tools() -> (Value, Value) {
 async fn tool_collisions_reject_agent_create_and_update() {
     let (router, _workspace, key) = setup().await;
     for (tools, servers, expected) in collision_cases() {
-        let (status, rejected) = send(
+        let (status, rejected) = key_send(
             &router,
             "POST",
             "/v1/agents",
@@ -458,7 +476,7 @@ async fn tool_collisions_reject_agent_create_and_update() {
     }
 
     let (tools, servers) = valid_agent_tools();
-    let (status, created) = send(
+    let (status, created) = key_send(
         &router,
         "POST",
         "/v1/agents",
@@ -476,7 +494,7 @@ async fn tool_collisions_reject_agent_create_and_update() {
     let agent_id = created["id"].as_str().expect("agent id").to_owned();
 
     for (tools, servers, expected) in collision_cases() {
-        let (status, rejected) = send(
+        let (status, rejected) = key_send(
             &router,
             "POST",
             &format!("/v1/agents/{agent_id}"),
@@ -497,7 +515,7 @@ async fn tool_collisions_reject_agent_create_and_update() {
             );
         }
     }
-    let (status, unchanged) = send(
+    let (status, unchanged) = key_send(
         &router,
         "GET",
         &format!("/v1/agents/{agent_id}"),
@@ -508,7 +526,7 @@ async fn tool_collisions_reject_agent_create_and_update() {
     assert_eq!(status, StatusCode::OK, "{unchanged}");
     assert_eq!(unchanged["version"], 1);
 
-    let (status, updated) = send(
+    let (status, updated) = key_send(
         &router,
         "POST",
         &format!("/v1/agents/{agent_id}"),
@@ -527,7 +545,7 @@ async fn tool_collisions_reject_agent_create_and_update() {
 #[tokio::test]
 async fn tool_collisions_reject_session_overrides_and_updates() {
     let (router, _workspace, key) = setup().await;
-    let (status, env) = send(
+    let (status, env) = key_send(
         &router,
         "POST",
         "/v1/environments",
@@ -538,7 +556,7 @@ async fn tool_collisions_reject_session_overrides_and_updates() {
     assert_eq!(status, StatusCode::OK, "{env}");
     let env_id = env["id"].as_str().expect("env id").to_owned();
 
-    let (status, agent) = send(
+    let (status, agent) = key_send(
         &router,
         "POST",
         "/v1/agents",
@@ -554,7 +572,7 @@ async fn tool_collisions_reject_session_overrides_and_updates() {
     let agent_id = agent["id"].as_str().expect("agent id").to_owned();
 
     for (tools, servers, expected) in collision_cases() {
-        let (status, rejected) = send(
+        let (status, rejected) = key_send(
             &router,
             "POST",
             "/v1/sessions",
@@ -584,7 +602,7 @@ async fn tool_collisions_reject_session_overrides_and_updates() {
         }
     }
 
-    let (status, session) = send(
+    let (status, session) = key_send(
         &router,
         "POST",
         "/v1/sessions",
@@ -596,7 +614,7 @@ async fn tool_collisions_reject_session_overrides_and_updates() {
     let session_id = session["id"].as_str().expect("session id").to_owned();
 
     for (tools, servers, expected) in collision_cases() {
-        let (status, rejected) = send(
+        let (status, rejected) = key_send(
             &router,
             "POST",
             &format!("/v1/sessions/{session_id}"),

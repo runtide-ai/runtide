@@ -19,8 +19,8 @@ Design context: `docs/design/ma-harness.md`, `docs/adr/0035-provider-acl-and-har
 
 | Feature        | Default    | Extra dependencies                                                              | What it adds                                                                        |
 | -------------- | ---------- | ------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
-| `mcp`          | on         | `rmcp`, `reqwest`, `url`, `ma-tls`, `ma-domain`                                 | Streamable HTTP MCP client (`mcp`): discovery, tool calls, outbound URL/SSRF checks. |
-| `acp`          | on         | everything `mcp` adds, plus `agent-client-protocol-schema`, `secrecy`, `tracing` | Lane A Agent Client Protocol bridge (`acp`): JSON-RPC framing, stdio/HTTP transports. |
+| `mcp`          | on         | `rmcp`, `reqwest`, `url`, `ma-tls`                                              | Streamable HTTP MCP client (`mcp`): discovery, tool calls, outbound URL/SSRF checks. |
+| `acp`          | on         | everything `mcp` adds, plus `agent-client-protocol-schema`, `secrecy`           | Lane A Agent Client Protocol bridge (`acp`): JSON-RPC framing, stdio/HTTP transports. |
 | `local-runner` | off        | none                                                                            | Embedded `local_runner` loop: `InMemoryHost` + `AgentRunner`.                       |
 | — (none)       | —          | none                                                                            | The always-compiled core below.                                                     |
 
@@ -48,10 +48,11 @@ cargo run   -p ma-harness --no-default-features --features local-runner --exampl
 for hosts that bring their own loop. Both configurations are gated in CI (`.github/workflows/ci.yml`,
 `clippy` and `test` jobs).
 
-Measured with `cargo tree -p ma-harness -e normal`: the microkernel pulls 79 dependency packages,
-none of them `reqwest`, `rustls`, `hyper`, `rmcp`, `agent-client-protocol-schema`, or `secrecy`; the
-default feature set pulls 156. The microkernel still links `ma-api` (wire types, identifiers, error
-envelope) and `tokio` (the async runtime the driver contract is built on).
+In the zero-heavy-dependency configuration the microkernel pulls no `reqwest`, `rustls`, `hyper`,
+`rmcp`, `agent-client-protocol-schema`, or `secrecy`; the default feature set adds the MCP/ACP
+client stack. The microkernel still links `ma-api` (wire types, identifiers, error envelope),
+`ma-domain` (pure domain state machines), and `tokio` (the async runtime the driver contract is
+built on).
 
 ## Modules
 
@@ -72,6 +73,12 @@ envelope) and `tokio` (the async runtime the driver contract is built on).
 | `native`                 | always        | Built-in `native@1` server-loop driver.                                                             |
 | `registry`               | always        | Harness registry keyed by `harness_id` + `harness_version`.                                         |
 | `mcp_types`              | always        | Provider-neutral MCP tool descriptors shared with the core.                                         |
+| `content`                | always        | Canonical content block projection into provider-neutral model content parts.                       |
+| `manifest`               | always        | Deterministic request-manifest fingerprints for system prompts and exposed tool catalogs.           |
+| `media`                  | always        | Shared media limits, validation helpers, and resolved workspace file media.                         |
+| `outcome`                | always        | Outcome definition and evaluation helpers: active outcomes, judge evidence, and wire events.        |
+| `step_commit`            | always        | Canonical step-output materialization, tool-family classification, and confirmed-call revalidation. |
+| `thinking`               | always        | Optional Runtide thinking-content extension boundary.                                               |
 | `mcp`                    | `mcp`         | Streamable HTTP MCP client and URL/address safety checks.                                           |
 | `acp`                    | `acp`         | ACP bridge driver, stream mapper, JSON-RPC framing, transports.                                     |
 | `local_runner`           | `local-runner`| In-process `InMemoryHost` and multi-step `AgentRunner`.                                             |
@@ -82,8 +89,9 @@ envelope) and `tokio` (the async runtime the driver contract is built on).
 
 The canonical event log is the only state the loop trusts. Append with the builders in `events`
 (`user_message`, `agent_tool_use`, `agent_tool_result`, `agent_message`, `status_idle`, …), wrap
-persisted rows with `stored_event`, and re-project any turn with `context::derive_model_context`
-(`…_with_mcp`, `…_with_resources`, `…_with_resources_and_checkpoint` for the wider inputs).
+persisted rows with `stored_event`, and re-project any turn with
+`context::derive_model_context_with_resources` (or `…_with_mcp_exposure` when passing resolved
+file media and a frozen MCP exposure plan).
 `events::public_event_payload` maps a stored payload onto the public wire shape, keeping server-side
 checkpoint fields internal. Crash-and-resume is a plain re-projection: see the `durable_replay`
 example.
@@ -134,7 +142,7 @@ local runner composes `NativeHarnessDriver` over `local_runner::InMemoryHost`.
 With `mcp`, `mcp::list_tools` / `mcp::call_tool` speak Streamable HTTP and `mcp::validate_mcp_url`,
 `mcp::validate_outbound_url`, `mcp::resolve_outbound_addrs`, `mcp::is_public_ip` enforce the
 outbound address policy. Discovered tools reach the always-compiled core as `mcp_types::McpDiscoveredTool`
-(`local_runner::AgentRunner::with_discovered_mcp`, `context::derive_model_context_with_mcp`).
+(`local_runner::AgentRunner::with_discovered_mcp`, `context::derive_model_context_with_resources`).
 With `acp`, `acp::AcpBridgeDriver` is a second `HarnessDriver` lane over `acp::AcpTransport`
 (`StdioAcpTransport`, `PooledStdioAcpTransport`, `HttpAcpTransport`), with `acp::protocol` for
 JSON-RPC frames and `acp::standard` for the standard ACP v1 request/response builders and parsers.
@@ -177,11 +185,11 @@ cargo run -p ma-harness --no-default-features --features local-runner --example 
 ## Publishing status
 
 `publish = false`. The microkernel build has no third-party heavy dependencies, but the crate cannot
-be uploaded to a registry yet because its workspace dependencies are unpublished: `ma-api` is a
-required dependency and `ma-domain` / `ma-tls` back the `mcp` and `acp` features, and all three set
-`publish = false` in their own manifests. Their path dependencies also carry no public repository
-endpoint yet, so `repository`, `homepage`, and `documentation` stay unset rather than pointing at a
-placeholder.
+be uploaded to a registry yet because its workspace dependencies are unpublished: `ma-api` and
+`ma-domain` are required dependencies, `ma-tls` backs the `mcp` and `acp` features, and all three
+set `publish = false` in their own manifests. Their path dependencies also carry no public
+repository endpoint yet, so `repository`, `homepage`, and `documentation` stay unset rather than
+pointing at a placeholder.
 
 Before an independent release: publish the leaf crates `ma-api`, `ma-domain`, and `ma-tls`, set
 `publish = true` here, add the public `repository` URL, re-run the feature-gate commands above, and

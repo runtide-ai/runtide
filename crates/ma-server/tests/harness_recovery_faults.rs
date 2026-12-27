@@ -36,7 +36,7 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::http::StatusCode;
 use base64::Engine;
-use common::{Auth, KMS_KEY};
+use common::{Auth, KMS_KEY, auth_send};
 use ma_api::ids::{IdPrefix, new_id};
 use ma_harness::events;
 use ma_harness::model::{
@@ -143,16 +143,6 @@ where
 // Wire setup helpers (the same flows the production server exposes).
 // ---------------------------------------------------------------------------
 
-async fn send(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    auth: Auth<'_>,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    common::send(router, method, uri, auth, body, &[]).await
-}
-
 fn builtin_toolset() -> Value {
     json!([{"type": "agent_toolset_20260401"}])
 }
@@ -165,7 +155,7 @@ fn confirmation_toolset() -> Value {
 }
 
 async fn create_agent(router: &Router, key: &str, tools: Value) -> TestResult<String> {
-    let (status, agent) = send(
+    let (status, agent) = auth_send(
         router,
         "POST",
         "/v1/agents",
@@ -182,7 +172,7 @@ async fn create_agent(router: &Router, key: &str, tools: Value) -> TestResult<St
 }
 
 async fn create_environment(router: &Router, key: &str) -> TestResult<String> {
-    let (status, environment) = send(
+    let (status, environment) = auth_send(
         router,
         "POST",
         "/v1/environments",
@@ -201,7 +191,7 @@ async fn create_environment(router: &Router, key: &str) -> TestResult<String> {
 }
 
 async fn create_env_key(router: &Router, admin_key: &str, env_id: &str) -> TestResult<String> {
-    let (status, issued) = send(
+    let (status, issued) = auth_send(
         router,
         "POST",
         &format!("/v1/runtide/admin/environments/{env_id}/keys"),
@@ -219,7 +209,7 @@ async fn create_session(
     agent_id: &str,
     env_id: &str,
 ) -> TestResult<String> {
-    let (status, session) = send(
+    let (status, session) = auth_send(
         router,
         "POST",
         "/v1/sessions",
@@ -251,7 +241,7 @@ fn parsed_secret_token(work: &Value) -> String {
 }
 
 async fn claim_work(router: &Router, env_key: &str, env_id: &str) -> TestResult<(String, String)> {
-    let (status, claimed) = send(
+    let (status, claimed) = auth_send(
         router,
         "GET",
         &format!("/v1/environments/{env_id}/work/poll"),
@@ -266,7 +256,7 @@ async fn claim_work(router: &Router, env_key: &str, env_id: &str) -> TestResult<
     );
     let work_id = claimed["id"].as_str().expect("work id").to_owned();
     let token = parsed_secret_token(&claimed);
-    let (status, acked) = send(
+    let (status, acked) = auth_send(
         router,
         "POST",
         &format!("/v1/environments/{env_id}/work/{work_id}/ack"),
@@ -284,7 +274,7 @@ async fn post_session_events(
     session_id: &str,
     events: Value,
 ) -> TestResult {
-    let (status, body) = send(
+    let (status, body) = auth_send(
         router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),

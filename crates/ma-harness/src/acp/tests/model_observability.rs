@@ -13,12 +13,11 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use super::stored_event;
+use super::support::{MockStdio, mock_script};
 use crate::StoredEvent;
 use crate::acp::{
-    AcpBridgeConfig, AcpBridgeDriver, AcpContextUsage, AcpPermissionMode, AcpStreamMapper,
-    AcpTransportConfig, DEFAULT_STDIO_IDLE_TTL_SECONDS, DEFAULT_STDIO_MAX_PROCESSES,
-    DEFAULT_STDIO_MAX_SESSIONS_PER_PROCESS, SessionUpdate, StdioAcpConfig, parse_prompt_response,
-    parse_session_notification,
+    AcpBridgeConfig, AcpBridgeDriver, AcpContextUsage, AcpStreamMapper, SessionUpdate,
+    parse_prompt_response, parse_session_notification,
 };
 use crate::context::{AttemptState, derive_model_context_with_resources};
 use crate::driver::{
@@ -32,17 +31,8 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Mock ACP agent: records every client request (method + params) to `MOCK_MARKER` as one
 /// JSON object per line, in arrival order, and branches behaviour on `MOCK_MODE`.
 const MOCK: &str = r#"
-import json, os, sys
 mode = os.environ.get("MOCK_MODE", "usage")
 marker = os.environ.get("MOCK_MARKER", "")
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-def recv():
-    line = sys.stdin.readline()
-    if not line:
-        sys.exit(0)
-    return json.loads(line)
 def note(method, params):
     if marker:
         with open(marker, "a") as handle:
@@ -232,24 +222,10 @@ fn bridge_config(mode: &str, marker: &Path, ephemeral: bool) -> AcpBridgeConfig 
     let mut env = BTreeMap::new();
     env.insert("MOCK_MODE".to_owned(), mode.to_owned());
     env.insert("MOCK_MARKER".to_owned(), marker.display().to_string());
-    AcpBridgeConfig::new(
-        "acp-obs",
-        1,
-        "ACP model/observability test driver",
-        AcpTransportConfig::Stdio(StdioAcpConfig {
-            command: "/usr/bin/python3".to_owned(),
-            args: vec!["-c".to_owned(), MOCK.to_owned()],
-            env,
-            cwd: "/tmp".to_owned(),
-            permission_mode: AcpPermissionMode::default(),
-            max_processes: DEFAULT_STDIO_MAX_PROCESSES,
-            max_sessions_per_process: DEFAULT_STDIO_MAX_SESSIONS_PER_PROCESS,
-            idle_ttl_seconds: DEFAULT_STDIO_IDLE_TTL_SECONDS,
-            ephemeral,
-            shared_trusted_execution_domain: false,
-        }),
-        AcpBridgeConfig::default_capabilities(),
-    )
+    MockStdio::python(&mock_script(MOCK))
+        .env(env)
+        .ephemeral(ephemeral)
+        .bridge("acp-obs", "ACP model/observability test driver")
 }
 
 fn marker_path(name: &str) -> PathBuf {

@@ -10,7 +10,7 @@ async fn paginate_all_ids(server: &TestServer, key: &str, base_uri: &str) -> Vec
     let mut ids = Vec::new();
     let mut uri = format!("{base_uri}{separator}limit=1");
     loop {
-        let (status, page) = send(server, "GET", &uri, key, None).await;
+        let (status, page) = srv_key_send(server, "GET", &uri, key, None).await;
         assert_eq!(status, StatusCode::OK, "{uri}: {page}");
         for item in page["data"].as_array().expect("data") {
             ids.push(item["id"].as_str().expect("id").to_owned());
@@ -55,7 +55,7 @@ async fn equal_created_at_rows_paginate_exactly_once() {
     // Archiving the environment makes every manual run fail fast while still
     // persisting one deployment_runs row per invocation.
     let deployment_id = deployment_ids[0].clone();
-    let (status, _) = send(
+    let (status, _) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/environments/{}/archive", deps.environment_id),
@@ -66,7 +66,7 @@ async fn equal_created_at_rows_paginate_exactly_once() {
     assert_eq!(status, StatusCode::OK);
     let mut run_ids = Vec::new();
     for _ in 0..3 {
-        let (status, run) = send(
+        let (status, run) = srv_key_send(
             &server,
             "POST",
             &format!("/v1/deployments/{deployment_id}/run"),

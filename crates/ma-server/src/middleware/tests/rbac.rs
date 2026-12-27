@@ -3,6 +3,7 @@
 use ma_domain::AuthContext;
 use ma_domain::identity::Role;
 
+use crate::middleware::api_path::ApiPath;
 use crate::middleware::auth::authorize_rbac;
 
 #[test]
@@ -23,17 +24,14 @@ fn authorize_rbac_maps_canonical_admin_routes() {
         ],
         binding: Binding::Workspace,
     };
-    assert!(authorize_rbac(&admin, "GET", "/v1/runtide/admin/audit_log").is_ok());
-    assert!(authorize_rbac(&admin, "POST", "/v1/runtide/admin/principals").is_ok());
-    assert!(authorize_rbac(&admin, "GET", "/v1/runtide/admin/workspaces").is_ok());
-    assert!(
-        authorize_rbac(
-            &admin,
-            "GET",
-            "/v1/runtide/admin/environments/env_1/work/stats"
-        )
-        .is_ok()
-    );
+    let audit_log = ApiPath::new("/v1/runtide/admin/audit_log");
+    let principals = ApiPath::new("/v1/runtide/admin/principals");
+    let workspaces = ApiPath::new("/v1/runtide/admin/workspaces");
+    let work_stats = ApiPath::new("/v1/runtide/admin/environments/env_1/work/stats");
+    assert!(authorize_rbac(&admin, "GET", &audit_log).is_ok());
+    assert!(authorize_rbac(&admin, "POST", &principals).is_ok());
+    assert!(authorize_rbac(&admin, "GET", &workspaces).is_ok());
+    assert!(authorize_rbac(&admin, "GET", &work_stats).is_ok());
     let dev_with_admin_scope = AuthContext {
         principal: Principal::ApiKey {
             id: "key_dev".to_owned(),
@@ -42,21 +40,15 @@ fn authorize_rbac_maps_canonical_admin_routes() {
         },
         ..admin.clone()
     };
-    assert!(authorize_rbac(&dev_with_admin_scope, "GET", "/v1/runtide/admin/audit_log").is_err());
-    assert!(
-        authorize_rbac(
-            &dev_with_admin_scope,
-            "POST",
-            "/v1/runtide/admin/principals"
-        )
-        .is_err()
-    );
+    assert!(authorize_rbac(&dev_with_admin_scope, "GET", &audit_log).is_err());
+    assert!(authorize_rbac(&dev_with_admin_scope, "POST", &principals).is_err());
     for path in [
         "/v1/runtide/admin/environments/env_1/work",
         "/v1/runtide/admin/environments/env_1/work/stats",
     ] {
-        assert!(authorize_rbac(&admin, "GET", path).is_ok());
-        assert!(authorize_rbac(&dev_with_admin_scope, "GET", path).is_err());
+        let api = ApiPath::new(path);
+        assert!(authorize_rbac(&admin, "GET", &api).is_ok());
+        assert!(authorize_rbac(&dev_with_admin_scope, "GET", &api).is_err());
     }
-    assert!(authorize_rbac(&dev_with_admin_scope, "GET", "/v1/runtide/admin/workspaces").is_err());
+    assert!(authorize_rbac(&dev_with_admin_scope, "GET", &workspaces).is_err());
 }

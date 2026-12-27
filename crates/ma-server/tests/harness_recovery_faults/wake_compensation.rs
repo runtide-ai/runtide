@@ -9,10 +9,10 @@ use ma_store::Store;
 use serde_json::json;
 
 use crate::{
-    Auth, Env, MockReply, MockRoute, TestResult, builtin_toolset, call_state, claim_work,
-    confirmation_toolset, count_type, create_agent, create_env_key, create_environment,
+    Auth, Env, MockReply, MockRoute, TestResult, auth_send, builtin_toolset, call_state,
+    claim_work, confirmation_toolset, count_type, create_agent, create_env_key, create_environment,
     create_session, data_of, event_rows, expire_worker_heartbeat, field, post_session_events,
-    run_row, runtime, send, session_row, text_at, with_env,
+    run_row, runtime, session_row, text_at, with_env,
 };
 
 macro_rules! ensure {
@@ -32,7 +32,7 @@ const WAKE_FAULT_TRIGGER: &str = "test_harness_wake_fault";
 /// Creates a coordinator agent with one child roster member and a session.
 pub(super) async fn coordinator_session(env: &Env) -> TestResult<(String, String, String)> {
     let child_agent = create_agent(&env.router, &env.admin_key, json!([])).await?;
-    let (status, coord) = send(
+    let (status, coord) = auth_send(
         &env.router,
         "POST",
         "/v1/agents",
@@ -41,14 +41,14 @@ pub(super) async fn coordinator_session(env: &Env) -> TestResult<(String, String
             "name": format!("coordinator-{}", new_id(IdPrefix::Agent)),
             "model": "claude-sonnet-4-6",
             "tools": [],
-            "multiagent": {"type": "coordinator", "agents": [child_agent]},
+            "multiagent": {"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [child_agent]}, "workflows": {"type": "disabled"}},
         })),
     )
     .await;
     ensure!(status == StatusCode::OK, "create coordinator: {coord}");
     let coordinator = coord["id"].as_str().expect("coordinator id").to_owned();
     let env_id = create_environment(&env.router, &env.admin_key).await?;
-    let (status, session) = send(
+    let (status, session) = auth_send(
         &env.router,
         "POST",
         "/v1/sessions",
@@ -354,7 +354,7 @@ async fn sweep_wakes_waiting_thread_after_child_terminal_and_settles_child_resul
         let route = MockRoute::new(vec![
             MockReply::Tools {
                 calls: vec![(
-                    "delegate_to_agent".to_owned(),
+                    "send_to_agent".to_owned(),
                     json!({"agent_id": child_agent, "message": "work"}),
                 )],
             },
@@ -430,9 +430,10 @@ async fn sweep_wakes_waiting_thread_after_child_terminal_and_settles_child_resul
         ensure!(harness.run_once(Some(&env.workspace_id)).await?);
         let rows = event_rows(&env.store, &env.workspace_id, &session_id).await?;
         let results = data_of(&rows, "agent.tool_result");
+        let payload: serde_json::Value = serde_json::from_str(&text_at(results[0]))?;
         ensure!(
             results.len() == 1
-                && text_at(results[0]) == "child result"
+                && payload["result"] == "child result"
                 && results[0]["is_error"] == json!(false),
             "parent must settle the child result from durable state: {results:?}"
         );

@@ -7,7 +7,6 @@ use std::path::Path;
 
 use secrecy::ExposeSecret;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
 use ma_api::resources::MAX_MEMORY_CONTENT_BYTES;
@@ -870,7 +869,7 @@ fn is_permanent_memory_path_error(error: &WorkerError) -> bool {
 }
 
 fn sha256_hex(content: &str) -> String {
-    hex::encode(Sha256::digest(content.as_bytes()))
+    ma_domain::sha256_hex(content)
 }
 
 fn is_safe_relative_memory_path(path: &str) -> bool {

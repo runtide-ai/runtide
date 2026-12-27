@@ -6,7 +6,7 @@
 use super::*;
 
 async fn create_agent(router: &Router, key: &str, name: &str) -> String {
-    let (status, agent) = send(
+    let (status, agent) = key_send(
         router,
         "POST",
         "/v1/agents",
@@ -19,7 +19,7 @@ async fn create_agent(router: &Router, key: &str, name: &str) -> String {
 }
 
 async fn create_environment(router: &Router, key: &str, name: &str) -> String {
-    let (status, environment) = send(
+    let (status, environment) = key_send(
         router,
         "POST",
         "/v1/environments",
@@ -35,12 +35,12 @@ async fn create_environment(router: &Router, key: &str, name: &str) -> String {
 }
 
 async fn archive(router: &Router, key: &str, path: &str) {
-    let (status, body) = send(router, "POST", path, key, None).await;
+    let (status, body) = key_send(router, "POST", path, key, None).await;
     assert_eq!(status, StatusCode::OK, "{path}: {body}");
 }
 
 async fn session_count(router: &Router, key: &str) -> usize {
-    let (status, listed) = send(
+    let (status, listed) = key_send(
         router,
         "GET",
         "/v1/sessions?beta=true&include_archived=true",
@@ -73,7 +73,7 @@ async fn session_create_rejects_unknown_archived_and_stale_references() {
     )
     .await;
 
-    let (status, vault) = send(
+    let (status, vault) = key_send(
         &router,
         "POST",
         "/v1/vaults",
@@ -90,7 +90,7 @@ async fn session_create_rejects_unknown_archived_and_stale_references() {
     )
     .await;
 
-    let (status, store_body) = send(
+    let (status, store_body) = key_send(
         &router,
         "POST",
         "/v1/memory_stores",
@@ -197,14 +197,14 @@ async fn session_create_rejects_unknown_archived_and_stale_references() {
     ];
     let baseline = session_count(&router, &key).await;
     for (body, expected_status, kind, message) in cases {
-        let (status, response) = send(&router, "POST", "/v1/sessions", &key, Some(body)).await;
+        let (status, response) = key_send(&router, "POST", "/v1/sessions", &key, Some(body)).await;
         common::assert_error(status, expected_status, &response, kind, message);
     }
     // A rejected create leaves no session row behind.
     assert_eq!(session_count(&router, &key).await, baseline);
 
     // The pinned-version form of a known agent is accepted for real versions.
-    let (status, session) = send(
+    let (status, session) = key_send(
         &router,
         "POST",
         "/v1/sessions",
@@ -220,7 +220,7 @@ async fn session_create_rejects_unknown_archived_and_stale_references() {
 async fn archived_session_rejects_every_resource_write() {
     let (router, _store, _workspace, key) = setup().await;
     let (agent_id, environment_id) = create_agent_and_environment(&router, &key).await;
-    let (status, session) = send(
+    let (status, session) = key_send(
         &router,
         "POST",
         "/v1/sessions",
@@ -231,7 +231,7 @@ async fn archived_session_rejects_every_resource_write() {
     assert_eq!(status, StatusCode::OK, "{session}");
     let session_id = session["id"].as_str().expect("session id").to_owned();
 
-    let (status, store_body) = send(
+    let (status, store_body) = key_send(
         &router,
         "POST",
         "/v1/memory_stores",
@@ -241,7 +241,7 @@ async fn archived_session_rejects_every_resource_write() {
     .await;
     assert_eq!(status, StatusCode::OK, "{store_body}");
     let memory_store_id = store_body["id"].as_str().expect("store id").to_owned();
-    let (status, memory_resource) = send(
+    let (status, memory_resource) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/resources"),
@@ -251,7 +251,7 @@ async fn archived_session_rejects_every_resource_write() {
     .await;
     assert_eq!(status, StatusCode::OK, "{memory_resource}");
 
-    let (status, github_resource) = send(
+    let (status, github_resource) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/resources"),
@@ -272,7 +272,7 @@ async fn archived_session_rejects_every_resource_write() {
 
     archive(&router, &key, &format!("/v1/sessions/{session_id}/archive")).await;
 
-    let (status, attach) = send(
+    let (status, attach) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/resources"),
@@ -294,7 +294,7 @@ async fn archived_session_rejects_every_resource_write() {
     );
     common::assert_no_secret_leak(&attach, &["ghp_late_secret"]);
 
-    let (status, update) = send(
+    let (status, update) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/resources/{github_id}"),
@@ -311,7 +311,7 @@ async fn archived_session_rejects_every_resource_write() {
     );
     common::assert_no_secret_leak(&update, &["ghp_rotated_secret"]);
 
-    let (status, delete) = send(
+    let (status, delete) = key_send(
         &router,
         "DELETE",
         &format!("/v1/sessions/{session_id}/resources/{github_id}"),
@@ -328,7 +328,7 @@ async fn archived_session_rejects_every_resource_write() {
     );
 
     // Reads still work and the mount list is unchanged by the rejected writes.
-    let (status, listed) = send(
+    let (status, listed) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/resources"),
@@ -342,7 +342,7 @@ async fn archived_session_rejects_every_resource_write() {
         2,
         "{listed}"
     );
-    let (status, single) = send(
+    let (status, single) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/resources/{github_id}"),
@@ -470,7 +470,7 @@ async fn every_session_route_reports_missing_ids_as_not_found() {
         ),
     ];
     for (method, uri, body) in &probes {
-        let (status, response) = send(&router, method, uri, &key, body.clone()).await;
+        let (status, response) = key_send(&router, method, uri, &key, body.clone()).await;
         common::assert_error(
             status,
             StatusCode::NOT_FOUND,
@@ -481,7 +481,7 @@ async fn every_session_route_reports_missing_ids_as_not_found() {
     }
 
     // A deleted session reports the same 404 for every probe shape.
-    let (status, deleted) = send(
+    let (status, deleted) = key_send(
         &router,
         "DELETE",
         &format!("/v1/sessions/{session_id}"),
@@ -498,7 +498,7 @@ async fn every_session_route_reports_missing_ids_as_not_found() {
         format!("/v1/sessions/{session_id}/resources"),
         format!("/v1/sessions/{session_id}/threads"),
     ] {
-        let (status, response) = send(&router, "GET", &uri, &key, None).await;
+        let (status, response) = key_send(&router, "GET", &uri, &key, None).await;
         common::assert_error(
             status,
             StatusCode::NOT_FOUND,
@@ -508,7 +508,7 @@ async fn every_session_route_reports_missing_ids_as_not_found() {
         );
     }
     // Event listing for the deleted session cannot replay its history either.
-    let (status, replay) = send(
+    let (status, replay) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events?order=desc&limit=10"),
@@ -526,7 +526,7 @@ async fn every_session_route_reports_missing_ids_as_not_found() {
 }
 
 async fn session_updated_events(router: &Router, key: &str, session_id: &str) -> Vec<Value> {
-    let (status, listing) = send(
+    let (status, listing) = key_send(
         router,
         "GET",
         &format!("/v1/sessions/{session_id}/events?types%5B%5D=session.updated&limit=100"),
@@ -543,7 +543,7 @@ async fn session_updated_events(router: &Router, key: &str, session_id: &str) ->
 async fn session_updates_emit_strict_updated_events_and_reject_noops() {
     let (router, store, workspace, key) = setup().await;
     let (agent_id, environment_id) = create_agent_and_environment(&router, &key).await;
-    let (status, session) = send(
+    let (status, session) = key_send(
         &router,
         "POST",
         "/v1/sessions",
@@ -560,7 +560,7 @@ async fn session_updates_emit_strict_updated_events_and_reject_noops() {
     let session_id = session["id"].as_str().expect("session id").to_owned();
 
     // Unauthorized callers cannot mutate the session or append an event.
-    let unauthorized = raw_send(
+    let unauthorized = key_raw_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}"),
@@ -583,7 +583,7 @@ async fn session_updates_emit_strict_updated_events_and_reject_noops() {
         json!({"metadata": {"keep": "1"}}),
         json!({"agent": {"tools": []}}),
     ] {
-        let (status, response) = send(
+        let (status, response) = key_send(
             &router,
             "POST",
             &format!("/v1/sessions/{session_id}"),
@@ -600,7 +600,7 @@ async fn session_updates_emit_strict_updated_events_and_reject_noops() {
         "no-op updates must not emit session.updated"
     );
 
-    let (status, updated) = send(
+    let (status, updated) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}"),
@@ -654,7 +654,7 @@ async fn session_updates_emit_strict_updated_events_and_reject_noops() {
     assert!(event["agent"].get("multiagent").is_some());
 
     // The primary thread event view carries the same session-level event.
-    let (status, threads) = send(
+    let (status, threads) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/threads"),
@@ -664,7 +664,7 @@ async fn session_updates_emit_strict_updated_events_and_reject_noops() {
     .await;
     assert_eq!(status, StatusCode::OK, "{threads}");
     let primary_thread = threads["data"][0]["id"].as_str().expect("thread id");
-    let (status, thread_events) = send(
+    let (status, thread_events) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/threads/{primary_thread}/events"),
@@ -683,7 +683,7 @@ async fn session_updates_emit_strict_updated_events_and_reject_noops() {
     );
 
     // Clearing metadata emits an event without a `metadata` field.
-    let (status, cleared) = send(
+    let (status, cleared) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}"),
@@ -707,7 +707,7 @@ async fn session_updates_emit_strict_updated_events_and_reject_noops() {
     );
 
     // Clearing the title carries `title: null`.
-    let (status, cleared) = send(
+    let (status, cleared) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}"),
@@ -732,7 +732,7 @@ async fn session_updates_emit_strict_updated_events_and_reject_noops() {
     assert!(events[2]["title"].is_null());
 
     // Invalid updates and running-session configuration conflicts emit nothing.
-    let (status, invalid) = send(
+    let (status, invalid) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}"),
@@ -754,7 +754,7 @@ async fn session_updates_emit_strict_updated_events_and_reject_noops() {
         .set_session_status(&workspace, &session_id, "running", None, "test")
         .await
         .expect("set running");
-    let (status, busy) = send(
+    let (status, busy) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}"),
@@ -771,7 +771,7 @@ async fn session_updates_emit_strict_updated_events_and_reject_noops() {
     );
 
     // Archived sessions reject updates and emit nothing.
-    let (status, archived) = send(
+    let (status, archived) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/archive"),
@@ -780,7 +780,7 @@ async fn session_updates_emit_strict_updated_events_and_reject_noops() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{archived}");
-    let (status, conflict) = send(
+    let (status, conflict) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}"),

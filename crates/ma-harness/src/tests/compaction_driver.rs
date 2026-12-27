@@ -6,16 +6,17 @@
 //!
 //! The route/host doubles here are shared with the guard tests in `compaction_guard`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::stream;
 use serde_json::{Value, json};
 
 use super::compaction::{WINDOW, filler, rendered, snapshot, text_of, turn_at, user_event};
+use super::support::{OnEmpty, RouteIdentity};
+pub(super) use super::support::{ScriptedReply, ScriptedRoute};
 use crate::StoredEvent;
 use crate::budget::{
     MIN_FITTED_OUTPUT_TOKENS, OUTPUT_FIT_HEADWAY_TOKENS, OutputBudget, fit_output_tokens,
@@ -26,10 +27,7 @@ use crate::driver::{
     DriverAttemptStart, DriverCompaction, DriverError, DriverStepInput, DriverStepOutcome,
     DriverStepOutput, HarnessDriver, HarnessHost,
 };
-use crate::model::{
-    FinishDetails, FinishEvent, FinishReason, ModelEventStream, ModelStreamEvent, ModelUsage,
-    TextDeltaEvent, TextEndEvent, TextStartEvent,
-};
+use crate::model::ModelUsage;
 use crate::native::NativeHarnessDriver;
 use crate::provider::{ModelProviderRoute, ModelRequest, ProviderFailure};
 
@@ -43,43 +41,35 @@ fn reported_usage(input: u64, output: u64) -> ModelUsage {
     }
 }
 
-pub(super) enum Reply {
-    /// Assistant text plus reported usage.
-    Text { text: String, usage: ModelUsage },
-    /// Pre-stream provider failure.
-    Fail(ProviderFailure),
+/// Builds the compaction mock route: `mock`/`mock://compaction` identity that keeps
+/// answering with a default assistant reply once its queued replies drain.
+pub(super) fn scripted_route(replies: Vec<ScriptedReply>) -> Arc<ScriptedRoute> {
+    ScriptedRoute::with_identity(
+        RouteIdentity {
+            provider_id: "mock",
+            route: "mock://compaction",
+            wire_model: "mock-model",
+        },
+        OnEmpty::DefaultText,
+        reported_usage(120, 8),
+        replies,
+    )
 }
 
-impl Reply {
-    /// Summarizer reply reporting compaction usage.
-    pub(super) fn summary(text: &str) -> Self {
-        let text = text.to_owned();
-        Reply::Text {
-            text,
-            usage: reported_usage(900, 32),
-        }
-    }
+/// Summarizer reply reporting compaction usage.
+pub(super) fn summary_reply(text: &str) -> ScriptedReply {
+    ScriptedReply::text_with_usage(text, reported_usage(900, 32))
+}
 
-    /// Regular assistant reply.
-    pub(super) fn text(text: &str) -> Self {
-        let text = text.to_owned();
-        Reply::Text {
-            text,
-            usage: reported_usage(120, 8),
-        }
-    }
-
-    /// Non-retryable provider context overflow.
-    pub(super) fn overflow() -> Self {
-        let failure = ProviderFailure {
-            message: "prompt is too long".to_owned(),
-            retryable: false,
-            retry_after: None,
-            error_type: "model_request_failed_error".to_owned(),
-            context_overflow: true,
-        };
-        Reply::Fail(failure)
-    }
+/// Non-retryable provider context overflow.
+pub(super) fn overflow_reply() -> ScriptedReply {
+    ScriptedReply::Fail(ProviderFailure {
+        message: "prompt is too long".to_owned(),
+        retryable: false,
+        retry_after: None,
+        error_type: "model_request_failed_error".to_owned(),
+        context_overflow: true,
+    })
 }
 
 pub(super) fn provider_failure(message: &str, retryable: bool) -> ProviderFailure {
@@ -133,96 +123,6 @@ pub(super) fn assert_request_fits(request: &ModelRequest, window: u64) {
         OutputBudget::ContextOverflow { prompt_tokens, .. } => {
             panic!("compaction prompt of {prompt_tokens} tokens overflows a {window} window");
         }
-    }
-}
-
-fn text_events(body: String) -> Vec<ModelStreamEvent> {
-    let id = "b0".to_owned();
-    let delta = TextDeltaEvent {
-        id: id.clone(),
-        text: body,
-        native: None,
-    };
-    vec![
-        ModelStreamEvent::TextStart(TextStartEvent {
-            id: id.clone(),
-            native: None,
-        }),
-        ModelStreamEvent::TextDelta(delta),
-        ModelStreamEvent::TextEnd(TextEndEvent {
-            id,
-            text: None,
-            native: None,
-        }),
-    ]
-}
-
-pub(super) struct ScriptedRoute {
-    replies: Mutex<VecDeque<Reply>>,
-    requests: Mutex<Vec<Arc<ModelRequest>>>,
-    calls: AtomicUsize,
-}
-
-impl ScriptedRoute {
-    pub(super) fn new(replies: Vec<Reply>) -> Arc<Self> {
-        let replies = replies.into();
-        Arc::new(ScriptedRoute {
-            replies: Mutex::new(replies),
-            requests: Mutex::new(Vec::new()),
-            calls: AtomicUsize::new(0),
-        })
-    }
-
-    pub(super) fn requests(&self) -> Vec<Arc<ModelRequest>> {
-        self.requests.lock().expect("requests lock").clone()
-    }
-
-    pub(super) fn calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
-    }
-
-    fn next_reply(&self) -> Reply {
-        let mut queued = self.replies.lock().expect("replies lock");
-        queued.pop_front().unwrap_or(Reply::text("default"))
-    }
-}
-
-#[async_trait]
-impl ModelProviderRoute for ScriptedRoute {
-    fn provider_id(&self) -> &str {
-        "mock"
-    }
-
-    fn route(&self) -> &str {
-        "mock://compaction"
-    }
-
-    fn wire_model(&self) -> &str {
-        "mock-model"
-    }
-
-    async fn stream(
-        &self,
-        request: Arc<ModelRequest>,
-    ) -> Result<ModelEventStream, ProviderFailure> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        let mut captured = self.requests.lock().expect("requests lock");
-        captured.push(request);
-        drop(captured);
-        let (events, reason, usage) = match self.next_reply() {
-            Reply::Text { text, usage } => (text_events(text), FinishReason::Stop, Some(usage)),
-            Reply::Fail(failure) => return Err(failure),
-        };
-        let finish = FinishEvent {
-            finish: FinishDetails::new(reason),
-            usage,
-            message: None,
-            native: None,
-        };
-        let mut events = events;
-        events.push(ModelStreamEvent::Finish(finish));
-        let items = events.into_iter().map(Ok);
-        Ok(ModelEventStream::new(stream::iter(items)))
     }
 }
 
@@ -369,7 +269,7 @@ pub(super) fn failed(step: DriverStepOutcome) -> crate::driver::DriverStepFailur
 
 #[tokio::test]
 async fn run_compaction_summarizes_prefix_through_route() {
-    let route = ScriptedRoute::new(vec![Reply::summary("## Goal\nrewrite the parser")]);
+    let route = scripted_route(vec![summary_reply("## Goal\nrewrite the parser")]);
     let host = MockHost::new(Arc::clone(&route), Some(WINDOW));
     let mut events = turn_at(0, "a", "explain the parser", "here is how");
     events.push(user_event(5, "u2", "now optimize it"));
@@ -417,7 +317,7 @@ async fn run_compaction_summarizes_prefix_through_route() {
 
 #[tokio::test]
 async fn run_compaction_is_not_applicable_without_a_safe_boundary() {
-    let route = ScriptedRoute::new(Vec::new());
+    let route = scripted_route(Vec::new());
     let host = MockHost::new(Arc::clone(&route), Some(WINDOW));
     let events = vec![user_event(1, "u1", "only turn")];
 
@@ -442,10 +342,10 @@ async fn run_compaction_is_not_applicable_without_a_safe_boundary() {
 #[tokio::test]
 async fn driver_compacts_proactively_at_threshold_then_completes() {
     let summary = "## Goal\nfinish the report";
-    let route = ScriptedRoute::new(vec![
-        Reply::summary("## Goal\nfirst chunk"),
-        Reply::summary(summary),
-        Reply::text("final answer"),
+    let route = scripted_route(vec![
+        summary_reply("## Goal\nfirst chunk"),
+        summary_reply(summary),
+        ScriptedReply::text("final answer"),
     ]);
     let host = MockHost::new(Arc::clone(&route), Some(WINDOW));
     let mut events = turn_at(0, "a", &filler(12_100), "noted");
@@ -530,9 +430,9 @@ async fn driver_compacts_proactively_at_threshold_then_completes() {
 
 #[tokio::test]
 async fn run_compaction_splits_long_transcript_and_carries_previous_summary() {
-    let route = ScriptedRoute::new(vec![
-        Reply::summary("## Goal\nfirst chunk"),
-        Reply::summary("## Goal\nfull handoff"),
+    let route = scripted_route(vec![
+        summary_reply("## Goal\nfirst chunk"),
+        summary_reply("## Goal\nfull handoff"),
     ]);
     let host = MockHost::new(Arc::clone(&route), Some(WINDOW));
     let mut events = turn_at(0, "a", "open the report", "noted");
@@ -633,9 +533,9 @@ async fn run_compaction_splits_long_transcript_and_carries_previous_summary() {
 #[tokio::test]
 async fn driver_completes_uncompacted_when_threshold_compaction_fails() {
     for retryable in [false, true] {
-        let route = ScriptedRoute::new(vec![
-            Reply::Fail(provider_failure("summarizer unavailable", retryable)),
-            Reply::text("final answer"),
+        let route = scripted_route(vec![
+            ScriptedReply::Fail(provider_failure("summarizer unavailable", retryable)),
+            ScriptedReply::text("final answer"),
         ]);
         let host = MockHost::new(Arc::clone(&route), Some(WINDOW));
         // Crosses the 80% trigger while the uncompacted prompt still leaves the minimum
@@ -693,7 +593,7 @@ async fn driver_completes_uncompacted_when_threshold_compaction_fails() {
 
 #[tokio::test]
 async fn driver_fails_when_threshold_compaction_fails_and_prompt_overflows() {
-    let route = ScriptedRoute::new(vec![Reply::Fail(provider_failure(
+    let route = scripted_route(vec![ScriptedReply::Fail(provider_failure(
         "summarizer unavailable",
         true,
     ))]);
@@ -722,7 +622,7 @@ async fn driver_fails_when_threshold_compaction_fails_and_prompt_overflows() {
 
 #[tokio::test]
 async fn driver_fails_once_when_context_still_overflows_after_compaction() {
-    let route = ScriptedRoute::new(vec![Reply::summary(&filler(2_000))]);
+    let route = scripted_route(vec![summary_reply(&filler(2_000))]);
     let host = MockHost::new(Arc::clone(&route), Some(WINDOW));
     let mut events = turn_at(0, "a", "first question", "noted");
     // The newest turn, kept verbatim by the plan, alone exceeds the window.
@@ -744,10 +644,10 @@ async fn driver_fails_once_when_context_still_overflows_after_compaction() {
 #[tokio::test]
 async fn driver_compacts_on_provider_context_overflow_and_retries() {
     let summary = "## Goal\nkeep going";
-    let route = ScriptedRoute::new(vec![
-        Reply::overflow(),
-        Reply::summary(summary),
-        Reply::text("recovered"),
+    let route = scripted_route(vec![
+        overflow_reply(),
+        summary_reply(summary),
+        ScriptedReply::text("recovered"),
     ]);
     let host = MockHost::new(Arc::clone(&route), None);
     let mut events = turn_at(0, "a", "first question", "noted");
@@ -777,7 +677,7 @@ async fn driver_compacts_on_provider_context_overflow_and_retries() {
 
 #[tokio::test]
 async fn driver_reports_overflow_when_compaction_is_not_applicable() {
-    let route = ScriptedRoute::new(vec![Reply::overflow()]);
+    let route = scripted_route(vec![overflow_reply()]);
     let host = MockHost::new(Arc::clone(&route), None);
     let events = vec![user_event(1, "u1", "only turn")];
 

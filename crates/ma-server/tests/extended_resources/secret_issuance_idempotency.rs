@@ -18,7 +18,7 @@ async fn idempotency_rows(server: &TestServer, workspace_id: &str) -> i64 {
 }
 
 async fn rejected(server: &TestServer, uri: &str, key: &str) {
-    let (status, body) = send_headers(
+    let (status, body) = srv_send_with_headers(
         server,
         "POST",
         uri,
@@ -43,11 +43,11 @@ async fn credential_issuance_routes_reject_idempotency_keys_without_recording_th
     assert_eq!(status, StatusCode::OK, "{tunnel}");
     let tunnel_id = tunnel["id"].as_str().expect("tunnel id").to_owned();
 
-    let (status, profile) = send(&server, "POST", "/v1/user_profiles", Some(json!({}))).await;
+    let (status, profile) = srv_send(&server, "POST", "/v1/user_profiles", Some(json!({}))).await;
     assert_eq!(status, StatusCode::OK, "{profile}");
     let profile_id = profile["id"].as_str().expect("profile id").to_owned();
 
-    let (status, environment) = send(
+    let (status, environment) = srv_send(
         &server,
         "POST",
         "/v1/environments",
@@ -102,7 +102,7 @@ async fn credential_issuance_routes_reject_idempotency_keys_without_recording_th
         "rotation must replace the secret"
     );
 
-    let (status, enrollment) = send(
+    let (status, enrollment) = srv_send(
         &server,
         "POST",
         &format!("/v1/user_profiles/{profile_id}/enrollment_url?beta=true"),
@@ -119,7 +119,7 @@ async fn credential_issuance_routes_reject_idempotency_keys_without_recording_th
         "{enrollment}"
     );
 
-    let (status, issued_key) = send(
+    let (status, issued_key) = srv_send(
         &server,
         "POST",
         &format!("/v1/runtide/admin/environments/{environment_id}/keys"),
@@ -141,7 +141,7 @@ async fn only_issuance_routes_reject_the_idempotency_key() {
     let workspace_id = server.workspace_id.clone();
 
     // An ordinary POST on the same resources keeps idempotency semantics.
-    let (status, first) = send_headers(
+    let (status, first) = srv_send_with_headers(
         &server,
         "POST",
         "/v1/tunnels",
@@ -153,7 +153,7 @@ async fn only_issuance_routes_reject_the_idempotency_key() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{first}");
-    let (status, replay) = send_headers(
+    let (status, replay) = srv_send_with_headers(
         &server,
         "POST",
         "/v1/tunnels",
@@ -181,7 +181,7 @@ async fn only_issuance_routes_reject_the_idempotency_key() {
     assert!(archived["archived_at"].is_string(), "{archived}");
 
     // A GET on an issuance path is a read, so the header is simply unused.
-    let (status, listed) = send_headers(
+    let (status, listed) = srv_send_with_headers(
         &server,
         "GET",
         "/v1/tunnels?beta=true&include_archived=true",

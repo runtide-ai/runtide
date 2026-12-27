@@ -7,7 +7,7 @@ use ma_domain::identity::{Permission, Role};
 
 use crate::authority::ActorAuthority;
 use crate::identity::{IssuedKey, generate_bearer};
-use crate::mutation_guard::lock_workspace_for_mutation;
+use crate::mutation_guard::{grant_principal_role_if_absent, lock_workspace_for_mutation};
 use crate::{Store, StoreError};
 
 impl Store {
@@ -130,15 +130,12 @@ impl Store {
             }
         };
         if created_principal {
-            sqlx::query(
-                "INSERT INTO principal_roles (principal_id, workspace_id, role) \
-                 VALUES ($1, $2, $3) \
-                 ON CONFLICT (principal_id, workspace_id, role) DO NOTHING",
+            let _ = grant_principal_role_if_absent(
+                &mut tx,
+                workspace_id,
+                &principal_id,
+                new_principal_role.as_str(),
             )
-            .bind(&principal_id)
-            .bind(workspace_id)
-            .bind(new_principal_role.as_str())
-            .execute(&mut *tx)
             .await?;
         }
         let (key, hash, prefix) = generate_bearer("ma_key_")?;

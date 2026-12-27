@@ -15,6 +15,7 @@ use super::{
 };
 use crate::Store;
 use crate::authorization::{ResourceTarget, push_access_scope, push_resource_id_filter};
+use crate::pagination::push_created_at_bounds;
 use crate::resource_access::ResourceAccess;
 use crate::work::SessionFence;
 
@@ -62,22 +63,14 @@ pub(super) async fn list_sessions_query(
         builder.push_bind(memory_store_id);
         builder.push(")");
     }
-    if let Some(value) = filters.created_gte {
-        builder.push(" AND s.created_at >= ");
-        builder.push_bind(value);
-    }
-    if let Some(value) = filters.created_gt {
-        builder.push(" AND s.created_at > ");
-        builder.push_bind(value);
-    }
-    if let Some(value) = filters.created_lte {
-        builder.push(" AND s.created_at <= ");
-        builder.push_bind(value);
-    }
-    if let Some(value) = filters.created_lt {
-        builder.push(" AND s.created_at < ");
-        builder.push_bind(value);
-    }
+    push_created_at_bounds(
+        &mut builder,
+        "s.created_at",
+        filters.created_gte,
+        filters.created_gt,
+        filters.created_lte,
+        filters.created_lt,
+    );
     if let Some(after) = &filters.after_id {
         if descending {
             builder.push(" AND s.id < ");

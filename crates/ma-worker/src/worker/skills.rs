@@ -16,16 +16,19 @@ use crate::sandbox::Sandbox;
 pub(super) fn collect_session_skills(
     session: &Value,
 ) -> Result<Vec<(String, String)>, WorkerError> {
+    let parsed_multiagent = session
+        .pointer("/agent/multiagent")
+        .filter(|value| !value.is_null())
+        .map(ma_domain::multiagent::SessionMultiagent::from_json)
+        .transpose()
+        .map_err(|error| WorkerError::InvalidResponse(error.to_string()))?;
     let mut sources: Vec<&[Value]> = Vec::new();
     if let Some(skills) = session.pointer("/agent/skills").and_then(Value::as_array) {
         sources.push(skills.as_slice());
     }
-    if let Some(members) = session
-        .pointer("/agent/multiagent/agents")
-        .and_then(Value::as_array)
-    {
-        for member in members {
-            if let Some(skills) = member.get("skills").and_then(Value::as_array) {
+    if let Some(parsed) = &parsed_multiagent {
+        for member in parsed.predefined_agents() {
+            if let Some(skills) = member.snapshot.get("skills").and_then(Value::as_array) {
                 sources.push(skills.as_slice());
             }
         }

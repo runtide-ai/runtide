@@ -13,7 +13,9 @@ use crate::invitation::{
     AcceptedInvitation, InvitationLookup, InvitationLookupState, hash_invitation_token,
     inviter_info, locate_invitation, unavailable, validate_invitation_role,
 };
-use crate::mutation_guard::{lock_principals, principal_roles, sorted_unique_ids};
+use crate::mutation_guard::{
+    disable_principal, lock_principals, principal_roles, sorted_unique_ids,
+};
 use crate::{Store, StoreError};
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -334,14 +336,7 @@ impl Store {
         old_principal: Option<&str>,
     ) -> Result<AcceptedInvitation, StoreError> {
         if let Some(old_principal) = old_principal {
-            sqlx::query(
-                "UPDATE principals SET disabled_at = COALESCE(disabled_at, now()) \
-                 WHERE workspace_id = $1 AND id = $2",
-            )
-            .bind(workspace_id)
-            .bind(old_principal)
-            .execute(&mut **tx)
-            .await?;
+            disable_principal(tx, workspace_id, old_principal).await?;
         }
         let display_name = user.display_name.trim();
         if display_name.is_empty() || display_name.len() > 255 {

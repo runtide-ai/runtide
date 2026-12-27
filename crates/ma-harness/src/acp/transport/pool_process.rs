@@ -3,17 +3,16 @@
 //! Per-process runtime, JSON-RPC pumps, and routing for the pooled ACP stdio transport.
 
 use std::collections::HashMap;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use agent_client_protocol_schema::v1::AgentCapabilities;
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot};
 
 use super::io::{
-    MAX_STDIO_FRAME_BYTES, collect_stderr, decode_line, env_values, read_bounded_line,
+    MAX_STDIO_FRAME_BYTES, SpawnedAcpChild, decode_line, read_bounded_line, spawn_acp_child,
     stderr_suffix, write_line,
 };
 use super::pool_state::{PoolInner, PoolKey};
@@ -96,41 +95,15 @@ pub(super) fn spawn_process_entry(
     key: PoolKey,
     config: &StdioAcpConfig,
 ) -> Result<Arc<ProcessEntry>, AcpTransportError> {
-    let mut command = Command::new(&config.command);
-    command
-        .args(&config.args)
-        .current_dir(&config.cwd)
-        .env_clear()
-        .envs(&config.env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command.spawn().map_err(|error| {
-        AcpTransportError::retryable(format!("failed to spawn ACP subprocess: {error}"))
-    })?;
-    let Some(stdin) = child.stdin.take() else {
-        return Err(AcpTransportError::terminal(
-            "ACP subprocess did not expose stdin",
-        ));
-    };
-    let Some(stdout) = child.stdout.take() else {
-        return Err(AcpTransportError::terminal(
-            "ACP subprocess did not expose stdout",
-        ));
-    };
-    let Some(stderr) = child.stderr.take() else {
-        return Err(AcpTransportError::terminal(
-            "ACP subprocess did not expose stderr",
-        ));
-    };
-    let stderr_text = Arc::new(Mutex::new(String::new()));
-    let stderr_capture = Arc::clone(&stderr_text);
-    let stderr_task = AbortOnDrop(tokio::spawn(async move {
-        collect_stderr(stderr, stderr_capture).await;
-    }));
+    let SpawnedAcpChild {
+        child,
+        stdin,
+        stdout,
+        stderr: stderr_text,
+        stderr_task,
+        env_values: values,
+    } = spawn_acp_child(config)?;
     let (write_tx, write_rx) = mpsc::unbounded_channel();
-    let values = env_values(&config.env);
     let writer_task = spawn_writer(Arc::downgrade(inner), id, stdin, write_rx);
     let reader_task = spawn_reader(
         Arc::downgrade(inner),

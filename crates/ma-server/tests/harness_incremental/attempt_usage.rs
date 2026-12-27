@@ -350,8 +350,9 @@ async fn child_thread_abort_retains_accumulated_usage() {
         "CHILD_ABORT_COORD",
         json!([]),
         Some(json!({
-            "type": "coordinator",
-            "agents": [child_id.clone()]
+            "type": "multiagent_20261001",
+            "subagents": {"type": "enabled", "predefined_agents": [child_id.clone()]},
+            "workflows": {"type": "disabled"}
         })),
     )
     .await;
@@ -362,7 +363,7 @@ async fn child_thread_abort_retains_accumulated_usage() {
         &workspace_id,
         &session_id,
         vec![ScriptedReply::Tool {
-            name: "delegate_to_agent".to_owned(),
+            name: "send_to_agent".to_owned(),
             input: json!({"agent_id": child_id, "message": "work"}),
         }],
         vec![ScriptedReply::StepFinishThenStall { usage: usage(7, 3) }],

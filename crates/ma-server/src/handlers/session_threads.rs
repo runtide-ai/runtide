@@ -40,10 +40,7 @@ fn parse_list_threads_query(
             "page" => page = Some(value.clone()),
             "beta" => {}
             "statuses[]" => {
-                if !matches!(
-                    value.as_str(),
-                    "running" | "idle" | "rescheduling" | "terminated"
-                ) {
+                if ma_domain::SessionStatus::parse(value.as_str()).is_none() {
                     return Err(ApiFailure(ApiError::InvalidRequest(
                         "statuses must contain only running, idle, rescheduling, or terminated"
                             .to_owned(),

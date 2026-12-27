@@ -173,12 +173,10 @@ impl HarnessRuntime {
                 &interrupt,
                 runtime_settings.thinking_content,
             );
-            let outcome = match tokio::time::timeout(
-                step_timeout,
-                driver.execute_step(&host, &input),
-            )
-            .await
-            {
+            let step_result =
+                tokio::time::timeout(step_timeout, driver.execute_step(&host, &input)).await;
+            history.restore_attempt_states(&lease.thread_id, input.attempts);
+            let outcome = match step_result {
                 Ok(result) => result?,
                 Err(_) => {
                     history.refresh_attempts(&self.store, &lease).await?;
@@ -237,15 +235,14 @@ impl HarnessRuntime {
                 return Ok(None);
             }
         };
-        let snapshot_to_validate = if ctx.is_child {
-            &ctx.thread.agent_snapshot
-        } else {
-            &ctx.session.agent_snapshot
-        };
-        if let Err(reason) = driver
-            .descriptor()
-            .capabilities
-            .validate_session_execution(snapshot_to_validate)
+        let capabilities = &driver.descriptor().capabilities;
+        if let Err(reason) = capabilities.validate_session_execution(&ctx.session.agent_snapshot) {
+            self.terminate_harness_error(lease, ctx, &reason).await?;
+            return Ok(None);
+        }
+        if ctx.is_child
+            && let Err(reason) =
+                capabilities.validate_child_thread_snapshot(&ctx.thread.agent_snapshot)
         {
             self.terminate_harness_error(lease, ctx, &reason).await?;
             return Ok(None);

@@ -1277,6 +1277,36 @@ PY
 }
 
 # ------------------------------- HTTP checks --------------------------------
+# Shared https/loopback scheme gate and /healthz + /readyz probe used by
+# check_http and check_worker_http. Each endpoint passes only on HTTP 200 with
+# a body matching its regex; the ready failure note is appended verbatim.
+# Returns 1 when the scheme gate rejected the base URL so the caller skips its
+# remaining checks.
+probe_http() {
+  local section="$1" base_url="$2" body_file="$3" health_re="$4" ready_re="$5" ready_fail_msg="$6" url_label="$7"
+  local loopback_http_re='^http://(localhost|127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|\[::1\])(:[0-9]{1,5})?(/.*)?$'
+  if [[ "$base_url" != https://* ]] && ! [[ "$base_url" =~ $loopback_http_re ]]; then
+    record_fail "$section" "$url_label must use https in production (loopback http is allowed for port-forward tunnels)"
+    return 1
+  fi
+
+  local code
+  code="$(curl -sS --max-time 5 -o "$body_file" -w '%{http_code}' "$base_url/healthz" 2>/dev/null || true)"
+  if [ "$code" = "200" ] && grep -Eq "$health_re" "$body_file" 2>/dev/null; then
+    record_pass "$section" "GET /healthz returned 200 ok"
+  else
+    record_fail "$section" "GET /healthz failed (HTTP ${code:-000})"
+  fi
+
+  code="$(curl -sS --max-time 5 -o "$body_file" -w '%{http_code}' "$base_url/readyz" 2>/dev/null || true)"
+  if [ "$code" = "200" ] && grep -Eq "$ready_re" "$body_file" 2>/dev/null; then
+    record_pass "$section" "GET /readyz returned 200 ready"
+  else
+    record_fail "$section" "GET /readyz failed (HTTP ${code:-000}); $ready_fail_msg"
+  fi
+  return 0
+}
+
 check_http() {
   if [ "$skip_http" = true ]; then
     record_skip "http" "HTTP checks skipped by --skip-http"
@@ -1286,31 +1316,17 @@ check_http() {
     record_fail "http" "curl is required for HTTP health checks"
     return
   fi
-  local base_url health_code ready_code body_file="$tmpdir/http.body"
+  local base_url body_file="$tmpdir/http.body"
   base_url="$(trim "$server_url")"
   if [ -z "$base_url" ]; then
     base_url="http://127.0.0.1:8080"
   fi
   base_url="${base_url%/}"
-  local loopback_http_re='^http://(localhost|127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|\[::1\])(:[0-9]{1,5})?(/.*)?$'
-  if [[ "$base_url" != https://* ]] && ! [[ "$base_url" =~ $loopback_http_re ]]; then
-    record_fail "http" "server URL must use https in production (loopback http is allowed for port-forward tunnels)"
-    return
-  fi
-
-  health_code="$(curl -sS --max-time 5 -o "$body_file" -w '%{http_code}' "$base_url/healthz" 2>/dev/null || true)"
-  if [ "$health_code" = "200" ] && grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"' "$body_file"; then
-    record_pass "http" "GET /healthz returned 200 ok"
-  else
-    record_fail "http" "GET /healthz failed (HTTP ${health_code:-000})"
-  fi
-
-  ready_code="$(curl -sS --max-time 5 -o "$body_file" -w '%{http_code}' "$base_url/readyz" 2>/dev/null || true)"
-  if [ "$ready_code" = "200" ] && grep -Eq '"status"[[:space:]]*:[[:space:]]*"ready"' "$body_file"; then
-    record_pass "http" "GET /readyz returned 200 ready"
-  else
-    record_fail "http" "GET /readyz failed (HTTP ${ready_code:-000}); check database connectivity and migration state"
-  fi
+  probe_http "http" "$base_url" "$body_file" \
+    '"status"[[:space:]]*:[[:space:]]*"ok"' \
+    '"status"[[:space:]]*:[[:space:]]*"ready"' \
+    'check database connectivity and migration state' \
+    "server URL" || return 0
 
   local metrics_token
   metrics_token="$(cfg_get MA_METRICS_TOKEN)"
@@ -1343,28 +1359,14 @@ check_worker_http() {
     record_fail "worker-http" "curl is required for worker probe HTTP checks"
     return
   fi
-  local base_url health_code ready_code metrics_code body_file="$tmpdir/worker-http.body"
+  local base_url metrics_code body_file="$tmpdir/worker-http.body"
   base_url="$(trim "$worker_probe_url")"
   base_url="${base_url%/}"
-  local loopback_http_re='^http://(localhost|127\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|\[::1\])(:[0-9]{1,5})?(/.*)?$'
-  if [[ "$base_url" != https://* ]] && ! [[ "$base_url" =~ $loopback_http_re ]]; then
-    record_fail "worker-http" "worker probe URL must use https in production (loopback http is allowed for port-forward tunnels)"
-    return
-  fi
-
-  health_code="$(curl -sS --max-time 5 -o "$body_file" -w '%{http_code}' "$base_url/healthz" 2>/dev/null || true)"
-  if [ "$health_code" = "200" ] && grep -Eq '^[[:space:]]*ok[[:space:]]*$' "$body_file" 2>/dev/null; then
-    record_pass "worker-http" "GET /healthz returned 200 ok"
-  else
-    record_fail "worker-http" "GET /healthz failed (HTTP ${health_code:-000})"
-  fi
-
-  ready_code="$(curl -sS --max-time 5 -o "$body_file" -w '%{http_code}' "$base_url/readyz" 2>/dev/null || true)"
-  if [ "$ready_code" = "200" ] && grep -Eq '^[[:space:]]*ready[[:space:]]*$' "$body_file" 2>/dev/null; then
-    record_pass "worker-http" "GET /readyz returned 200 ready"
-  else
-    record_fail "worker-http" "GET /readyz failed (HTTP ${ready_code:-000}); the worker may be shutting down or unreachable"
-  fi
+  probe_http "worker-http" "$base_url" "$body_file" \
+    '^[[:space:]]*ok[[:space:]]*$' \
+    '^[[:space:]]*ready[[:space:]]*$' \
+    'the worker may be shutting down or unreachable' \
+    "worker probe URL" || return 0
 
   metrics_code="$(curl -sS --max-time 5 -o "$body_file" -w '%{http_code}' "$base_url/metrics" 2>/dev/null || true)"
   if [ "$metrics_code" = "200" ] && grep -Eq '^runtide_worker_up 1$' "$body_file" 2>/dev/null; then

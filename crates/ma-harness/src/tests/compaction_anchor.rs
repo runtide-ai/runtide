@@ -15,14 +15,13 @@ use super::compaction::{
     turn_at, user_event,
 };
 use super::compaction_driver::{
-    MockHost, Reply, ScriptedRoute, drive_step, drive_step_with_attempts, failed,
+    MockHost, ScriptedReply, drive_step, drive_step_with_attempts, failed, scripted_route,
 };
+use super::context_helpers::derive_model_context_with_resources_and_checkpoint;
 use super::event;
 use crate::StoredEvent;
 use crate::budget::UsageAnchor;
-use crate::context::{
-    CompactionCheckpoint, ModelContext, derive_model_context_with_resources_and_checkpoint,
-};
+use crate::context::{CompactionCheckpoint, ModelContext};
 use crate::driver::DriverStepOutcome;
 use crate::provider::ProviderFailure;
 
@@ -146,7 +145,7 @@ async fn stored_checkpoint_drops_usage_anchor_that_counted_the_summarized_prefix
 
     // The kept suffix alone is far below the 80% trigger of the window, so the step that follows
     // sends one request instead of compacting again on the stale anchor.
-    let route = ScriptedRoute::new(vec![Reply::text("all done")]);
+    let route = scripted_route(vec![ScriptedReply::text("all done")]);
     let host = MockHost::new(Arc::clone(&route), Some(WINDOW));
     match drive_step(&host, events).await {
         DriverStepOutcome::Completed(step) => {
@@ -250,7 +249,7 @@ fn explicit_checkpoint_override_drops_every_stored_anchor() {
 
 #[tokio::test]
 async fn retryable_context_overflow_is_not_retried_raw() {
-    let route = ScriptedRoute::new(vec![Reply::Fail(ProviderFailure {
+    let route = scripted_route(vec![ScriptedReply::Fail(ProviderFailure {
         message: "prompt too long".to_owned(),
         retryable: true,
         retry_after: None,

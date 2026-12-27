@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::{HeaderMap, StatusCode};
-use common::{Auth, KMS_KEY, ServedTestServer as TestServer, SetupOptions};
+use common::{Auth, KMS_KEY, ServedTestServer as TestServer, SetupOptions, srv_send};
 use ma_api::ids::{IdPrefix, new_id};
 use ma_server::mcp_oauth::{McpOAuthService, RefreshOutcome};
 use ma_store::kms::LocalKms;
@@ -33,23 +33,6 @@ use tokio::sync::watch;
 
 async fn setup() -> TestServer {
     TestServer::connect(SetupOptions::new(true, 4 * 1024 * 1024)).await
-}
-
-async fn send(
-    server: &TestServer,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    common::send(
-        &server.router,
-        method,
-        uri,
-        Auth::ApiKey(&server.admin_key),
-        body,
-        &[],
-    )
-    .await
 }
 
 async fn validate(
@@ -86,7 +69,7 @@ struct OAuthSpec<'a> {
 }
 
 async fn create_oauth_credential(server: &TestServer, spec: OAuthSpec<'_>) -> (String, String) {
-    let (status, vault) = send(
+    let (status, vault) = srv_send(
         server,
         "POST",
         "/v1/vaults",
@@ -115,7 +98,7 @@ async fn create_oauth_credential(server: &TestServer, spec: OAuthSpec<'_>) -> (S
     if let Some(expires_at) = spec.expires_at {
         auth["expires_at"] = json!(expires_at);
     }
-    let (status, credential) = send(
+    let (status, credential) = srv_send(
         server,
         "POST",
         &format!("/v1/vaults/{vault_id}/credentials"),
@@ -125,7 +108,7 @@ async fn create_oauth_credential(server: &TestServer, spec: OAuthSpec<'_>) -> (S
     assert_eq!(status, StatusCode::OK, "{credential}");
     let credential_id = credential["id"].as_str().expect("credential id").to_owned();
     if spec.refresh_token.is_none() {
-        let (status, updated) = send(
+        let (status, updated) = srv_send(
             server,
             "POST",
             &format!("/v1/vaults/{vault_id}/credentials/{credential_id}"),
@@ -909,7 +892,7 @@ async fn validate_truncates_captured_bodies_at_2048_chars() {
 #[tokio::test]
 async fn validate_wrong_type_archived_and_unknown_errors() {
     let server = setup().await;
-    let (status, vault) = send(
+    let (status, vault) = srv_send(
         &server,
         "POST",
         "/v1/vaults",
@@ -918,7 +901,7 @@ async fn validate_wrong_type_archived_and_unknown_errors() {
     .await;
     assert_eq!(status, StatusCode::OK, "{vault}");
     let vault_id = vault["id"].as_str().expect("vault id").to_owned();
-    let (status, credential) = send(
+    let (status, credential) = srv_send(
         &server,
         "POST",
         &format!("/v1/vaults/{vault_id}/credentials"),
@@ -937,7 +920,7 @@ async fn validate_wrong_type_archived_and_unknown_errors() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
     let (status, _, error) = validate(&server, &vault_id, "vcrd_unknown").await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
-    let (status, archived) = send(
+    let (status, archived) = srv_send(
         &server,
         "POST",
         &format!("/v1/vaults/{vault_id}/credentials/{credential_id}/archive"),
@@ -968,7 +951,7 @@ async fn validate_wrong_type_archived_and_unknown_errors() {
         },
     )
     .await;
-    let (status, _) = send(
+    let (status, _) = srv_send(
         &server,
         "POST",
         &format!("/v1/vaults/{oauth_vault}/archive"),
@@ -1105,7 +1088,7 @@ async fn validate_rotation_race_conflicts_and_superseded_update_does_not_replay(
         common::raw_send(&router, "POST", &uri, Auth::ApiKey(&key), None, &[]).await
     });
     wait_for_oauth_requests(&oauth_state, 1).await;
-    let (status, conflict) = send(
+    let (status, conflict) = srv_send(
         &server,
         "POST",
         &format!("/v1/vaults/{vault_id}/credentials/{credential_id}"),
@@ -1113,7 +1096,7 @@ async fn validate_rotation_race_conflicts_and_superseded_update_does_not_replay(
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
-    let (status, superseded) = send(
+    let (status, superseded) = srv_send(
         &server,
         "POST",
         &format!("/v1/vaults/{vault_id}/credentials/{credential_id}"),
@@ -1741,7 +1724,7 @@ async fn validate_probe_403_without_refresh_is_invalid_and_unknown_type_rejected
     assert_eq!(validation["refresh"]["status"], "no_refresh_token");
     assert!(validation["mcp_probe"].is_object());
 
-    let (status, credential) = send(
+    let (status, credential) = srv_send(
         &server,
         "POST",
         &format!("/v1/vaults/{vault_id}/credentials"),
@@ -1757,7 +1740,7 @@ async fn validate_probe_403_without_refresh_is_invalid_and_unknown_type_rejected
     .await;
     assert_eq!(status, StatusCode::OK, "{credential}");
     let static_id = credential["id"].as_str().expect("credential id");
-    let (status, body) = send(
+    let (status, body) = srv_send(
         &server,
         "POST",
         &format!("/v1/vaults/{vault_id}/credentials/{static_id}/mcp_oauth_validate"),

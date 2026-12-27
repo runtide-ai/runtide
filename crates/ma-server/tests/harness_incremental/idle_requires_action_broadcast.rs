@@ -45,7 +45,7 @@ async fn broadcast_interrupt_settles_idle_requires_action_child_thread() {
         "BroadcastAskCoord",
         "SYS_BC_ASK_COORD",
         json!([]),
-        Some(json!({"type": "coordinator", "agents": [child]})),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [child]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let env_id = create_environment(&router, &admin_key).await;
@@ -70,7 +70,7 @@ async fn broadcast_interrupt_settles_idle_requires_action_child_thread() {
             vec![
                 MultiReply::Tools(vec![(
                     "bc_del".to_owned(),
-                    "delegate_to_agent".to_owned(),
+                    "send_to_agent".to_owned(),
                     json!({"agent_id": child, "message": "ask"}),
                 )]),
                 MultiReply::Text("coordinator must not continue".to_owned()),
@@ -109,7 +109,7 @@ async fn broadcast_interrupt_settles_idle_requires_action_child_thread() {
     let primary_events = events(&router, &admin_key, &session_id).await;
     let delegation_id = primary_events
         .iter()
-        .find(|event| event["type"] == "agent.tool_use" && event["name"] == "delegate_to_agent")
+        .find(|event| event["type"] == "agent.tool_use" && event["name"] == "send_to_agent")
         .and_then(|event| event["id"].as_str())
         .expect("delegation tool id")
         .to_owned();

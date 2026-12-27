@@ -166,7 +166,7 @@ async fn complete_proxies_configured_provider_and_validates_requests() {
 
     // Unconfigured provider returns a typed server error without secrets.
     let unconfigured = setup().await;
-    let (status, unconfigured_response) = send(
+    let (status, unconfigured_response) = srv_send(
         &unconfigured,
         "POST",
         "/v1/complete",

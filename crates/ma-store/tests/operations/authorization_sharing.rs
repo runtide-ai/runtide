@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use ma_domain::authorization::{
     AuthorizationContext, IsolationProfile, MAX_ACTIVE_GRANTS_PER_GRANTEE,
-    MAX_ACTIVE_GRANTS_PER_RESOURCE, ResourceType, Subject, SubjectContext,
+    MAX_ACTIVE_GRANTS_PER_RESOURCE, ResourceType, SubjectContext,
 };
 use ma_domain::identity::Role;
 use ma_store::resource_access::ResourceAccess;
@@ -16,6 +16,7 @@ use ma_store::{Store, StoreError};
 use sqlx::{Postgres, QueryBuilder};
 use tokio::task::JoinSet;
 
+use super::authorization_fixtures;
 use super::connect_migrated;
 use super::support::db::{create_temp_database, database_url, drop_temp_database, unique};
 
@@ -25,25 +26,17 @@ pub(super) fn owner_access<'a>(
     subject: &'a SubjectContext,
     context: &'a AuthorizationContext,
 ) -> ResourceAccess<'a> {
-    ResourceAccess {
+    authorization_fixtures::access(
         subject,
         context,
-        profile: IsolationProfile::OwnerScoped,
-        actor: "api_key:key_share",
-        user_id: None,
-    }
+        IsolationProfile::OwnerScoped,
+        "api_key:key_share",
+        None,
+    )
 }
 
 pub(super) fn subject_context(principal_id: &str, workspace_id: &str) -> SubjectContext {
-    let primary = Subject::principal(principal_id);
-    SubjectContext {
-        workspace_id: workspace_id.to_owned(),
-        primary: primary.clone(),
-        effective_subjects: vec![primary, Subject::workspace_members(workspace_id)],
-        workspace_role: Role::Owner,
-        scopes: Role::Owner.scopes().into(),
-        break_glass: None,
-    }
+    authorization_fixtures::subject_context(workspace_id, principal_id, Role::Owner, true, None)
 }
 
 pub(super) fn request_context() -> AuthorizationContext {

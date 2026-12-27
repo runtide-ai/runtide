@@ -287,7 +287,7 @@ struct Driver {
 
 impl Driver {
     fn new(runs: Vec<ClaimedRun>, concurrency: usize) -> Self {
-        Self::with_intervals(runs, concurrency, NEVER, GRACE)
+        Self::with_batch_size(runs, concurrency, 32, NEVER, GRACE)
     }
 
     /// Builds a driver with an explicit fallback poll interval and shutdown
@@ -299,12 +299,23 @@ impl Driver {
         fallback_interval: Duration,
         shutdown_grace: Duration,
     ) -> Self {
+        Self::with_batch_size(runs, concurrency, 32, fallback_interval, shutdown_grace)
+    }
+
+    fn with_batch_size(
+        runs: Vec<ClaimedRun>,
+        concurrency: usize,
+        claim_batch_size: usize,
+        fallback_interval: Duration,
+        shutdown_grace: Duration,
+    ) -> Self {
         let (backend, signals) = FakeBackend::new(runs);
         let (wakes, wake_rx) = mpsc::channel(16);
         let (shutdown, shutdown_rx) = watch::channel(false);
         let task = tokio::spawn(run_dispatcher(
             backend.clone(),
             concurrency,
+            claim_batch_size,
             fallback_interval,
             wake_rx,
             shutdown_rx,
@@ -476,7 +487,7 @@ async fn dispatcher_drains_several_batches_from_one_wake() {
     assert_eq!(
         driver.claims(),
         vec![(None, 32), (None, 32)],
-        "claims are capped at `CLAIM_BATCH_MAX` and refilled inside one wake"
+        "claims are capped at configured batch size and refilled inside one wake"
     );
     assert_eq!(driver.max_active(), 40);
 
@@ -492,6 +503,30 @@ async fn dispatcher_drains_several_batches_from_one_wake() {
         "a drained queue must not trigger another claim before the next wake"
     );
 
+    driver.signal_shutdown();
+    driver.join().await;
+}
+
+#[tokio::test]
+async fn dispatcher_honors_configured_claim_batch_size() {
+    let mut driver = Driver::with_batch_size(queued_runs("wrk_a", 70), 128, 64, NEVER, GRACE);
+    driver.wake(None).await;
+
+    let mut started = Vec::new();
+    for _ in 0..70 {
+        started.push(driver.started().await);
+    }
+    assert_eq!(
+        driver.claims(),
+        vec![(None, 64), (None, 64)],
+        "dispatcher should request up to the configured batch size per claim"
+    );
+    for run_id in &started {
+        driver.release(run_id);
+    }
+    for _ in 0..70 {
+        driver.finished().await;
+    }
     driver.signal_shutdown();
     driver.join().await;
 }

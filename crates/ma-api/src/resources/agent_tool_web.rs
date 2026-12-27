@@ -29,20 +29,13 @@ pub(super) fn validate_web_tool_extras(
             "{entry_path} cannot set both allowed_domains and blocked_domains"
         )));
     }
-    let allow_path_suffix = tool_name == "web_search";
+    // Path-prefix enforcement is not implemented yet; fail closed for both web_fetch and
+    // web_search so callers never silently widen host-level restrictions (ADR 0072).
     if let Some(allowed) = entry_object.get("allowed_domains") {
-        validate_domain_list(
-            allowed,
-            &format!("{entry_path}.allowed_domains"),
-            allow_path_suffix,
-        )?;
+        validate_domain_list(allowed, &format!("{entry_path}.allowed_domains"))?;
     }
     if let Some(blocked) = entry_object.get("blocked_domains") {
-        validate_domain_list(
-            blocked,
-            &format!("{entry_path}.blocked_domains"),
-            allow_path_suffix,
-        )?;
+        validate_domain_list(blocked, &format!("{entry_path}.blocked_domains"))?;
     }
     if tool_name == "web_fetch"
         && let Some(max_content_tokens) = entry_object.get("max_content_tokens")
@@ -68,11 +61,7 @@ pub(super) fn validate_web_tool_extras(
     Ok(())
 }
 
-fn validate_domain_list(
-    value: &Value,
-    path: &str,
-    allow_path_suffix: bool,
-) -> Result<(), ApiError> {
+fn validate_domain_list(value: &Value, path: &str) -> Result<(), ApiError> {
     if value.is_null() {
         return Ok(());
     }
@@ -90,7 +79,7 @@ fn validate_domain_list(
         let Some(raw) = item.as_str() else {
             return Err(invalid(format!("{item_path} must be a string")));
         };
-        let normalized = validate_domain_entry(raw, &item_path, allow_path_suffix)?;
+        let normalized = validate_domain_entry(raw, &item_path)?;
         if !seen.insert(normalized) {
             return Err(invalid(format!("{item_path} duplicates another domain")));
         }
@@ -98,48 +87,28 @@ fn validate_domain_list(
     Ok(())
 }
 
-fn validate_domain_entry(
-    raw: &str,
-    path: &str,
-    allow_path_suffix: bool,
-) -> Result<String, ApiError> {
+fn validate_domain_entry(raw: &str, path: &str) -> Result<String, ApiError> {
     if raw.contains(char::is_whitespace) {
         return Err(invalid(format!("{path} must not contain whitespace")));
     }
-    let candidate = raw.strip_suffix('/').unwrap_or(raw);
-    if candidate.is_empty()
-        || candidate.len() > MAX_DOMAIN_CHARS
-        || !candidate.is_ascii()
-        || candidate.contains("://")
-        || candidate.contains(':')
-        || candidate.contains('*')
-        || candidate.contains('?')
+    if raw.is_empty()
+        || raw.len() > MAX_DOMAIN_CHARS
+        || !raw.is_ascii()
+        || raw.contains("://")
+        || raw.contains(':')
+        || raw.contains('*')
+        || raw.contains('?')
     {
         return Err(invalid(format!(
             "{path} must be a plain ASCII hostname without scheme, port, or wildcard"
         )));
     }
-    let (host, suffix) = match candidate.split_once('/') {
-        Some((host, suffix)) => {
-            if !allow_path_suffix || suffix.is_empty() {
-                return Err(invalid(format!(
-                    "{path} must be a plain hostname without a path"
-                )));
-            }
-            if suffix
-                .chars()
-                .any(|ch| matches!(ch, '#' | '$' | ',' | '|' | '^' | '!'))
-            {
-                return Err(invalid(format!(
-                    "{path} contains an unsupported path suffix"
-                )));
-            }
-            (host, Some(suffix))
-        }
-        None => (candidate, None),
-    };
-    let host = validate_domain_host(host, path)?;
-    Ok(suffix.map_or(host.clone(), |suffix| format!("{host}/{suffix}")))
+    if raw.contains('/') {
+        return Err(invalid(format!(
+            "{path} must be a plain hostname without a path"
+        )));
+    }
+    validate_domain_host(raw, path)
 }
 
 fn validate_domain_host(host: &str, path: &str) -> Result<String, ApiError> {

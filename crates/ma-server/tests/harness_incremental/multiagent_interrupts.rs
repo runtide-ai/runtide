@@ -69,7 +69,7 @@ async fn single_child_session(
         coord_name,
         coord_system,
         json!([]),
-        Some(json!({"type": "coordinator", "agents": [child]})),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [child]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let env_id = create_environment(router, admin_key).await;
@@ -107,7 +107,7 @@ async fn targeted_child_interrupt_terminates_only_child_and_stays_off_primary_st
             vec![
                 MultiReply::Tools(vec![(
                     "int_del".to_owned(),
-                    "delegate_to_agent".to_owned(),
+                    "send_to_agent".to_owned(),
                     json!({"agent_id": _child, "message": "work"}),
                 )]),
                 MultiReply::Text("recovered after interrupt".to_owned()),
@@ -202,7 +202,7 @@ async fn broadcast_interrupt_cancels_all_active_threads_stored_once_on_primary()
         "BroadcastCoord",
         "SYS_BCAST_COORD",
         json!([]),
-        Some(json!({"type": "coordinator", "agents": [child_a, child_b]})),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [child_a, child_b]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let env_id = create_environment(&router, &admin_key).await;
@@ -225,12 +225,12 @@ async fn broadcast_interrupt_cancels_all_active_threads_stored_once_on_primary()
                 MultiReply::Tools(vec![
                     (
                         "bc_a".to_owned(),
-                        "delegate_to_agent".to_owned(),
+                        "send_to_agent".to_owned(),
                         json!({"agent_id": child_a, "message": "a"}),
                     ),
                     (
                         "bc_b".to_owned(),
-                        "delegate_to_agent".to_owned(),
+                        "send_to_agent".to_owned(),
                         json!({"agent_id": child_b, "message": "b"}),
                     ),
                 ]),
@@ -332,7 +332,7 @@ async fn primary_targeted_interrupt_does_not_terminate_an_already_idle_child() {
             vec![
                 MultiReply::Tools(vec![(
                     "idle_del".to_owned(),
-                    "delegate_to_agent".to_owned(),
+                    "send_to_agent".to_owned(),
                     json!({"agent_id": child, "message": "finish"}),
                 )]),
                 MultiReply::Text("parent must stop".to_owned()),
@@ -418,7 +418,7 @@ async fn archived_child_rejects_routed_settles_and_wakes_parent_with_error_resul
             vec![
                 MultiReply::Tools(vec![(
                     "arch_del".to_owned(),
-                    "delegate_to_agent".to_owned(),
+                    "send_to_agent".to_owned(),
                     json!({"agent_id": child, "message": "ask"}),
                 )]),
                 MultiReply::Text("parent recovered after archive".to_owned()),
@@ -562,7 +562,7 @@ async fn parent_lease_loss_recovery_keeps_child_running_and_stale_child_commit_i
             vec![
                 MultiReply::Tools(vec![(
                     "lease_del".to_owned(),
-                    "delegate_to_agent".to_owned(),
+                    "send_to_agent".to_owned(),
                     json!({"agent_id": child, "message": "run"}),
                 )]),
                 MultiReply::Text("coordinated done".to_owned()),
@@ -653,7 +653,9 @@ async fn parent_lease_loss_recovery_keeps_child_running_and_stale_child_commit_i
         .find(|event| event["type"] == "agent.tool_result")
         .expect("parent settled child result");
     assert_eq!(result["is_error"], false, "{result}");
-    assert_eq!(result["content"][0]["text"], "child recovered result");
+    let parsed: Value = serde_json::from_str(result["content"][0]["text"].as_str().expect("json"))
+        .expect("valid json");
+    assert_eq!(parsed["result"], "child recovered result");
     assert!(primary.iter().any(|event| {
         event["type"] == "agent.message" && event["content"][0]["text"] == "coordinated done"
     }));
@@ -709,7 +711,7 @@ async fn session_archive_terminates_children_and_is_idempotent() {
             "SYS_SESS_ARCH_COORD",
             vec![MultiReply::Tools(vec![(
                 "sess_arch_del".to_owned(),
-                "delegate_to_agent".to_owned(),
+                "send_to_agent".to_owned(),
                 json!({"agent_id": child, "message": "run"}),
             )])],
         ),

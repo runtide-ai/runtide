@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use super::compaction::{WINDOW, filler, text_of, turn_at, user_event};
 use super::compaction_driver::{
-    MockHost, Reply, ScriptedRoute, TIMEOUT, assert_request_fits, conversation_body, drive_step,
-    failed, provider_failure,
+    MockHost, ScriptedReply, ScriptedRoute, TIMEOUT, assert_request_fits, conversation_body,
+    drive_step, failed, overflow_reply, provider_failure, scripted_route, summary_reply,
 };
 use crate::StoredEvent;
 use crate::compaction::{COMPACTION_SYSTEM_PROMPT, CompactionRun, run_compaction};
@@ -40,9 +40,9 @@ async fn compact(host: &MockHost, route: &ScriptedRoute, events: &[StoredEvent])
 
 #[tokio::test]
 async fn driver_fails_closed_when_overflow_follows_failed_threshold_compaction() {
-    let route = ScriptedRoute::new(vec![
-        Reply::Fail(provider_failure("summarizer unavailable", false)),
-        Reply::overflow(),
+    let route = scripted_route(vec![
+        ScriptedReply::Fail(provider_failure("summarizer unavailable", false)),
+        overflow_reply(),
     ]);
     let host = MockHost::new(Arc::clone(&route), Some(WINDOW));
     // The trigger fires while the uncompacted prompt still fits the window, so the step
@@ -89,7 +89,7 @@ async fn driver_fails_closed_when_overflow_follows_failed_threshold_compaction()
 
 #[tokio::test]
 async fn run_compaction_fails_closed_when_no_chunk_fits_the_window() {
-    let route = ScriptedRoute::new(Vec::new());
+    let route = scripted_route(Vec::new());
     // The summarization output floor (256) plus the compaction system prompt already exceeds a
     // 64 token window, so no transcript prefix, not even a single character, is summarizable.
     let host = MockHost::new(Arc::clone(&route), Some(64));
@@ -114,8 +114,8 @@ async fn run_compaction_splits_multibyte_transcript_on_char_boundaries() {
     let summaries: Vec<String> = (1..=4)
         .map(|index| format!("## Goal\nhandoff {index}"))
         .collect();
-    let replies = summaries.iter().map(|text| Reply::summary(text)).collect();
-    let route = ScriptedRoute::new(replies);
+    let replies = summaries.iter().map(|text| summary_reply(text)).collect();
+    let route = scripted_route(replies);
     let host = MockHost::new(Arc::clone(&route), Some(WINDOW));
     // 9 000 four-byte characters: the estimated transcript alone is larger than the input
     // room left inside an 8k summarization window, so the prefix must be split.
@@ -267,7 +267,7 @@ async fn run_compaction_handles_stream_accumulator_edge_cases() {
         TextStartEvent,
     };
 
-    let dummy_route = ScriptedRoute::new(vec![]);
+    let dummy_route = scripted_route(vec![]);
     let host = MockHost::new(dummy_route, Some(WINDOW));
     let mut events = turn_at(0, "t", "hello", "world");
     events.push(user_event(5, "u2", "follow up"));

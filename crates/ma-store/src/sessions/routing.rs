@@ -355,7 +355,7 @@ pub(crate) async fn resolve_user_events_tx(
                 "session thread is archived".to_owned(),
             ));
         }
-        let requires_action = thread.status == "idle"
+        let requires_action = thread.status == ma_domain::SessionStatus::Idle.as_str()
             && thread
                 .stop_reason
                 .as_ref()
@@ -377,6 +377,7 @@ pub(crate) async fn resolve_user_events_tx(
 }
 
 /// Wakes active harness runs across every thread affected by newly appended events.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn wake_threads_on_events_tx(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: &str,
@@ -385,8 +386,9 @@ pub(crate) async fn wake_threads_on_events_tx(
     rows: &[SessionEventRow],
     session_status: &str,
     stop_reason: Option<&Value>,
+    workspace_archived: bool,
 ) -> Result<(), StoreError> {
-    if crate::mutation_guard::workspace_is_archived(tx, workspace_id).await? {
+    if workspace_archived {
         return Ok(());
     }
     let mut woken_threads: HashSet<&str> = HashSet::new();
@@ -475,18 +477,14 @@ pub(crate) async fn wake_threads_on_events_tx(
 
     if broadcast_interrupt {
         sqlx::query(
-            "UPDATE harness_runs hr \
-             SET runnable = true, wake_reason = 'user.interrupt', updated_at = now() \
+            "UPDATE harness_runs hr SET runnable = true, wake_reason = 'user.interrupt', updated_at = now() \
              FROM session_threads st \
              WHERE hr.workspace_id = $1 AND hr.session_id = $2 \
                AND hr.state NOT IN ('completed', 'cancelled', 'failed') \
-               AND st.workspace_id = hr.workspace_id \
-               AND st.session_id = hr.session_id \
-               AND st.id = hr.thread_id \
-               AND st.archived_at IS NULL \
+               AND st.workspace_id = hr.workspace_id AND st.session_id = hr.session_id \
+               AND st.id = hr.thread_id AND st.archived_at IS NULL \
                AND (st.status IN ('running', 'rescheduling') \
-                    OR (st.status = 'idle' \
-                        AND st.stop_reason->>'type' = 'requires_action') \
+                    OR (st.status = 'idle' AND st.stop_reason->>'type' = 'requires_action') \
                     OR (st.parent_thread_id IS NULL AND $3 IN ('running', 'rescheduling')))",
         )
         .bind(workspace_id)

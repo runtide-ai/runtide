@@ -78,7 +78,7 @@ async fn dream_executor_completes_with_memory_output_usage_and_audit() {
         before_stores + 1
     );
 
-    let (status, output_store) = send(
+    let (status, output_store) = srv_send(
         &server,
         "GET",
         &format!("/v1/memory_stores/{output_store_id}"),
@@ -92,7 +92,7 @@ async fn dream_executor_completes_with_memory_output_usage_and_audit() {
         format!("Consolidated output of dream {dream_id}")
     );
     assert_eq!(output_store["metadata"], json!({"dream_id": dream_id}));
-    let (status, memories) = send(
+    let (status, memories) = srv_send(
         &server,
         "GET",
         &format!("/v1/memory_stores/{output_store_id}/memories"),
@@ -105,7 +105,7 @@ async fn dream_executor_completes_with_memory_output_usage_and_audit() {
     assert_eq!(memories[0]["path"], "/dream.md");
     assert_eq!(memories[0]["content"], "# Consolidated\n\nNotes");
     let memory_id = memories[0]["id"].as_str().expect("memory id").to_owned();
-    let (status, versions) = send(
+    let (status, versions) = srv_send(
         &server,
         "GET",
         &format!("/v1/memory_stores/{output_store_id}/memory_versions"),
@@ -281,7 +281,7 @@ async fn dream_executor_fails_missing_or_archived_inputs() {
         None,
     )
     .await;
-    let (status, body) = send(
+    let (status, body) = srv_send(
         &server,
         "DELETE",
         &format!("/v1/memory_stores/{deleted_store}"),
@@ -310,7 +310,7 @@ async fn dream_executor_fails_missing_or_archived_inputs() {
         None,
     )
     .await;
-    let (status, body) = send(
+    let (status, body) = srv_send(
         &server,
         "POST",
         &format!("/v1/memory_stores/{archived_store}/archive"),
@@ -361,7 +361,7 @@ async fn dream_executor_fails_missing_or_archived_inputs() {
         None,
     )
     .await;
-    let (status, body) = send(
+    let (status, body) = srv_send(
         &server,
         "POST",
         &format!("/v1/sessions/{archived_session}/archive"),

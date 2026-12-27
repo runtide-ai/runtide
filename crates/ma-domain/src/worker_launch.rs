@@ -9,6 +9,17 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod decision;
+mod tests;
+
+pub use decision::{
+    BackoffFailure, CredentialRevocationReason, FailureReportOutcome, MAX_CLAIM_BATCH,
+    PresenceExpiryDecision, ReportAction, StopDecision, TerminalFailure, WorkerFailureInput,
+    blocked_by_launch_id, claim_batch_limit, claim_state, claim_work_batch, cleanup_required,
+    desired_running_requires_replacement, is_active_launch_state, presence_expiry_decision,
+    report_action, stop_decision, worker_failure_outcome,
+};
+
 /// Desired worker state for one Environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

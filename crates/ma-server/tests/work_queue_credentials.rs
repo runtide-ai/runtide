@@ -20,7 +20,7 @@ use base64::Engine;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{Auth, SetupOptions, TestServer};
+use common::{Auth, SetupOptions, TestServer, raw_send, send};
 use ma_api::MANAGED_AGENTS_BETA;
 use ma_api::ids::{IdPrefix, new_id};
 use ma_store::Store;
@@ -37,28 +37,6 @@ async fn setup() -> (Router, Store, String, String) {
         server.workspace_id,
         server.admin_key,
     )
-}
-
-async fn send(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    auth: Auth<'_>,
-    body: Option<Value>,
-    headers: &[(&str, &str)],
-) -> (StatusCode, Value) {
-    common::send(router, method, uri, auth, body, headers).await
-}
-
-async fn raw_send(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    auth: Auth<'_>,
-    body: Option<Value>,
-    headers: &[(&str, &str)],
-) -> axum::response::Response {
-    common::raw_send(router, method, uri, auth, body, headers).await
 }
 
 async fn create_agent(router: &Router, key: &str, skills: Vec<Value>) -> String {

@@ -57,7 +57,7 @@ async fn create_two_server_agent(
     healthy_url: &str,
     failing_url: &str,
 ) -> String {
-    let (status, agent) = send(
+    let (status, agent) = key_send(
         &server.router,
         "POST",
         "/v1/agents",
@@ -127,7 +127,7 @@ fn assert_mcp_error(event: &Value, server_name: &str) {
 }
 
 async fn session_status(server: &TestServer, session_id: &str) -> String {
-    let (status, session) = send(
+    let (status, session) = key_send(
         &server.router,
         "GET",
         &format!("/v1/sessions/{session_id}"),

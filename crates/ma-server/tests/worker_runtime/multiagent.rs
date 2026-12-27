@@ -64,8 +64,9 @@ impl ModelProviderRoute for KeyedRoute {
             .queues
             .lock()
             .expect("queues lock")
-            .get_mut(&request.system)
-            .and_then(|queue| queue.pop_front())
+            .iter_mut()
+            .find(|(prefix, _)| request.system.starts_with(prefix.as_str()))
+            .and_then(|(_, queue)| queue.pop_front())
             .ok_or_else(|| ProviderFailure {
                 message: format!("no scripted reply for system {:?}", request.system),
                 retryable: false,
@@ -213,8 +214,9 @@ async fn reference_worker_runs_child_builtins_without_head_of_line_blocking() {
         "SYS_WORKER_COORD",
         json!([]),
         Some(json!({
-            "type": "coordinator",
-            "agents": [ask_agent, allow_agent]
+            "type": "multiagent_20261001",
+            "subagents": {"type": "enabled", "predefined_agents": [ask_agent, allow_agent]},
+            "workflows": {"type": "disabled"}
         })),
     )
     .await;
@@ -237,12 +239,12 @@ async fn reference_worker_runs_child_builtins_without_head_of_line_blocking() {
                 KeyedReply::Tools(vec![
                     (
                         "del_ask".to_owned(),
-                        "delegate_to_agent".to_owned(),
+                        "send_to_agent".to_owned(),
                         json!({"agent_id": ask_agent, "message": "ask child"}),
                     ),
                     (
                         "del_allow".to_owned(),
-                        "delegate_to_agent".to_owned(),
+                        "send_to_agent".to_owned(),
                         json!({"agent_id": allow_agent, "message": "allow child"}),
                     ),
                 ]),
@@ -441,6 +443,149 @@ async fn reference_worker_runs_child_builtins_without_head_of_line_blocking() {
     assert_eq!(route.request_count("SYS_WORKER_ASK"), 2);
     assert_eq!(route.request_count("SYS_WORKER_ALLOW"), 2);
     assert_eq!(route.request_count("SYS_WORKER_COORD"), 2);
+
+    stop_worker(shutdown_tx, worker_task).await;
+    assert_no_workdirs(&work_root);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn reference_worker_hydrates_custom_skill_and_runs_inline_child_builtin() {
+    let server = setup().await;
+    let skill_id = upload_skill(&server.router, &server.admin_key, "inline-skill").await;
+    let env_id = create_environment(&server.router, &server.admin_key).await;
+    let env_key = create_env_key(&server.router, &server.admin_key, &env_id).await;
+
+    let (status, lead) = send(
+        &server.router,
+        "POST",
+        "/v1/agents",
+        Auth::ApiKey(&server.admin_key),
+        Some(json!({
+            "name": "InlineSkillLead",
+            "model": "claude-sonnet-4-6",
+            "system": "SYS_INLINE_LEAD",
+            "tools": [{
+                "type": "agent_toolset_20260401",
+                "default_config": {"enabled": true, "permission_policy": {"type": "always_allow"}}
+            }],
+            "skills": [{"type": "custom", "skill_id": skill_id, "version": "1"}],
+            "multiagent": {
+                "type": "multiagent_20261001",
+                "subagents": {"type": "enabled", "inline_agents": {"type": "enabled"}},
+                "workflows": {"type": "disabled"}
+            }
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{lead}");
+    let lead_id = lead["id"].as_str().expect("lead id").to_owned();
+
+    let (status, session) = send(
+        &server.router,
+        "POST",
+        "/v1/sessions",
+        Auth::ApiKey(&server.admin_key),
+        Some(json!({
+            "agent": lead_id,
+            "environment_id": env_id,
+            "initial_events": [{"type": "user.message", "content": [{"type": "text", "text": "check skill"}]}]
+        })),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let session_id = session["id"].as_str().expect("session id").to_owned();
+
+    let route = KeyedRoute::new(vec![
+        (
+            "SYS_INLINE_LEAD",
+            vec![
+                KeyedReply::Tools(vec![(
+                    "call_inline".to_owned(),
+                    "spawn_inline_agent".to_owned(),
+                    json!({
+                        "name": "SkillReader",
+                        "system": "SYS_INLINE_READER",
+                        "message": "read the hydrated skill"
+                    }),
+                )]),
+                KeyedReply::Text("inline skill verified".to_owned()),
+            ],
+        ),
+        (
+            "SYS_INLINE_READER",
+            vec![
+                KeyedReply::Tools(vec![(
+                    "call_bash".to_owned(),
+                    "bash".to_owned(),
+                    json!({"command": "cat skills/inline-skill/SKILL.md"}),
+                )]),
+                KeyedReply::Text("read skill ok".to_owned()),
+            ],
+        ),
+    ]);
+    let runtime = HarnessRuntime::new(
+        server.store.clone(),
+        Arc::new(KeyedResolver(Arc::clone(&route))),
+        "worker-inline-test".to_owned(),
+        30,
+        3,
+        10,
+    );
+    let config = worker_config(&server, &env_id, &env_key);
+    let work_root = config.work_root.clone();
+    let worker = Worker::new(config).expect("worker");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let worker_task = tokio::spawn(async move {
+        worker.run(shutdown_rx).await.expect("worker run");
+    });
+
+    // 1) Primary spawns inline child -> 2) Inline child emits bash tool_use -> worker hydrates
+    // custom skill and executes bash -> 3) Inline child finishes -> 4) Primary finishes.
+    for _ in 0..2 {
+        assert!(
+            runtime
+                .run_once(Some(&server.workspace_id))
+                .await
+                .expect("dispatch")
+        );
+    }
+    let tool_result = wait_for_event(&server, &session_id, |event| {
+        event["type"] == "user.tool_result"
+            && event["content"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|c| c["text"].as_str())
+                .is_some_and(|t| t.contains("skill-body"))
+    })
+    .await;
+    let inline_tid = tool_result["session_thread_id"]
+        .as_str()
+        .expect("inline child thread id")
+        .to_owned();
+
+    for _ in 0..6 {
+        if !runtime
+            .run_once(Some(&server.workspace_id))
+            .await
+            .expect("finish")
+        {
+            break;
+        }
+    }
+    let all_threads = threads(&server, &session_id).await;
+    let inline_thread = all_threads
+        .iter()
+        .find(|t| t["id"] == inline_tid)
+        .expect("inline thread");
+    assert_eq!(inline_thread["agent"]["type"], "inline");
+    assert_eq!(inline_thread["status"], "idle");
+    let final_events = events(&server.router, &server.admin_key, &session_id).await;
+    assert!(final_events.iter().any(|event| {
+        event["type"] == "agent.message" && event["content"][0]["text"] == "inline skill verified"
+    }));
 
     stop_worker(shutdown_tx, worker_task).await;
     assert_no_workdirs(&work_root);

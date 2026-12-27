@@ -9,11 +9,10 @@ use std::time::Duration;
 use agent_client_protocol_schema::v1::{SessionId, SessionUpdate};
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use ma_tls::ensure_crypto_provider;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use secrecy::{ExposeSecret, SecretString};
 
-use super::io::response_result;
+use super::io::{open_via_session, response_result};
 use super::{
     AcpOpenRequest, AcpStepEvent, AcpStepStream, AcpTransport, AcpTransportError, HttpAcpConfig,
     prompt_outcome_unknown,
@@ -26,7 +25,9 @@ use crate::acp::standard::{
     build_prompt_request, build_set_model_request, parse_initialize_response, parse_new_session,
     parse_prompt_response,
 };
-use crate::mcp::{resolve_outbound_addrs, validate_outbound_url};
+use crate::outbound::{
+    PinnedClientTimeouts, build_pinned_http_client, resolve_outbound_addrs, validate_outbound_url,
+};
 
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(1);
@@ -58,14 +59,7 @@ impl AcpTransport for HttpAcpTransport {
         request: AcpOpenRequest,
         timeout: Duration,
     ) -> Result<Box<dyn AcpStepStream>, AcpTransportError> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        let mut stream = self.open_session(request, timeout).await?;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if let Err(error) = stream.start_prompt(remaining).await {
-            let _ = stream.close().await;
-            return Err(error);
-        }
-        Ok(stream)
+        open_via_session(self, request, timeout).await
     }
 
     async fn open_session(
@@ -74,7 +68,6 @@ impl AcpTransport for HttpAcpTransport {
         timeout: Duration,
     ) -> Result<Box<dyn AcpStepStream>, AcpTransportError> {
         let deadline = tokio::time::Instant::now() + timeout;
-        ensure_crypto_provider();
         let parsed = validate_outbound_url(
             &self.config.url,
             "ACP HTTP URL",
@@ -91,15 +84,12 @@ impl AcpTransport for HttpAcpTransport {
         )
         .await
         .map_err(|error| AcpTransportError::retryable(error.to_string()))?;
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(0);
-        if let Some(host) = override_host {
-            builder = builder.resolve_to_addrs(&host, &addrs);
-        }
-        let client = builder
-            .build()
-            .map_err(|_| AcpTransportError::terminal("could not configure ACP HTTP client"))?;
+        let client = build_pinned_http_client(
+            override_host.as_deref(),
+            &addrs,
+            PinnedClientTimeouts::default(),
+        )
+        .map_err(|_| AcpTransportError::terminal("could not configure ACP HTTP client"))?;
         let poster = Arc::new(HttpPoster {
             client,
             url: parsed,

@@ -500,7 +500,7 @@ async fn targeted_primary_interrupt_settles_idle_requires_action_thread_and_cust
         "PrimaryAskCoord",
         "SYS_PRIMARY_ASK",
         custom_tools,
-        Some(json!({"type": "coordinator", "agents": [child]})),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [child]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let env_id = create_environment(&router, &admin_key).await;
@@ -624,7 +624,7 @@ async fn targeted_child_interrupt_settles_idle_requires_action_child_and_resumes
         "IdleAskCoord",
         "SYS_IDLE_ASK_COORD",
         json!([]),
-        Some(json!({"type": "coordinator", "agents": [child]})),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [child]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let env_id = create_environment(&router, &admin_key).await;
@@ -649,7 +649,7 @@ async fn targeted_child_interrupt_settles_idle_requires_action_child_and_resumes
             vec![
                 MultiReply::Tools(vec![(
                     "del_ask".to_owned(),
-                    "delegate_to_agent".to_owned(),
+                    "send_to_agent".to_owned(),
                     json!({"agent_id": child, "message": "ask"}),
                 )]),
                 MultiReply::Text("parent resumed".to_owned()),
@@ -695,7 +695,7 @@ async fn targeted_child_interrupt_settles_idle_requires_action_child_and_resumes
     let primary_events = events(&router, &admin_key, &session_id).await;
     let delegation_id = primary_events
         .iter()
-        .find(|event| event["type"] == "agent.tool_use" && event["name"] == "delegate_to_agent")
+        .find(|event| event["type"] == "agent.tool_use" && event["name"] == "send_to_agent")
         .and_then(|event| event["id"].as_str())
         .expect("delegation tool id")
         .to_owned();

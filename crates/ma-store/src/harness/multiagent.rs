@@ -1,27 +1,81 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Multiagent per-thread state, child spawning, and usage accounting inside `commit_harness` (ADR 0045).
-
-use std::collections::HashMap;
+//! Multiagent per-thread state, child spawn/resume dispatches, and usage accounting inside
+//! `commit_harness` (ADR 0045 / ADR 0072).
 
 use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 
 use crate::StoreError;
-use crate::sessions::SessionEventRow;
 
-/// Specification for spawning one child thread and its initial runnable `harness_runs` row.
+#[path = "multiagent_dispatch.rs"]
+mod dispatch;
+
+pub(crate) use self::dispatch::{apply_child_dispatches_tx, insert_child_runs_tx};
+
+/// Specification for dispatching one child thread turn atomically with a parent commit.
 #[derive(Debug, Clone)]
-pub struct ChildThreadSpawn {
-    /// Pre-allocated child thread id (`thr_...`).
-    pub child_thread_id: String,
-    /// Parent `delegate_to_agent` `agent.tool_use` event id.
-    pub spawn_tool_use_id: String,
-    /// Resolved child `SessionThreadAgent` snapshot (must not carry `multiagent`).
-    pub agent_snapshot: Value,
-    /// Event id of the child's `agent.thread_message_received` event in the same commit.
-    pub input_event_id: String,
+pub enum ChildThreadDispatch {
+    /// Spawns a new predefined or inline child thread and its initial runnable `harness_runs` row.
+    Spawn {
+        /// Pre-allocated child thread id (`thr_...`).
+        child_thread_id: String,
+        /// Parent `send_to_agent` / `spawn_inline_agent` `agent.tool_use` event id.
+        spawn_tool_use_id: String,
+        /// Resolved child `ThreadAgent` snapshot (`agent` or `inline`, without `multiagent`).
+        agent_snapshot: Value,
+        /// Event id of the child's `agent.thread_message_received` event in the same commit.
+        input_event_id: String,
+    },
+    /// Resumes an existing non-archived, idle, non-`requires_action` child thread with a follow-up.
+    Resume {
+        /// Existing child thread id (`thr_...`).
+        child_thread_id: String,
+        /// Parent `send_to_agent` `agent.tool_use` event id.
+        dispatch_tool_use_id: String,
+        /// Event id of the child's `agent.thread_message_received` event in the same commit.
+        input_event_id: String,
+    },
+}
+
+impl ChildThreadDispatch {
+    /// Returns the targeted child thread id.
+    #[must_use]
+    pub fn child_thread_id(&self) -> &str {
+        match self {
+            Self::Spawn {
+                child_thread_id, ..
+            }
+            | Self::Resume {
+                child_thread_id, ..
+            } => child_thread_id,
+        }
+    }
+
+    /// Returns the child's `agent.thread_message_received` event id.
+    #[must_use]
+    pub fn input_event_id(&self) -> &str {
+        match self {
+            Self::Spawn { input_event_id, .. } | Self::Resume { input_event_id, .. } => {
+                input_event_id
+            }
+        }
+    }
+
+    /// Returns the parent `agent.tool_use` event id that initiated this dispatch.
+    #[must_use]
+    pub fn tool_use_id(&self) -> &str {
+        match self {
+            Self::Spawn {
+                spawn_tool_use_id, ..
+            } => spawn_tool_use_id,
+            Self::Resume {
+                dispatch_tool_use_id,
+                ..
+            } => dispatch_tool_use_id,
+        }
+    }
 }
 
 /// Per-thread status/stats/usage update applied inside `commit_harness`.
@@ -69,10 +123,6 @@ struct ThreadTimingRow {
 }
 
 /// Builds the official `SessionThread.stats` snapshot.
-///
-/// `startup_seconds` is the elapsed time from thread creation to the primary thread's first
-/// transition to `running`, preserved across later transitions; child threads start immediately
-/// and always record `0.0`.
 pub(crate) fn build_thread_stats(
     created_at: OffsetDateTime,
     now: OffsetDateTime,
@@ -251,142 +301,6 @@ pub(crate) async fn apply_thread_update_tx(
     .bind(active_seconds)
     .execute(&mut **tx)
     .await?;
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn insert_child_threads_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    workspace_id: &str,
-    session_id: &str,
-    primary_thread: &str,
-    caller_thread: &str,
-    spawns: &[ChildThreadSpawn],
-    quota: Option<MultiagentQuota>,
-    now: OffsetDateTime,
-) -> Result<(), StoreError> {
-    if spawns.is_empty() {
-        return Ok(());
-    }
-    if caller_thread != primary_thread {
-        return Err(StoreError::Invalid(
-            "only the primary thread may spawn subagent child threads".to_owned(),
-        ));
-    }
-    if let Some(quota) = quota {
-        let active_delegations: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM harness_tool_calls \
-             WHERE workspace_id = $1 AND session_id = $2 \
-               AND family = 'subagent' AND state = 'waiting_thread'",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .fetch_one(&mut **tx)
-        .await?;
-        let total_children: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM session_threads \
-             WHERE workspace_id = $1 AND session_id = $2 AND parent_thread_id IS NOT NULL",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .fetch_one(&mut **tx)
-        .await?;
-        let add = i64::try_from(spawns.len()).unwrap_or(i64::MAX);
-        if active_delegations.saturating_add(add) > quota.max_concurrent_threads {
-            return Err(StoreError::Conflict(
-                "multiagent concurrent child thread limit exceeded".to_owned(),
-            ));
-        }
-        if total_children.saturating_add(add) > quota.max_threads_per_session {
-            return Err(StoreError::Conflict(
-                "multiagent per-session child thread limit exceeded".to_owned(),
-            ));
-        }
-    }
-
-    let mut next_spawn_seq: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(spawn_seq), 0) FROM session_threads \
-         WHERE workspace_id = $1 AND session_id = $2",
-    )
-    .bind(workspace_id)
-    .bind(session_id)
-    .fetch_one(&mut **tx)
-    .await?;
-    let (harness_id, harness_version): (String, i32) = sqlx::query_as(
-        "SELECT harness_id, harness_version FROM sessions \
-         WHERE workspace_id = $1 AND id = $2",
-    )
-    .bind(workspace_id)
-    .bind(session_id)
-    .fetch_one(&mut **tx)
-    .await?;
-
-    for spawn in spawns {
-        if spawn
-            .agent_snapshot
-            .get("multiagent")
-            .is_some_and(|v| !v.is_null())
-        {
-            return Err(StoreError::Invalid(
-                "child thread agent snapshot must not carry multiagent".to_owned(),
-            ));
-        }
-        next_spawn_seq += 1;
-        sqlx::query(
-            "INSERT INTO session_threads \
-             (id, workspace_id, session_id, parent_thread_id, spawn_tool_use_id, spawn_seq, \
-              status, agent_snapshot, active_since, active_seconds, harness_id, harness_version) \
-             VALUES ($1, $2, $3, $4, $5, $6, 'running', $7, $8, 0, $9, $10)",
-        )
-        .bind(&spawn.child_thread_id)
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(primary_thread)
-        .bind(&spawn.spawn_tool_use_id)
-        .bind(next_spawn_seq)
-        .bind(&spawn.agent_snapshot)
-        .bind(now)
-        .bind(&harness_id)
-        .bind(harness_version)
-        .execute(&mut **tx)
-        .await?;
-    }
-    Ok(())
-}
-
-pub(crate) async fn insert_child_runs_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    workspace_id: &str,
-    session_id: &str,
-    spawns: &[ChildThreadSpawn],
-    appended_rows: &[SessionEventRow],
-) -> Result<(), StoreError> {
-    if spawns.is_empty() {
-        return Ok(());
-    }
-    let seq_by_id: HashMap<&str, i64> = appended_rows
-        .iter()
-        .map(|row| (row.id.as_str(), row.seq))
-        .collect();
-    for spawn in spawns {
-        let turn_start_seq = seq_by_id
-            .get(spawn.input_event_id.as_str())
-            .copied()
-            .unwrap_or(0);
-        sqlx::query(
-            "INSERT INTO harness_runs \
-             (id, workspace_id, session_id, thread_id, turn_start_seq, state, runnable, \
-              wake_reason, cursor_seq) \
-             VALUES ($1, $2, $3, $4, $5, 'queued', true, 'agent.thread_message_received', 0)",
-        )
-        .bind(format!("hrun_{}", uuid::Uuid::now_v7().simple()))
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(&spawn.child_thread_id)
-        .bind(turn_start_seq)
-        .execute(&mut **tx)
-        .await?;
-    }
     Ok(())
 }
 

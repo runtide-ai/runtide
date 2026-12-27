@@ -112,7 +112,7 @@ pub fn build_store_config(config: &Config, role: StoreRole) -> StoreConfig {
             store_config.listen_database_url = listen_url;
             store_config.pool_mode = db.pool_mode;
             store_config.rls_pool_hooks = db.background_url.is_none();
-            store_config.max_connections = db.max_connections;
+            store_config.max_connections = db.effective_background_max_connections();
             store_config.lock_connections = 1;
             store_config.dek_cache_ttl = dek_ttl;
         }
@@ -304,6 +304,7 @@ pub fn build_harness_runtime(
     )
     .with_registry(Arc::clone(&state.harnesses))
     .with_preview_store(state.store.clone())
+    .with_session_fanout(Arc::clone(&state.session_fanout))
     .with_thinking_content_policy(config.thinking_content_policy())
     .with_blob(Arc::clone(&state.blob))
     .with_mcp(Arc::new(mcp))

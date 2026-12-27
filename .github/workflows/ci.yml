@@ -42,7 +42,7 @@ jobs:
         run: python3 scripts/check-dependency-hygiene.py
       - name: Check complexity ratchet
         run: python3 scripts/check-complexity-ratchet.py
-      - name: Check conventional commit messages
+      - name: Check commit messages
         if: github.event_name == 'pull_request'
         run: python3 scripts/check-conventional-commits.py --range "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
       - name: Lint and render Helm chart
@@ -140,35 +140,10 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: compat/typescript/package-lock.json
-      - name: Download ma-server binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Download ma-server binary, migrate, and start smoke server
+        uses: ./.github/actions/runtide-smoke-server
         with:
-          name: ma-server
-          path: target/debug
-      - name: Prepare server binary and migrate
-        run: |
-          chmod +x target/debug/ma-server
-          ./target/debug/ma-server migrate
-      - name: Bootstrap workspace, start mock provider and server
-        shell: bash
-        run: |
-          set -euo pipefail
-          out=$(./target/debug/ma-server bootstrap --workspace-name sdk-smoke --admin)
-          key=$(printf '%s\n' "$out" | sed -n 's/^api_key=//p')
-          test -n "$key"
-          echo "RUNTIDE_API_KEY=$key" >> "$GITHUB_ENV"
-          python3 compat/worker/mock_provider.py --host 127.0.0.1 --port 18081 > /tmp/runtide-mock-provider.log 2>&1 &
-          ./target/debug/ma-server > /tmp/runtide-sdk-server.log 2>&1 &
-          for _ in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:18081/healthz >/dev/null 2>&1 && \
-               curl -fsS http://127.0.0.1:18080/readyz >/dev/null 2>&1; then
-              exit 0
-            fi
-            sleep 0.25
-          done
-          cat /tmp/runtide-mock-provider.log >&2 || true
-          cat /tmp/runtide-sdk-server.log >&2
-          exit 1
+          workspace-name: sdk-smoke
       - name: Run official TypeScript SDK smoke
         working-directory: compat/typescript
         run: |
@@ -219,35 +194,10 @@ jobs:
           java-version: "17"
           cache: maven
           cache-dependency-path: compat/java/pom.xml
-      - name: Download ma-server binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Download ma-server binary, migrate, and start smoke server
+        uses: ./.github/actions/runtide-smoke-server
         with:
-          name: ma-server
-          path: target/debug
-      - name: Prepare server binary and migrate
-        run: |
-          chmod +x target/debug/ma-server
-          ./target/debug/ma-server migrate
-      - name: Bootstrap workspace, start mock provider and server
-        shell: bash
-        run: |
-          set -euo pipefail
-          out=$(./target/debug/ma-server bootstrap --workspace-name sdk-smoke --admin)
-          key=$(printf '%s\n' "$out" | sed -n 's/^api_key=//p')
-          test -n "$key"
-          echo "RUNTIDE_API_KEY=$key" >> "$GITHUB_ENV"
-          python3 compat/worker/mock_provider.py --host 127.0.0.1 --port 18081 > /tmp/runtide-mock-provider.log 2>&1 &
-          ./target/debug/ma-server > /tmp/runtide-sdk-server.log 2>&1 &
-          for _ in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:18081/healthz >/dev/null 2>&1 && \
-               curl -fsS http://127.0.0.1:18080/readyz >/dev/null 2>&1; then
-              exit 0
-            fi
-            sleep 0.25
-          done
-          cat /tmp/runtide-mock-provider.log >&2 || true
-          cat /tmp/runtide-sdk-server.log >&2
-          exit 1
+          workspace-name: sdk-smoke
       - name: Run official Python SDK smoke
         if: matrix.language == 'python'
         run: |
@@ -309,35 +259,10 @@ jobs:
           php-version: "8.3"
           tools: composer:v2
           coverage: none
-      - name: Download ma-server binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Download ma-server binary, migrate, and start smoke server
+        uses: ./.github/actions/runtide-smoke-server
         with:
-          name: ma-server
-          path: target/debug
-      - name: Prepare server binary and migrate
-        run: |
-          chmod +x target/debug/ma-server
-          ./target/debug/ma-server migrate
-      - name: Bootstrap workspace, start mock provider and server
-        shell: bash
-        run: |
-          set -euo pipefail
-          out=$(./target/debug/ma-server bootstrap --workspace-name sdk-smoke --admin)
-          key=$(printf '%s\n' "$out" | sed -n 's/^api_key=//p')
-          test -n "$key"
-          echo "RUNTIDE_API_KEY=$key" >> "$GITHUB_ENV"
-          python3 compat/worker/mock_provider.py --host 127.0.0.1 --port 18081 > /tmp/runtide-mock-provider.log 2>&1 &
-          ./target/debug/ma-server > /tmp/runtide-sdk-server.log 2>&1 &
-          for _ in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:18081/healthz >/dev/null 2>&1 && \
-               curl -fsS http://127.0.0.1:18080/readyz >/dev/null 2>&1; then
-              exit 0
-            fi
-            sleep 0.25
-          done
-          cat /tmp/runtide-mock-provider.log >&2 || true
-          cat /tmp/runtide-sdk-server.log >&2
-          exit 1
+          workspace-name: sdk-smoke
       - name: Run official C# SDK smoke
         if: matrix.language == 'csharp'
         working-directory: compat/csharp
@@ -406,35 +331,12 @@ jobs:
         run: |
           go install github.com/anthropics/anthropic-cli/v2/cmd/ant@v2.20.0
           echo "ANT_BIN=$(go env GOPATH)/bin/ant" >> "$GITHUB_ENV"
-      - name: Download ma-server binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Download ma-server binary, migrate, and start smoke server
+        uses: ./.github/actions/runtide-smoke-server
         with:
-          name: ma-server
-          path: target/debug
-      - name: Prepare server binary and migrate
-        run: |
-          chmod +x target/debug/ma-server
-          ./target/debug/ma-server migrate
-      - name: Bootstrap workspace, start mock provider and server
-        shell: bash
-        run: |
-          set -euo pipefail
-          out=$(./target/debug/ma-server bootstrap --workspace-name worker-smoke --admin)
-          key=$(printf '%s\n' "$out" | sed -n 's/^api_key=//p')
-          test -n "$key"
-          echo "RUNTIDE_API_KEY=$key" >> "$GITHUB_ENV"
-          python3 compat/worker/mock_provider.py --host 127.0.0.1 --port 18081 --probe-unknown-tools > /tmp/runtide-mock-provider.log 2>&1 &
-          ./target/debug/ma-server > /tmp/runtide-worker-server.log 2>&1 &
-          for _ in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:18081/healthz >/dev/null 2>&1 && \
-               curl -fsS http://127.0.0.1:18080/readyz >/dev/null 2>&1; then
-              exit 0
-            fi
-            sleep 0.25
-          done
-          cat /tmp/runtide-mock-provider.log >&2 || true
-          cat /tmp/runtide-worker-server.log >&2 || true
-          exit 1
+          workspace-name: worker-smoke
+          mock-args: --probe-unknown-tools
+          log-prefix: runtide-worker
       - name: Run official Python EnvironmentWorker smoke
         if: matrix.language == 'python'
         run: |

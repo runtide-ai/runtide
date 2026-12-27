@@ -4,8 +4,9 @@
 //! cleanup completion, and credential revocation.
 
 use ma_domain::worker_launch::{
-    ERROR_MESSAGE_MAX_BYTES, LAUNCH_ERROR_CODES, LAUNCH_EVENT_INVALID, is_label_safe,
-    normalize_launch_error_code, truncate_utf8,
+    ERROR_MESSAGE_MAX_BYTES, FailureReportOutcome, LAUNCH_ERROR_CODES, LAUNCH_EVENT_INVALID,
+    ReportAction, WorkerFailureInput, is_label_safe, normalize_launch_error_code, report_action,
+    truncate_utf8, worker_failure_outcome,
 };
 use ma_domain::{LaunchBackoffConfig, LauncherReportEvent, WorkerLaunchState};
 use serde_json::json;
@@ -103,19 +104,6 @@ fn normalized_error(raw_code: Option<&str>, raw_message: Option<&str>) -> (Strin
     (code, bounded)
 }
 
-fn ensure_active_state(state: WorkerLaunchState) -> Result<(), StoreError> {
-    if matches!(
-        state,
-        WorkerLaunchState::Provisioning | WorkerLaunchState::Online
-    ) {
-        return Ok(());
-    }
-    Err(launch_conflict(
-        LAUNCH_NOT_CLAIMABLE,
-        "launch state does not accept this report",
-    ))
-}
-
 async fn apply_attribution_report_tx(
     tx: &mut Transaction<'_, Postgres>,
     current: &RawWorkerLaunchRow,
@@ -174,158 +162,128 @@ async fn apply_worker_failed_report_tx(
     tx: &mut Transaction<'_, Postgres>,
     current: &RawWorkerLaunchRow,
     context: &ReportContext<'_>,
+    outcome: FailureReportOutcome,
 ) -> Result<RawWorkerLaunchRow, StoreError> {
-    let attempt_after = current.attempt_count.saturating_add(1);
-    let failures_after = current.consecutive_failures.saturating_add(1);
     let (error_code, error_message) =
         normalized_error(context.request.error_code, context.request.error_message);
-    let unknown_profile = context.request.error_code == Some("unknown_profile");
-    let threshold_hit = failures_after >= context.request.backoff.failure_threshold;
-    if unknown_profile || threshold_hit {
-        let reason = if unknown_profile {
-            "launcher_reported"
-        } else {
-            "failure_threshold"
-        };
-        let has_resource = context.worker_id.or(current.worker_id.as_deref()).is_some()
-            || context
-                .provider_ref
-                .or(current.provider_ref.as_deref())
-                .is_some();
-        let sql = format!(
-            "UPDATE environment_worker_launches \
-             SET worker_id = COALESCE($2, worker_id), \
-                 provider_ref = COALESCE($3, provider_ref), \
-                 attempt_count = $4, consecutive_failures = $5, \
-                 last_error_code = $6, last_error_message = $7, \
-                 state = 'failed', terminal_reason = $8, finished_at = $9, \
-                 cleanup_required = $10, next_attempt_at = NULL, \
-                 lease_owner = NULL, lease_token_hash = NULL, \
-                 lease_expires_at = NULL, updated_at = $9 \
-             WHERE id = $1 RETURNING {LAUNCH_COLUMNS}"
-        );
-        let updated = sqlx::query_as::<_, RawWorkerLaunchRow>(&sql)
-            .bind(&current.id)
-            .bind(context.worker_id)
-            .bind(context.provider_ref)
-            .bind(attempt_after)
-            .bind(failures_after)
-            .bind(&error_code)
-            .bind(&error_message)
-            .bind(reason)
-            .bind(context.now)
-            .bind(has_resource)
-            .fetch_one(&mut **tx)
-            .await?;
-        let failure_details = json!({
-            "terminal_reason": reason,
-            "error_code": error_code,
-            "attempt_count": attempt_after,
-            "consecutive_failures": failures_after,
-        });
-        if unknown_profile {
+    match outcome {
+        FailureReportOutcome::Terminal(terminal) => {
+            let reason = terminal.terminal_reason.as_str();
+            let sql = format!(
+                "UPDATE environment_worker_launches \
+                 SET worker_id = COALESCE($2, worker_id), \
+                     provider_ref = COALESCE($3, provider_ref), \
+                     attempt_count = $4, consecutive_failures = $5, \
+                     last_error_code = $6, last_error_message = $7, \
+                     state = 'failed', terminal_reason = $8, finished_at = $9, \
+                     cleanup_required = $10, next_attempt_at = NULL, \
+                     lease_owner = NULL, lease_token_hash = NULL, \
+                     lease_expires_at = NULL, updated_at = $9 \
+                 WHERE id = $1 RETURNING {LAUNCH_COLUMNS}"
+            );
+            let updated = sqlx::query_as::<_, RawWorkerLaunchRow>(&sql)
+                .bind(&current.id)
+                .bind(context.worker_id)
+                .bind(context.provider_ref)
+                .bind(terminal.attempt_count)
+                .bind(terminal.consecutive_failures)
+                .bind(&error_code)
+                .bind(&error_message)
+                .bind(reason)
+                .bind(context.now)
+                .bind(terminal.cleanup_required)
+                .fetch_one(&mut **tx)
+                .await?;
+            let failure_details = json!({
+                "terminal_reason": reason,
+                "error_code": &error_code,
+                "attempt_count": terminal.attempt_count,
+                "consecutive_failures": terminal.consecutive_failures,
+            });
+            if terminal.unknown_profile {
+                audit_launch_action(
+                    context.store,
+                    &mut *tx,
+                    &updated.workspace_id,
+                    context.actor,
+                    "worker_launch.unknown_profile",
+                    &updated.id,
+                    Some(&failure_details),
+                )
+                .await?;
+            }
             audit_launch_action(
                 context.store,
                 &mut *tx,
                 &updated.workspace_id,
                 context.actor,
-                "worker_launch.unknown_profile",
+                "worker_launch.failed",
                 &updated.id,
                 Some(&failure_details),
             )
             .await?;
+            revoke_launch_credentials(
+                context.store,
+                &mut *tx,
+                &updated.workspace_id,
+                &updated.id,
+                terminal.revoke_reason.as_str(),
+                context.actor,
+                context.now,
+            )
+            .await?;
+            Ok(updated)
         }
-        audit_launch_action(
-            context.store,
-            &mut *tx,
-            &updated.workspace_id,
-            context.actor,
-            "worker_launch.failed",
-            &updated.id,
-            Some(&failure_details),
-        )
-        .await?;
-        revoke_launch_credentials(
-            context.store,
-            &mut *tx,
-            &updated.workspace_id,
-            &updated.id,
-            if unknown_profile {
-                "unknown_profile"
-            } else {
-                "failure_threshold"
-            },
-            context.actor,
-            context.now,
-        )
-        .await?;
-        return Ok(updated);
+        FailureReportOutcome::Backoff(backoff) => {
+            let sql = format!(
+                "UPDATE environment_worker_launches \
+                 SET worker_id = COALESCE($2, worker_id), \
+                     provider_ref = COALESCE($3, provider_ref), \
+                     attempt_count = $4, consecutive_failures = $5, \
+                     last_error_code = $6, last_error_message = $7, \
+                     next_attempt_at = $8, lease_expires_at = $9, updated_at = $10 \
+                 WHERE id = $1 RETURNING {LAUNCH_COLUMNS}"
+            );
+            let updated = sqlx::query_as::<_, RawWorkerLaunchRow>(&sql)
+                .bind(&current.id)
+                .bind(context.worker_id)
+                .bind(context.provider_ref)
+                .bind(backoff.attempt_count)
+                .bind(backoff.consecutive_failures)
+                .bind(&error_code)
+                .bind(&error_message)
+                .bind(backoff.next_attempt_at)
+                .bind(context.lease_expires_at)
+                .bind(context.now)
+                .fetch_one(&mut **tx)
+                .await?;
+            let details = json!({
+                "error_code": &error_code,
+                "attempt_count": backoff.attempt_count,
+                "consecutive_failures": backoff.consecutive_failures,
+            });
+            audit_launch_action(
+                context.store,
+                &mut *tx,
+                &updated.workspace_id,
+                context.actor,
+                "worker_launch.report_failed",
+                &updated.id,
+                Some(&details),
+            )
+            .await?;
+            Ok(updated)
+        }
     }
-    let delay_ms = context
-        .request
-        .backoff
-        .delay_ms(&current.id, failures_after);
-    let delay = i64::try_from(delay_ms).unwrap_or(i64::MAX);
-    let next_attempt_at = context
-        .now
-        .checked_add(time::Duration::milliseconds(delay))
-        .unwrap_or(context.now);
-    let sql = format!(
-        "UPDATE environment_worker_launches \
-         SET worker_id = COALESCE($2, worker_id), \
-             provider_ref = COALESCE($3, provider_ref), \
-             attempt_count = $4, consecutive_failures = $5, \
-             last_error_code = $6, last_error_message = $7, \
-             next_attempt_at = $8, lease_expires_at = $9, updated_at = $10 \
-         WHERE id = $1 RETURNING {LAUNCH_COLUMNS}"
-    );
-    let updated = sqlx::query_as::<_, RawWorkerLaunchRow>(&sql)
-        .bind(&current.id)
-        .bind(context.worker_id)
-        .bind(context.provider_ref)
-        .bind(attempt_after)
-        .bind(failures_after)
-        .bind(&error_code)
-        .bind(&error_message)
-        .bind(next_attempt_at)
-        .bind(context.lease_expires_at)
-        .bind(context.now)
-        .fetch_one(&mut **tx)
-        .await?;
-    let details = json!({
-        "error_code": error_code,
-        "attempt_count": attempt_after,
-        "consecutive_failures": failures_after,
-    });
-    audit_launch_action(
-        context.store,
-        &mut *tx,
-        &updated.workspace_id,
-        context.actor,
-        "worker_launch.report_failed",
-        &updated.id,
-        Some(&details),
-    )
-    .await?;
-    Ok(updated)
 }
 
 async fn apply_stopped_report_tx(
     store: &Store,
     tx: &mut Transaction<'_, Postgres>,
     current: &RawWorkerLaunchRow,
-    state: WorkerLaunchState,
     actor: &str,
     now: OffsetDateTime,
 ) -> Result<RawWorkerLaunchRow, StoreError> {
-    let acceptable = state == WorkerLaunchState::Stopped
-        || (state == WorkerLaunchState::Failed && current.cleanup_required);
-    if !acceptable {
-        return Err(launch_conflict(
-            LAUNCH_NOT_CLAIMABLE,
-            "launch state does not accept this report",
-        ));
-    }
     let sql = format!(
         "UPDATE environment_worker_launches \
          SET cleanup_required = false, finished_at = $2, \
@@ -388,35 +346,40 @@ impl Store {
             worker_id,
             provider_ref,
         };
-        let updated = match request.event {
-            LauncherReportEvent::WorkerStarted
-            | LauncherReportEvent::Adopted
-            | LauncherReportEvent::Progress => {
-                ensure_active_state(state)?;
-                let keep_claimed = request.event == LauncherReportEvent::WorkerStarted;
+        let action =
+            report_action(state, request.event, current.cleanup_required).ok_or_else(|| {
+                launch_conflict(
+                    LAUNCH_NOT_CLAIMABLE,
+                    "launch state does not accept this report",
+                )
+            })?;
+        let mut backoff_ms = None;
+        let updated = match action {
+            ReportAction::Attribution { keep_claimed } => {
                 apply_attribution_report_tx(&mut tx, &current, keep_claimed, &context).await?
             }
-            LauncherReportEvent::Release => {
-                ensure_active_state(state)?;
-                apply_release_report_tx(&mut tx, &current, now).await?
+            ReportAction::Release => apply_release_report_tx(&mut tx, &current, now).await?,
+            ReportAction::WorkerFailed => {
+                let outcome = worker_failure_outcome(WorkerFailureInput {
+                    launch_request_id: &current.id,
+                    attempt_count: current.attempt_count,
+                    consecutive_failures: current.consecutive_failures,
+                    current_worker_id: current.worker_id.as_deref(),
+                    current_provider_ref: current.provider_ref.as_deref(),
+                    reported_worker_id: worker_id,
+                    reported_provider_ref: provider_ref,
+                    error_code: request.error_code,
+                    backoff: request.backoff,
+                    now,
+                });
+                backoff_ms = outcome.backoff_ms();
+                apply_worker_failed_report_tx(&mut tx, &current, &context, outcome).await?
             }
-            LauncherReportEvent::WorkerFailed => {
-                ensure_active_state(state)?;
-                apply_worker_failed_report_tx(&mut tx, &current, &context).await?
-            }
-            LauncherReportEvent::Stopped => {
-                apply_stopped_report_tx(self, &mut tx, &current, state, &actor, now).await?
+            ReportAction::CleanupCompleted => {
+                apply_stopped_report_tx(self, &mut tx, &current, &actor, now).await?
             }
         };
         let launch = updated.into_public()?;
-        let backoff_ms = if request.event == LauncherReportEvent::WorkerFailed
-            && launch.state != WorkerLaunchState::Failed
-        {
-            let failures_after = current.consecutive_failures.saturating_add(1);
-            Some(request.backoff.delay_ms(&current.id, failures_after))
-        } else {
-            None
-        };
         tx.commit().await?;
         Ok(WorkerLaunchReportResult {
             launch,

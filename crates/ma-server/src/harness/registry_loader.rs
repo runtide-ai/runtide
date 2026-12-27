@@ -85,6 +85,12 @@ pub async fn shutdown_harness(
         dispatcher.abort();
         let _ = dispatcher.await;
     }
+    shutdown_registry(registry).await;
+}
+
+/// Shuts down all registered harness drivers (such as persistent ACP pools) within a
+/// bounded grace period.
+pub async fn shutdown_registry(registry: &HarnessRegistry) {
     if tokio::time::timeout(Duration::from_secs(5), registry.shutdown_all())
         .await
         .is_err()

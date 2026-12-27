@@ -17,21 +17,22 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use ma_api::ApiError;
 use ma_domain::AuthContext;
-use ma_store::idempotency::request_hash;
+use ma_store::idempotency::{IdempotencyClaim, IdempotencyLease, request_hash};
 use serde_json::Value;
-use tokio_stream::wrappers::ReceiverStream;
-use tokio_stream::{Stream, StreamExt};
+use tokio_stream::Stream;
 
+use crate::authz::{AuthenticatedRequest, RequestAccess};
 use crate::error::{error_response, store_error};
 use crate::isolation::IsolationGuard;
-use crate::state::{AppState, ShutdownSignal};
+use crate::state::AppState;
 use crate::{metrics, observability};
 
 use self::auth::{
-    audit_admin_failure, authenticate, authorize_idempotent_write, is_admin_path,
+    audit_admin_failure, authenticate, authorize_idempotent_write, authorize_rbac, is_admin_path,
     is_secret_issuance_path, parse_idempotency_key, validate_headers,
 };
 
+mod api_path;
 mod auth;
 mod churn;
 pub(crate) mod human_auth;
@@ -42,10 +43,12 @@ mod rate_limit;
 mod response;
 #[cfg(test)]
 mod tests;
+mod workspace_key;
 
+use self::api_path::ApiPath;
 use self::response::{apply_no_store, rate_limited_response};
 
-pub(crate) use self::auth::{authorize_rbac, decode_cursor, encode_page_cursor};
+pub(crate) use self::auth::{decode_cursor, encode_page_cursor};
 pub(crate) use self::identity_lane::ContextAuth;
 pub use self::oidc::{OidcClaims, OidcError, OidcVerifier};
 pub use self::rate_limit::PreAuthLimiter;
@@ -117,7 +120,6 @@ pub(crate) async fn api_pipeline(
     request: Request,
     next: Next,
 ) -> Response {
-    let shutdown = request.extensions().get::<ShutdownSignal>().cloned();
     let request_id = request
         .headers()
         .get("x-request-id")
@@ -135,7 +137,7 @@ pub(crate) async fn api_pipeline(
     let oidc = request.extensions().get::<Arc<OidcVerifier>>().cloned();
     let mut response = ma_store::audit::with_request_id(
         request_id,
-        api_pipeline_inner(State(state), request, next, oidc),
+        api_pipeline_inner(State(state), request, next, oidc, path),
     )
     .await;
     apply_no_store(&mut response);
@@ -147,18 +149,6 @@ pub(crate) async fn api_pipeline(
     }
     if let Ok(value) = HeaderValue::from_str(&header_id) {
         response.headers_mut().insert("x-request-id", value);
-    }
-    if let Some(shutdown) = shutdown
-        && shutdown.is_enabled()
-        && is_event_stream(&response)
-    {
-        let (parts, body) = response.into_parts();
-        let body = if shutdown.is_triggered() {
-            Body::empty()
-        } else {
-            shutdown_event_stream(body, shutdown)
-        };
-        response = Response::from_parts(parts, body);
     }
     track_sse_stream(response)
 }
@@ -206,52 +196,25 @@ fn is_event_stream(response: &Response) -> bool {
         .is_some_and(|value| value.starts_with("text/event-stream"))
 }
 
-fn shutdown_event_stream(body: Body, mut shutdown: ShutdownSignal) -> Body {
-    let mut stream = body.into_data_stream();
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, axum::Error>>(8);
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                biased;
-                () = shutdown.wait() => break,
-                () = tx.closed() => break,
-                chunk = stream.next() => {
-                    match chunk {
-                        Some(Ok(bytes)) => {
-                            if tx.send(Ok(bytes)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(Err(error)) => {
-                            let _ = tx.send(Err(error)).await;
-                            break;
-                        }
-                        None => break,
-                    }
-                }
-            }
-        }
-    });
-    Body::from_stream(ReceiverStream::new(rx))
-}
-
 async fn api_pipeline_inner(
     State(state): State<AppState>,
     request: Request,
     next: Next,
     oidc: Option<Arc<OidcVerifier>>,
+    path: String,
 ) -> Response {
     let (parts, body) = request.into_parts();
-    if let Err(error) = validate_headers(&parts.headers, parts.uri.path()) {
+    let api = ApiPath::new(&path);
+    if let Err(error) = validate_headers(&parts.headers, &api) {
         return error_response(&error);
     }
-    if let Some(lane) = identity_lane::lane_for(parts.method.as_str(), parts.uri.path()) {
+    if let Some(lane) = identity_lane::lane_for(parts.method.as_str(), &api) {
         let Some(permit) = state.auth_limiter.try_accept() else {
             return rate_limited_response(1);
         };
-        return identity_lane::run(state, parts, body, oidc, next, lane, permit).await;
+        return identity_lane::run(state, parts, body, oidc, next, lane, permit, &api).await;
     }
-    let auth = {
+    let authenticated = {
         let Some(_permit) = state.auth_limiter.try_accept() else {
             return rate_limited_response(1);
         };
@@ -259,42 +222,46 @@ async fn api_pipeline_inner(
             &state,
             &parts.headers,
             parts.method.as_str(),
-            parts.uri.path(),
+            &api,
             oidc.as_deref(),
         )
         .await
         {
-            Ok(auth) => auth,
+            Ok(authenticated) => authenticated,
             Err(error) => return error_response(&error),
         }
     };
-    if !IsolationGuard::principal_exempt(&auth.principal)
+    if !IsolationGuard::principal_exempt(&authenticated.auth.principal)
         && let Some(error) = state.isolation_guard.protected_request_error()
     {
         return error_response(&error);
     }
-    if matches!(auth.principal, ma_domain::Principal::ApiKey { .. })
-        && let Err(error) =
-            human_auth::ensure_workspace_not_archived(&state, auth.workspace_id.as_str()).await
-    {
-        return error_response(&error);
+    if authenticated.workspace_archived {
+        return error_response(&human_auth::archived());
     }
-    let workspace_id = auth.workspace_id.as_str().to_owned();
+    let workspace_id = authenticated.auth.workspace_id.as_str().to_owned();
     ma_store::rls::with_workspace_context(
         workspace_id,
-        authenticated_pipeline(state, parts, body, auth, next),
+        authenticated_pipeline(state, parts, body, authenticated, next, &api),
     )
     .await
 }
 
+/// Runs the admitted-credential portion of the pipeline. Every decision that
+/// depends only on headers, method, and path runs before the request body is
+/// buffered, so a caller that rate limiting, RBAC, or storage authorization
+/// rejects cannot force the server to read up to `max_body_bytes`.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn authenticated_pipeline(
     state: AppState,
     parts: axum::http::request::Parts,
     body: Body,
-    auth: AuthContext,
+    authenticated: AuthenticatedRequest,
     next: Next,
+    api: &ApiPath<'_>,
 ) -> Response {
+    let auth = authenticated.auth;
+    let api_key_subject = authenticated.api_key_subject;
     match state
         .store
         .check_rate_limit(auth.workspace_id.as_str())
@@ -318,18 +285,43 @@ async fn authenticated_pipeline(
         &state,
         auth.workspace_id.as_str(),
         parts.method.as_str(),
-        parts.uri.path(),
+        api,
     )
     .await
     {
         return response;
     }
-    if let Err(error) = identity_lane::reject_unsupported_idempotency(
-        &parts.headers,
-        parts.method.as_str(),
-        parts.uri.path(),
-    ) {
+    if let Err(error) =
+        identity_lane::reject_unsupported_idempotency(&parts.headers, parts.method.as_str(), api)
+    {
         return error_response(&error);
+    }
+    let method = parts.method.as_str().to_owned();
+    let query = parts.uri.query().unwrap_or("").to_owned();
+    let idempotency_key = match parse_idempotency_key(&parts.headers) {
+        Ok(key) => key,
+        Err(error) => return error_response(&error),
+    };
+    if let Err(error) = authorize_rbac(&auth, &method, api) {
+        if is_admin_path(api.path()) {
+            audit_admin_failure(&state, &auth, &method, api.path()).await;
+        }
+        return error_response(&error);
+    }
+    let request_access = match crate::authz::for_request(
+        &state,
+        &auth,
+        &parts.headers,
+        is_admin_path(api.path()),
+        api_key_subject,
+    ) {
+        Ok(access) => access,
+        Err(error) => return error_response(&error),
+    };
+    if idempotency_key.is_some() && is_secret_issuance_path(api, &method) {
+        return error_response(&ApiError::InvalidRequest(
+            "Idempotency-Key is not supported on credential issuance routes".to_owned(),
+        ));
     }
     let bytes = match to_bytes(body, state.max_body_bytes).await {
         Ok(bytes) => bytes,
@@ -339,149 +331,160 @@ async fn authenticated_pipeline(
             ));
         }
     };
-    let method = parts.method.as_str().to_owned();
-    let path = parts.uri.path().to_owned();
-    let query = parts.uri.query().unwrap_or("").to_owned();
-    let idempotency_key = match parse_idempotency_key(&parts.headers) {
-        Ok(key) => key,
-        Err(error) => return error_response(&error),
-    };
-    if let Err(error) = authorize_rbac(&auth, &method, &path) {
-        if is_admin_path(&path) {
-            audit_admin_failure(&state, &auth, &method, &path).await;
-        }
-        return error_response(&error);
-    }
-    let request_access = match crate::authz::for_request(
-        &state,
-        &auth,
-        &parts.headers,
-        is_admin_path(&path),
-    )
-    .await
-    {
-        Ok(access) => access,
-        Err(error) => return error_response(&error),
-    };
     let mut request = Request::from_parts(parts, Body::from(bytes.clone()));
     let is_write = matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
-    if idempotency_key.is_some() && is_secret_issuance_path(&path, &method) {
-        return error_response(&ApiError::InvalidRequest(
-            "Idempotency-Key is not supported on credential issuance routes".to_owned(),
-        ));
-    }
 
     if let Some(key) = idempotency_key.filter(|_| is_write) {
-        if let Err(error) = authorize_idempotent_write(&auth, &path) {
-            if is_admin_path(&path) {
-                audit_admin_failure(&state, &auth, &method, &path).await;
+        if let Err(error) = authorize_idempotent_write(&auth, api) {
+            if is_admin_path(api.path()) {
+                audit_admin_failure(&state, &auth, &method, api.path()).await;
             }
             return error_response(&error);
         }
-        let hash = request_hash(&method, &path, &query, &bytes);
-        let mut transaction = match state
-            .store
-            .lock_idempotency(auth.workspace_id.as_str(), &key, &method, &path)
-            .await
-        {
-            Ok(transaction) => transaction,
-            Err(error) => return error_response(&store_error(error)),
-        };
-        match state
-            .store
-            .load_idempotency(
-                &mut transaction,
-                auth.workspace_id.as_str(),
-                &key,
-                &method,
-                &path,
-            )
-            .await
-        {
-            Ok(Some(record)) => {
-                if let Err(error) = transaction.commit().await {
-                    tracing::warn!(%error, "failed to release idempotency lock");
-                }
-                if record.request_hash == hash {
-                    return stored_response(record.status_code, &record.response_body);
-                }
-                return error_response(&ApiError::Conflict(
-                    "idempotency key reused with a different request".to_owned(),
-                ));
-            }
-            Ok(None) => {}
-            Err(error) => return error_response(&store_error(error)),
-        }
-        request.extensions_mut().insert(auth.clone());
-        request.extensions_mut().insert(request_access);
-        let response = next.run(request).await;
-        let status = response.status();
-        if is_admin_path(&path) && !status.is_success() {
-            audit_admin_failure(&state, &auth, &method, &path).await;
-        }
-        if status.as_u16() >= 500 {
-            drop(transaction);
-            return response;
-        }
-        let (response_parts, response_body) = response.into_parts();
-        let response_bytes = match to_bytes(response_body, 16 * 1024 * 1024).await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                tracing::error!(%error, "failed to buffer idempotent response body");
-                drop(transaction);
-                return error_response(&ApiError::Api(
-                    "idempotent response could not be stored".to_owned(),
-                ));
-            }
-        };
-        let json = match serde_json::from_slice::<Value>(&response_bytes) {
-            Ok(json) => json,
-            Err(error) => {
-                tracing::error!(%error, "idempotent response body is not JSON");
-                drop(transaction);
-                return error_response(&ApiError::Api(
-                    "idempotent response could not be stored".to_owned(),
-                ));
-            }
-        };
-        if let Err(error) = state
-            .store
-            .store_idempotency(
-                &mut transaction,
-                auth.workspace_id.as_str(),
-                &key,
-                &method,
-                &path,
-                &hash,
-                status.as_u16(),
-                &json,
-            )
-            .await
-        {
-            tracing::error!(%error, "failed to persist idempotent response");
-            drop(transaction);
-            return error_response(&ApiError::Api(
-                "failed to persist idempotent response".to_owned(),
-            ));
-        }
-        if let Err(error) = transaction.commit().await {
-            tracing::error!(%error, "failed to commit idempotency record");
-            return error_response(&ApiError::Api(
-                "failed to commit idempotent response".to_owned(),
-            ));
-        }
-        return Response::from_parts(response_parts, Body::from(response_bytes));
+        return idempotent_write(
+            state,
+            auth,
+            request_access,
+            request,
+            next,
+            key,
+            method,
+            api.path(),
+            query,
+            bytes,
+        )
+        .await;
     }
 
     let audit_auth = auth.clone();
     request.extensions_mut().insert(auth);
     request.extensions_mut().insert(request_access);
     let response = next.run(request).await;
-    if is_admin_path(&path) && !response.status().is_success() {
-        audit_admin_failure(&state, &audit_auth, &method, &path).await;
+    if is_admin_path(api.path()) && !response.status().is_success() {
+        audit_admin_failure(&state, &audit_auth, &method, api.path()).await;
     }
     response
 }
+#[allow(clippy::too_many_arguments)]
+async fn idempotent_write(
+    state: AppState,
+    auth: AuthContext,
+    request_access: RequestAccess,
+    mut request: Request,
+    next: Next,
+    key: String,
+    method: String,
+    path: &str,
+    query: String,
+    bytes: Bytes,
+) -> Response {
+    let workspace_id = auth.workspace_id.as_str().to_owned();
+    let hash = request_hash(&method, path, &query, &bytes);
+    let mut lease =
+        match claim_idempotent_lease(&state, &workspace_id, &key, &method, path, &hash).await {
+            ClaimAction::Lease(lease) => lease,
+            ClaimAction::Respond(response) => return response,
+        };
+    request.extensions_mut().insert(auth.clone());
+    request.extensions_mut().insert(request_access);
+    let response = lease.drive(next.run(request)).await;
+    let status = response.status();
+    if is_admin_path(path) && !status.is_success() {
+        audit_admin_failure(&state, &auth, &method, path).await;
+    }
+    if status.as_u16() >= 500 {
+        discard_lease(lease).await;
+        return response;
+    }
+    let buffered = match buffer_json_response(response).await {
+        Ok(buffered) => buffered,
+        Err(error) => {
+            discard_lease(lease).await;
+            return error_response(&error);
+        }
+    };
+    finalize_idempotent_response(&mut lease, &hash, status, buffered).await
+}
+
+enum ClaimAction {
+    Lease(IdempotencyLease),
+    Respond(Response),
+}
+
+async fn claim_idempotent_lease(
+    state: &AppState,
+    workspace_id: &str,
+    key: &str,
+    method: &str,
+    path: &str,
+    hash: &[u8],
+) -> ClaimAction {
+    match state
+        .store
+        .claim_idempotency(workspace_id, key, method, path, hash)
+        .await
+    {
+        Ok(IdempotencyClaim::Replay(record)) => {
+            ClaimAction::Respond(stored_response(record.status_code, &record.response_body))
+        }
+        Ok(IdempotencyClaim::Mismatch) => ClaimAction::Respond(error_response(
+            &ApiError::Conflict("idempotency key reused with a different request".to_owned()),
+        )),
+        Ok(IdempotencyClaim::Claimed(lease)) => ClaimAction::Lease(lease),
+        Err(error) => ClaimAction::Respond(error_response(&store_error(error))),
+    }
+}
+
+struct BufferedJsonResponse {
+    parts: axum::http::response::Parts,
+    bytes: Bytes,
+    json: Value,
+}
+
+async fn buffer_json_response(response: Response) -> Result<BufferedJsonResponse, ApiError> {
+    let (parts, body) = response.into_parts();
+    let bytes = to_bytes(body, 16 * 1024 * 1024).await.map_err(|error| {
+        tracing::error!(%error, "failed to buffer idempotent response body");
+        ApiError::Api("idempotent response could not be stored".to_owned())
+    })?;
+    let json = serde_json::from_slice::<Value>(&bytes).map_err(|error| {
+        tracing::error!(%error, "idempotent response body is not JSON");
+        ApiError::Api("idempotent response could not be stored".to_owned())
+    })?;
+    Ok(BufferedJsonResponse { parts, bytes, json })
+}
+
+async fn finalize_idempotent_response(
+    lease: &mut IdempotencyLease,
+    hash: &[u8],
+    status: StatusCode,
+    buffered: BufferedJsonResponse,
+) -> Response {
+    match lease.finalize(hash, status.as_u16(), &buffered.json).await {
+        Ok(true) => Response::from_parts(buffered.parts, Body::from(buffered.bytes)),
+        Ok(false) => {
+            tracing::error!("idempotency claim was lost before the response was stored");
+            error_response(&ApiError::Api(
+                "failed to persist idempotent response".to_owned(),
+            ))
+        }
+        Err(error) => {
+            tracing::error!(%error, "failed to persist idempotent response");
+            error_response(&ApiError::Api(
+                "failed to persist idempotent response".to_owned(),
+            ))
+        }
+    }
+}
+
+async fn discard_lease(lease: IdempotencyLease) {
+    match lease.release().await {
+        Ok(true) => {}
+        Ok(false) => tracing::warn!("idempotency claim was no longer owned when releasing"),
+        Err(error) => tracing::warn!(%error, "failed to release idempotency claim"),
+    }
+}
+
 fn stored_response(status_code: i16, body: &Value) -> Response {
     let status = u16::try_from(status_code)
         .ok()

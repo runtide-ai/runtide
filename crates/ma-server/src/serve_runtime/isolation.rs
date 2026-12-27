@@ -7,20 +7,40 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ma_domain::authorization::IsolationProfile;
-use ma_server::config::Config;
-use ma_server::isolation::{IsolationGuard, IsolationObservation};
 use ma_store::isolation::{IsolationStartup, IsolationStartupAction};
 use ma_store::{Store, StoreError};
+use thiserror::Error;
+
+use crate::config::Config;
+use crate::isolation::{IsolationGuard, IsolationObservation};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const MARKER_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Errors returned while reconciling the durable isolation profile marker at startup.
+#[derive(Debug, Error)]
+pub enum IsolationError {
+    /// The local isolation profile is weaker than the durable marker and relaxation was not allowed.
+    #[error(
+        "refusing to start: local isolation profile {local} is weaker than the database marker {marker}; restart with a matching profile or the explicit --allow-isolation-profile-relaxation flag for an intentional downgrade"
+    )]
+    Regression {
+        /// Local profile configured for this process.
+        local: IsolationProfile,
+        /// Durable marker recorded in the database.
+        marker: IsolationProfile,
+    },
+    /// Initializing the isolation profile marker failed.
+    #[error("initialize deployment isolation profile marker: {0}")]
+    Store(#[from] StoreError),
+}
 
 /// Reconciles the startup marker and emits its operational log.
 pub(super) async fn reconcile_startup(
     store: &Store,
     config: &Config,
     allow_relaxation: bool,
-) -> anyhow::Result<()> {
+) -> Result<(), IsolationError> {
     reconcile_startup_with(
         allow_relaxation,
         store.initialize_isolation_profile(config.http.isolation_profile, allow_relaxation),
@@ -28,10 +48,11 @@ pub(super) async fn reconcile_startup(
     .await
 }
 
-pub(crate) async fn reconcile_startup_with<Fut>(
+/// Reconciles the startup marker supplied by `initialize` and emits its operational log.
+pub async fn reconcile_startup_with<Fut>(
     allow_relaxation: bool,
     initialize: Fut,
-) -> anyhow::Result<()>
+) -> Result<(), IsolationError>
 where
     Fut: Future<Output = Result<IsolationStartup, StoreError>>,
 {
@@ -42,10 +63,10 @@ where
 
 /// Reconciles the startup marker, returning a clear error when relaxing
 /// requires the explicit flag.
-pub(crate) async fn initialize_marker<Fut>(
+pub async fn initialize_marker<Fut>(
     allow_relaxation: bool,
     initialize: Fut,
-) -> anyhow::Result<IsolationStartup>
+) -> Result<IsolationStartup, IsolationError>
 where
     Fut: Future<Output = Result<IsolationStartup, StoreError>>,
 {
@@ -59,13 +80,9 @@ where
                 reason = "local_profile_weaker_than_database_marker",
                 "refusing to start: isolation profile is weaker than the database marker"
             );
-            Err(anyhow::anyhow!(
-                "refusing to start: local isolation profile {local} is weaker than the database marker {marker}; restart with a matching profile or the explicit --allow-isolation-profile-relaxation flag for an intentional downgrade"
-            ))
+            Err(IsolationError::Regression { local, marker })
         }
-        Err(error) => {
-            Err(anyhow::Error::new(error).context("initialize deployment isolation profile marker"))
-        }
+        Err(error) => Err(IsolationError::Store(error)),
     }
 }
 
@@ -125,7 +142,7 @@ pub(super) async fn run_heartbeat(
 }
 
 /// Reads the marker with `read_marker` until shutdown and feeds the guard.
-pub(crate) async fn run_heartbeat_loop<R, Fut>(
+pub async fn run_heartbeat_loop<R, Fut>(
     guard: Arc<IsolationGuard>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     interval: Duration,

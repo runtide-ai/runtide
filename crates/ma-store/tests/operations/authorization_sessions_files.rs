@@ -9,9 +9,9 @@ use ma_domain::authorization::{
 use ma_domain::identity::Role;
 use ma_store::Store;
 use ma_store::authorization::{ResourceTarget, push_access_scope, push_resource_id_filter};
-use ma_store::resource_access::ResourceAccess;
 use sqlx::{Postgres, QueryBuilder};
 
+use super::authorization_fixtures;
 use super::connect_migrated;
 use super::support::db::{create_temp_database, database_url, drop_temp_database, unique};
 
@@ -303,15 +303,7 @@ async fn compiled_session_and_file_scopes_use_expected_indexes() {
 }
 
 fn subject_context(workspace_id: &str) -> SubjectContext {
-    let primary = Subject::principal("prin_alice");
-    SubjectContext {
-        workspace_id: workspace_id.to_owned(),
-        primary: primary.clone(),
-        effective_subjects: vec![primary, Subject::workspace_members(workspace_id)],
-        workspace_role: Role::Developer,
-        scopes: Role::Developer.scopes().into(),
-        break_glass: None,
-    }
+    authorization_fixtures::subject_context(workspace_id, "prin_alice", Role::Developer, true, None)
 }
 
 #[tokio::test]
@@ -327,13 +319,13 @@ async fn authorized_point_reads_follow_grants_and_revocation_without_caching() {
             credential: ma_domain::authorization::CredentialKind::HumanBoundKey,
             request_id: Some("req_point_test".to_owned()),
         };
-        let access = ResourceAccess {
-            subject: &subject,
-            context: &context,
-            profile: ma_domain::authorization::IsolationProfile::OwnerScoped,
-            actor: "api_key:key_test",
-            user_id: Some("usr_test"),
-        };
+        let access = authorization_fixtures::access(
+            &subject,
+            &context,
+            ma_domain::authorization::IsolationProfile::OwnerScoped,
+            "api_key:key_test",
+            Some("usr_test"),
+        );
         store
             .authorized_get_session(&access, "sesn_plan_1")
             .await

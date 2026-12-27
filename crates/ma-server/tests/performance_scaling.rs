@@ -18,7 +18,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::Bytes;
 use axum::http::StatusCode;
-use common::{Auth, KMS_KEY, SetupOptions, TestContext};
+use common::{Auth, KMS_KEY, SetupOptions, TestContext, key_send};
 use ma_server::AppState;
 use ma_server::build_router;
 use ma_server::session_fanout::SessionEventFanout;
@@ -112,18 +112,8 @@ impl Replicas {
     }
 }
 
-async fn send(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    key: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    common::send(router, method, uri, Auth::ApiKey(key), body, &[]).await
-}
-
 async fn create_session(router: &Router, key: &str) -> String {
-    let (status, agent) = send(
+    let (status, agent) = key_send(
         router,
         "POST",
         "/v1/agents",
@@ -134,7 +124,7 @@ async fn create_session(router: &Router, key: &str) -> String {
     assert_eq!(status, StatusCode::OK, "{agent}");
     let agent_id = agent["id"].as_str().expect("agent id").to_owned();
 
-    let (status, environment) = send(
+    let (status, environment) = key_send(
         router,
         "POST",
         "/v1/environments",
@@ -145,7 +135,7 @@ async fn create_session(router: &Router, key: &str) -> String {
     assert_eq!(status, StatusCode::OK, "{environment}");
     let environment_id = environment["id"].as_str().expect("env id").to_owned();
 
-    let (status, session) = send(
+    let (status, session) = key_send(
         router,
         "POST",
         "/v1/sessions",
@@ -168,7 +158,7 @@ async fn append_events(router: &Router, key: &str, session_id: &str, events: &[(
             }))
             .collect::<Vec<_>>()
     });
-    let (status, response) = send(
+    let (status, response) = key_send(
         router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),

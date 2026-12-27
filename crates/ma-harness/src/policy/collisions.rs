@@ -11,7 +11,7 @@ use serde_json::{Map, Value};
 use crate::HarnessError;
 
 use super::ToolCatalog;
-use super::multiagent::{DELEGATE_TO_AGENT_TOOL, is_delegation_tool_name};
+use super::multiagent::is_orchestration_tool_name;
 
 impl ToolCatalog {
     /// Validates an agent snapshot's `tools` entries for duplicate toolsets,
@@ -74,10 +74,10 @@ impl ToolCatalog {
                             "tools[{index}].name {name:?} conflicts with built-in tool {name:?}"
                         )));
                     }
-                    if is_delegation_tool_name(name) {
+                    if is_orchestration_tool_name(name) {
                         return Err(invalid(format!(
-                            "tools[{index}].name {name:?} conflicts with reserved coordinator \
-                             tool {DELEGATE_TO_AGENT_TOOL:?}"
+                            "tools[{index}].name {name:?} conflicts with reserved orchestration \
+                             tool {name:?}"
                         )));
                     }
                     if is_mcp_meta_tool_name(name) {
@@ -135,18 +135,18 @@ fn validate_mcp_reserved_config_names(
         let Some(name) = config.get("name").and_then(Value::as_str) else {
             continue;
         };
-        if is_delegation_tool_name(name) {
+        if is_orchestration_tool_name(name) {
             return Err(invalid(format!(
                 "tools[{tool_index}].configs[{config_index}].name {name:?} for mcp_server_name \
-                 {server:?} conflicts with reserved coordinator tool {DELEGATE_TO_AGENT_TOOL:?}"
+                 {server:?} conflicts with reserved orchestration tool {name:?}"
             )));
         }
         let flattened = format!("{server}_{name}");
-        if is_delegation_tool_name(&flattened) {
+        if is_orchestration_tool_name(&flattened) {
             return Err(invalid(format!(
                 "tools[{tool_index}].configs[{config_index}].name {name:?} for mcp_server_name \
-                 {server:?} flattens to {flattened:?}, which conflicts with the reserved \
-                 coordinator tool"
+                 {server:?} flattens to {flattened:?}, which conflicts with a reserved \
+                 orchestration tool"
             )));
         }
         if is_mcp_meta_tool_name(name) {

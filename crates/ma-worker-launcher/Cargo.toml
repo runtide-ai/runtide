@@ -20,6 +20,7 @@ path = "src/main.rs"
 [dependencies]
 ma-api = { path = "../ma-api", version = "0.1.0" }
 ma-domain = { path = "../ma-domain", version = "0.1.0" }
+ma-probe = { path = "../ma-probe", version = "0.1.0" }
 ma-tls = { path = "../ma-tls", version = "0.1.0" }
 anyhow.workspace = true
 async-trait.workspace = true

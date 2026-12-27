@@ -20,7 +20,7 @@ use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::error::ApiResult;
-use crate::session_fanout::SessionEventFrame;
+use crate::session_fanout::{SessionEventFrame, SessionSubscription};
 use crate::state::{AppState, ShutdownSignal};
 
 mod fence;
@@ -38,11 +38,7 @@ type EventSender = mpsc::Sender<Result<Bytes, std::io::Error>>;
 /// healthy the shared session pump owns catch-up and subscribers rely on
 /// broadcast frames (plus authoritative replay on connect, lag, and gaps).
 fn fallback_poll_interval(notifications_active: bool) -> Option<Duration> {
-    if notifications_active {
-        None
-    } else {
-        Some(FALLBACK_POLL_INTERVAL)
-    }
+    (!notifications_active).then_some(FALLBACK_POLL_INTERVAL)
 }
 
 /// Collects the requested `event_deltas[]` preview event types from a stream query.
@@ -55,13 +51,6 @@ pub(crate) fn requested_event_deltas(query: &[(String, String)]) -> BTreeSet<Str
 }
 
 fn send_preview(tx: &EventSender, preview: &SessionPreviewFrame) -> bool {
-    if tx.is_closed() {
-        return false;
-    }
-    if tx.capacity() == 0 {
-        tracing::debug!("dropped SSE preview frame for slow subscriber");
-        return true;
-    }
     match tx.try_send(Ok(preview.frame.clone())) {
         Ok(()) => true,
         Err(TrySendError::Full(_)) => {
@@ -167,12 +156,9 @@ fn preview_matches_stream(
     primary_view: bool,
     target_thread: Option<&str>,
 ) -> bool {
-    match target_thread {
-        None => true,
-        Some(target) => {
-            preview_thread_id == Some(target) || (primary_view && preview_thread_id.is_none())
-        }
-    }
+    target_thread.is_none_or(|target| {
+        preview_thread_id == Some(target) || (primary_view && preview_thread_id.is_none())
+    })
 }
 
 async fn next_preview(
@@ -336,7 +322,7 @@ pub(crate) async fn stream_response_ready(
     requested_event_deltas: BTreeSet<String>,
     shutdown: ShutdownSignal,
 ) -> ApiResult<Response> {
-    let session_events = state
+    let session_subscription = state
         .session_fanout
         .subscribe(&workspace_id, &session_id)
         .await
@@ -362,7 +348,7 @@ pub(crate) async fn stream_response_ready(
             after_seq,
             fence,
             requested_event_deltas,
-            session_events,
+            session_subscription,
             previews,
             tx,
             shutdown,
@@ -398,19 +384,34 @@ async fn run_stream(
     after_seq: i64,
     fence: Option<SessionFence>,
     requested_event_deltas: BTreeSet<String>,
-    mut session_events: Option<broadcast::Receiver<SessionEventFrame>>,
+    session_subscription: Option<SessionSubscription>,
     mut previews: Option<SessionPreviewSubscription>,
     tx: EventSender,
     mut shutdown: ShutdownSignal,
 ) {
     let mut filter = PreviewFilter::new(requested_event_deltas);
-    let mut cursor = after_seq;
-    let mut seen_seq = after_seq;
-    let primary_thread_id = state
-        .store
-        .session_primary_thread_id(&workspace_id, &session_id)
-        .await
-        .ok();
+    let (mut cursor, mut seen_seq) = (after_seq, after_seq);
+    let (primary_thread_id, initially_terminated, mut session_events) = match session_subscription {
+        Some(subscription) => (
+            Some(subscription.primary_thread_id),
+            subscription.terminated,
+            Some(subscription.receiver),
+        ),
+        None => (
+            state
+                .store
+                .session_primary_thread_id(&workspace_id, &session_id)
+                .await
+                .ok(),
+            state
+                .store
+                .get_session(&workspace_id, &session_id)
+                .await
+                .map(|session| session.status == "terminated")
+                .unwrap_or(false),
+            None,
+        ),
+    };
     let primary_view = match (thread_id.as_deref(), primary_thread_id.as_deref()) {
         (None, _) => true,
         (Some(tid), Some(primary)) => tid == primary,
@@ -421,13 +422,6 @@ async fn run_stream(
     } else {
         thread_id.as_deref()
     };
-    let initially_terminated = state
-        .store
-        .get_session(&workspace_id, &session_id)
-        .await
-        .map(|session| session.status == "terminated")
-        .unwrap_or(false);
-
     let mut fence_watch = match fence.as_ref() {
         Some(fence) => match FenceWatch::acquire(&state, fence).await {
             Some(watch) => watch,
@@ -435,7 +429,6 @@ async fn run_stream(
         },
         None => FenceWatch::inactive(),
     };
-
     let now = Instant::now();
     let mut next_keepalive_at = now + KEEPALIVE_INTERVAL;
     let mut next_poll_at =
@@ -577,8 +570,8 @@ async fn run_stream(
                             .subscribe(&workspace_id, &session_id)
                             .await
                         {
-                            Ok(receiver) => {
-                                session_events = Some(receiver);
+                            Ok(subscription) => {
+                                session_events = Some(subscription.receiver);
                                 next_poll_at = None;
                             }
                             Err(error) => {

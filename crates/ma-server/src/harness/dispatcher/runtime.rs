@@ -74,6 +74,7 @@ pub(super) fn reap_finished(tasks: &mut JoinSet<()>) {
 pub(super) async fn claim_once<B: DispatcherBackend>(
     backend: &B,
     semaphore: &Arc<Semaphore>,
+    max_batch: usize,
     workspace: Option<&str>,
     tasks: &mut JoinSet<()>,
 ) -> DrainDecision {
@@ -81,7 +82,7 @@ pub(super) async fn claim_once<B: DispatcherBackend>(
     if available == 0 {
         return DrainDecision::NeedCapacity;
     }
-    let Some(permits) = acquire_permits(semaphore, available.min(batch_cap())) else {
+    let Some(permits) = acquire_permits(semaphore, available.min(max_batch)) else {
         return DrainDecision::NeedCapacity;
     };
     let requested = permits.len();
@@ -166,8 +167,9 @@ pub(super) async fn drain_tasks(tasks: &mut JoinSet<()>, grace: Duration) {
     }
 }
 
-fn batch_cap() -> usize {
-    usize::try_from(ma_store::harness::CLAIM_BATCH_MAX).unwrap_or(32)
+pub(super) fn effective_batch_cap(configured: usize) -> usize {
+    let store_cap = usize::try_from(ma_store::harness::CLAIM_BATCH_MAX).unwrap_or(256);
+    configured.clamp(1, store_cap)
 }
 
 fn log_join(result: Option<Result<(), tokio::task::JoinError>>) {

@@ -54,7 +54,7 @@ async fn sessions_list_rejects_malformed_query_parameters_with_typed_envelopes()
         ("sort=newest", "unknown query parameter"),
         ("statuses%5B0%5D=idle", "unknown query parameter"),
     ] {
-        let (status, body) = send(
+        let (status, body) = key_send(
             &router,
             "GET",
             &format!("/v1/sessions?beta=true&{query}"),
@@ -84,7 +84,7 @@ async fn sessions_list_rejects_malformed_query_parameters_with_typed_envelopes()
         "beta=true",
     ] {
         let (status, body) =
-            send(&router, "GET", &format!("/v1/sessions?{query}"), &key, None).await;
+            key_send(&router, "GET", &format!("/v1/sessions?{query}"), &key, None).await;
         assert_eq!(status, StatusCode::OK, "{query}: {body}");
     }
 }
@@ -94,7 +94,7 @@ async fn sessions_list_filters_by_status_archival_agent_and_window() {
     let (router, store, workspace, key) = setup().await;
     let (agent_id, environment_id) = create_agent_and_environment(&router, &key).await;
 
-    let (status, memory_store) = send(
+    let (status, memory_store) = key_send(
         &router,
         "POST",
         "/v1/memory_stores",
@@ -108,7 +108,7 @@ async fn sessions_list_filters_by_status_archival_agent_and_window() {
         .expect("memory store id")
         .to_owned();
 
-    let (status, mounted) = send(
+    let (status, mounted) = key_send(
         &router,
         "POST",
         "/v1/sessions",
@@ -126,7 +126,7 @@ async fn sessions_list_filters_by_status_archival_agent_and_window() {
 
     let idle_id = create_session(&router, &key, &agent_id, &environment_id).await;
     let archived_id = create_session(&router, &key, &agent_id, &environment_id).await;
-    let (status, _) = send(
+    let (status, _) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{archived_id}/archive"),
@@ -140,7 +140,7 @@ async fn sessions_list_filters_by_status_archival_agent_and_window() {
         .await
         .expect("terminate");
 
-    let (status, listed) = send(
+    let (status, listed) = key_send(
         &router,
         "GET",
         "/v1/sessions?beta=true&include_archived=true",
@@ -152,13 +152,13 @@ async fn sessions_list_filters_by_status_archival_agent_and_window() {
     assert_eq!(ids(&listed).len(), 3, "{listed}");
 
     let (status, without_archived) =
-        send(&router, "GET", "/v1/sessions?beta=true", &key, None).await;
+        key_send(&router, "GET", "/v1/sessions?beta=true", &key, None).await;
     assert_eq!(status, StatusCode::OK, "{without_archived}");
     let visible = ids(&without_archived);
     assert_eq!(visible.len(), 2, "{without_archived}");
     assert!(!visible.contains(&archived_id), "{without_archived}");
 
-    let (status, terminated) = send(
+    let (status, terminated) = key_send(
         &router,
         "GET",
         "/v1/sessions?beta=true&statuses%5B%5D=terminated",
@@ -169,7 +169,7 @@ async fn sessions_list_filters_by_status_archival_agent_and_window() {
     assert_eq!(status, StatusCode::OK, "{terminated}");
     assert_eq!(ids(&terminated), vec![idle_id.clone()], "{terminated}");
 
-    let (status, idle_only) = send(
+    let (status, idle_only) = key_send(
         &router,
         "GET",
         "/v1/sessions?beta=true&statuses%5B%5D=idle",
@@ -182,7 +182,7 @@ async fn sessions_list_filters_by_status_archival_agent_and_window() {
     assert!(idle_ids.contains(&mounted_id), "{idle_only}");
     assert!(!idle_ids.contains(&idle_id), "{idle_only}");
 
-    let (status, by_agent) = send(
+    let (status, by_agent) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions?beta=true&agent_id={agent_id}"),
@@ -193,7 +193,7 @@ async fn sessions_list_filters_by_status_archival_agent_and_window() {
     assert_eq!(status, StatusCode::OK, "{by_agent}");
     assert_eq!(ids(&by_agent).len(), 2, "{by_agent}");
 
-    let (status, unknown_agent) = send(
+    let (status, unknown_agent) = key_send(
         &router,
         "GET",
         "/v1/sessions?beta=true&agent_id=agent_000000000000000000000000",
@@ -204,7 +204,7 @@ async fn sessions_list_filters_by_status_archival_agent_and_window() {
     assert_eq!(status, StatusCode::OK, "{unknown_agent}");
     assert_eq!(ids(&unknown_agent), Vec::<String>::new(), "{unknown_agent}");
 
-    let (status, by_store) = send(
+    let (status, by_store) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions?beta=true&memory_store_id={memory_store_id}"),
@@ -216,7 +216,7 @@ async fn sessions_list_filters_by_status_archival_agent_and_window() {
     assert_eq!(ids(&by_store), vec![mounted_id.clone()], "{by_store}");
 
     // A pinned agent version filter only matches sessions that snapshotted it.
-    let (status, bumped) = send(
+    let (status, bumped) = key_send(
         &router,
         "POST",
         &format!("/v1/agents/{agent_id}"),
@@ -226,7 +226,7 @@ async fn sessions_list_filters_by_status_archival_agent_and_window() {
     .await;
     assert_eq!(status, StatusCode::OK, "{bumped}");
     let version_two_id = create_session(&router, &key, &agent_id, &environment_id).await;
-    let (status, v1_only) = send(
+    let (status, v1_only) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions?beta=true&agent_id={agent_id}&agent_version=1"),
@@ -238,7 +238,7 @@ async fn sessions_list_filters_by_status_archival_agent_and_window() {
     let v1_ids = ids(&v1_only);
     assert!(v1_ids.contains(&mounted_id), "{v1_only}");
     assert!(!v1_ids.contains(&version_two_id), "{v1_only}");
-    let (status, v2_only) = send(
+    let (status, v2_only) = key_send(
         &router,
         "GET",
         "/v1/sessions?beta=true&agent_version=2",
@@ -250,7 +250,7 @@ async fn sessions_list_filters_by_status_archival_agent_and_window() {
     assert_eq!(ids(&v2_only), vec![version_two_id.clone()], "{v2_only}");
 
     // Created-at windows are half-open bounds on the session row.
-    let (status, future) = send(
+    let (status, future) = key_send(
         &router,
         "GET",
         "/v1/sessions?beta=true&created_at%5Bgte%5D=2999-01-01T00:00:00Z",
@@ -260,7 +260,7 @@ async fn sessions_list_filters_by_status_archival_agent_and_window() {
     .await;
     assert_eq!(status, StatusCode::OK, "{future}");
     assert_eq!(ids(&future), Vec::<String>::new(), "{future}");
-    let (status, windowed) = send(
+    let (status, windowed) = key_send(
         &router,
         "GET",
         "/v1/sessions?beta=true&include_archived=true&created_at%5Bgte%5D=2000-01-01T00:00:00Z&created_at%5Blt%5D=2999-01-01T00:00:00Z",
@@ -299,7 +299,7 @@ async fn sessions_list_orders_and_pages_through_opaque_cursors() {
         let mut seen = Vec::new();
         let mut uri = format!("/v1/sessions?beta=true&order={order}&limit=1");
         loop {
-            let (status, page) = send(&router, "GET", &uri, &key, None).await;
+            let (status, page) = key_send(&router, "GET", &uri, &key, None).await;
             assert_eq!(status, StatusCode::OK, "{uri}: {page}");
             seen.extend(ids(&page));
             let Some(next) = page["next_page"].as_str() else {
@@ -313,7 +313,7 @@ async fn sessions_list_orders_and_pages_through_opaque_cursors() {
     }
 
     // An out-of-range limit is clamped to the documented maximum page size.
-    let (status, clamped) = send(
+    let (status, clamped) = key_send(
         &router,
         "GET",
         "/v1/sessions?beta=true&limit=5000",
@@ -330,7 +330,7 @@ async fn session_sublists_reject_malformed_query_parameters() {
     let (router, _store, _workspace, key) = setup().await;
     let (agent_id, environment_id) = create_agent_and_environment(&router, &key).await;
     let session_id = create_session(&router, &key, &agent_id, &environment_id).await;
-    let (status, thread_page) = send(
+    let (status, thread_page) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/threads?beta=true"),
@@ -357,7 +357,8 @@ async fn session_sublists_reject_malformed_query_parameters() {
             ("page=%2A%2Anot-base64%2A%2A", "invalid page cursor"),
             ("offset=10", "unknown query parameter"),
         ] {
-            let (status, body) = send(&router, "GET", &format!("{base}?{query}"), &key, None).await;
+            let (status, body) =
+                key_send(&router, "GET", &format!("{base}?{query}"), &key, None).await;
             common::assert_error(
                 status,
                 StatusCode::BAD_REQUEST,
@@ -373,7 +374,7 @@ async fn session_sublists_reject_malformed_query_parameters() {
         ("order=sideways", "order must be asc or desc"),
         ("created_at%5Bgte%5D=soon", "invalid timestamp"),
     ] {
-        let (status, body) = send(
+        let (status, body) = key_send(
             &router,
             "GET",
             &format!("/v1/sessions/{session_id}/events?{query}"),
@@ -392,7 +393,8 @@ async fn session_sublists_reject_malformed_query_parameters() {
             format!("/v1/sessions/{session_id}/threads"),
             format!("/v1/sessions/{session_id}/resources"),
         ] {
-            let (status, body) = send(&router, "GET", &format!("{base}?{query}"), &key, None).await;
+            let (status, body) =
+                key_send(&router, "GET", &format!("{base}?{query}"), &key, None).await;
             common::assert_error(
                 status,
                 StatusCode::BAD_REQUEST,
@@ -404,7 +406,7 @@ async fn session_sublists_reject_malformed_query_parameters() {
     }
 
     // Thread event cursors are sequence numbers, so a decodable non-number is rejected.
-    let (status, body) = send(
+    let (status, body) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/threads/{thread_id}/events?page=bm90LWEtbnVtYmVy"),
@@ -420,7 +422,7 @@ async fn session_sublists_reject_malformed_query_parameters() {
         "invalid page cursor",
     );
     // Empty cursors mean "from the start" rather than an error.
-    let (status, body) = send(
+    let (status, body) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events?page="),
@@ -432,7 +434,7 @@ async fn session_sublists_reject_malformed_query_parameters() {
 
     // Event filters return only matching rows, so a bad filter value cannot be
     // confused with an empty result set.
-    let (status, appended) = send(
+    let (status, appended) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -449,7 +451,7 @@ async fn session_sublists_reject_malformed_query_parameters() {
         2,
         "{appended}"
     );
-    let (status, filtered) = send(
+    let (status, filtered) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events?types%5B%5D=user.interrupt&limit=1"),
@@ -461,7 +463,7 @@ async fn session_sublists_reject_malformed_query_parameters() {
     assert_eq!(filtered["data"].as_array().expect("data").len(), 1);
     assert!(filtered["next_page"].is_string(), "{filtered}");
     let next = filtered["next_page"].as_str().expect("next_page");
-    let (status, second_page) = send(
+    let (status, second_page) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events?types%5B%5D=user.interrupt&limit=1&page={next}"),
@@ -482,7 +484,7 @@ async fn session_sublists_reject_malformed_query_parameters() {
 
     // Resource listing pages over attached resources with the same cursor shape.
     for label in ["alpha", "beta"] {
-        let (status, store_body) = send(
+        let (status, store_body) = key_send(
             &router,
             "POST",
             "/v1/memory_stores",
@@ -491,7 +493,7 @@ async fn session_sublists_reject_malformed_query_parameters() {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{store_body}");
-        let (status, attached) = send(
+        let (status, attached) = key_send(
             &router,
             "POST",
             &format!("/v1/sessions/{session_id}/resources"),
@@ -504,7 +506,7 @@ async fn session_sublists_reject_malformed_query_parameters() {
         .await;
         assert_eq!(status, StatusCode::OK, "{attached}");
     }
-    let (status, first) = send(
+    let (status, first) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/resources?limit=1"),
@@ -515,7 +517,7 @@ async fn session_sublists_reject_malformed_query_parameters() {
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_eq!(first["data"].as_array().expect("data").len(), 1, "{first}");
     let resource_next = first["next_page"].as_str().expect("next_page").to_owned();
-    let (status, second) = send(
+    let (status, second) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/resources?limit=1&page={resource_next}"),
@@ -535,7 +537,7 @@ async fn session_sublists_reject_malformed_query_parameters() {
     );
 
     // The session stays queryable after the cursor walks.
-    let (status, session) = send(
+    let (status, session) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}"),
@@ -557,7 +559,7 @@ async fn session_updates_are_workspace_isolated() {
     let (router_a, _store_a, _workspace_a, key_a) = setup().await;
     let (router_b, _store_b, _workspace_b, key_b) = setup().await;
     let (agent_id, environment_id) = create_agent_and_environment(&router_a, &key_a).await;
-    let (status, session) = send(
+    let (status, session) = key_send(
         &router_a,
         "POST",
         "/v1/sessions",
@@ -568,7 +570,7 @@ async fn session_updates_are_workspace_isolated() {
     assert_eq!(status, StatusCode::OK, "{session}");
     let session_id = session["id"].as_str().expect("session id").to_owned();
 
-    let (status, response) = send(
+    let (status, response) = key_send(
         &router_b,
         "POST",
         &format!("/v1/sessions/{session_id}"),
@@ -577,7 +579,7 @@ async fn session_updates_are_workspace_isolated() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
-    let (status, hidden_events) = send(
+    let (status, hidden_events) = key_send(
         &router_b,
         "GET",
         &format!("/v1/sessions/{session_id}/events?types%5B%5D=session.updated"),
@@ -586,7 +588,7 @@ async fn session_updates_are_workspace_isolated() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{hidden_events}");
-    let (status, updated_events) = send(
+    let (status, updated_events) = key_send(
         &router_a,
         "GET",
         &format!("/v1/sessions/{session_id}/events?types%5B%5D=session.updated"),
@@ -599,7 +601,7 @@ async fn session_updates_are_workspace_isolated() {
         updated_events["data"].as_array().expect("data").is_empty(),
         "{updated_events}"
     );
-    let (status, current) = send(
+    let (status, current) = key_send(
         &router_a,
         "GET",
         &format!("/v1/sessions/{session_id}"),

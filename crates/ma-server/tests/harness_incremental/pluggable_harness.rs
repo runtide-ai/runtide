@@ -609,7 +609,7 @@ async fn pluggable_harness_execution_rejects_multiagent_and_unsupported_capabili
         Some(json!({
             "name": "multi-agent",
             "model": "claude-sonnet-4-6",
-            "multiagent": {"type": "coordinator", "agents": [{"type": "self"}]}
+            "multiagent": {"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [{"type": "self"}]}, "workflows": {"type": "disabled"}}
         })),
         &[],
     )

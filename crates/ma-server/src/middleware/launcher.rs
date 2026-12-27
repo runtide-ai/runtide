@@ -16,54 +16,10 @@ pub(crate) use ma_domain::worker_launch::{
 
 use super::response::apply_no_store;
 use crate::error::error_response;
+use crate::launcher_operations::{
+    LauncherOperation, LauncherOperationMatch, match_launcher_operation,
+};
 use crate::state::AppState;
-
-/// Closed set of internal launcher operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LauncherOperation {
-    Claims,
-    Reports,
-    Credentials,
-    Snapshot,
-}
-
-impl LauncherOperation {
-    /// Stable operation label used in metrics and logs.
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Claims => "claims",
-            Self::Reports => "reports",
-            Self::Credentials => "credentials",
-            Self::Snapshot => "snapshot",
-        }
-    }
-
-    /// Whether this operation requires `Content-Type: application/json`.
-    pub(crate) const fn requires_json(self) -> bool {
-        !matches!(self, Self::Snapshot)
-    }
-
-    /// Matches only the four closed method/path pairs.
-    pub(crate) fn from_request(method: &str, path: &str) -> Option<Self> {
-        let rest = path.strip_prefix("/internal/launcher/")?;
-        let mut segments = rest.split('/');
-        let first = segments.next()?;
-        let second = segments.next();
-        let third = segments.next();
-        let fourth = segments.next();
-        match (method, first, second, third, fourth) {
-            ("POST", "claims", None, None, None) => Some(Self::Claims),
-            ("POST", "launches", Some(id), Some("reports"), None) if !id.is_empty() => {
-                Some(Self::Reports)
-            }
-            ("POST", "launches", Some(id), Some("credentials"), None) if !id.is_empty() => {
-                Some(Self::Credentials)
-            }
-            ("GET", "snapshot", None, None, None) => Some(Self::Snapshot),
-            _ => None,
-        }
-    }
-}
 
 /// Resolved launcher identity and operation attached to internal requests.
 #[derive(Debug, Clone)]
@@ -88,13 +44,9 @@ fn sanitize_launch_log_id(value: &str) -> Option<String> {
 }
 
 impl LauncherLog {
-    pub(crate) fn from_path(path: &str) -> Self {
-        let launch_request_id = path
-            .strip_prefix("/internal/launcher/launches/")
-            .and_then(|rest| rest.split('/').next())
-            .and_then(sanitize_launch_log_id);
+    pub(crate) fn from_match(matched: &LauncherOperationMatch<'_>) -> Self {
         Self {
-            launch_request_id,
+            launch_request_id: matched.launch_request_id.and_then(sanitize_launch_log_id),
             ..Self::default()
         }
     }
@@ -181,14 +133,16 @@ pub(crate) async fn launcher_pipeline(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let method = request.method().as_str().to_owned();
-    let path = request.uri().path().to_owned();
-    let Some(operation) = LauncherOperation::from_request(&method, &path) else {
-        let mut response = error_response(&ApiError::NotFound("route not found".to_owned()));
-        apply_no_store(&mut response);
-        return response;
+    let (operation, log) = {
+        let Some(matched) =
+            match_launcher_operation(request.method().as_str(), request.uri().path())
+        else {
+            let mut response = error_response(&ApiError::NotFound("route not found".to_owned()));
+            apply_no_store(&mut response);
+            return response;
+        };
+        (matched.operation, LauncherLog::from_match(&matched))
     };
-    let log = LauncherLog::from_path(&path);
     let Some(token) = bearer_token(request.headers()) else {
         return unauthorized(operation, &log);
     };
@@ -224,7 +178,7 @@ pub(crate) async fn launcher_pipeline(
 }
 
 fn unauthorized(operation: LauncherOperation, log: &LauncherLog) -> Response {
-    if operation == LauncherOperation::Claims {
+    if operation == LauncherOperation::claims() {
         crate::metrics::global().record_worker_launch_claim("unauthorized");
     }
     failure(

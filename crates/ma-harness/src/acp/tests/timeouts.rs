@@ -13,11 +13,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use super::driver::{MockHost, step_input, transport_probe_config, user_event};
+use super::support::{MockStdio, mock_script};
 use crate::acp::driver_support::cleanup_stream;
 use crate::acp::{
-    AcpBridgeConfig, AcpBridgeDriver, AcpOpenRequest, AcpPermissionMode, AcpPromptResult,
-    AcpStepEvent, AcpStepStream, AcpTransport, AcpTransportConfig, AcpTransportError, ContentBlock,
-    StdioAcpConfig, StdioAcpTransport, TextContent,
+    AcpBridgeDriver, AcpOpenRequest, AcpPromptResult, AcpStepEvent, AcpStepStream, AcpTransport,
+    AcpTransportError, ContentBlock, TextContent,
 };
 use crate::driver::{DriverStepOutcome, HarnessDriver};
 use crate::model::{FinishDetails, FinishReason};
@@ -30,25 +30,6 @@ fn temp_file(label: &str) -> PathBuf {
         "runtide-acp-timeouts-{}-{serial}-{label}",
         std::process::id()
     ))
-}
-
-fn python_stdio_config(
-    code: &str,
-    env: BTreeMap<String, String>,
-    ephemeral: bool,
-) -> StdioAcpConfig {
-    StdioAcpConfig {
-        command: "/usr/bin/python3".to_owned(),
-        args: vec!["-c".to_owned(), code.to_owned()],
-        env,
-        cwd: "/tmp".to_owned(),
-        permission_mode: AcpPermissionMode::Deny,
-        max_processes: 1,
-        max_sessions_per_process: if ephemeral { 0 } else { 16 },
-        idle_ttl_seconds: 300,
-        ephemeral,
-        shared_trusted_execution_domain: false,
-    }
 }
 
 fn open_request(replay_prompt: Vec<ContentBlock>) -> AcpOpenRequest {
@@ -68,17 +49,7 @@ fn text(value: &str) -> ContentBlock {
 /// One-shot stdio mock that completes the handshake, then floods reverse requests without
 /// reading stdin again so the client's response writes eventually block on a full stdin pipe.
 const NO_STDIN_MOCK: &str = r#"
-import json, os, sys, time
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-def recv():
-    line = sys.stdin.readline()
-    if not line:
-        sys.exit(0)
-    return json.loads(line)
+import time
 
 init = recv()
 send({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}})
@@ -116,17 +87,7 @@ time.sleep(60)
 /// Mock that finishes setup, records a marker file, then stops reading stdin so the large prompt
 /// write blocks on the pipe.
 const STOP_READING_MOCK: &str = r#"
-import json, os, sys, time
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-def recv():
-    line = sys.stdin.readline()
-    if not line:
-        sys.exit(0)
-    return json.loads(line)
+import time
 
 init = recv()
 send({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}})
@@ -192,14 +153,12 @@ async fn timeout_cleanup_kills_child_that_stops_reading_stdin() {
     let pid_file = temp_file("no-stdin.pid");
     let mut env = BTreeMap::new();
     env.insert("PID_FILE".to_owned(), pid_file.display().to_string());
-    let config = AcpBridgeConfig::new(
-        "acp-stdio-timeouts",
-        1,
-        "stdio timeout test driver",
-        AcpTransportConfig::Stdio(python_stdio_config(NO_STDIN_MOCK, env, true)),
-        AcpBridgeConfig::default_capabilities(),
-    )
-    .with_turn_timeout(Duration::from_secs(2));
+    let config = MockStdio::python(&mock_script(NO_STDIN_MOCK))
+        .env(env)
+        .sessions_per_process(0)
+        .ephemeral(true)
+        .bridge("acp-stdio-timeouts", "stdio timeout test driver")
+        .with_turn_timeout(Duration::from_secs(2));
     let driver = AcpBridgeDriver::new(config).expect("build stdio driver");
     let host = MockHost::new();
     let input = step_input(vec![user_event()], Duration::from_secs(2));
@@ -244,7 +203,10 @@ async fn timeout_cleanup_kills_child_that_stops_reading_stdin() {
 
 #[tokio::test]
 async fn stdio_open_bounds_setup_that_never_responds() {
-    let transport = StdioAcpTransport::new(python_stdio_config(SILENT_MOCK, BTreeMap::new(), true))
+    let transport = MockStdio::python(SILENT_MOCK)
+        .sessions_per_process(0)
+        .ephemeral(true)
+        .transport()
         .expect("stdio transport");
     let result = tokio::time::timeout(
         Duration::from_secs(3),
@@ -271,7 +233,11 @@ async fn stdio_open_bounds_prompt_write_against_child_that_stops_reading() {
         "HANDSHAKE_FILE".to_owned(),
         handshake_file.display().to_string(),
     );
-    let transport = StdioAcpTransport::new(python_stdio_config(STOP_READING_MOCK, env, true))
+    let transport = MockStdio::python(&mock_script(STOP_READING_MOCK))
+        .env(env)
+        .sessions_per_process(0)
+        .ephemeral(true)
+        .transport()
         .expect("stdio transport");
     let request = open_request(vec![text(&"x".repeat(1024 * 1024))]);
     let result = tokio::time::timeout(

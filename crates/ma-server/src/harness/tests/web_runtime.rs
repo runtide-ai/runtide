@@ -449,4 +449,132 @@ fn web_domain_filter_enforces_allowed_and_blocked_domains() {
     assert!(search_filter.allows_host("docs.rs"));
     assert!(!search_filter.allows_host("evil.test"));
     assert!(!search_filter.allows_host("a.evil.test"));
+
+    // Layered primary + child filter: subdomain narrowing (both directions) and blocklist union.
+    let primary_allow = json!({
+        "tools": [{
+            "type": "agent_toolset_20260401",
+            "configs": [{"name": "web_fetch", "allowed_domains": ["example.com"]}]
+        }]
+    });
+    let child_narrow = json!({
+        "tools": [{
+            "type": "agent_toolset_20260401",
+            "configs": [{"name": "web_fetch", "allowed_domains": ["docs.example.com"]}]
+        }]
+    });
+    let layered =
+        WebDomainFilter::from_thread_snapshots(&primary_allow, Some(&child_narrow), "web_fetch");
+    assert!(layered.allows_host("docs.example.com"));
+    assert!(layered.allows_host("api.docs.example.com"));
+    assert!(!layered.allows_host("example.com"));
+    assert!(!layered.allows_host("blog.example.com"));
+
+    // Reverse direction: parent narrower than child still enforces parent's narrower allowlist.
+    let layered_rev =
+        WebDomainFilter::from_thread_snapshots(&child_narrow, Some(&primary_allow), "web_fetch");
+    assert!(layered_rev.allows_host("docs.example.com"));
+    assert!(!layered_rev.allows_host("blog.example.com"));
+
+    // Blocklists union across primary and child.
+    let primary_block = json!({
+        "tools": [{
+            "type": "agent_toolset_20260401",
+            "configs": [{"name": "web_search", "blocked_domains": ["a.test"]}]
+        }]
+    });
+    let child_block = json!({
+        "tools": [{
+            "type": "agent_toolset_20260401",
+            "configs": [{"name": "web_search", "blocked_domains": ["b.test"]}]
+        }]
+    });
+    let union_block =
+        WebDomainFilter::from_thread_snapshots(&primary_block, Some(&child_block), "web_search");
+    assert!(!union_block.allows_host("a.test"));
+    assert!(!union_block.allows_host("b.test"));
+    assert!(union_block.allows_host("c.test"));
+
+    // Pre-existing stored path-suffix entries (including trailing slashes) fail closed:
+    // allowlist never matches, blocklist conservatively blocks the full host.
+    for raw_allow in ["example.com/private", "example.com/", "example.com//"] {
+        let stored_path_allow = json!({
+            "tools": [{
+                "type": "agent_toolset_20260401",
+                "configs": [{"name": "web_search", "allowed_domains": [raw_allow]}]
+            }]
+        });
+        let allow_path_filter =
+            WebDomainFilter::from_agent_snapshot(&stored_path_allow, "web_search");
+        assert!(
+            !allow_path_filter.allows_host("example.com"),
+            "{raw_allow} must not widen to host"
+        );
+        assert!(
+            !allow_path_filter.allows_host("sub.example.com"),
+            "{raw_allow} must not widen to subdomain"
+        );
+    }
+
+    let stored_path_block = json!({
+        "tools": [{
+            "type": "agent_toolset_20260401",
+            "configs": [{"name": "web_search", "blocked_domains": ["example.com/blog"]}]
+        }]
+    });
+    let block_path_filter = WebDomainFilter::from_agent_snapshot(&stored_path_block, "web_search");
+    assert!(!block_path_filter.allows_host("example.com"));
+    assert!(!block_path_filter.allows_host("sub.example.com"));
+    assert!(block_path_filter.allows_host("other.org"));
+}
+
+#[tokio::test]
+async fn layered_child_web_fetch_blocks_redirect_to_parent_disallowed_host() {
+    use crate::harness::web_runtime::WebDomainFilter;
+    let router = Router::new().route(
+        "/bounce",
+        get(|| async {
+            (
+                StatusCode::FOUND,
+                [(
+                    axum::http::header::LOCATION,
+                    "https://blocked.example/secret",
+                )],
+                "",
+            )
+        }),
+    );
+    let (addr, task) = spawn(router).await;
+    let web = runtime(dev_config(), false);
+    let primary_snapshot = json!({
+        "tools": [{
+            "type": "agent_toolset_20260401",
+            "configs": [{"name": "web_fetch", "blocked_domains": ["blocked.example"]}]
+        }]
+    });
+    let child_snapshot = json!({
+        "tools": [{
+            "type": "agent_toolset_20260401",
+            "configs": [{"name": "web_fetch", "allowed_domains": ["127.0.0.1", "blocked.example"]}]
+        }]
+    });
+    let mut limits = web.default_limits();
+    limits.domain_filter = WebDomainFilter::from_thread_snapshots(
+        &primary_snapshot,
+        Some(&child_snapshot),
+        "web_fetch",
+    );
+    let result = web
+        .execute_with_limits(
+            "web_fetch",
+            &json!({"url": format!("http://{addr}/bounce")}),
+            &limits,
+        )
+        .await;
+    assert!(result.is_error, "{result:?}");
+    assert!(
+        result_text(&result).contains("url_not_allowed"),
+        "redirect to parent-blocked host must fail closed: {result:?}"
+    );
+    task.abort();
 }

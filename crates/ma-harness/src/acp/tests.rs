@@ -6,6 +6,8 @@
 mod driver;
 #[path = "tests/http_transport.rs"]
 mod http_transport;
+#[path = "tests/model_collect.rs"]
+mod model_collect;
 #[path = "tests/model_observability.rs"]
 mod model_observability;
 #[path = "tests/pool.rs"]
@@ -16,6 +18,8 @@ mod prompt_outcome;
 mod retry_backoff;
 #[path = "tests/standard.rs"]
 mod standard;
+#[path = "tests/support.rs"]
+mod support;
 #[path = "tests/timeouts.rs"]
 mod timeouts;
 #[path = "tests/upstream_fixtures.rs"]

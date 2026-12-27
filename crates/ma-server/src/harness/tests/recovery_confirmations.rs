@@ -178,7 +178,9 @@ fn revalidate_confirmed_builtin_rejects_rebound_tool_families() {
     assert_family_changed(&web_snapshot, "web_fetch");
 
     let delegation_snapshot = json!({"tools": []});
-    assert_family_changed(&delegation_snapshot, "delegate_to_agent");
+    for reserved in ma_api::resources::RESERVED_ORCHESTRATION_TOOL_NAMES {
+        assert_family_changed(&delegation_snapshot, reserved);
+    }
 }
 
 #[test]

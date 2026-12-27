@@ -128,7 +128,7 @@ async fn skill_bundles_reject_unsafe_paths_and_missing_parts() {
             "invalid_request_error",
             message,
         );
-        let (status, listed) = send(&router, "GET", "/v1/skills", &key, None).await;
+        let (status, listed) = key_send(&router, "GET", "/v1/skills", &key, None).await;
         assert_eq!(status, StatusCode::OK, "{label}: {listed}");
         assert!(
             listed["data"].as_array().expect("data").is_empty(),
@@ -137,7 +137,7 @@ async fn skill_bundles_reject_unsafe_paths_and_missing_parts() {
     }
 
     // A non-multipart body is rejected before any bundle handling.
-    let (status, body) = send(
+    let (status, body) = key_send(
         &router,
         "POST",
         "/v1/skills",
@@ -251,7 +251,7 @@ async fn skill_version_routes_reject_the_same_unsafe_paths() {
             "invalid_request_error",
             message,
         );
-        let (status, versions) = send(
+        let (status, versions) = key_send(
             &router,
             "GET",
             &format!("/v1/skills/{skill_id}/versions"),
@@ -299,7 +299,7 @@ async fn file_upload_requires_a_file_part_and_a_multipart_body() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["size_bytes"], 0, "{body}");
 
-    let (status, body) = send(
+    let (status, body) = key_send(
         &router,
         "POST",
         "/v1/files",
@@ -315,7 +315,7 @@ async fn file_upload_requires_a_file_part_and_a_multipart_body() {
         "boundary",
     );
 
-    let (status, listed) = send(&router, "GET", "/v1/files", &key, None).await;
+    let (status, listed) = key_send(&router, "GET", "/v1/files", &key, None).await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(
         listed["data"].as_array().expect("data").len(),

@@ -19,6 +19,33 @@ pub enum SessionStatus {
 }
 
 impl SessionStatus {
+    /// All lifecycle statuses in declaration order.
+    pub const ALL: [Self; 4] = [
+        Self::Rescheduling,
+        Self::Running,
+        Self::Idle,
+        Self::Terminated,
+    ];
+
+    /// Canonical database and wire string for this status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rescheduling => "rescheduling",
+            Self::Running => "running",
+            Self::Idle => "idle",
+            Self::Terminated => "terminated",
+        }
+    }
+
+    /// Parses a canonical status string, returning `None` for unknown values.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|status| status.as_str() == value)
+    }
+
     /// Returns `true` when a session may move from `self` to `next`.
     ///
     /// `Terminated` is terminal. `Running` and `Idle` alternate as turns start

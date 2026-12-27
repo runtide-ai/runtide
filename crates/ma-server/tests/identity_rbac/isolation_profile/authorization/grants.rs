@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use axum::Router;
 use axum::http::StatusCode;
 use ma_domain::authorization::IsolationProfile;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::matrix::{Resources, expect_error, expect_ok};
 use super::support::{
@@ -11,17 +10,6 @@ use super::support::{
     revoke_grants, set_grant, upload_file,
 };
 use crate::common::{Auth, send};
-
-async fn send_with_headers(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    auth: Auth<'_>,
-    body: Option<Value>,
-    headers: &[(&str, &str)],
-) -> (StatusCode, Value) {
-    send(router, method, uri, auth, body, headers).await
-}
 
 pub(super) async fn assert_grant_matrix(
     fixture: &Fixture,
@@ -497,7 +485,7 @@ pub(super) async fn assert_grant_matrix(
     .await;
     assert_eq!(status, admin_get, "admin view: {body}");
     if strict {
-        let (status, body) = send_with_headers(
+        let (status, body) = send(
             router,
             "GET",
             &format!("/v1/sessions/{}", r.s_read),
@@ -510,7 +498,7 @@ pub(super) async fn assert_grant_matrix(
         )
         .await;
         assert_eq!(status, StatusCode::OK, "break-glass admin view: {body}");
-        let (status, body) = send_with_headers(
+        let (status, body) = send(
             router,
             "GET",
             &format!("/v1/sessions/{}", r.s_read),
@@ -527,7 +515,7 @@ pub(super) async fn assert_grant_matrix(
             StatusCode::NOT_FOUND,
             "blank reason ignored: {body}"
         );
-        let (status, body) = send_with_headers(
+        let (status, body) = send(
             router,
             "GET",
             &format!("/v1/sessions/{}", r.s_read),
@@ -541,7 +529,7 @@ pub(super) async fn assert_grant_matrix(
             StatusCode::NOT_FOUND,
             "missing reason ignored: {body}"
         );
-        let (status, body) = send_with_headers(
+        let (status, body) = send(
             router,
             "POST",
             &format!("/v1/sessions/{}", r.s_edit),

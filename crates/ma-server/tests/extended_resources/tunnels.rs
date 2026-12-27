@@ -99,7 +99,7 @@ async fn tunnels_tokens_certificates_archive_and_isolate() {
 
     // Tunnel routes require the mcp-tunnels beta header.
     let (status, missing_beta) =
-        send(&server, "POST", "/v1/tunnels?beta=true", Some(json!({}))).await;
+        srv_send(&server, "POST", "/v1/tunnels?beta=true", Some(json!({}))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{missing_beta}");
 
     let (status, created) = send_tunnel(

@@ -6,7 +6,6 @@ use ma_harness::StoredEvent;
 use ma_harness::policy::ToolCatalog;
 use ma_harness::step_commit::{ToolFamily, revalidate_confirmed_tool_in_catalog};
 use ma_store::harness::{HarnessLease, HarnessToolCallRow};
-use ma_store::sessions::SessionRow;
 use serde_json::Value;
 
 use super::super::subagent::ThreadContext;
@@ -43,15 +42,13 @@ impl HarnessRuntime {
             record_completed_result(call, message, true, ts, settlement);
             return Ok(());
         }
-        let effective = ctx.effective_session_for_thread();
+        let snapshot = ctx.effective_agent_snapshot();
         match call.family.as_str() {
-            "mcp" => self.confirm_mcp(&effective, call, event_rows, settlement, ts),
-            "web" => self.confirm_web(&effective, call, event_rows, settlement, ts),
+            "mcp" => self.confirm_mcp(snapshot, call, event_rows, settlement, ts),
+            "web" => self.confirm_web(snapshot, call, event_rows, settlement, ts),
             _ => {
                 let event_row = event_rows.iter().find(|event| event.id == call.tool_use_id);
-                if let Err(reason) =
-                    revalidate_confirmed_builtin(&effective.agent_snapshot, call, event_row)
-                {
+                if let Err(reason) = revalidate_confirmed_builtin(snapshot, call, event_row) {
                     record_completed_result(
                         call,
                         &format!("Builtin tool call refused: {reason}"),
@@ -84,14 +81,14 @@ impl HarnessRuntime {
 
     fn confirm_mcp(
         &self,
-        session: &SessionRow,
+        snapshot: &Value,
         call: &HarnessToolCallRow,
         event_rows: &[StoredEvent],
         settlement: &mut OpenCallSettlement,
         ts: &str,
     ) {
         let event_row = event_rows.iter().find(|event| event.id == call.tool_use_id);
-        match self.revalidate_confirmed_mcp(session, call, event_row) {
+        match self.revalidate_confirmed_mcp(snapshot, call, event_row) {
             Ok(confirmed) => {
                 settlement.call_writes.push(dispatched_call(call));
                 settlement.confirmed_mcp.push(confirmed);
@@ -108,14 +105,14 @@ impl HarnessRuntime {
 
     fn confirm_web(
         &self,
-        session: &SessionRow,
+        snapshot: &Value,
         call: &HarnessToolCallRow,
         event_rows: &[StoredEvent],
         settlement: &mut OpenCallSettlement,
         ts: &str,
     ) {
         let event_row = event_rows.iter().find(|event| event.id == call.tool_use_id);
-        match self.revalidate_confirmed_web(session, call, event_row) {
+        match self.revalidate_confirmed_web(snapshot, call, event_row) {
             Ok(confirmed) => {
                 settlement.call_writes.push(dispatched_call(call));
                 settlement.confirmed_web.push(confirmed);

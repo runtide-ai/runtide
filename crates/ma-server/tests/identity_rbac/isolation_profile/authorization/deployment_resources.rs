@@ -9,8 +9,8 @@ use serde_json::json;
 
 use super::matrix::{expect_error, expect_ok};
 use super::support::{
-    BREAK_GLASS, EDITOR, Fixture, MANAGER, OPERATOR, VIEWER, active_grants, collect_paged,
-    create_deployment, fixture, revoke_grants, set_grant,
+    EDITOR, Fixture, MANAGER, OPERATOR, VIEWER, active_grants, collect_paged, create_deployment,
+    fixture, revoke_grants, send_with_break_glass, set_grant,
 };
 use crate::common::{Auth, send};
 
@@ -32,19 +32,6 @@ pub(super) async fn create_run(router: &axum::Router, key: &str, deployment_id: 
     let run_id = run_deployment(router, key, deployment_id, StatusCode::OK).await;
     assert!(run_id.starts_with("drun_"), "run id: {run_id}");
     run_id
-}
-
-pub(super) async fn send_with_break_glass(
-    router: &axum::Router,
-    method: &str,
-    uri: &str,
-    key: &str,
-    body: Option<serde_json::Value>,
-    status: StatusCode,
-) -> serde_json::Value {
-    let (actual, response) = send(router, method, uri, Auth::ApiKey(key), body, BREAK_GLASS).await;
-    assert_eq!(actual, status, "{method} {uri}: {response}");
-    response
 }
 
 async fn assert_owner_baseline(fixture: &Fixture, profile: IsolationProfile) {

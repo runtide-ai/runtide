@@ -7,6 +7,7 @@
 //! key) differs today; what must never differ is how a client reads them.
 
 use ma_api::ListResponse;
+use ma_api::pagination::PageLimit;
 use ma_api::resources::{
     DreamListResponse, TunnelCertificateListResponse, TunnelListResponse, UserProfileListResponse,
 };
@@ -174,6 +175,42 @@ fn both_terminal_cursor_encodings_end_the_collection_on_every_route() {
     check::<TunnelPage>();
     check::<CertificatePage>();
     check::<ProfilePage>();
+}
+
+#[test]
+fn page_limit_bounds_are_preserved_per_endpoint() {
+    // Standard collection/audit bounds: default 20, clamp to 1..=100.
+    assert_eq!(PageLimit::STANDARD.clamp(None), 20);
+    assert_eq!(PageLimit::STANDARD.clamp(Some(0)), 1);
+    assert_eq!(PageLimit::STANDARD.clamp(Some(1)), 1);
+    assert_eq!(PageLimit::STANDARD.clamp(Some(100)), 100);
+    assert_eq!(PageLimit::STANDARD.clamp(Some(101)), 100);
+    assert_eq!(PageLimit::STANDARD.clamp(Some(5000)), 100);
+    assert_eq!(PageLimit::STANDARD.parse("42").expect("valid limit"), 42);
+    assert_eq!(PageLimit::STANDARD.parse("5000").expect("clamped"), 100);
+    for (raw, message) in [("0", "limit must be at least 1"), ("x", "invalid limit")] {
+        let error = PageLimit::STANDARD
+            .parse(raw)
+            .expect_err("limit must be rejected");
+        assert_eq!(error.message(), message, "{raw}");
+        assert_eq!(error.status_code(), 400);
+    }
+
+    // Environment work-queue bounds: default 20, clamp to 1..=1000.
+    assert_eq!(PageLimit::WORK.clamp(None), 20);
+    assert_eq!(PageLimit::WORK.clamp(Some(0)), 1);
+    assert_eq!(PageLimit::WORK.clamp(Some(1)), 1);
+    assert_eq!(PageLimit::WORK.clamp(Some(1000)), 1000);
+    assert_eq!(PageLimit::WORK.clamp(Some(1001)), 1000);
+    assert_eq!(PageLimit::WORK.parse("41").expect("valid limit"), 41);
+    assert_eq!(PageLimit::WORK.parse("5000").expect("clamped"), 1000);
+    for (raw, message) in [("0", "limit must be at least 1"), ("x", "invalid limit")] {
+        let error = PageLimit::WORK
+            .parse(raw)
+            .expect_err("limit must be rejected");
+        assert_eq!(error.message(), message, "{raw}");
+        assert_eq!(error.status_code(), 400);
+    }
 }
 
 #[test]

@@ -33,6 +33,10 @@ mod media;
 mod model_options;
 #[path = "harness_incremental/multiagent.rs"]
 mod multiagent;
+#[path = "harness_incremental/multiagent_20261001.rs"]
+mod multiagent_20261001;
+#[path = "harness_incremental/multiagent_20261001_edge.rs"]
+mod multiagent_20261001_edge;
 #[path = "harness_incremental/multiagent_events.rs"]
 mod multiagent_events;
 #[path = "harness_incremental/multiagent_interrupts.rs"]
@@ -77,7 +81,7 @@ use async_trait::async_trait;
 use axum::Router;
 use axum::http::StatusCode;
 use base64::Engine;
-use common::{Auth, SetupOptions, TestServer};
+use common::{Auth, SetupOptions, TestServer, send};
 use ma_api::ids::{IdPrefix, new_id};
 use ma_harness::model::{
     FinishDetails, FinishEvent, FinishReason, ModelEventStream as EventStream,
@@ -99,17 +103,6 @@ async fn setup() -> (Router, Store, String, String) {
         server.workspace_id,
         server.admin_key,
     )
-}
-
-async fn send(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    auth: Auth<'_>,
-    body: Option<Value>,
-    headers: &[(&str, &str)],
-) -> (StatusCode, Value) {
-    common::send(router, method, uri, auth, body, headers).await
 }
 
 fn builtin_toolset() -> Value {

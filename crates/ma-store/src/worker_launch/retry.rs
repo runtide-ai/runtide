@@ -3,6 +3,7 @@
 //! Explicit worker retry: idempotent while active, otherwise supersedes a
 //! terminal launch at the same revision with admission.
 
+use ma_domain::worker_launch::{CredentialRevocationReason, blocked_by_launch_id};
 use ma_domain::{ErrorCode, WorkerDesiredState};
 use serde_json::json;
 use time::OffsetDateTime;
@@ -86,7 +87,7 @@ impl Store {
             &mut tx,
             request.workspace_id,
             &current.id,
-            "superseded",
+            CredentialRevocationReason::Superseded.as_str(),
             request.actor,
             now,
         )
@@ -100,7 +101,7 @@ impl Store {
         .bind(now)
         .execute(&mut *tx)
         .await?;
-        let blocked = current.cleanup_required.then_some(current.id.as_str());
+        let blocked = blocked_by_launch_id(&current.id, current.cleanup_required);
         let new_row = insert_launch_tx(
             &mut tx,
             request.workspace_id,

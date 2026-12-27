@@ -274,13 +274,13 @@ pub(super) async fn create_dream(
     if let Some(text) = instructions {
         body["instructions"] = json!(text);
     }
-    let (status, created) = send(server, "POST", "/v1/dreams?beta=true", Some(body)).await;
+    let (status, created) = srv_send(server, "POST", "/v1/dreams?beta=true", Some(body)).await;
     assert_eq!(status, StatusCode::OK, "{created}");
     created["id"].as_str().expect("dream id").to_owned()
 }
 
 pub(super) async fn fetch_dream(server: &TestServer, dream_id: &str) -> Value {
-    let (status, body) = send(
+    let (status, body) = srv_send(
         server,
         "GET",
         &format!("/v1/dreams/{dream_id}?beta=true"),
@@ -292,7 +292,7 @@ pub(super) async fn fetch_dream(server: &TestServer, dream_id: &str) -> Value {
 }
 
 pub(super) async fn add_memory(server: &TestServer, store_id: &str, path: &str, content: &str) {
-    let (status, body) = send(
+    let (status, body) = srv_send(
         server,
         "POST",
         &format!("/v1/memory_stores/{store_id}/memories"),
@@ -303,7 +303,7 @@ pub(super) async fn add_memory(server: &TestServer, store_id: &str, path: &str, 
 }
 
 pub(super) async fn add_user_message(server: &TestServer, session_id: &str, text: &str) {
-    let (status, body) = send(
+    let (status, body) = srv_send(
         server,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),

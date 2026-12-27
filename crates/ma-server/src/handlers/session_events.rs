@@ -159,6 +159,7 @@ pub(crate) async fn send(
         }
     };
     crate::metrics::global().record_event_append(events.len() as u64, append_started.elapsed());
+    state.session_fanout.publish_committed(&session_id, &rows);
     let data: Vec<Value> = rows.iter().map(render::session_event).collect();
     Ok(Json(json!({ "data": data })))
 }

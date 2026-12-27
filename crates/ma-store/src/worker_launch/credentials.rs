@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use ma_domain::WorkerLaunchState;
+use ma_domain::worker_launch::{CredentialRevocationReason, is_active_launch_state};
 use time::OffsetDateTime;
 
 use super::transitions::parse_launch_state;
@@ -86,11 +86,7 @@ impl Store {
         let now = OffsetDateTime::now_utc();
         verify_launch_lease(&current, request.lease_token, now)?;
         let state = parse_launch_state(&current)?;
-        if !matches!(
-            state,
-            WorkerLaunchState::Provisioning | WorkerLaunchState::Online
-        ) || !current.is_current
-        {
+        if !is_active_launch_state(state) || !current.is_current {
             return Err(launch_conflict(
                 LAUNCH_NOT_CLAIMABLE,
                 "launch state does not accept a credential issue",
@@ -103,7 +99,7 @@ impl Store {
             &mut tx,
             &current.workspace_id,
             &current.id,
-            "credential_rotated",
+            CredentialRevocationReason::CredentialRotated.as_str(),
             &actor,
             now,
         )

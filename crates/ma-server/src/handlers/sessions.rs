@@ -219,10 +219,7 @@ pub(crate) async fn list(
                 filters.order = value;
             }
             "statuses[]" => {
-                if !matches!(
-                    value.as_str(),
-                    "rescheduling" | "running" | "idle" | "terminated"
-                ) {
+                if ma_domain::SessionStatus::parse(value.as_str()).is_none() {
                     return Err(ApiFailure(ApiError::InvalidRequest(format!(
                         "invalid status filter {value:?}"
                     ))));
@@ -244,24 +241,22 @@ pub(crate) async fn list(
     filters.statuses = statuses;
     filters.after_id = decode_cursor(page.as_deref())?;
     let limit = page_limit(limit);
-    let audit_details = caller.is_owner_scoped().then(|| {
-        serde_json::json!({
-            "operation": "list",
-            "include_archived": filters.include_archived,
-            "agent_id": filters.agent_id,
-            "agent_version": filters.agent_version,
-            "deployment_id": filters.deployment_id,
-            "memory_store_id": filters.memory_store_id,
-            "statuses": filters.statuses,
-            "order": filters.order,
-            "after_id": filters.after_id,
-            "limit": limit,
-        })
+    let audit_details = serde_json::json!({
+        "operation": "list",
+        "include_archived": filters.include_archived,
+        "agent_id": filters.agent_id,
+        "agent_version": filters.agent_version,
+        "deployment_id": filters.deployment_id,
+        "memory_store_id": filters.memory_store_id,
+        "statuses": filters.statuses,
+        "order": filters.order,
+        "after_id": filters.after_id,
+        "limit": limit,
     });
     let access = caller.access();
     let rows = state
         .store
-        .authorized_list_sessions(&access, &filters, limit + 1, audit_details.as_ref())
+        .authorized_list_sessions(&access, &filters, limit + 1, Some(&audit_details))
         .await?;
     let (rows, next_page) = split_page(rows, limit, |row| row.id.as_str());
     let session_ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();

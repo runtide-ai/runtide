@@ -40,12 +40,10 @@ use std::sync::{Arc, Mutex};
 
 use super::contract::{Sandbox, SandboxError};
 use super::local::LocalSandbox;
+use super::mounts::{copy_read_only_tree, prepare_private_dir, remove_directory_if_exists};
 use super::session::{SessionContainerLabels, SessionLifecyclePolicy};
 use api::KubernetesApiRuntime;
-use mounts::{
-    copy_read_only_tree, mirror_root, prepare_private_dir, relative_sub_path,
-    remove_directory_if_exists, runtime_user_ids,
-};
+use mounts::{mirror_root, relative_sub_path, runtime_user_ids};
 use render::{sandbox_environment, validate_kubernetes_labels};
 use session::PodSessionManager;
 

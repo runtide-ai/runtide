@@ -3,7 +3,7 @@
 //! Shared fixtures plus store-level deployment error-string, secret-input,
 //! and run lifecycle tests against real Postgres.
 
-use ma_domain::authorization::{AuthorizationContext, IsolationProfile, Subject, SubjectContext};
+use ma_domain::authorization::{AuthorizationContext, IsolationProfile, SubjectContext};
 use ma_domain::identity::Role;
 use ma_store::Store;
 use ma_store::StoreError;
@@ -15,32 +15,25 @@ use ma_store::kms::LocalKms;
 use ma_store::resource_access::ResourceAccess;
 use serde_json::{Value, json};
 
+use super::authorization_fixtures;
 use super::connect_migrated;
 use super::support::db::{create_temp_database, database_url, drop_temp_database, unique};
 
 pub(super) fn subject_context(workspace_id: &str, principal: &str) -> SubjectContext {
-    let primary = Subject::principal(principal);
-    SubjectContext {
-        workspace_id: workspace_id.to_owned(),
-        primary: primary.clone(),
-        effective_subjects: vec![primary, Subject::workspace_members(workspace_id)],
-        workspace_role: Role::Developer,
-        scopes: Role::Developer.scopes().into(),
-        break_glass: None,
-    }
+    authorization_fixtures::subject_context(workspace_id, principal, Role::Developer, true, None)
 }
 
 pub(super) fn access_for<'a>(
     subject: &'a SubjectContext,
     context: &'a AuthorizationContext,
 ) -> ResourceAccess<'a> {
-    ResourceAccess {
+    authorization_fixtures::access(
         subject,
         context,
-        profile: IsolationProfile::OwnerScoped,
-        actor: "api_key:key_test",
-        user_id: Some("usr_test"),
-    }
+        IsolationProfile::OwnerScoped,
+        "api_key:key_test",
+        Some("usr_test"),
+    )
 }
 
 pub(super) fn attribution(principal_id: &str) -> ResourceAttribution {

@@ -2,18 +2,14 @@
 
 //! Transactional memory-store and memory write helpers shared by API writes and dream completion.
 
+use ma_domain::sha256_hex;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 
 use crate::StoreError;
 use crate::attribution::{ResourceAttribution, resolve_privacy_attribution};
-use crate::memory::{MemoryRow, MemoryStoreRow};
-
-pub(crate) fn content_sha256(content: &str) -> String {
-    hex::encode(Sha256::digest(content.as_bytes()))
-}
+use crate::memory::{MEMORY_COLUMNS, MEMORY_STORE_COLUMNS, MemoryRow, MemoryStoreRow};
 
 pub(crate) fn content_size(content: &str) -> Result<i32, StoreError> {
     i32::try_from(content.len()).map_err(|_| StoreError::Invalid("content is too large".to_owned()))
@@ -65,14 +61,13 @@ pub(crate) async fn insert_memory_store(
         ));
     }
     let resolved = resolve_privacy_attribution(tx, workspace_id, attribution).await?;
-    let row = sqlx::query_as::<_, MemoryStoreRow>(
+    let row = sqlx::query_as::<_, MemoryStoreRow>(&format!(
         "INSERT INTO memory_stores \
          (id, workspace_id, name, description, metadata, owner_subject_type, owner_subject_id, \
           created_by_principal_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
-         RETURNING id, workspace_id, name, description, metadata, archived_at, \
-                   created_at, updated_at",
-    )
+         RETURNING {MEMORY_STORE_COLUMNS}"
+    ))
     .bind(id)
     .bind(workspace_id)
     .bind(name)
@@ -126,16 +121,15 @@ pub(crate) async fn insert_memory(
     if existing.is_some() {
         return Err(StoreError::MemoryPathConflict);
     }
-    let sha = content_sha256(content);
+    let sha = sha256_hex(content);
     let size = content_size(content)?;
-    let row = sqlx::query_as::<_, MemoryRow>(
+    let row = sqlx::query_as::<_, MemoryRow>(&format!(
         "INSERT INTO memories \
          (id, workspace_id, memory_store_id, path, content, content_sha256, \
           content_size_bytes, version, memory_version_id) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8) \
-         RETURNING id, workspace_id, memory_store_id, path, content, content_sha256, \
-                   content_size_bytes, version, memory_version_id, created_at, updated_at",
-    )
+         RETURNING {MEMORY_COLUMNS}"
+    ))
     .bind(id)
     .bind(workspace_id)
     .bind(store_id)

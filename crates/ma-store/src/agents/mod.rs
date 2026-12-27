@@ -7,7 +7,9 @@ mod roster;
 
 pub use harness::{AgentHarnessBinding, HarnessBinding};
 pub(crate) use roster::{
-    LockedAgent, lock_update_agents_tx, parse_roster_input, referenced_ids, resolve_roster_tx,
+    AgentRowLock, LockedAgent, create_referenced_ids, lock_agent_row_tx, lock_update_agents_tx,
+    parse_create_multiagent, parse_update_multiagent_patch, resolve_create_multiagent_tx,
+    resolve_update_multiagent_tx,
 };
 
 use serde_json::{Map, Value};
@@ -216,13 +218,13 @@ impl Store {
     where
         F: FnOnce(&str, i32, &Value) -> Result<(), String>,
     {
-        let roster_entries = match &update.multiagent {
-            Some(Some(value)) => Some(parse_roster_input(value)?),
+        let multiagent_patch = match &update.multiagent {
+            Some(Some(value)) => Some(parse_update_multiagent_patch(value)?),
             _ => None,
         };
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let (lock, locked_members) =
-            lock_update_agents_tx(&mut tx, workspace_id, id, roster_entries.as_deref()).await?;
+            lock_update_agents_tx(&mut tx, workspace_id, id, multiagent_patch.as_ref()).await?;
         let lock = lock.ok_or(StoreError::NotFound)?;
         if lock.archived_at.is_some() {
             return Err(StoreError::Conflict("agent is archived".to_owned()));
@@ -293,15 +295,17 @@ impl Store {
             let resolved = match multiagent {
                 None => Value::Null,
                 Some(_) => {
-                    let entries = roster_entries.as_deref().ok_or_else(|| {
-                        StoreError::Invalid("multiagent roster is invalid".to_owned())
+                    let patch = multiagent_patch.ok_or_else(|| {
+                        StoreError::Invalid("multiagent configuration is invalid".to_owned())
                     })?;
-                    resolve_roster_tx(
+                    let existing = config.get("multiagent");
+                    resolve_update_multiagent_tx(
                         &mut tx,
                         workspace_id,
                         id,
                         new_version,
-                        entries,
+                        existing,
+                        patch,
                         &locked_members,
                     )
                     .await?

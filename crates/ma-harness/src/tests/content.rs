@@ -6,11 +6,11 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use super::event;
-use crate::content::collect_file_ids;
-use crate::context::{
+use super::context_helpers::{
     derive_model_context, derive_model_context_with_resources_checkpoint_and_media,
 };
+use super::event;
+use crate::content::collect_file_ids;
 use crate::media::{MAX_MEDIA_IMAGE_BYTES, ResolvedMediaFile};
 use crate::model::{
     DocumentPart, ImagePart, MediaSource, Message, TextPart, ToolResultValue, UserContentPart,

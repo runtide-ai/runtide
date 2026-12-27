@@ -15,34 +15,13 @@ use serde_json::{Value, json};
 use super::matrix::expect_error;
 use super::support::{
     BREAK_GLASS, EDITOR, Fixture, MANAGER, OPERATOR, VIEWER, audit_rows, create_memory_store,
-    file_resource, file_resource_at, fixture, github_resource, memory_resource, revoke_grants,
-    router_for, session_rows, set_grant, upload_file,
+    file_resource, file_resource_at, fixture, github_resource, memory_resource, post_session,
+    revoke_grants, router_for, session_rows, set_grant, upload_file,
 };
 use crate::common::{Auth, SetupOptions, TestContext, send};
 
 fn session_body(agent_id: &str, environment_id: &str, resources: Vec<Value>) -> Value {
     json!({"agent": agent_id, "environment_id": environment_id, "resources": resources})
-}
-
-async fn post_session(
-    fixture: &Fixture,
-    key: &str,
-    resources: Vec<Value>,
-    headers: &[(&str, &str)],
-) -> (StatusCode, Value) {
-    send(
-        &fixture.router,
-        "POST",
-        "/v1/sessions",
-        Auth::ApiKey(key),
-        Some(session_body(
-            &fixture.agent_id,
-            &fixture.environment_id,
-            resources,
-        )),
-        headers,
-    )
-    .await
 }
 
 async fn expect_rejected_without_side_effects(

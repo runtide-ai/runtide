@@ -56,7 +56,7 @@ use axum::extract::State as AxumState;
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use common::{Auth, SetupOptions, TestContext, TestServer};
+use common::{Auth, SetupOptions, TestContext, TestServer, srv_send, srv_send_with_headers};
 use ma_provider::{ModelsClient, ProviderConfig};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -70,48 +70,13 @@ async fn setup() -> TestServer {
     TestServer::connect(SetupOptions::new(true, 1024 * 1024)).await
 }
 
-async fn send(
-    server: &TestServer,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    common::send(
-        &server.router,
-        method,
-        uri,
-        Auth::ApiKey(&server.admin_key),
-        body,
-        &[],
-    )
-    .await
-}
-
-async fn send_headers(
-    server: &TestServer,
-    method: &str,
-    uri: &str,
-    body: Option<Value>,
-    headers: &[(&str, &str)],
-) -> (StatusCode, Value) {
-    common::send(
-        &server.router,
-        method,
-        uri,
-        Auth::ApiKey(&server.admin_key),
-        body,
-        headers,
-    )
-    .await
-}
-
 async fn send_tunnel(
     server: &TestServer,
     method: &str,
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
-    send_headers(
+    srv_send_with_headers(
         server,
         method,
         uri,
@@ -122,7 +87,7 @@ async fn send_tunnel(
 }
 
 async fn seed_memory_store(server: &TestServer, name: &str) -> String {
-    let (status, store) = send(
+    let (status, store) = srv_send(
         server,
         "POST",
         "/v1/memory_stores",
@@ -134,7 +99,7 @@ async fn seed_memory_store(server: &TestServer, name: &str) -> String {
 }
 
 async fn seed_session(server: &TestServer) -> String {
-    let (status, agent) = send(
+    let (status, agent) = srv_send(
         server,
         "POST",
         "/v1/agents",
@@ -143,7 +108,7 @@ async fn seed_session(server: &TestServer) -> String {
     .await;
     assert_eq!(status, StatusCode::OK, "{agent}");
     let agent_id = agent["id"].as_str().expect("agent id");
-    let (status, environment) = send(
+    let (status, environment) = srv_send(
         server,
         "POST",
         "/v1/environments",
@@ -152,7 +117,7 @@ async fn seed_session(server: &TestServer) -> String {
     .await;
     assert_eq!(status, StatusCode::OK, "{environment}");
     let environment_id = environment["id"].as_str().expect("environment id");
-    let (status, session) = send(
+    let (status, session) = srv_send(
         server,
         "POST",
         "/v1/sessions",
@@ -177,7 +142,8 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
         "model": "claude-opus-4-7",
         "instructions": "consolidate notes"
     });
-    let (status, created) = send(&server, "POST", "/v1/dreams?beta=true", Some(body.clone())).await;
+    let (status, created) =
+        srv_send(&server, "POST", "/v1/dreams?beta=true", Some(body.clone())).await;
     assert_eq!(status, StatusCode::OK, "{created}");
     assert_eq!(created["type"], "dream");
     let dream_id = created["id"].as_str().expect("dream id").to_owned();
@@ -204,7 +170,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
         })
     );
 
-    let (status, second) = send(
+    let (status, second) = srv_send(
         &server,
         "POST",
         "/v1/dreams?beta=true",
@@ -220,7 +186,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
     let second_id = second["id"].as_str().expect("second id").to_owned();
 
     // Create validation: unknown fields, invalid inputs, missing references.
-    let (status, invalid) = send(
+    let (status, invalid) = srv_send(
         &server,
         "POST",
         "/v1/dreams",
@@ -228,7 +194,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
-    let (status, invalid) = send(
+    let (status, invalid) = srv_send(
         &server,
         "POST",
         "/v1/dreams",
@@ -236,7 +202,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
-    let (status, invalid) = send(
+    let (status, invalid) = srv_send(
         &server,
         "POST",
         "/v1/dreams",
@@ -244,7 +210,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
-    let (status, missing) = send(
+    let (status, missing) = srv_send(
         &server,
         "POST",
         "/v1/dreams",
@@ -255,7 +221,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
-    let (status, missing) = send(
+    let (status, missing) = srv_send(
         &server,
         "POST",
         "/v1/dreams",
@@ -269,7 +235,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
 
     // Archived memory stores cannot feed a dream.
     let archived_store = seed_memory_store(&server, "archived-dream-source").await;
-    let (status, _) = send(
+    let (status, _) = srv_send(
         &server,
         "POST",
         &format!("/v1/memory_stores/{archived_store}/archive"),
@@ -277,7 +243,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, archived_input) = send(
+    let (status, archived_input) = srv_send(
         &server,
         "POST",
         "/v1/dreams",
@@ -290,17 +256,17 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{archived_input}");
 
     // List filters and pagination.
-    let (status, listed) = send(&server, "GET", "/v1/dreams?beta=true", None).await;
+    let (status, listed) = srv_send(&server, "GET", "/v1/dreams?beta=true", None).await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(listed["data"].as_array().expect("data").len(), 2);
-    let (status, page_one) = send(&server, "GET", "/v1/dreams?limit=1", None).await;
+    let (status, page_one) = srv_send(&server, "GET", "/v1/dreams?limit=1", None).await;
     assert_eq!(status, StatusCode::OK, "{page_one}");
     assert_eq!(page_one["data"].as_array().expect("page").len(), 1);
     let next_page = page_one["next_page"]
         .as_str()
         .expect("next page")
         .to_owned();
-    let (status, page_two) = send(
+    let (status, page_two) = srv_send(
         &server,
         "GET",
         &format!("/v1/dreams?limit=1&page={next_page}"),
@@ -310,16 +276,18 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
     assert_eq!(status, StatusCode::OK, "{page_two}");
     assert_eq!(page_two["data"].as_array().expect("page two").len(), 1);
     assert!(page_two["next_page"].is_null());
-    let (status, pending) = send(&server, "GET", "/v1/dreams?statuses%5B%5D=pending", None).await;
+    let (status, pending) =
+        srv_send(&server, "GET", "/v1/dreams?statuses%5B%5D=pending", None).await;
     assert_eq!(status, StatusCode::OK, "{pending}");
     assert_eq!(pending["data"].as_array().expect("pending").len(), 2);
-    let (status, canceled) = send(&server, "GET", "/v1/dreams?statuses%5B%5D=canceled", None).await;
+    let (status, canceled) =
+        srv_send(&server, "GET", "/v1/dreams?statuses%5B%5D=canceled", None).await;
     assert_eq!(status, StatusCode::OK, "{canceled}");
     assert_eq!(canceled["data"], json!([]));
-    let (status, empty_filter) = send(&server, "GET", "/v1/dreams?statuses%5B%5D=", None).await;
+    let (status, empty_filter) = srv_send(&server, "GET", "/v1/dreams?statuses%5B%5D=", None).await;
     assert_eq!(status, StatusCode::OK, "{empty_filter}");
     assert_eq!(empty_filter["data"].as_array().expect("data").len(), 2);
-    let (status, future) = send(
+    let (status, future) = srv_send(
         &server,
         "GET",
         "/v1/dreams?created_at%5Bgt%5D=2999-01-01T00:00:00Z",
@@ -328,7 +296,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
     .await;
     assert_eq!(status, StatusCode::OK, "{future}");
     assert_eq!(future["data"], json!([]));
-    let (status, before) = send(
+    let (status, before) = srv_send(
         &server,
         "GET",
         "/v1/dreams?created_at%5Blt%5D=2999-01-01T00:00:00Z",
@@ -344,12 +312,12 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
         "/v1/dreams?page=not-a-cursor",
         "/v1/dreams?unknown=1",
     ] {
-        let (status, body) = send(&server, "GET", uri, None).await;
+        let (status, body) = srv_send(&server, "GET", uri, None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
     }
 
     // Fetch, cancel, and archive state machine.
-    let (status, fetched) = send(
+    let (status, fetched) = srv_send(
         &server,
         "GET",
         &format!("/v1/dreams/{dream_id}?beta=true"),
@@ -359,7 +327,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
     assert_eq!(status, StatusCode::OK, "{fetched}");
     assert_eq!(fetched["id"], dream_id);
 
-    let (status, cancel_pending) = send(
+    let (status, cancel_pending) = srv_send(
         &server,
         "POST",
         &format!("/v1/dreams/{second_id}/archive"),
@@ -368,7 +336,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{cancel_pending}");
 
-    let (status, canceled) = send(
+    let (status, canceled) = srv_send(
         &server,
         "POST",
         &format!("/v1/dreams/{dream_id}/cancel?beta=true"),
@@ -378,7 +346,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
     assert_eq!(status, StatusCode::OK, "{canceled}");
     assert_eq!(canceled["status"], "canceled");
     let ended_at = canceled["ended_at"].as_str().expect("ended_at").to_owned();
-    let (status, again) = send(
+    let (status, again) = srv_send(
         &server,
         "POST",
         &format!("/v1/dreams/{dream_id}/cancel"),
@@ -389,7 +357,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
     assert_eq!(again["status"], "canceled");
     assert_eq!(again["ended_at"], ended_at);
 
-    let (status, archived) = send(
+    let (status, archived) = srv_send(
         &server,
         "POST",
         &format!("/v1/dreams/{dream_id}/archive?beta=true"),
@@ -401,7 +369,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
         .as_str()
         .expect("archived_at")
         .to_owned();
-    let (status, archived_again) = send(
+    let (status, archived_again) = srv_send(
         &server,
         "POST",
         &format!("/v1/dreams/{dream_id}/archive"),
@@ -412,18 +380,18 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
     assert_eq!(archived_again["archived_at"], archived_at);
 
     let (status, fetched_archived) =
-        send(&server, "GET", &format!("/v1/dreams/{dream_id}"), None).await;
+        srv_send(&server, "GET", &format!("/v1/dreams/{dream_id}"), None).await;
     assert_eq!(status, StatusCode::OK, "{fetched_archived}");
     assert_eq!(fetched_archived["archived_at"], archived_at);
 
-    let (status, without) = send(&server, "GET", "/v1/dreams", None).await;
+    let (status, without) = srv_send(&server, "GET", "/v1/dreams", None).await;
     assert_eq!(status, StatusCode::OK, "{without}");
     assert_eq!(without["data"].as_array().expect("data").len(), 1);
-    let (status, with) = send(&server, "GET", "/v1/dreams?include_archived=true", None).await;
+    let (status, with) = srv_send(&server, "GET", "/v1/dreams?include_archived=true", None).await;
     assert_eq!(status, StatusCode::OK, "{with}");
     assert_eq!(with["data"].as_array().expect("data").len(), 2);
     // A canceled/failed/completed dream can still be canceled idempotently.
-    let (status, archived_cancel) = send(
+    let (status, archived_cancel) = srv_send(
         &server,
         "POST",
         &format!("/v1/dreams/{dream_id}/cancel"),
@@ -445,7 +413,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
                 .expect("mark dream completed");
         })
         .await;
-    let (status, completed_cancel) = send(
+    let (status, completed_cancel) = srv_send(
         &server,
         "POST",
         &format!("/v1/dreams/{second_id}/cancel"),
@@ -453,7 +421,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{completed_cancel}");
-    let (status, completed_archive) = send(
+    let (status, completed_archive) = srv_send(
         &server,
         "POST",
         &format!("/v1/dreams/{second_id}/archive"),
@@ -465,9 +433,9 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
 
     // Cross-workspace isolation.
     let other = setup().await;
-    let (status, body) = send(&other, "GET", &format!("/v1/dreams/{dream_id}"), None).await;
+    let (status, body) = srv_send(&other, "GET", &format!("/v1/dreams/{dream_id}"), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    let (status, body) = send(
+    let (status, body) = srv_send(
         &other,
         "POST",
         &format!("/v1/dreams/{dream_id}/cancel"),
@@ -475,7 +443,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    let (status, body) = send(&other, "GET", "/v1/dreams", None).await;
+    let (status, body) = srv_send(&other, "GET", "/v1/dreams", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"], json!([]));
 }
@@ -483,7 +451,7 @@ async fn dreams_create_validate_cancel_archive_and_isolate() {
 #[tokio::test]
 async fn user_profiles_crud_metadata_enrollment_and_isolate() {
     let server = setup().await;
-    let (status, created) = send(
+    let (status, created) = srv_send(
         &server,
         "POST",
         "/v1/user_profiles?beta=true",
@@ -502,7 +470,7 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
     assert!(created["created_at"].is_string());
     assert!(created["updated_at"].is_string());
 
-    let (status, resold_missing) = send(
+    let (status, resold_missing) = srv_send(
         &server,
         "POST",
         "/v1/user_profiles",
@@ -510,7 +478,7 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{resold_missing}");
-    let (status, resold) = send(
+    let (status, resold) = srv_send(
         &server,
         "POST",
         "/v1/user_profiles",
@@ -521,7 +489,7 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
     assert_eq!(resold["relationship"], "resold");
     assert_eq!(resold["name"], "Example Co");
 
-    let (status, with_metadata) = send(
+    let (status, with_metadata) = srv_send(
         &server,
         "POST",
         "/v1/user_profiles",
@@ -546,11 +514,11 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
         json!({"relationship": "other"}),
         json!({"relationship": null}),
     ] {
-        let (status, invalid) = send(&server, "POST", "/v1/user_profiles", Some(body)).await;
+        let (status, invalid) = srv_send(&server, "POST", "/v1/user_profiles", Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
     }
 
-    let (status, fetched) = send(
+    let (status, fetched) = srv_send(
         &server,
         "GET",
         &format!("/v1/user_profiles/{profile_id}?beta=true"),
@@ -561,7 +529,7 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
     assert_eq!(fetched["id"], profile_id);
 
     // Metadata merge (empty value deletes) and nullable field clears.
-    let (status, updated) = send(
+    let (status, updated) = srv_send(
         &server,
         "POST",
         &format!("/v1/user_profiles/{metadata_profile_id}"),
@@ -577,7 +545,7 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
     assert_eq!(updated["name"], "Renamed");
     assert_eq!(updated["metadata"], json!({"owner": "ops"}));
 
-    let (status, resold_missing_name) = send(
+    let (status, resold_missing_name) = srv_send(
         &server,
         "POST",
         &format!("/v1/user_profiles/{profile_id}"),
@@ -585,7 +553,7 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{resold_missing_name}");
-    let (status, resold_ok) = send(
+    let (status, resold_ok) = srv_send(
         &server,
         "POST",
         &format!("/v1/user_profiles/{metadata_profile_id}"),
@@ -594,7 +562,7 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
     .await;
     assert_eq!(status, StatusCode::OK, "{resold_ok}");
     assert_eq!(resold_ok["relationship"], "resold");
-    let (status, clear_name) = send(
+    let (status, clear_name) = srv_send(
         &server,
         "POST",
         &format!("/v1/user_profiles/{metadata_profile_id}"),
@@ -602,7 +570,7 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{clear_name}");
-    let (status, reset_relationship) = send(
+    let (status, reset_relationship) = srv_send(
         &server,
         "POST",
         &format!("/v1/user_profiles/{metadata_profile_id}"),
@@ -621,7 +589,7 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
         json!({"metadata": {"k": "x".repeat(513)}}),
         json!({"metadata": (0..17).map(|i| (format!("k{i}"), Value::String("v".into()))).collect::<serde_json::Map<_, _>>()}),
     ] {
-        let (status, invalid) = send(
+        let (status, invalid) = srv_send(
             &server,
             "POST",
             &format!("/v1/user_profiles/{metadata_profile_id}"),
@@ -632,11 +600,11 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
     }
 
     // List order and pagination.
-    let (status, desc) = send(&server, "GET", "/v1/user_profiles?beta=true", None).await;
+    let (status, desc) = srv_send(&server, "GET", "/v1/user_profiles?beta=true", None).await;
     assert_eq!(status, StatusCode::OK, "{desc}");
     assert_eq!(desc["data"].as_array().expect("desc").len(), 3);
     assert!(desc["next_page"].is_null());
-    let (status, asc) = send(&server, "GET", "/v1/user_profiles?order=asc", None).await;
+    let (status, asc) = srv_send(&server, "GET", "/v1/user_profiles?order=asc", None).await;
     assert_eq!(status, StatusCode::OK, "{asc}");
     let asc_ids: Vec<&str> = asc["data"]
         .as_array()
@@ -653,11 +621,11 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
     let mut reversed = asc_ids.clone();
     reversed.reverse();
     assert_eq!(desc_ids, reversed);
-    let (status, page) = send(&server, "GET", "/v1/user_profiles?limit=1", None).await;
+    let (status, page) = srv_send(&server, "GET", "/v1/user_profiles?limit=1", None).await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(page["data"].as_array().expect("page").len(), 1);
     let next_page = page["next_page"].as_str().expect("next").to_owned();
-    let (status, page_two) = send(
+    let (status, page_two) = srv_send(
         &server,
         "GET",
         &format!("/v1/user_profiles?limit=1&page={next_page}"),
@@ -672,7 +640,7 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
         "/v1/user_profiles?page=not-a-cursor",
         "/v1/user_profiles?unknown=1",
     ] {
-        let (status, body) = send(&server, "GET", uri, None).await;
+        let (status, body) = srv_send(&server, "GET", uri, None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
     }
 
@@ -728,7 +696,7 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
         .await
         .expect("enrollment count");
     assert_eq!(enrollment_count, 1);
-    let (status, missing_enrollment) = send(
+    let (status, missing_enrollment) = srv_send(
         &server,
         "POST",
         "/v1/user_profiles/uprof_missing/enrollment_url",
@@ -739,7 +707,7 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
 
     // Cross-workspace isolation.
     let other = setup().await;
-    let (status, body) = send(
+    let (status, body) = srv_send(
         &other,
         "GET",
         &format!("/v1/user_profiles/{profile_id}"),
@@ -747,7 +715,7 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    let (status, body) = send(
+    let (status, body) = srv_send(
         &other,
         "POST",
         &format!("/v1/user_profiles/{profile_id}"),
@@ -755,7 +723,7 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    let (status, body) = send(
+    let (status, body) = srv_send(
         &other,
         "POST",
         &format!("/v1/user_profiles/{profile_id}/enrollment_url"),
@@ -763,7 +731,7 @@ async fn user_profiles_crud_metadata_enrollment_and_isolate() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    let (status, body) = send(&other, "GET", "/v1/user_profiles", None).await;
+    let (status, body) = srv_send(&other, "GET", "/v1/user_profiles", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"], json!([]));
 }

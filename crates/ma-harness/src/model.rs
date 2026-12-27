@@ -5,14 +5,13 @@
 //! These types form the anti-corruption boundary between `ma-harness`/`ma-server`
 //! and concrete provider SDKs inside `ma-provider` (ADR 0035).
 
-use std::collections::HashMap;
 use std::fmt;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use futures_util::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::provider::ProviderFailure;
 
@@ -543,125 +542,10 @@ impl ModelEventStream {
         self.inner.next().await
     }
 
-    /// Drains the stream and assembles a complete [`CollectedModelResponse`].
-    pub async fn collect_response(mut self) -> Result<CollectedModelResponse, ProviderFailure> {
-        let mut content: Vec<AssistantContentPart> = Vec::new();
-        let mut text_slots: HashMap<String, usize> = HashMap::new();
-        let mut reasoning_slots: HashMap<String, usize> = HashMap::new();
-        let mut usage: Option<ModelUsage> = None;
-        let mut finish: Option<FinishDetails> = None;
-
-        while let Some(item) = self.next().await {
-            match item? {
-                ModelStreamEvent::TextStart(ev) => {
-                    let index = content.len();
-                    content.push(AssistantContentPart::Text(TextPart::new("")));
-                    text_slots.insert(ev.id, index);
-                }
-                ModelStreamEvent::TextDelta(ev) => {
-                    let index = *text_slots.entry(ev.id).or_insert_with(|| {
-                        let index = content.len();
-                        content.push(AssistantContentPart::Text(TextPart::new("")));
-                        index
-                    });
-                    if let Some(AssistantContentPart::Text(text)) = content.get_mut(index) {
-                        text.text.push_str(&ev.text);
-                    }
-                }
-                ModelStreamEvent::TextEnd(ev) => {
-                    if let Some(full) = ev.text
-                        && let Some(&index) = text_slots.get(&ev.id)
-                        && let Some(AssistantContentPart::Text(text)) = content.get_mut(index)
-                    {
-                        text.text = full;
-                    }
-                }
-                ModelStreamEvent::ReasoningStart(ev) => {
-                    let index = content.len();
-                    let mut reasoning = ReasoningPart::new("");
-                    reasoning.native = ev.native;
-                    content.push(AssistantContentPart::Reasoning(reasoning));
-                    reasoning_slots.insert(ev.id, index);
-                }
-                ModelStreamEvent::ReasoningDelta(ev) => {
-                    let index = *reasoning_slots.entry(ev.id).or_insert_with(|| {
-                        let index = content.len();
-                        content.push(AssistantContentPart::Reasoning(ReasoningPart::new("")));
-                        index
-                    });
-                    if let Some(AssistantContentPart::Reasoning(reasoning)) = content.get_mut(index)
-                    {
-                        reasoning.text.push_str(&ev.text);
-                        if ev.native.is_some() {
-                            reasoning.native = ev.native;
-                        }
-                    }
-                }
-                ModelStreamEvent::ReasoningEnd(ev) => {
-                    if let Some(&index) = reasoning_slots.get(&ev.id)
-                        && let Some(AssistantContentPart::Reasoning(reasoning)) =
-                            content.get_mut(index)
-                    {
-                        if let Some(full) = ev.text {
-                            reasoning.text = full;
-                        }
-                        if ev.native.is_some() {
-                            reasoning.native = ev.native;
-                        }
-                    }
-                }
-                ModelStreamEvent::ToolCall(ev) => {
-                    content.push(AssistantContentPart::ToolCall(ToolCallPart {
-                        id: ev.id,
-                        name: ev.name,
-                        namespace: ev.namespace,
-                        input: ev.input,
-                        provider_executed: ev.provider_executed,
-                        cache: None,
-                        native: ev.native,
-                    }));
-                }
-                ModelStreamEvent::ToolInputError(ev) => {
-                    content.push(AssistantContentPart::ToolCall(ToolCallPart {
-                        id: ev.id,
-                        name: ev.name,
-                        namespace: ev.namespace,
-                        input: json!({}),
-                        provider_executed: None,
-                        cache: None,
-                        native: None,
-                    }));
-                }
-                ModelStreamEvent::StepFinish(ev) => {
-                    if ev.usage.is_some() {
-                        usage = ev.usage;
-                    }
-                }
-                ModelStreamEvent::Finish(ev) => {
-                    if ev.usage.is_some() {
-                        usage = ev.usage;
-                    }
-                    finish = Some(ev.finish);
-                }
-                ModelStreamEvent::Other => {}
-            }
-        }
-
-        let Some(finish) = finish else {
-            return Err(ProviderFailure {
-                message: "stream ended without terminal finish event".to_owned(),
-                retryable: true,
-                retry_after: None,
-                error_type: "model_request_failed_error".to_owned(),
-                context_overflow: false,
-            });
-        };
-
-        Ok(CollectedModelResponse {
-            message: AssistantMessage::new(content),
-            usage,
-            finish,
-        })
+    /// Drains the stream and assembles a complete [`CollectedModelResponse`] using the
+    /// production native stream accumulator.
+    pub async fn collect_response(self) -> Result<CollectedModelResponse, ProviderFailure> {
+        crate::native::collect_response(self).await
     }
 }
 

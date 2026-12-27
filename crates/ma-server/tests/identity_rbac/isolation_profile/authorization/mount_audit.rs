@@ -4,34 +4,12 @@
 
 use axum::http::StatusCode;
 use ma_domain::authorization::IsolationProfile;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::support::{
     BREAK_GLASS, OPERATOR, VIEWER, audit_rows, create_memory_store, file_resource, fixture,
-    memory_resource, set_grant, upload_file,
+    memory_resource, post_session, set_grant, upload_file,
 };
-use crate::common::{Auth, send};
-
-async fn post_session(
-    fixture: &super::support::Fixture,
-    key: &str,
-    resources: Vec<Value>,
-    headers: &[(&str, &str)],
-) -> (StatusCode, Value) {
-    send(
-        &fixture.router,
-        "POST",
-        "/v1/sessions",
-        Auth::ApiKey(key),
-        Some(json!({
-            "agent": fixture.agent_id,
-            "environment_id": fixture.environment_id,
-            "resources": resources,
-        })),
-        headers,
-    )
-    .await
-}
 
 #[tokio::test]
 async fn session_create_mount_allows_and_denials_are_audited() {

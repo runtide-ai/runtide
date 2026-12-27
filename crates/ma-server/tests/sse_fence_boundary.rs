@@ -21,7 +21,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::http::StatusCode;
 use base64::Engine;
-use common::{Auth, SetupOptions, TestContext};
+use common::{Auth, SetupOptions, TestContext, send};
 use ma_server::{AppState, build_router};
 use ma_store::Store;
 use ma_store::sessions::NewSessionEvent;
@@ -51,17 +51,6 @@ async fn setup() -> Harness {
         workspace_id: context.workspace_id,
         admin_key: context.admin_key,
     }
-}
-
-async fn send(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    auth: Auth<'_>,
-    body: Option<Value>,
-    headers: &[(&str, &str)],
-) -> (StatusCode, Value) {
-    common::send(router, method, uri, auth, body, headers).await
 }
 
 async fn create_agent(router: &Router, admin_key: &str) -> String {

@@ -14,8 +14,6 @@ use super::*;
 /// `frames` floods well above the one-shot stdio frame budget; the emitted count is recorded in
 /// the log so tests read it back instead of duplicating the constant.
 pub(super) const ERROR_MOCK: &str = r#"
-import json, os, sys
-
 mode, log_path, pid_path = sys.argv[1], sys.argv[2], sys.argv[3]
 with open(pid_path, "w") as handle:
     handle.write(str(os.getpid()))
@@ -30,10 +28,6 @@ log = open(log_path, "a")
 def emit(obj):
     log.write(json.dumps(obj) + "\n")
     log.flush()
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
 
 def fail(req, code, message):
     send({"jsonrpc": "2.0", "id": req["id"], "error": {"code": code, "message": message}})
@@ -112,14 +106,8 @@ while True:
 /// Builds a pooled fixture that runs [`ERROR_MOCK`] instead of the suite-wide multiplexing agent.
 pub(super) fn error_fixture(mode: &str, label: &str) -> Fixture {
     let mut fx = fixture(mode, label);
-    let args = vec![
-        "-c".to_owned(),
-        ERROR_MOCK.to_owned(),
-        mode.to_owned(),
-        fx.dir.join("requests.jsonl").display().to_string(),
-        fx.dir.join("agent.pid").display().to_string(),
-    ];
-    fx.config.args = args;
+    // The fixture already passes `-c <script> mode log pid`; only the agent script is swapped.
+    fx.config.args[1] = mock_script(ERROR_MOCK);
     fx
 }
 

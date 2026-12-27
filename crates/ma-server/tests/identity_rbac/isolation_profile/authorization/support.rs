@@ -59,7 +59,8 @@ pub(crate) async fn admin_authority(context: &TestContext) -> ActorAuthority {
         .authenticate_api_key(&context.admin_key)
         .await
         .expect("authenticate admin key")
-        .expect("admin key context");
+        .expect("admin key context")
+        .context;
     ActorAuthority::from_context(&auth)
 }
 
@@ -173,6 +174,44 @@ pub(crate) async fn create_session(
     .await;
     assert_eq!(status, StatusCode::OK, "create session: {body}");
     body["id"].as_str().expect("session id").to_owned()
+}
+
+/// Creates a session carrying mount `resources`, sending `headers` alongside the
+/// beta defaults.
+pub(crate) async fn post_session(
+    fixture: &Fixture,
+    key: &str,
+    resources: Vec<Value>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    send(
+        &fixture.router,
+        "POST",
+        "/v1/sessions",
+        Auth::ApiKey(key),
+        Some(json!({
+            "agent": fixture.agent_id,
+            "environment_id": fixture.environment_id,
+            "resources": resources,
+        })),
+        headers,
+    )
+    .await
+}
+
+/// Sends a request with the break-glass headers and asserts the expected status,
+/// returning the parsed body.
+pub(crate) async fn send_with_break_glass(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    key: &str,
+    body: Option<Value>,
+    status: StatusCode,
+) -> Value {
+    let (actual, response) = send(router, method, uri, Auth::ApiKey(key), body, BREAK_GLASS).await;
+    assert_eq!(actual, status, "{method} {uri}: {response}");
+    response
 }
 
 pub(crate) async fn create_memory_store(router: &Router, key: &str, name: &str) -> String {

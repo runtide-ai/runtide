@@ -41,7 +41,7 @@ async fn skills_list_source_filter_contracts() {
     let mut expected_ids = [first_id.as_str(), second_id.as_str()];
     expected_ids.sort_unstable();
 
-    let (status, listed) = send(&router, "GET", "/v1/skills?source=custom", &key, None).await;
+    let (status, listed) = key_send(&router, "GET", "/v1/skills?source=custom", &key, None).await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(listed["has_more"], false, "{listed}");
     assert!(listed["next_page"].is_null(), "{listed}");
@@ -54,14 +54,15 @@ async fn skills_list_source_filter_contracts() {
         "{listed}"
     );
 
-    let (status, defaulted) = send(&router, "GET", "/v1/skills", &key, None).await;
+    let (status, defaulted) = key_send(&router, "GET", "/v1/skills", &key, None).await;
     assert_eq!(status, StatusCode::OK, "{defaulted}");
     assert_eq!(
         defaulted, listed,
         "omitting the source filter matches source=custom"
     );
 
-    let (status, anthropic) = send(&router, "GET", "/v1/skills?source=anthropic", &key, None).await;
+    let (status, anthropic) =
+        key_send(&router, "GET", "/v1/skills?source=anthropic", &key, None).await;
     assert_eq!(status, StatusCode::OK, "{anthropic}");
     assert_eq!(
         anthropic,
@@ -69,7 +70,7 @@ async fn skills_list_source_filter_contracts() {
         "anthropic source must be an empty collection: {anthropic}"
     );
 
-    let (status, first_page) = send(
+    let (status, first_page) = key_send(
         &router,
         "GET",
         "/v1/skills?source=custom&limit=1",
@@ -85,7 +86,7 @@ async fn skills_list_source_filter_contracts() {
         .expect("next page cursor")
         .to_owned();
 
-    let (status, second_page) = send(
+    let (status, second_page) = key_send(
         &router,
         "GET",
         &format!("/v1/skills?source=custom&limit=1&page={cursor}"),
@@ -100,7 +101,7 @@ async fn skills_list_source_filter_contracts() {
     );
     assert_eq!(second_page["has_more"], false, "{second_page}");
 
-    let (status, paged_anthropic) = send(
+    let (status, paged_anthropic) = key_send(
         &router,
         "GET",
         &format!("/v1/skills?source=anthropic&limit=1&page={cursor}"),
@@ -115,7 +116,7 @@ async fn skills_list_source_filter_contracts() {
         "a valid cursor must still yield an empty anthropic page: {paged_anthropic}"
     );
 
-    let (status, bad_cursor) = send(
+    let (status, bad_cursor) = key_send(
         &router,
         "GET",
         "/v1/skills?source=anthropic&page=not-a-cursor",
@@ -132,7 +133,7 @@ async fn skills_list_source_filter_contracts() {
     );
 
     let (status, unknown_source) =
-        send(&router, "GET", "/v1/skills?source=third_party", &key, None).await;
+        key_send(&router, "GET", "/v1/skills?source=third_party", &key, None).await;
     common::assert_error(
         status,
         StatusCode::BAD_REQUEST,
@@ -141,7 +142,7 @@ async fn skills_list_source_filter_contracts() {
         "source filter must be `custom` or `anthropic`",
     );
 
-    let (status, other_custom) = send(
+    let (status, other_custom) = key_send(
         &other_router,
         "GET",
         "/v1/skills?source=custom",
@@ -154,7 +155,7 @@ async fn skills_list_source_filter_contracts() {
         other_custom["data"].as_array().expect("data").is_empty(),
         "workspace list must not expose foreign skills: {other_custom}"
     );
-    let (status, other_anthropic) = send(
+    let (status, other_anthropic) = key_send(
         &other_router,
         "GET",
         "/v1/skills?source=anthropic",

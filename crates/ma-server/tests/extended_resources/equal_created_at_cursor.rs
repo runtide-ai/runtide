@@ -13,7 +13,7 @@ async fn paginate_all_ids(server: &TestServer, base_uri: &str, tunnel: bool) -> 
         let (status, page) = if tunnel {
             send_tunnel(server, "GET", &uri, None).await
         } else {
-            send(server, "GET", &uri, None).await
+            srv_send(server, "GET", &uri, None).await
         };
         assert_eq!(status, StatusCode::OK, "{uri}: {page}");
         for item in page["data"].as_array().expect("data") {
@@ -48,7 +48,7 @@ async fn equal_created_at_rows_paginate_exactly_once() {
     let mut dream_ids = Vec::new();
     for name in ["cursor-alpha", "cursor-beta", "cursor-gamma"] {
         let memory_store = seed_memory_store(&server, name).await;
-        let (status, dream) = send(
+        let (status, dream) = srv_send(
             &server,
             "POST",
             "/v1/dreams?beta=true",
@@ -77,7 +77,7 @@ async fn equal_created_at_rows_paginate_exactly_once() {
 
     let mut profile_ids = Vec::new();
     for index in 0..3 {
-        let (status, profile) = send(
+        let (status, profile) = srv_send(
             &server,
             "POST",
             "/v1/user_profiles",

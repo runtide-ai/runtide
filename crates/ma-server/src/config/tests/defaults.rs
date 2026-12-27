@@ -47,7 +47,16 @@ fn applies_defaults() {
     );
     assert!(!config.database.auto_migrate);
     assert_eq!(config.database.max_connections, DEFAULT_MAX_CONNECTIONS);
+    assert_eq!(config.database.background_max_connections, None);
+    assert_eq!(
+        config.database.effective_background_max_connections(),
+        DEFAULT_MAX_CONNECTIONS
+    );
     assert_eq!(config.database.lock_connections, DEFAULT_LOCK_CONNECTIONS);
+    assert_eq!(
+        config.harness.claim_batch_size,
+        DEFAULT_HARNESS_CLAIM_BATCH_SIZE
+    );
     assert_eq!(
         config.database.acquire_timeout_ms,
         DEFAULT_DATABASE_ACQUIRE_TIMEOUT_MS

@@ -2,6 +2,7 @@
 
 //! Atomic session status transitions and active-interval settlement (ADR 0049).
 
+use ma_domain::SessionStatus;
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
@@ -31,19 +32,20 @@ pub(crate) async fn transition_session_status_tx(
     session_id: &str,
     write: &SessionStatusWrite<'_>,
 ) -> Result<Option<SessionRow>, StoreError> {
+    let running = SessionStatus::Running.as_str();
     let sql = format!(
         "UPDATE sessions SET status = $3, stop_reason = $4, \
             usage = COALESCE($5, usage), \
             outcome_evaluations = COALESCE($6, outcome_evaluations), \
             active_seconds = CASE \
-                WHEN status = 'running' AND $3 <> 'running' \
+                WHEN status = '{running}' AND $3 <> '{running}' \
                 THEN GREATEST(active_seconds, 0.0) + COALESCE(GREATEST( \
                     EXTRACT(EPOCH FROM ($7::timestamptz - active_since))::double precision, \
                     0.0), 0.0) \
                 ELSE GREATEST(active_seconds, 0.0) END, \
             active_since = CASE \
-                WHEN $3 = 'running' AND status <> 'running' THEN $7::timestamptz \
-                WHEN $3 = 'running' THEN active_since \
+                WHEN $3 = '{running}' AND status <> '{running}' THEN $7::timestamptz \
+                WHEN $3 = '{running}' THEN active_since \
                 ELSE NULL END, \
             revision = revision + 1, updated_at = now() \
          WHERE workspace_id = $1 AND id = $2 \
@@ -70,15 +72,16 @@ pub(crate) async fn archive_session_row_tx(
     session_id: &str,
     at: OffsetDateTime,
 ) -> Result<Option<SessionRow>, StoreError> {
+    let running = SessionStatus::Running.as_str();
     let sql = format!(
         "UPDATE sessions SET archived_at = COALESCE(archived_at, $3::timestamptz), \
             active_seconds = CASE \
-                WHEN status = 'running' AND active_since IS NOT NULL \
+                WHEN status = '{running}' AND active_since IS NOT NULL \
                 THEN GREATEST(active_seconds, 0.0) + COALESCE(GREATEST( \
                     EXTRACT(EPOCH FROM (COALESCE(archived_at, $3::timestamptz) - active_since))::double precision, \
                     0.0), 0.0) \
                 ELSE GREATEST(active_seconds, 0.0) END, \
-            active_since = CASE WHEN status = 'running' THEN NULL ELSE active_since END, \
+            active_since = CASE WHEN status = '{running}' THEN NULL ELSE active_since END, \
             revision = revision + 1, updated_at = now() \
          WHERE workspace_id = $1 AND id = $2 \
          RETURNING {SESSION_COLUMNS}"

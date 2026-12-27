@@ -10,11 +10,12 @@ mod boundaries;
 mod explain;
 mod policy;
 mod property;
+mod subject_context;
 
 use ma_domain::authorization::{
     Action, AuthorizationContext, AuthorizationFacts, AuthorizationRequest, CreatorFacts,
-    CredentialKind, IsolationProfile, ResourceDescriptor, ResourceGrant, ResourceType, ScopeSet,
-    Subject, SubjectContext,
+    CredentialKind, IsolationProfile, ResourceDescriptor, ResourceGrant, ResourceType, Subject,
+    SubjectContext,
 };
 use ma_domain::identity::Role;
 
@@ -30,20 +31,14 @@ pub(super) fn subject_context(
     role: Role,
     human_member: bool,
 ) -> SubjectContext {
-    let primary = Subject::principal(principal_id);
-    let mut effective_subjects = vec![primary.clone()];
-    if human_member {
-        effective_subjects.push(Subject::workspace_members(WORKSPACE_ID));
-    }
-    let scopes: ScopeSet = role.scopes().into();
-    SubjectContext {
-        workspace_id: WORKSPACE_ID.to_owned(),
-        primary,
-        effective_subjects,
-        workspace_role: role,
-        scopes,
-        break_glass: None,
-    }
+    SubjectContext::from_principal_facts(
+        WORKSPACE_ID,
+        Subject::principal(principal_id),
+        role,
+        role.scopes().into(),
+        None,
+        human_member,
+    )
 }
 
 pub(super) fn alice(role: Role) -> SubjectContext {

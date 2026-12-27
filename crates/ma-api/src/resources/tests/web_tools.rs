@@ -56,7 +56,7 @@ fn typed_web_tool_configs_validate_domains_content_cap_and_location() {
                 "type": "web_search",
                 "name": "web_search",
                 "enabled": true,
-                "blocked_domains": ["spam.example", "example.com/blog"],
+                "blocked_domains": ["spam.example", "blog.example.com"],
                 "user_location": {
                     "type": "approximate",
                     "city": "San Francisco",
@@ -97,7 +97,27 @@ fn typed_web_tool_configs_validate_domains_content_cap_and_location() {
             "without a path",
         ),
         (
-            json!({"name": "web_fetch", "blocked_domains": ["docs.rs", "DOCS.RS/"]}),
+            json!({"name": "web_fetch", "allowed_domains": ["docs.rs/"]}),
+            "without a path",
+        ),
+        (
+            json!({"name": "web_fetch", "allowed_domains": ["docs.rs//"]}),
+            "without a path",
+        ),
+        (
+            json!({"name": "web_search", "allowed_domains": ["docs.rs/path"]}),
+            "without a path",
+        ),
+        (
+            json!({"name": "web_search", "allowed_domains": ["docs.rs/"]}),
+            "without a path",
+        ),
+        (
+            json!({"name": "web_search", "blocked_domains": ["example.com/blog"]}),
+            "without a path",
+        ),
+        (
+            json!({"name": "web_fetch", "blocked_domains": ["docs.rs", "DOCS.RS"]}),
             "duplicates",
         ),
         (

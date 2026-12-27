@@ -185,7 +185,8 @@ async fn assert_visible_inputs(profile: IsolationProfile) {
         .authenticate_api_key(&fixture.service_key)
         .await
         .expect("authenticate service key")
-        .expect("service key context");
+        .expect("service key context")
+        .context;
     let service_principal = match service_auth.principal {
         ma_domain::Principal::ApiKey {
             principal_id: Some(principal_id),

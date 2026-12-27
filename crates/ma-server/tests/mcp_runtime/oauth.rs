@@ -204,7 +204,7 @@ async fn create_oauth_vault_credential(
     server: &TestServer,
     spec: OAuthCredentialSpec<'_>,
 ) -> (String, String) {
-    let (status, vault) = send(
+    let (status, vault) = key_send(
         &server.router,
         "POST",
         "/v1/vaults",
@@ -232,7 +232,7 @@ async fn create_oauth_vault_credential(
     if let Some(expires_at) = spec.expires_at {
         auth["expires_at"] = json!(expires_at);
     }
-    let (status, credential) = send(
+    let (status, credential) = key_send(
         &server.router,
         "POST",
         &format!("/v1/vaults/{vault_id}/credentials"),
@@ -243,7 +243,7 @@ async fn create_oauth_vault_credential(
     assert_eq!(status, StatusCode::OK, "{credential}");
     let credential_id = credential["id"].as_str().expect("credential id").to_owned();
     if spec.refresh_token.is_none() {
-        let (status, updated) = send(
+        let (status, updated) = key_send(
             &server.router,
             "POST",
             &format!("/v1/vaults/{vault_id}/credentials/{credential_id}"),

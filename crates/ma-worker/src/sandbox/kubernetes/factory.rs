@@ -73,11 +73,6 @@ impl KubernetesPodSandboxFactory {
     }
 }
 
-fn reap_interval(idle_timeout: Duration) -> Duration {
-    let half = idle_timeout / 2;
-    half.clamp(Duration::from_millis(10), Duration::from_secs(60))
-}
-
 #[async_trait]
 impl SandboxFactory for KubernetesPodSandboxFactory {
     async fn create(&self, root: PathBuf) -> Result<Arc<dyn Sandbox>, SandboxError> {
@@ -117,6 +112,6 @@ impl SandboxFactory for KubernetesPodSandboxFactory {
     }
 
     fn idle_reap_interval(&self) -> Option<Duration> {
-        Some(reap_interval(self.manager.lifecycle().idle_timeout))
+        Some(self.manager.lifecycle().reap_interval())
     }
 }

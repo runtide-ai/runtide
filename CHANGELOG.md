@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking (`multiagent_20261001`, ADR 0072, migration `0067_multiagent_20261001.sql`)**:
+  - Replaced legacy `multiagent.type = "coordinator"`, `delegate_to_agent`, and the
+    `/agent/multiagent/agents` session snapshot layout with `multiagent_20261001` (`subagents`,
+    `workflows`, `advisor`), `session_threads.workflow_run_id`, and three reserved server-internal
+    orchestration tools (`list_agents`, `send_to_agent` for predefined spawn and idle-child
+    follow-up resume, and `spawn_inline_agent` when `inline_agents` is enabled).
+  - `POST /v1/agents` and `POST /v1/agents/{id}` reject `multiagent.type = "coordinator"` with
+    `400 invalid_request_error`; historical legacy `coordinator` rows stay readable on
+    `GET /v1/agents*` and fail closed on session creation, updates that omit `multiagent`, and
+    harness admission (for both primary and child runs).
+  - Dynamic `workflows` and `advisor` remain disabled fail-closed: create and transitions from
+    `null`/legacy require explicit `workflows: {"type": "disabled"}` (`workflows` omitted, `null`,
+    or `enabled` returns `400`); `advisor` defaults to `{"type": "disabled"}` and rejects
+    `enabled` with `400`.
+  - `web_search` `allowed_domains`/`blocked_domains` path suffixes now fail closed with `400`
+    matching `web_fetch` (amending ADR 0068 clause 4) until path-prefix enforcement is implemented;
+    child `web_fetch`/`web_search` calls enforce layered host-level filtering against the primary
+    agent snapshot, and pre-existing stored path-suffix allowlist entries (including trailing `/`)
+    fail closed at runtime.
+  - `ma-worker` custom-skill hydration now reads `agent.multiagent.subagents.predefined_agents[].skills`
+    instead of `agent.multiagent.agents[].skills`.
+
 ### Added
 
 - Upstream drift fail-closed wire slice: `list_threads` `statuses[]` filtering, `refusal` session

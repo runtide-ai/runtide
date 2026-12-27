@@ -439,15 +439,29 @@ async fn multiagent_roster_skills_hydrate_as_deduplicated_union() {
         "agent": {
             "skills": [{"type": "custom", "skill_id": "skill_a", "version": "1"}],
             "multiagent": {
-                "type": "coordinator",
-                "agents": [{
-                    "id": "agt_sub",
-                    "name": "Sub",
-                    "skills": [
-                        {"type": "custom", "skill_id": "skill_a", "version": "1"},
-                        {"type": "custom", "skill_id": "skill_b", "version": "2"}
-                    ]
-                }]
+                "type": "multiagent_20261001",
+                "subagents": {
+                    "type": "enabled",
+                    "inline_agents": {"type": "enabled"},
+                    "predefined_agents": [{
+                        "type": "agent",
+                        "id": "agt_sub",
+                        "version": 1,
+                        "name": "Sub",
+                        "description": null,
+                        "model": {"id": "claude-sonnet-4-6"},
+                        "system": "",
+                        "tools": [],
+                        "mcp_servers": [],
+                        "skills": [
+                            {"type": "custom", "skill_id": "skill_a", "version": "1"},
+                            {"type": "custom", "skill_id": "skill_b", "version": "2"}
+                        ],
+                        "execution_identity": {"type": "service_account"}
+                    }]
+                },
+                "workflows": {"type": "disabled"},
+                "advisor": {"type": "disabled"}
             }
         }
     });
@@ -492,12 +506,26 @@ async fn multiagent_roster_conflicting_skill_versions_fail_closed() {
         "agent": {
             "skills": [{"type": "custom", "skill_id": "skill_a", "version": "1"}],
             "multiagent": {
-                "type": "coordinator",
-                "agents": [{
-                    "id": "agt_sub",
-                    "name": "Sub",
-                    "skills": [{"type": "custom", "skill_id": "skill_a", "version": "2"}]
-                }]
+                "type": "multiagent_20261001",
+                "subagents": {
+                    "type": "enabled",
+                    "inline_agents": {"type": "enabled"},
+                    "predefined_agents": [{
+                        "type": "agent",
+                        "id": "agt_sub",
+                        "version": 1,
+                        "name": "Sub",
+                        "description": null,
+                        "model": {"id": "claude-sonnet-4-6"},
+                        "system": "",
+                        "tools": [],
+                        "mcp_servers": [],
+                        "skills": [{"type": "custom", "skill_id": "skill_a", "version": "2"}],
+                        "execution_identity": {"type": "service_account"}
+                    }]
+                },
+                "workflows": {"type": "disabled"},
+                "advisor": {"type": "disabled"}
             }
         }
     });

@@ -46,7 +46,8 @@ fail-closed admission, and resource-limit contract, with its own namespace, Serv
 shared work volume, deny-all NetworkPolicy, and quota/NetworkPolicy acknowledgement (ADR 0043).
 Deploy either provider; do not mix providers for one worker Deployment.
 
-The repository `docker-compose.yml` `app` and `worker` profiles are development-only (ADR 0018).
+The repository `docker-compose.yml` `app` and `worker` profiles are development-only (ADR 0018);
+`make quickstart` enables worker auto-launch and starts `ma-worker-launcher` in the `worker` profile.
 The local subprocess sandbox, local KMS, and local blob directory remain development-only providers
 and are refused by the `production` profile. This default deployment does not delete non-default
 providers: the Kubernetes Pod sandbox provider, operator-maintained production-like Compose
@@ -56,7 +57,7 @@ deployments, and the development profile remain supported in the roles described
 
 | Combination | Status | Notes |
 | --- | --- | --- |
-| Local development stack (`make quickstart`, `.env.example` local providers, loopback HTTP) | Supported, development only | `MA_DEPLOYMENT_PROFILE=development`; local KMS/blob/subprocess sandbox, loopback HTTP, optional Compose Postgres/MinIO. Never production. |
+| Local development stack (`make quickstart`, `.env.example` local providers, loopback HTTP) | Supported, development only | `MA_DEPLOYMENT_PROFILE=development`; local KMS/blob/subprocess sandbox, loopback HTTP, Compose Postgres + launcher-auto-launched worker. Never production. |
 | Kubernetes 1.27+ with `charts/runtide` + container sandbox (Docker API socket + matching `hostPath` work root) | Supported, recommended production | `deploymentProfile: production`; external PostgreSQL 17, S3, Vault Transit, OIDC/BFF, TLS ingress; server and worker replicas >= 2; migration hook or Job. |
 | Kubernetes 1.27+ with `charts/runtide` + Kubernetes Pod sandbox provider | Supported, production alternate | Same `Sandbox` contract as the container provider; requires an existing sandbox namespace, pinned image, shared `pvc:` or `hostPath:` work volume matching `worker.workRootVolume`, `https` API URL, and `quotaEnforcementAcknowledged=true` after enforcing per-Pod PID/disk quota and NetworkPolicy; `proxied` egress is rejected. |
 | Operator-maintained production-like Compose | Supported only with target validation | Must use external PostgreSQL roles, Vault Transit, HTTPS S3, an `https` worker server URL, and a reachable container/Kubernetes sandbox runtime. The repository compose file intentionally fails production validation; the operator maintains this configuration and validates it in `compose`/`env` mode. |
@@ -279,7 +280,7 @@ session results. Adapt resource names to your environment.
 | Boundary | What runs | Profile and providers | Production use |
 | --- | --- | --- | --- |
 | Local native development | Host `ma-server`/`ma-worker`, local or container PostgreSQL, optional MinIO | `MA_DEPLOYMENT_PROFILE=development`; local KMS/blob/subprocess sandbox; loopback HTTP; `make db-up`, `make migrate`, `make run-server`, `.env.example` | Development and tests only. |
-| Repository Docker Compose | `postgres` and `minio` services plus `app` (`migrate`/`server`) and `worker` profiles in [`docker-compose.yml`](../docker-compose.yml) | `development` profile, local KMS/blob, `MA_SANDBOX_PROVIDER=local`, loopback HTTP; `worker` profile is an extra development service | Development only (ADR 0018). The repository compose file intentionally fails `validate-production-deployment.sh --mode compose`. |
+| Repository Docker Compose | `postgres` and `minio` services plus `app` (`migrate`/`server`/credential init) and `worker` (`launcher`) profiles in [`docker-compose.yml`](../docker-compose.yml); direct manual worker remains under `worker-direct` | `development` profile, local KMS/blob, `MA_SANDBOX_PROVIDER=local`, loopback HTTP; quickstart enables worker auto-launch by default | Development only (ADR 0018). The repository compose file intentionally fails `validate-production-deployment.sh --mode compose`. |
 | Operator-maintained production-like Compose | Operator-owned compose/production environment with external services | External PostgreSQL roles, Vault Transit, HTTPS S3, `https` worker URL, container/Kubernetes sandbox runtime | Supported combination only with target validation (`compose`/`env` modes plus sandbox validation); not shipped in the repository and not the recommended topology. |
 | Kubernetes with `charts/runtide` | Server and worker Deployments, migration hook/Job, PDBs, NetworkPolicies, optional Ingress/HPA/monitors, and optional launcher Deployment/ConfigMap/work-root volume | `deploymentProfile: production`; external PostgreSQL 17, S3, Vault Transit, OIDC/BFF, TLS ingress; container sandbox recommended or Kubernetes Pod sandbox alternate; worker auto-launch disabled by default | Recommended production deployment. Chart render-time validation and binary startup guards reject unsafe combinations. |
 

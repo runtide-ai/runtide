@@ -73,6 +73,37 @@ pub struct SubjectContext {
     pub break_glass: Option<BreakGlassContext>,
 }
 
+impl SubjectContext {
+    /// Builds a subject context from resolved request principal facts.
+    ///
+    /// Enforces the effective-subject invariant: `effective_subjects` is
+    /// `[primary]` for every principal, and only an active human Workspace
+    /// member additionally carries `workspace_members(workspace_id)`.
+    #[must_use]
+    pub fn from_principal_facts(
+        workspace_id: impl Into<String>,
+        primary: Subject,
+        workspace_role: Role,
+        scopes: ScopeSet,
+        break_glass: Option<BreakGlassContext>,
+        active_human_member: bool,
+    ) -> Self {
+        let workspace_id = workspace_id.into();
+        let mut effective_subjects = vec![primary.clone()];
+        if active_human_member {
+            effective_subjects.push(Subject::workspace_members(workspace_id.as_str()));
+        }
+        Self {
+            workspace_id,
+            primary,
+            effective_subjects,
+            workspace_role,
+            scopes,
+            break_glass,
+        }
+    }
+}
+
 /// Facts preloaded by the store before calling [`super::PolicyProvider::decide`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthorizationFacts {

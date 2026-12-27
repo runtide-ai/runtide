@@ -7,11 +7,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::json;
 
+use super::context_helpers::derive_model_context_with_resources_and_checkpoint;
 use crate::StoredEvent;
-use crate::context::{
-    MemoryStoreResource, SkillResource, derive_model_context_with_resources,
-    derive_model_context_with_resources_and_checkpoint,
-};
+use crate::context::{MemoryStoreResource, SkillResource, derive_model_context_with_resources};
 
 fn event(seq: i64, id: &str, event_type: &str, data: serde_json::Value) -> StoredEvent {
     StoredEvent {

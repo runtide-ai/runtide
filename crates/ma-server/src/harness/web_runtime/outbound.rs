@@ -5,8 +5,10 @@
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use ma_domain::net::is_global_ip;
-use ma_tls::ensure_crypto_provider;
+use ma_harness::outbound::{
+    PinnedClientTimeouts, build_pinned_http_client, host_allowlisted, is_public_ip,
+    normalized_host, resolve_host,
+};
 use url::Url;
 
 use super::{WebRuntime, WebToolError, WebToolErrorCode};
@@ -43,36 +45,12 @@ impl WebRuntime {
         let port = url
             .port_or_known_default()
             .ok_or_else(|| WebToolError::new(WebToolErrorCode::UrlNotAllowed, "url has no port"))?;
-        let addrs = if let Ok(ip) = host.parse::<IpAddr>() {
-            vec![SocketAddr::new(ip, port)]
-        } else {
-            let resolved =
-                tokio::time::timeout(timeout, tokio::net::lookup_host((host.as_str(), port)))
-                    .await
-                    .map_err(|_| {
-                        WebToolError::new(
-                            WebToolErrorCode::UrlNotAccessible,
-                            "host resolution timed out",
-                        )
-                    })?
-                    .map_err(|_| {
-                        WebToolError::new(
-                            WebToolErrorCode::UrlNotAccessible,
-                            "host could not be resolved",
-                        )
-                    })?;
-            let addrs: Vec<SocketAddr> = resolved.collect();
-            if addrs.is_empty() {
-                return Err(WebToolError::new(
-                    WebToolErrorCode::UrlNotAccessible,
-                    "host resolved to no addresses",
-                ));
-            }
-            addrs
-        };
+        let addrs = resolve_host(&host, port, timeout).await.map_err(|error| {
+            WebToolError::new(WebToolErrorCode::UrlNotAccessible, error.to_string())
+        })?;
         if self.production
             && !host_allowlisted(&host, &self.config.allowed_hosts)
-            && addrs.iter().any(|addr| !is_global_ip(addr.ip()))
+            && addrs.iter().any(|addr| !is_public_ip(addr.ip()))
         {
             return Err(WebToolError::new(
                 WebToolErrorCode::UrlNotAllowed,
@@ -96,16 +74,15 @@ impl WebRuntime {
         target: &ResolvedTarget,
         timeout: Duration,
     ) -> Result<reqwest::Client, WebToolError> {
-        ensure_crypto_provider();
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .pool_max_idle_per_host(0)
-            .timeout(timeout)
-            .connect_timeout(timeout);
-        if let Some(host) = &target.override_host {
-            builder = builder.resolve_to_addrs(host, &target.addrs);
-        }
-        builder.build().map_err(|_| {
+        build_pinned_http_client(
+            target.override_host.as_deref(),
+            &target.addrs,
+            PinnedClientTimeouts {
+                timeout: Some(timeout),
+                connect_timeout: Some(timeout),
+            },
+        )
+        .map_err(|_| {
             WebToolError::new(
                 WebToolErrorCode::Unavailable,
                 "could not configure HTTP client",
@@ -151,22 +128,6 @@ pub(super) fn search_request_error(error: reqwest::Error) -> WebToolError {
         format!("request failed: {}", error.without_url())
     };
     WebToolError::new(WebToolErrorCode::Unavailable, message)
-}
-
-fn normalized_host(host: &str) -> String {
-    let host = host.trim().to_ascii_lowercase();
-    let host = host
-        .strip_prefix('[')
-        .and_then(|value| value.strip_suffix(']'))
-        .unwrap_or(&host);
-    host.trim_end_matches('.').to_owned()
-}
-
-fn host_allowlisted(host: &str, allowed_hosts: &[String]) -> bool {
-    let host = normalized_host(host);
-    allowed_hosts
-        .iter()
-        .any(|allowed| normalized_host(allowed.trim()) == host)
 }
 
 pub(super) fn is_supported_content_type(value: &str) -> bool {

@@ -5,11 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
+use ma_domain::sha256_hex;
 use ma_harness::mcp::McpDiscoveryLimits;
 use ma_harness::model::ToolDefinition;
 use ma_harness::policy::{MCP_MAX_ACTIVE_TOOLS, ToolCatalog, active_mcp_server_names};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 use crate::config::{McpExposureConfig, McpLoadMode};
 use crate::harness::mcp_cache::canonical_credential_url;
@@ -394,7 +394,7 @@ fn fingerprint_from_views(
     payload.insert("global".to_owned(), Value::Object(global));
     payload.insert("servers".to_owned(), Value::Array(server_values));
     let preimage = canonical_json(&Value::Object(payload));
-    hex::encode(Sha256::digest(preimage.as_bytes()))
+    sha256_hex(preimage)
 }
 
 fn json_number(value: usize) -> Value {

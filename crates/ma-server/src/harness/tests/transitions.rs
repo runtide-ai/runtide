@@ -49,6 +49,7 @@ fn thread_row(id: &str, parent_thread_id: Option<&str>, agent_snapshot: Value) -
         workspace_id: "ws_1".to_owned(),
         session_id: "sesn_1".to_owned(),
         parent_thread_id: parent_thread_id.map(str::to_owned),
+        workflow_run_id: None,
         spawn_tool_use_id: None,
         spawn_seq: None,
         status: "running".to_owned(),
@@ -77,16 +78,32 @@ fn single_agent_ctx() -> ThreadContext {
 
 fn coordinator_snapshot() -> Value {
     json!({
+        "type": "agent",
+        "id": "agt_1",
+        "version": 1,
         "name": "coordinator",
+        "model": {"id": "claude-sonnet-4-6"},
         "multiagent": {
-            "type": "coordinator",
-            "agents": [{
-                "type": "agent",
-                "id": "agt_sub",
-                "version": 1,
-                "name": "worker",
-                "model": {"id": "claude-sonnet-4-6"}
-            }]
+            "type": "multiagent_20261001",
+            "subagents": {
+                "type": "enabled",
+                "inline_agents": {"type": "enabled"},
+                "predefined_agents": [{
+                    "type": "agent",
+                    "id": "agt_sub",
+                    "version": 1,
+                    "name": "worker",
+                    "description": null,
+                    "model": {"id": "claude-sonnet-4-6"},
+                    "system": "",
+                    "tools": [],
+                    "mcp_servers": [],
+                    "skills": [],
+                    "execution_identity": {"type": "service_account"}
+                }]
+            },
+            "workflows": {"type": "disabled"},
+            "advisor": {"type": "disabled"}
         }
     })
 }

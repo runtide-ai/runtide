@@ -12,9 +12,9 @@ use super::super::contract::{
     Sandbox, SandboxBindingState, SandboxCapabilities, SandboxError, ToolExecution,
 };
 use super::super::local::LocalSandbox;
+use super::super::mounts::remove_directory_if_exists;
 use super::super::session::SessionContainerLabels;
 use super::KubernetesPodSandbox;
-use super::mounts::remove_directory_if_exists;
 
 #[async_trait]
 impl Sandbox for KubernetesPodSandbox {

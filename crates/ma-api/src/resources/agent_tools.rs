@@ -25,14 +25,21 @@ pub const BUILTIN_TOOL_NAMES: [&str; 8] = [
     "web_search",
 ];
 
-/// Reserved coordinator delegation tool name.
-pub const RESERVED_DELEGATE_TOOL_NAME: &str = "delegate_to_agent";
+/// Reserved server-internal multiagent orchestration tool names (ADR 0072).
+pub const RESERVED_ORCHESTRATION_TOOL_NAMES: [&str; 3] =
+    ["list_agents", "send_to_agent", "spawn_inline_agent"];
 
 /// Reserved internal MCP discovery meta-tool names (ADR 0053 Phase 3).
 pub const MCP_META_TOOL_NAMES: [&str; 2] = ["search_mcp_tools", "select_mcp_tools"];
 const CUSTOM_TOOL_NAME_MAX_CHARS: usize = 128;
 /// Custom tool name grammar accepted by validation.
 pub const CUSTOM_TOOL_NAME_PATTERN: &str = "[A-Za-z0-9_-]{1,128}";
+
+/// Returns whether `name` is reserved for a server-internal multiagent orchestration tool.
+#[must_use]
+pub fn is_orchestration_tool_name(name: &str) -> bool {
+    RESERVED_ORCHESTRATION_TOOL_NAMES.contains(&name)
+}
 
 /// Returns whether `name` is reserved for an internal MCP meta-tool.
 #[must_use]
@@ -50,7 +57,7 @@ pub fn is_valid_custom_tool_name(name: &str) -> bool {
 }
 
 /// Rejects duplicate toolsets, duplicate tool names, and names reserved for
-/// built-in tools or the coordinator delegation tool.
+/// built-in tools or multiagent orchestration tools.
 pub(super) fn validate_tool_collisions(tools: &[Value]) -> Result<(), ApiError> {
     let mut builtin_toolset_index: Option<usize> = None;
     let mut mcp_toolset_indices: HashMap<&str, usize> = HashMap::new();
@@ -99,10 +106,10 @@ pub(super) fn validate_tool_collisions(tools: &[Value]) -> Result<(), ApiError> 
                         "tools[{index}].name {name:?} conflicts with built-in tool {name:?}"
                     )));
                 }
-                if name == RESERVED_DELEGATE_TOOL_NAME {
+                if is_orchestration_tool_name(name) {
                     return Err(invalid(format!(
-                        "tools[{index}].name {name:?} conflicts with reserved coordinator tool \
-                         {RESERVED_DELEGATE_TOOL_NAME:?}"
+                        "tools[{index}].name {name:?} conflicts with reserved orchestration tool \
+                         {name:?}"
                     )));
                 }
                 if is_mcp_meta_tool_name(name) {
@@ -159,17 +166,18 @@ fn validate_mcp_reserved_config_names(
         let Some(name) = config.get("name").and_then(Value::as_str) else {
             continue;
         };
-        if name == RESERVED_DELEGATE_TOOL_NAME {
+        if is_orchestration_tool_name(name) {
             return Err(invalid(format!(
                 "tools[{tool_index}].configs[{config_index}].name {name:?} for mcp_server_name \
-                 {server:?} conflicts with reserved coordinator tool {RESERVED_DELEGATE_TOOL_NAME:?}"
+                 {server:?} conflicts with reserved orchestration tool {name:?}"
             )));
         }
-        if format!("{server}_{name}") == RESERVED_DELEGATE_TOOL_NAME {
+        let flattened = format!("{server}_{name}");
+        if is_orchestration_tool_name(&flattened) {
             return Err(invalid(format!(
                 "tools[{tool_index}].configs[{config_index}].name {name:?} for mcp_server_name \
-                 {server:?} flattens to {RESERVED_DELEGATE_TOOL_NAME:?}, which conflicts with the \
-                 reserved coordinator tool"
+                 {server:?} flattens to {flattened:?}, which conflicts with a reserved \
+                 orchestration tool"
             )));
         }
         if is_mcp_meta_tool_name(name) {

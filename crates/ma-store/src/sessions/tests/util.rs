@@ -2,6 +2,7 @@
 
 use super::super::*;
 use crate::sessions::validate_agent_mcp_references;
+use ma_domain::SessionStatus;
 
 #[test]
 fn slugify_sanitizes_dot_and_trailing_dot_segments() {
@@ -42,6 +43,39 @@ fn mount_path_validation_rejects_non_absolute_and_bad_segments() {
     ] {
         assert!(validate_mount_path(invalid).is_err(), "{invalid}");
     }
+}
+
+#[test]
+fn session_status_strings_match_schema_constraint_and_parser() {
+    let migration =
+        include_str!("../../../../../migrations/0048_multiagent_threads_and_events.sql");
+    let mut schema_values: Vec<&str> = migration
+        .split_once("CHECK (status IN (")
+        .expect("session_threads status CHECK constraint present")
+        .1
+        .split_once("))")
+        .expect("closed status CHECK constraint")
+        .0
+        .split(',')
+        .map(|value| value.trim().trim_matches('\''))
+        .collect();
+    schema_values.sort_unstable();
+    let mut domain_values: Vec<&str> = SessionStatus::ALL
+        .into_iter()
+        .map(|status| status.as_str())
+        .collect();
+    domain_values.sort_unstable();
+    assert_eq!(domain_values, schema_values);
+    for status in SessionStatus::ALL {
+        assert_eq!(SessionStatus::parse(status.as_str()), Some(status));
+        assert_eq!(parse_domain_status(status.as_str()).ok(), Some(status));
+    }
+    assert_eq!(SessionStatus::parse("unknown"), None);
+    assert!(matches!(
+        parse_domain_status("unknown"),
+        Err(StoreError::Invalid(message))
+            if message == "unknown session status \"unknown\""
+    ));
 }
 
 #[test]

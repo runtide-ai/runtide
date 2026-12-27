@@ -1,20 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Shared per-session canonical event fan-out for SSE subscribers.
-//!
-//! One pump per active session per server queries `session_events` after the
-//! last published sequence, serializes each canonical frame once, and shares
-//! the immutable bytes with all local subscribers. Subscribers replay from
-//! `list_session_events_after` on connect, lag, or a sequence gap; the shared
-//! session pump also catches up after notification loss or listener reconnect,
-//! so idle connections never poll the database on their own.
-//!
-//! Session-token claim fences are polled through one shared batch per
-//! workspace instead of one query per SSE connection.
+//! Post-commit local writes push contiguous frames directly to active session
+//! channels without a round-trip database read; `LISTEN/NOTIFY` wakes the
+//! per-session pump for cross-replica commits, sequence gaps, lag, or reconnect.
+//! The channel registry is sharded; claim fences share one batch per workspace.
 
-use std::collections::HashMap;
+mod channel;
+
 use std::io::Write as _;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -22,11 +16,13 @@ use bytes::Bytes;
 use ma_store::sessions::SessionEventRow;
 use ma_store::sessions::projection::{needs_primary_projection, project_event_payload};
 use ma_store::work::SessionFence;
-use ma_store::{Store, StoreError};
-use tokio::sync::{Notify, broadcast, watch};
+use ma_store::{SessionEventNotice, Store, StoreError};
+use tokio::sync::{broadcast, watch};
+use tokio::task::AbortHandle;
 use tokio::time::MissedTickBehavior;
 
-use crate::fence_monitor::FenceMonitor;
+use self::channel::{ChannelRegistry, SessionChannel};
+use crate::fence_monitor::{FenceMonitor, ShutdownSlot, wait_for_shutdown};
 
 const FANOUT_CHANNEL_CAPACITY: usize = 1024;
 const FANOUT_PAGE_LIMIT: i64 = 200;
@@ -55,11 +51,8 @@ impl SessionEventFrame {
     /// Serializes one stored event row into a canonical SSE frame.
     #[must_use]
     pub fn from_row(row: &SessionEventRow, primary_thread_id: Option<&str>) -> Self {
-        let event_id = row
-            .data
-            .get("id")
-            .and_then(|value| value.as_str())
-            .map(str::to_owned);
+        let event_id = row.data.get("id").and_then(|v| v.as_str());
+        let event_id = event_id.map(str::to_owned);
         let own_payload = project_event_payload(row, false, primary_thread_id);
         let frame = if row.event_type == ma_harness::events::THREAD_CONTEXT_COMPACTED_EVENT_TYPE {
             let public = ma_harness::events::public_event_payload(&row.event_type, &own_payload);
@@ -67,12 +60,10 @@ impl SessionEventFrame {
         } else {
             canonical_frame(&row.event_type, row.seq, &own_payload)
         };
-        let primary_frame = if needs_primary_projection(row, primary_thread_id) {
+        let primary_frame = needs_primary_projection(row, primary_thread_id).then(|| {
             let primary_payload = project_event_payload(row, true, primary_thread_id);
-            Some(canonical_frame(&row.event_type, row.seq, &primary_payload))
-        } else {
-            None
-        };
+            canonical_frame(&row.event_type, row.seq, &primary_payload)
+        });
         Self {
             seq: row.seq,
             thread_id: row.thread_id.clone(),
@@ -94,6 +85,19 @@ impl SessionEventFrame {
     }
 }
 
+/// Subscription handle for one SSE stream on a shared session channel.
+#[derive(Debug)]
+pub struct SessionSubscription {
+    /// Broadcast receiver for canonical session frames.
+    pub receiver: broadcast::Receiver<SessionEventFrame>,
+    /// Primary thread id of the subscribed session.
+    pub primary_thread_id: String,
+    /// Raw maximum session event sequence observed at subscribe time.
+    pub max_seq: i64,
+    /// Whether the session status was `terminated` at subscribe time.
+    pub terminated: bool,
+}
+
 fn push_json_payload(frame: &mut Vec<u8>, data: &serde_json::Value) {
     let payload_start = frame.len();
     if serde_json::to_writer(&mut *frame, data).is_err() {
@@ -112,28 +116,19 @@ pub(crate) fn canonical_frame(event_type: &str, seq: i64, data: &serde_json::Val
     Bytes::from(frame)
 }
 
-struct SessionChannel {
-    workspace_id: String,
-    session_id: String,
-    primary_thread_id: String,
-    tx: broadcast::Sender<SessionEventFrame>,
-    wake: Notify,
-    published_seq: AtomicI64,
-}
-
 /// Lazily started fan-out registry shared by the router's `AppState`.
 pub struct SessionEventFanout {
     store: Store,
     started: tokio::sync::OnceCell<()>,
-    channels: Arc<Mutex<HashMap<String, Weak<SessionChannel>>>>,
+    channels: Arc<ChannelRegistry>,
     fences: FenceMonitor,
+    shutdown: ShutdownSlot,
+    listener_abort: Mutex<Option<AbortHandle>>,
 }
 
 impl std::fmt::Debug for SessionEventFanout {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("SessionEventFanout")
-            .finish_non_exhaustive()
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionEventFanout").finish_non_exhaustive()
     }
 }
 
@@ -141,20 +136,25 @@ impl SessionEventFanout {
     /// Creates a lazy fan-out registry backed by `store`.
     #[must_use]
     pub fn new(store: Store) -> Self {
+        let shutdown = ShutdownSlot::new();
         Self {
-            fences: FenceMonitor::new(store.clone()),
+            fences: FenceMonitor::new(store.clone(), shutdown.clone()),
             store,
             started: tokio::sync::OnceCell::new(),
-            channels: Arc::new(Mutex::new(HashMap::new())),
+            channels: Arc::new(ChannelRegistry::default()),
+            shutdown,
+            listener_abort: Mutex::new(None),
         }
     }
 
-    fn wake_all_channels(channels: &Mutex<HashMap<String, Weak<SessionChannel>>>) {
-        let active: Vec<Arc<SessionChannel>> = channels
-            .lock()
-            .map(|map| map.values().filter_map(Weak::upgrade).collect())
-            .unwrap_or_default();
-        for channel in active {
+    /// Wires the server shutdown watch into lazily started listener, pump, and
+    /// fence-monitor tasks.
+    pub(crate) fn install_shutdown(&self, shutdown: watch::Receiver<bool>) {
+        self.shutdown.install(shutdown);
+    }
+
+    fn wake_all_channels(channels: &ChannelRegistry) {
+        for channel in channels.active() {
             channel.wake.notify_one();
         }
     }
@@ -162,120 +162,89 @@ impl SessionEventFanout {
     async fn ensure_listener(&self) -> Result<(), StoreError> {
         self.started
             .get_or_try_init(|| async {
-                let mut receiver = self.store.subscribe_session_events().await?;
+                let receiver = self.store.subscribe_session_events().await?;
                 let channels = Arc::clone(&self.channels);
                 let store = self.store.clone();
-                tokio::spawn(async move {
-                    loop {
-                        match receiver.recv().await {
-                            Ok(notice) => {
-                                let channel = channels.lock().ok().and_then(|map| {
-                                    map.get(&notice.session_id).and_then(Weak::upgrade)
-                                });
-                                if let Some(channel) = channel {
-                                    channel.wake.notify_one();
-                                }
-                            }
-                            Err(broadcast::error::RecvError::Lagged(_)) => {
-                                Self::wake_all_channels(&channels);
-                            }
-                            Err(broadcast::error::RecvError::Closed) => {
-                                tokio::time::sleep(Duration::from_millis(500)).await;
-                                match store.subscribe_session_events().await {
-                                    Ok(next) => {
-                                        receiver = next;
-                                        // Catch up any events committed while the
-                                        // shared listener was disconnected.
-                                        Self::wake_all_channels(&channels);
-                                    }
-                                    Err(error) => {
-                                        tracing::warn!(
-                                            %error,
-                                            "session event fan-out listener reconnect failed"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
+                let shutdown = self.shutdown.receiver();
+                let handle = tokio::spawn(async move {
+                    run_fanout_listener(store, channels, receiver, shutdown).await;
                 });
+                if let Ok(mut slot) = self.listener_abort.lock() {
+                    *slot = Some(handle.abort_handle());
+                }
                 Ok::<(), StoreError>(())
             })
             .await
             .map(|_| ())
     }
 
-    fn prune_dead_locked(map: &mut HashMap<String, Weak<SessionChannel>>) {
-        map.retain(|_, channel| channel.strong_count() > 0);
-    }
-
     /// Subscribes to shared canonical frames for one session.
     ///
-    /// The returned receiver may lag under a slow subscriber; the SSE loop
-    /// resolves lag and sequence gaps from `session_events` replay.
+    /// The returned subscription carries the resolved primary thread id,
+    /// termination flag, and raw max sequence. Its receiver may lag under a
+    /// slow subscriber; the SSE loop resolves lag and gaps from `session_events`.
     pub async fn subscribe(
         &self,
         workspace_id: &str,
         session_id: &str,
-    ) -> Result<broadcast::Receiver<SessionEventFrame>, StoreError> {
+    ) -> Result<SessionSubscription, StoreError> {
         self.ensure_listener().await?;
-        if let Ok(mut map) = self.channels.lock() {
-            Self::prune_dead_locked(&mut map);
-            if let Some(channel) = map.get(session_id).and_then(Weak::upgrade) {
-                return Ok(channel.tx.subscribe());
-            }
+        let state = self
+            .store
+            .with_workspace_context(
+                workspace_id,
+                self.store.session_stream_state(workspace_id, session_id),
+            )
+            .await
+            .inspect_err(|error| {
+                tracing::debug!(%error, "session fan-out subscription state unavailable");
+            })?;
+        if let Some(subscription) = self.channels.subscribe_existing(session_id, &state) {
+            return Ok(subscription);
         }
-        let primary_thread_id = self
-            .store
-            .with_workspace_context(
-                workspace_id,
-                self.store
-                    .session_primary_thread_id(workspace_id, session_id),
-            )
-            .await
-            .map_err(|error| {
-                tracing::debug!(%error, "session fan-out primary thread lookup unavailable");
-                error
-            })?;
-        let published_seq = self
-            .store
-            .with_workspace_context(
-                workspace_id,
-                self.store
-                    .max_session_event_seq_raw(workspace_id, session_id),
-            )
-            .await
-            .map_err(|error| {
-                tracing::debug!(%error, "session fan-out subscription unavailable");
-                error
-            })?;
         let (tx, _) = broadcast::channel(FANOUT_CHANNEL_CAPACITY);
-        let channel = Arc::new(SessionChannel {
-            workspace_id: workspace_id.to_owned(),
-            session_id: session_id.to_owned(),
-            primary_thread_id,
+        let channel = Arc::new(SessionChannel::new(
+            workspace_id.to_owned(),
+            session_id.to_owned(),
+            state.primary_thread_id,
             tx,
-            wake: Notify::new(),
-            published_seq: AtomicI64::new(published_seq),
-        });
-        let mut map = self
-            .channels
+            state.max_seq,
+        ));
+        let shard = self.channels.shard(session_id);
+        let mut map = shard
             .lock()
             .map_err(|_| StoreError::Invalid("session fan-out registry unavailable".to_owned()))?;
-        Self::prune_dead_locked(&mut map);
+        map.retain(|_, channel| channel.strong_count() > 0);
         if let Some(existing) = map.get(session_id).and_then(Weak::upgrade) {
-            return Ok(existing.tx.subscribe());
+            return Ok(existing.subscribe(state.terminated, state.max_seq));
         }
-        let receiver = channel.tx.subscribe();
+        let subscription = channel.subscribe(state.terminated, state.max_seq);
         map.insert(session_id.to_owned(), Arc::downgrade(&channel));
         drop(map);
         let pump_channel = Arc::clone(&channel);
         let pump_store = self.store.clone();
         let pump_registry = Arc::clone(&self.channels);
-        tokio::spawn(async move {
-            run_session_pump(pump_store, pump_registry, pump_channel).await;
+        let pump_shutdown = self.shutdown.receiver();
+        let pump_handle = tokio::spawn(async move {
+            run_session_pump(pump_store, pump_registry, pump_channel, pump_shutdown).await;
         });
-        Ok(receiver)
+        if let Ok(mut slot) = channel.pump_abort.lock() {
+            *slot = Some(pump_handle.abort_handle());
+        }
+        Ok(subscription)
+    }
+
+    /// Pushes already-committed local rows into an active session channel so
+    /// single-replica subscribers receive frames without a redundant DB query.
+    ///
+    /// Callers MUST invoke this only after the database transaction commits.
+    pub fn publish_committed(&self, session_id: &str, rows: &[SessionEventRow]) {
+        if rows.is_empty() {
+            return;
+        }
+        if let Some(channel) = self.channels.get(session_id) {
+            channel.publish_committed(rows);
+        }
     }
 
     /// Subscribes to shared liveness for one session-token claim fence.
@@ -291,10 +260,86 @@ impl SessionEventFanout {
     }
 }
 
+impl Drop for SessionEventFanout {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.listener_abort.lock()
+            && let Some(handle) = slot.take()
+        {
+            handle.abort();
+        }
+        for channel in self.channels.active() {
+            if let Ok(slot) = channel.pump_abort.lock()
+                && let Some(handle) = slot.as_ref()
+            {
+                handle.abort();
+            }
+        }
+    }
+}
+
+async fn run_fanout_listener(
+    store: Store,
+    channels: Arc<ChannelRegistry>,
+    mut receiver: broadcast::Receiver<SessionEventNotice>,
+    mut shutdown: Option<watch::Receiver<bool>>,
+) {
+    loop {
+        tokio::select! {
+            () = wait_for_shutdown(&mut shutdown) => return,
+            event = receiver.recv() => match event {
+                Ok(notice) => {
+                    if let Some(channel) = channels.get(&notice.session_id) {
+                        let already_published = notice
+                            .max_seq
+                            .is_some_and(|max_seq| channel.published_seq() >= max_seq);
+                        if !already_published {
+                            channel.wake.notify_one();
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    SessionEventFanout::wake_all_channels(&channels);
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    tokio::select! {
+                        () = wait_for_shutdown(&mut shutdown) => return,
+                        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    }
+                    let reconnect = tokio::select! {
+                        () = wait_for_shutdown(&mut shutdown) => return,
+                        result = store.subscribe_session_events() => result,
+                    };
+                    match reconnect {
+                        Ok(next) => {
+                            receiver = next;
+                            // Catch up any events committed while the shared
+                            // listener was disconnected.
+                            SessionEventFanout::wake_all_channels(&channels);
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "session event fan-out listener reconnect failed"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+enum PumpStep {
+    Next,
+    Exit,
+    Done,
+}
+
 async fn run_session_pump(
     store: Store,
-    registry: Arc<Mutex<HashMap<String, Weak<SessionChannel>>>>,
+    registry: Arc<ChannelRegistry>,
     channel: Arc<SessionChannel>,
+    mut shutdown: Option<watch::Receiver<bool>>,
 ) {
     let mut idle = tokio::time::interval_at(
         tokio::time::Instant::now() + FANOUT_IDLE_CHECK_INTERVAL,
@@ -303,73 +348,96 @@ async fn run_session_pump(
     idle.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            () = wait_for_shutdown(&mut shutdown) => return,
             _ = channel.wake.notified() => {}
             _ = idle.tick() => {}
         }
         if channel.tx.receiver_count() == 0 {
-            let mut exit = false;
-            if let Ok(mut map) = registry.lock() {
-                if channel.tx.receiver_count() == 0 {
-                    map.remove(&channel.session_id);
-                    exit = true;
-                }
-            } else {
-                exit = true;
-            }
-            if exit {
+            if retire_channel(&registry, &channel) {
                 return;
             }
             continue;
         }
         let mut error_backoff = Duration::from_millis(250);
         loop {
-            if channel.tx.receiver_count() == 0 {
-                break;
-            }
-            let after = channel.published_seq.load(Ordering::Acquire);
-            let rows = store
-                .with_workspace_context(
-                    &channel.workspace_id,
-                    store.list_session_events_after_raw(
-                        &channel.workspace_id,
-                        &channel.session_id,
-                        after,
-                        FANOUT_PAGE_LIMIT,
-                    ),
-                )
-                .await;
-            crate::metrics::global().sse_fanout_query();
-            match rows {
-                Ok(rows) if rows.is_empty() => break,
-                Ok(rows) => {
-                    error_backoff = Duration::from_millis(250);
-                    let full_page = rows.len() >= usize::try_from(FANOUT_PAGE_LIMIT).unwrap_or(200);
-                    let mut last_seq = after;
-                    for row in rows {
-                        last_seq = row.seq;
-                        let frame =
-                            SessionEventFrame::from_row(&row, Some(&channel.primary_thread_id));
-                        crate::metrics::global().sse_fanout_frame();
-                        if channel.tx.send(frame).is_err() {
-                            return;
-                        }
-                    }
-                    channel.published_seq.store(last_seq, Ordering::Release);
-                    if !full_page {
-                        break;
-                    }
+            match pump_session_batch(&store, &channel, &mut shutdown, &mut error_backoff).await {
+                PumpStep::Next => {}
+                PumpStep::Exit => {
+                    retire_channel(&registry, &channel);
+                    return;
                 }
-                Err(error) => {
-                    tracing::warn!(
-                        session_id = %channel.session_id,
-                        %error,
-                        "session event fan-out query failed"
-                    );
-                    tokio::time::sleep(error_backoff).await;
-                    error_backoff = (error_backoff * 2).min(Duration::from_secs(2));
-                    continue;
-                }
+                PumpStep::Done => break,
             }
+        }
+    }
+}
+
+fn retire_channel(registry: &ChannelRegistry, channel: &Arc<SessionChannel>) -> bool {
+    let Ok(mut map) = registry.shard(&channel.session_id).lock() else {
+        return channel.tx.receiver_count() == 0;
+    };
+    if channel.tx.receiver_count() != 0 {
+        return false;
+    }
+    let current = map
+        .get(&channel.session_id)
+        .and_then(Weak::upgrade)
+        .is_some_and(|entry| Arc::ptr_eq(&entry, channel));
+    if current {
+        map.remove(&channel.session_id);
+    }
+    true
+}
+
+async fn pump_session_batch(
+    store: &Store,
+    channel: &SessionChannel,
+    shutdown: &mut Option<watch::Receiver<bool>>,
+    error_backoff: &mut Duration,
+) -> PumpStep {
+    if channel.tx.receiver_count() == 0 {
+        return PumpStep::Done;
+    }
+    let after = channel.published_seq();
+    let rows = tokio::select! {
+        () = wait_for_shutdown(shutdown) => return PumpStep::Exit,
+        rows = store.with_workspace_context(
+            &channel.workspace_id,
+            store.list_session_events_after_raw(
+                &channel.workspace_id,
+                &channel.session_id,
+                after,
+                FANOUT_PAGE_LIMIT,
+            ),
+        ) => rows,
+    };
+    crate::metrics::global().sse_fanout_query();
+    match rows {
+        Ok(rows) if rows.is_empty() => PumpStep::Done,
+        Ok(rows) => {
+            *error_backoff = Duration::from_millis(250);
+            let full_page = rows.len() >= usize::try_from(FANOUT_PAGE_LIMIT).unwrap_or(200);
+            if !channel.publish_pumped(&rows) {
+                return PumpStep::Exit;
+            }
+            if full_page {
+                PumpStep::Next
+            } else {
+                PumpStep::Done
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                session_id = %channel.session_id,
+                %error,
+                "session event fan-out query failed"
+            );
+            tokio::select! {
+                () = wait_for_shutdown(shutdown) => return PumpStep::Exit,
+                () = tokio::time::sleep(*error_backoff) => {}
+            }
+            *error_backoff = (*error_backoff * 2).min(Duration::from_secs(2));
+            PumpStep::Next
         }
     }
 }

@@ -4,10 +4,8 @@
 //!
 //! Canonical session events stay in `session_events`; every new event also
 //! writes an `event_outbox` row in the same transaction. Background workers
-//! claim bounded batches with `FOR UPDATE SKIP LOCKED`, publish a Postgres
-//! notification, and mark rows processed under a worker fence.
-
-use std::collections::HashSet;
+//! claim bounded batches with `FOR UPDATE SKIP LOCKED` and mark rows processed
+//! under a worker fence.
 
 use sqlx::{FromRow, Postgres, Transaction};
 use time::OffsetDateTime;
@@ -22,8 +20,6 @@ pub const DEFAULT_OUTBOX_MAX_ATTEMPTS: i32 = 5;
 pub const DEFAULT_OUTBOX_CLAIM_LEASE_SECONDS: i64 = 60;
 /// Default retention for processed outbox rows in hours.
 pub const DEFAULT_OUTBOX_RETENTION_HOURS: i64 = 24 * 7;
-/// PostgreSQL notification channel used for outbox delivery wakeups.
-pub const OUTBOX_NOTIFICATION_CHANNEL: &str = "event_outbox";
 
 const MAX_ERROR_BYTES: usize = 1000;
 
@@ -93,31 +89,6 @@ pub(crate) async fn enqueue_event_outbox_tx(
     Ok(())
 }
 
-/// Inserts one outbox row for each new canonical event in a batch.
-pub(crate) async fn enqueue_event_outbox_batch_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    workspace_id: &str,
-    session_id: &str,
-    rows: &[crate::sessions::SessionEventRow],
-) -> Result<(), StoreError> {
-    if rows.is_empty() {
-        return Ok(());
-    }
-    let mut builder = sqlx::QueryBuilder::<Postgres>::new(
-        "INSERT INTO event_outbox \
-         (workspace_id, session_id, event_id, event_seq, event_type) ",
-    );
-    builder.push_values(rows, |mut row, event| {
-        row.push_bind(workspace_id)
-            .push_bind(session_id)
-            .push_bind(&event.id)
-            .push_bind(event.seq)
-            .push_bind(&event.event_type);
-    });
-    builder.build().execute(&mut **tx).await?;
-    Ok(())
-}
-
 fn validate_worker_id(worker_id: &str) -> Result<(), StoreError> {
     if worker_id.trim().is_empty() {
         return Err(StoreError::Invalid(
@@ -134,24 +105,6 @@ fn retry_delay_seconds(attempts: i32) -> i64 {
 
 fn truncate_error(error: &str) -> String {
     error.chars().take(MAX_ERROR_BYTES).collect()
-}
-
-fn outbox_notification_payload(row: &EventOutboxRow) -> Result<String, StoreError> {
-    let payload = serde_json::json!({
-        "outbox_id": row.id,
-        "workspace_id": row.workspace_id,
-        "session_id": row.session_id,
-        "event_id": row.event_id,
-        "event_seq": row.event_seq,
-        "event_type": row.event_type,
-    })
-    .to_string();
-    if payload.len() > 7999 {
-        return Err(StoreError::Invalid(
-            "outbox notification payload exceeds Postgres NOTIFY limit".to_owned(),
-        ));
-    }
-    Ok(payload)
 }
 
 impl Store {
@@ -217,18 +170,16 @@ impl Store {
         Ok(rows)
     }
 
-    /// Publishes one claimed row and marks it processed under the claim fence.
+    /// Marks one claimed row processed under the claim fence.
     ///
     /// Returns `false` when the claim was lost or the row was already
-    /// processed, in which case no notification is published.
+    /// processed.
     pub async fn mark_event_outbox_processed(
         &self,
         row: &EventOutboxRow,
         worker_id: &str,
     ) -> Result<bool, StoreError> {
         validate_worker_id(worker_id)?;
-        let payload = outbox_notification_payload(row)?;
-        let mut tx = self.pool().begin().await?;
         let updated: Option<i64> = sqlx::query_scalar(
             "UPDATE event_outbox \
              SET processed_at = now(), claimed_by = NULL, claimed_at = NULL, last_error = NULL \
@@ -238,21 +189,13 @@ impl Store {
         .bind(row.id)
         .bind(worker_id)
         .bind(row.attempts)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(self.pool())
         .await?;
-        if updated.is_some() {
-            sqlx::query("SELECT pg_notify($1, $2)")
-                .bind(OUTBOX_NOTIFICATION_CHANNEL)
-                .bind(payload)
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await?;
         Ok(updated.is_some())
     }
 
-    /// Marks a batch of fenced claims processed and publishes their notifications
-    /// in one transaction. Returns the number of rows whose claim still matched.
+    /// Marks a batch of fenced claims processed in one transaction. Returns the
+    /// number of rows whose claim still matched.
     ///
     /// Target rows are locked in ascending `id` order before the fenced update
     /// so concurrent session deletion, retention deletion, and batch marking
@@ -267,24 +210,6 @@ impl Store {
         if rows.is_empty() {
             return Ok(0);
         }
-        let payloads: Vec<String> = rows
-            .iter()
-            .map(|row| outbox_notification_payload(row))
-            .collect::<Result<_, _>>()?;
-        self.mark_event_outbox_processed_batch_with_payloads(rows, &payloads, worker_id)
-            .await
-    }
-
-    async fn mark_event_outbox_processed_batch_with_payloads(
-        &self,
-        rows: &[&EventOutboxRow],
-        payloads: &[String],
-        worker_id: &str,
-    ) -> Result<u64, StoreError> {
-        debug_assert_eq!(rows.len(), payloads.len());
-        if rows.is_empty() {
-            return Ok(0);
-        }
         let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
         let attempts: Vec<i32> = rows.iter().map(|row| row.attempts).collect();
         let mut tx = self.pool().begin().await?;
@@ -293,40 +218,21 @@ impl Store {
             crate::outbox_lock::OutboxRowsLock::Ids(&ids),
         )
         .await?;
-        let updated: Vec<i64> = sqlx::query_scalar(
+        let updated = sqlx::query(
             "UPDATE event_outbox AS outbox \
              SET processed_at = now(), claimed_by = NULL, claimed_at = NULL, last_error = NULL \
              FROM unnest($1::bigint[], $2::int[]) AS claim(id, attempts) \
              WHERE outbox.id = claim.id \
                AND outbox.claimed_by = $3 \
                AND outbox.attempts = claim.attempts \
-               AND outbox.processed_at IS NULL \
-             RETURNING outbox.id",
+               AND outbox.processed_at IS NULL",
         )
         .bind(&ids)
         .bind(&attempts)
         .bind(worker_id)
-        .fetch_all(&mut *tx)
+        .execute(&mut *tx)
         .await?;
-        let processed = u64::try_from(updated.len()).unwrap_or(u64::MAX);
-        if !updated.is_empty() {
-            let updated_ids: HashSet<i64> = updated.into_iter().collect();
-            let mut notify_payloads: Vec<&str> = Vec::with_capacity(updated_ids.len());
-            for (row, payload) in rows.iter().zip(payloads) {
-                if updated_ids.contains(&row.id) {
-                    notify_payloads.push(payload.as_str());
-                }
-            }
-            sqlx::query(
-                "SELECT pg_notify($1, item.payload) \
-                 FROM unnest($2::text[]) WITH ORDINALITY AS item(payload, ord) \
-                 ORDER BY item.ord",
-            )
-            .bind(OUTBOX_NOTIFICATION_CHANNEL)
-            .bind(&notify_payloads)
-            .execute(&mut *tx)
-            .await?;
-        }
+        let processed = updated.rows_affected();
         tx.commit().await?;
         Ok(processed)
     }
@@ -411,41 +317,25 @@ impl Store {
         let claimed = u64::try_from(rows.len()).unwrap_or(u64::MAX);
         let mut processed = 0u64;
         let mut failed = 0u64;
-        let mut mark_rows: Vec<&EventOutboxRow> = Vec::with_capacity(rows.len());
-        let mut payloads: Vec<String> = Vec::with_capacity(rows.len());
-        for row in &rows {
-            match outbox_notification_payload(row) {
-                Ok(payload) => {
-                    mark_rows.push(row);
-                    payloads.push(payload);
-                }
-                Err(error) => {
-                    let message = error.to_string();
-                    failed += self.record_outbox_failure(row, worker_id, &message).await;
-                }
-            }
-        }
-        if !mark_rows.is_empty() {
-            match self
-                .mark_event_outbox_processed_batch_with_payloads(&mark_rows, &payloads, worker_id)
-                .await
-            {
-                Ok(count) => processed += count,
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        rows = mark_rows.len(),
-                        "event outbox batch mark failed; falling back to per-row marks"
-                    );
-                    for row in &mark_rows {
-                        match self.mark_event_outbox_processed(row, worker_id).await {
-                            Ok(true) => processed += 1,
-                            Ok(false) => {}
-                            Err(row_error) => {
-                                let message = row_error.to_string();
-                                failed +=
-                                    self.record_outbox_failure(row, worker_id, &message).await;
-                            }
+        let mark_rows: Vec<&EventOutboxRow> = rows.iter().collect();
+        match self
+            .mark_event_outbox_processed_batch(&mark_rows, worker_id)
+            .await
+        {
+            Ok(count) => processed += count,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    rows = mark_rows.len(),
+                    "event outbox batch mark failed; falling back to per-row marks"
+                );
+                for row in &mark_rows {
+                    match self.mark_event_outbox_processed(row, worker_id).await {
+                        Ok(true) => processed += 1,
+                        Ok(false) => {}
+                        Err(row_error) => {
+                            let message = row_error.to_string();
+                            failed += self.record_outbox_failure(row, worker_id, &message).await;
                         }
                     }
                 }

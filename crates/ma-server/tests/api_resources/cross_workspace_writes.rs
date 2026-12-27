@@ -25,7 +25,7 @@ async fn seed_workspace() -> Seeded {
     let post = |uri: String, body: Value| {
         let router = router.clone();
         let key = key.clone();
-        async move { send(&router, "POST", &uri, &key, Some(body)).await }
+        async move { key_send(&router, "POST", &uri, &key, Some(body)).await }
     };
 
     let (status, agent) = post(
@@ -156,7 +156,7 @@ async fn seed_workspace() -> Seeded {
 }
 
 async fn get(source: &Seeded, uri: &str) -> (StatusCode, Value) {
-    send(&source.router, "GET", uri, &source.key, None).await
+    key_send(&source.router, "GET", uri, &source.key, None).await
 }
 
 #[tokio::test]
@@ -263,7 +263,7 @@ async fn cross_workspace_writes_are_refused_and_leave_the_source_untouched() {
     ];
     for (method, uri, body) in &probes {
         let (status, response) =
-            send(&attacker_router, method, uri, &attacker_key, body.clone()).await;
+            key_send(&attacker_router, method, uri, &attacker_key, body.clone()).await;
         common::assert_error(
             status,
             StatusCode::NOT_FOUND,
@@ -334,7 +334,7 @@ async fn cross_workspace_writes_are_refused_and_leave_the_source_untouched() {
     .await;
     assert_eq!(status, StatusCode::OK, "{memory}");
     assert_eq!(memory["path"], "/keep-me.md", "{memory}");
-    let (status, content) = send(
+    let (status, content) = key_send(
         &source.router,
         "GET",
         &format!("/v1/files/{}/content", source.file_id),
@@ -379,7 +379,7 @@ async fn session_creation_cannot_mount_foreign_workspace_references() {
 
     // The attacker owns a valid agent and environment, so only the referenced
     // memory store belongs to another workspace.
-    let (status, own_agent) = send(
+    let (status, own_agent) = key_send(
         &attacker_router,
         "POST",
         "/v1/agents",
@@ -388,7 +388,7 @@ async fn session_creation_cannot_mount_foreign_workspace_references() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{own_agent}");
-    let (status, own_environment) = send(
+    let (status, own_environment) = key_send(
         &attacker_router,
         "POST",
         "/v1/environments",
@@ -398,7 +398,7 @@ async fn session_creation_cannot_mount_foreign_workspace_references() {
     .await;
     assert_eq!(status, StatusCode::OK, "{own_environment}");
 
-    let (status, response) = send(
+    let (status, response) = key_send(
         &attacker_router,
         "POST",
         "/v1/sessions",
@@ -417,7 +417,7 @@ async fn session_creation_cannot_mount_foreign_workspace_references() {
         "not_found_error",
         "resource not found",
     );
-    let (status, response) = send(
+    let (status, response) = key_send(
         &attacker_router,
         "POST",
         "/v1/sessions",
@@ -438,7 +438,7 @@ async fn session_creation_cannot_mount_foreign_workspace_references() {
     );
 
     // No session was created, and the victim's mount list is untouched.
-    let (status, listed) = send(
+    let (status, listed) = key_send(
         &attacker_router,
         "GET",
         "/v1/sessions?beta=true&include_archived=true",

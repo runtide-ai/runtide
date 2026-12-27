@@ -57,12 +57,29 @@ fn anthropic_skills_are_skipped_with_a_safe_debug_log() {
                 {"name": "not a skill reference"}
             ],
             "multiagent": {
-                "agents": [{
-                    "skills": [
-                        {"type": "anthropic", "skill_id": "skill_xlsx"},
-                        {"type": "custom", "skill_id": "skill_roster", "version": 1}
-                    ]
-                }]
+                "type": "multiagent_20261001",
+                "subagents": {
+                    "type": "enabled",
+                    "inline_agents": {"type": "enabled"},
+                    "predefined_agents": [{
+                        "type": "agent",
+                        "id": "agt_sub",
+                        "version": 1,
+                        "name": "Sub",
+                        "description": null,
+                        "model": {"id": "claude-sonnet-4-6"},
+                        "system": "",
+                        "tools": [],
+                        "mcp_servers": [],
+                        "skills": [
+                            {"type": "anthropic", "skill_id": "skill_xlsx"},
+                            {"type": "custom", "skill_id": "skill_roster", "version": 1}
+                        ],
+                        "execution_identity": {"type": "service_account"}
+                    }]
+                },
+                "workflows": {"type": "disabled"},
+                "advisor": {"type": "disabled"}
             }
         }
     });
@@ -98,6 +115,36 @@ fn anthropic_skills_are_skipped_with_a_safe_debug_log() {
     assert!(
         !logs.contains("anthropic-skill-secret"),
         "skill contents must never be logged: {logs}"
+    );
+}
+
+#[test]
+fn legacy_coordinator_and_disabled_subagents_skill_collection() {
+    let legacy = serde_json::json!({
+        "agent": {
+            "skills": [],
+            "multiagent": {
+                "type": "coordinator",
+                "agents": [{"skills": [{"type": "custom", "skill_id": "skill_a", "version": "1"}]}]
+            }
+        }
+    });
+    assert!(collect_session_skills(&legacy).is_err());
+
+    let disabled = serde_json::json!({
+        "agent": {
+            "skills": [{"type": "custom", "skill_id": "skill_primary", "version": "1"}],
+            "multiagent": {
+                "type": "multiagent_20261001",
+                "subagents": {"type": "disabled"},
+                "workflows": {"type": "disabled"},
+                "advisor": {"type": "disabled"}
+            }
+        }
+    });
+    assert_eq!(
+        collect_session_skills(&disabled).expect("disabled subagents"),
+        vec![("skill_primary".to_owned(), "1".to_owned())]
     );
 }
 

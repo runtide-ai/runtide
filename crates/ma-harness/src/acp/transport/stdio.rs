@@ -2,18 +2,17 @@
 
 //! ACP stdio subprocess transport with full-duplex JSON-RPC pump (one process per step).
 
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol_schema::v1::SessionId;
 use async_trait::async_trait;
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout};
 
 use super::io::{
-    CLOSE_TIMEOUT, collect_stderr, decode_line, env_values, read_bounded_line, response_result,
-    shutdown_child, stderr_suffix, write_line,
+    CLOSE_TIMEOUT, SpawnedAcpChild, decode_line, open_via_session, read_bounded_line,
+    response_result, shutdown_child, spawn_acp_child, stderr_suffix, write_line,
 };
 use super::{
     AbortOnDrop, AcpOpenRequest, AcpStepEvent, AcpStepStream, AcpTransport, AcpTransportError,
@@ -66,46 +65,21 @@ impl SpawnedChild {
 }
 
 async fn spawn_child(config: &StdioAcpConfig) -> Result<SpawnedChild, AcpTransportError> {
-    let mut command = Command::new(&config.command);
-    command
-        .args(&config.args)
-        .current_dir(&config.cwd)
-        .env_clear()
-        .envs(&config.env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    let mut child = command.spawn().map_err(|error| {
-        AcpTransportError::retryable(format!("failed to spawn ACP subprocess: {error}"))
-    })?;
-    let Some(stdin) = child.stdin.take() else {
-        return Err(AcpTransportError::terminal(
-            "ACP subprocess did not expose stdin",
-        ));
-    };
-    let Some(stdout) = child.stdout.take() else {
-        return Err(AcpTransportError::terminal(
-            "ACP subprocess did not expose stdout",
-        ));
-    };
-    let Some(stderr) = child.stderr.take() else {
-        return Err(AcpTransportError::terminal(
-            "ACP subprocess did not expose stderr",
-        ));
-    };
-    let stderr_text = Arc::new(Mutex::new(String::new()));
-    let stderr_capture = Arc::clone(&stderr_text);
-    let stderr_task = AbortOnDrop(tokio::spawn(async move {
-        collect_stderr(stderr, stderr_capture).await;
-    }));
+    let SpawnedAcpChild {
+        child,
+        stdin,
+        stdout,
+        stderr,
+        stderr_task,
+        env_values,
+    } = spawn_acp_child(config)?;
     Ok(SpawnedChild {
         child,
         stdin,
         stdout: BufReader::new(stdout),
-        stderr: stderr_text,
+        stderr,
         stderr_task,
-        env_values: env_values(&config.env),
+        env_values,
     })
 }
 
@@ -184,14 +158,7 @@ impl AcpTransport for StdioAcpTransport {
         request: AcpOpenRequest,
         timeout: Duration,
     ) -> Result<Box<dyn AcpStepStream>, AcpTransportError> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        let mut stream = self.open_session(request, timeout).await?;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if let Err(error) = stream.start_prompt(remaining).await {
-            let _ = stream.close().await;
-            return Err(error);
-        }
-        Ok(stream)
+        open_via_session(self, request, timeout).await
     }
 
     async fn open_session(

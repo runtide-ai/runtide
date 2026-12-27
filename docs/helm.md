@@ -675,7 +675,7 @@ enabled):
 | `failureThreshold` | `5` | `MA_WORKER_LAUNCH_FAILURE_THRESHOLD` (`>= 1`) |
 | `backoffInitialMs`, `backoffMaxMs` | `1000`, `600000` | `MA_WORKER_LAUNCH_BACKOFF_INITIAL_MS` / `MA_WORKER_LAUNCH_BACKOFF_MAX_MS` (`max >= initial`) |
 | `leaseSeconds`, `presenceTimeoutSeconds` | `60`, `30` | `MA_WORKER_LAUNCH_LEASE_SECONDS` (`15..=900`) and `MA_WORKER_LAUNCH_PRESENCE_TIMEOUT_SECONDS`; requires `leaseSeconds >= 2 * presenceTimeoutSeconds` |
-| `sweepSeconds`, `sweepBatch` | `15`, `200` | `MA_WORKER_LAUNCH_SWEEP_SECONDS` / `MA_WORKER_LAUNCH_SWEEP_BATCH` |
+| `sweepSeconds`, `sweepBatch` | `15`, `200` | `MA_WORKER_LAUNCH_SWEEP_SECONDS` / `MA_WORKER_LAUNCH_SWEEP_BATCH`; parsed by the server, whose background presence-sweep loop is not wired yet (`docs/roadmap.md`) |
 | `changeLimitPerMinute` | `20` | `MA_WORKER_LAUNCH_CHANGE_LIMIT_PER_MINUTE`; per-Workspace churn lane |
 | `historyRetentionDays` | `30` | `MA_WORKER_LAUNCH_HISTORY_RETENTION_DAYS`; terminal launch history and revoked credential retention |
 | `credentialFile` | `/etc/runtide/worker-launch/credential` | `MA_WORKER_LAUNCH_CREDENTIAL_FILE`; mounted from `credentialSecret` as a read-only `0400` file |

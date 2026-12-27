@@ -114,6 +114,48 @@ pub(crate) async fn principal_roles(
     .map_err(StoreError::from)
 }
 
+/// Marks a principal disabled at `now()` unless it is already disabled.
+///
+/// Returns the number of rows updated (`0` when the principal does not exist in
+/// the workspace).
+pub(crate) async fn disable_principal(
+    connection: &mut PgConnection,
+    workspace_id: &str,
+    principal_id: &str,
+) -> Result<u64, StoreError> {
+    let result = sqlx::query(
+        "UPDATE principals SET disabled_at = COALESCE(disabled_at, now()) \
+         WHERE workspace_id = $1 AND id = $2",
+    )
+    .bind(workspace_id)
+    .bind(principal_id)
+    .execute(&mut *connection)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Grants `role` to a principal without failing when the assignment already exists.
+///
+/// Returns the number of rows inserted (`0` when the role was already held).
+pub(crate) async fn grant_principal_role_if_absent(
+    connection: &mut PgConnection,
+    workspace_id: &str,
+    principal_id: &str,
+    role: &str,
+) -> Result<u64, StoreError> {
+    let result = sqlx::query(
+        "INSERT INTO principal_roles (principal_id, workspace_id, role) \
+         VALUES ($1, $2, $3) \
+         ON CONFLICT (principal_id, workspace_id, role) DO NOTHING",
+    )
+    .bind(principal_id)
+    .bind(workspace_id)
+    .bind(role)
+    .execute(&mut *connection)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// Revokes pending invitations created by `principal_id` so removed or demoted
 /// inviters cannot leave usable pending tokens. Locks `workspace_invitations`
 /// rows before memberships/principals per the canonical lock order.

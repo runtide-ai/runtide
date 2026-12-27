@@ -158,10 +158,11 @@ hook.
 Pull requests run the full CI matrix plus these gates in `.github/workflows/ci.yml`:
 
 - `repo-checks` checks commit subjects in the pull request range with
-  `scripts/check-conventional-commits.py`. Allowed types are `feat`, `fix`, `docs`, `test` (with
-  the legacy `tests` spelling accepted), `refactor`, `perf`, `build`, `ci`, `chore`, `revert`, and
-  `merge`; scope (`type(scope):`) and breaking-change (`!`) markers are supported, and merge commits
-  with multiple parents are skipped.
+  `scripts/check-conventional-commits.py`. Subjects are crate-scoped imperative messages of the
+  form `<scope>: <description>` (for example `ma-server: add readiness probe`). Allowed scopes are
+  the workspace crates in `Cargo.toml` plus `docs`, `ci`, `test`, `deploy`, `charts`, `scripts`,
+  and `repo`; comma-separated scopes are accepted, and merge commits with multiple parents are
+  skipped.
 - `build-server` compiles `ma-server` once and uploads the debug binary as a workflow artifact.
   `sdk-compat-typescript`, `sdk-compat-clients`, `sdk-compat-tier2`, and `official-worker-compat`
   download that binary instead of building the server themselves.

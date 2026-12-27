@@ -210,7 +210,7 @@ async fn file_download_rejects_a_blob_that_fails_integrity_verification() {
     common::assert_no_secret_leak(&body, &[&recorded_sha, &file_id]);
 
     // The record stays addressable; only the corrupted read path is refused.
-    let (status, fetched) = send(
+    let (status, fetched) = key_send(
         &storage.router,
         "GET",
         &format!("/v1/files/{file_id}"),
@@ -311,7 +311,7 @@ async fn skill_bundle_storage_failure_leaves_no_skill_or_version() {
     assert_eq!(status, StatusCode::OK, "{other}");
     let other_id = other["id"].as_str().expect("skill id").to_owned();
     assert_ne!(other_id, skill_id, "each upload creates its own skill");
-    let (status, deleted) = send(
+    let (status, deleted) = key_send(
         &storage.router,
         "DELETE",
         &format!("/v1/skills/{skill_id}"),
@@ -328,7 +328,7 @@ async fn skill_bundle_storage_failure_leaves_no_skill_or_version() {
         count(&storage.store, "skill_versions", &storage.workspace_id).await,
         1
     );
-    let (status, survivor) = send(
+    let (status, survivor) = key_send(
         &storage.router,
         "GET",
         &format!("/v1/skills/{other_id}"),
@@ -342,7 +342,7 @@ async fn skill_bundle_storage_failure_leaves_no_skill_or_version() {
         format!("/v1/skills/{skill_id}/versions"),
         format!("/v1/skills/{skill_id}/versions/1/content"),
     ] {
-        let (status, body) = send(&storage.router, "GET", &uri, &storage.key, None).await;
+        let (status, body) = key_send(&storage.router, "GET", &uri, &storage.key, None).await;
         common::assert_error(
             status,
             StatusCode::NOT_FOUND,

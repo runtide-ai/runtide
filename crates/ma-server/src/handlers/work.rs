@@ -11,6 +11,7 @@ use axum::routing::get as routing_get;
 use axum::{Json, Router};
 use ma_api::ApiError;
 use ma_api::format_timestamp;
+use ma_api::pagination::PageLimit;
 use ma_api::work::{WorkStopRequest, WorkUpdateRequest};
 use ma_domain::{AuthContext, Scope};
 use ma_store::work::{SessionFence, WorkQueueStats};
@@ -18,8 +19,9 @@ use serde_json::{Value, json};
 
 use crate::error::{ApiFailure, ApiResult};
 use crate::extract::{ApiJson, ApiRawQuery};
-use crate::handlers::{list_body_nullable_next, require_admin, split_page};
-use crate::middleware::decode_cursor;
+use crate::handlers::{
+    list_body_nullable_next, parse_limit_page_with_bounds, require_admin, split_page,
+};
 use crate::render as render_projection;
 use crate::state::AppState;
 
@@ -60,41 +62,13 @@ fn require_work_control(context: &AuthContext) -> ApiResult<()> {
     }
 }
 
-fn parse_work_list_query(query: &[(String, String)]) -> ApiResult<(i64, Option<String>)> {
-    let mut limit = 20i64;
-    let mut page: Option<&str> = None;
-    for (key, value) in query {
-        match key.as_str() {
-            "limit" => {
-                let parsed = value.parse::<u32>().map_err(|_| {
-                    ApiFailure(ApiError::InvalidRequest("invalid limit".to_owned()))
-                })?;
-                if parsed == 0 {
-                    return Err(ApiFailure(ApiError::InvalidRequest(
-                        "limit must be at least 1".to_owned(),
-                    )));
-                }
-                limit = i64::from(parsed.min(1000));
-            }
-            "page" => page = Some(value),
-            "beta" => {}
-            other => {
-                return Err(ApiFailure(ApiError::InvalidRequest(format!(
-                    "unknown query parameter {other:?}"
-                ))));
-            }
-        }
-    }
-    Ok((limit, decode_cursor(page)?))
-}
-
 async fn list_work_page(
     state: &AppState,
     context: &AuthContext,
     environment_id: &str,
     query: &[(String, String)],
 ) -> ApiResult<Value> {
-    let (limit, after) = parse_work_list_query(query)?;
+    let (limit, after) = parse_limit_page_with_bounds(query, PageLimit::WORK)?;
     let rows = state
         .store
         .list_environment_work(
@@ -309,9 +283,6 @@ pub(crate) async fn poll(
         }
         let now = Instant::now();
         if block_ms == 0 || now >= deadline {
-            return Ok(Json(Value::Null));
-        }
-        if workspace_archived(&state, context.workspace_id.as_str()).await? {
             return Ok(Json(Value::Null));
         }
         let remaining = deadline.saturating_duration_since(now);

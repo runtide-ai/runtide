@@ -4,8 +4,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use ma_probe::ProbeServer;
 use ma_worker_launcher::metrics::LauncherMetrics;
-use ma_worker_launcher::probe::{ProbeServer, ProbeState, start_probe};
+use ma_worker_launcher::probe::{ProbeState, start_probe};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -100,7 +101,7 @@ async fn probe_serves_healthz_metrics_and_method_errors() {
     metrics.record_reconcile("ok");
     let scheduling = Arc::new(AtomicBool::new(true));
     let state = ProbeState::new(Arc::clone(&metrics), Arc::clone(&scheduling));
-    let server = ProbeServer::new(listener, state);
+    let server = ProbeServer::new(listener, "launcher", state);
     let task = tokio::spawn(server.run());
 
     let health = request(addr, "GET", "/healthz").await;
@@ -146,4 +147,44 @@ async fn start_probe_disables_when_addr_is_none() {
     let state = ProbeState::new(metrics, Arc::new(AtomicBool::new(true)));
     let handle = start_probe(None, state).await.expect("disabled probe");
     assert!(handle.is_none());
+}
+
+#[tokio::test]
+async fn start_probe_reports_bind_errors_and_serves_healthz() {
+    let occupied = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind occupied probe port");
+    let addr = occupied.local_addr().expect("occupied addr");
+    let state = ProbeState::new(
+        Arc::new(LauncherMetrics::new()),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let error = start_probe(Some(addr), state)
+        .await
+        .expect_err("bind error");
+    let message = error.to_string();
+    assert!(
+        message.contains("cannot bind launcher probe listener"),
+        "{message}"
+    );
+    assert!(message.contains(&addr.to_string()), "{message}");
+    drop(occupied);
+
+    let reserved = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("reserve port");
+    let addr = reserved.local_addr().expect("reserved addr");
+    drop(reserved);
+    let state = ProbeState::new(
+        Arc::new(LauncherMetrics::new()),
+        Arc::new(AtomicBool::new(true)),
+    );
+    let handle = start_probe(Some(addr), state)
+        .await
+        .expect("start probe listener")
+        .expect("probe enabled");
+    let response = request(addr, "GET", "/healthz").await;
+    assert_eq!(status_line(&response), "HTTP/1.1 200 OK");
+    assert_eq!(response_body(&response), "ok\n");
+    drop(handle);
 }

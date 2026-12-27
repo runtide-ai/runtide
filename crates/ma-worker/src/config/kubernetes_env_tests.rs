@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 
+use super::kubernetes::validate_kubernetes_api_url;
 use super::*;
 use crate::sandbox::LocalSandboxOptions;
 
@@ -217,4 +218,62 @@ fn rejects_invalid_kubernetes_settings_and_proxied_egress() {
         SandboxProvider::Kubernetes
     );
     assert_eq!(SandboxProvider::Kubernetes.as_str(), "kubernetes");
+}
+
+#[test]
+fn kubernetes_api_url_rejections_keep_their_exact_wording_and_order() {
+    for (raw, profile, expected) in [
+        (
+            "not a url",
+            DeploymentProfile::Development,
+            "must be a valid URL",
+        ),
+        (
+            "https://user@kubernetes.default.svc",
+            DeploymentProfile::Development,
+            "must not contain credentials",
+        ),
+        (
+            "https://kubernetes.default.svc/versions?watch=1",
+            DeploymentProfile::Development,
+            "must not contain a query string or fragment",
+        ),
+        (
+            "https://kubernetes.default.svc/versions",
+            DeploymentProfile::Development,
+            "must not contain a path",
+        ),
+        (
+            "http://kubernetes.default.svc",
+            DeploymentProfile::Production,
+            "must use https in the production deployment profile",
+        ),
+        (
+            "http://kubernetes.default.svc",
+            DeploymentProfile::Development,
+            "may use http only for localhost in the development deployment profile",
+        ),
+        (
+            "ws://kubernetes.default.svc",
+            DeploymentProfile::Development,
+            "must use https",
+        ),
+    ] {
+        assert_eq!(
+            validate_kubernetes_api_url(raw, profile).err(),
+            Some(expected.to_owned()),
+            "{raw}"
+        );
+    }
+    for allowed in [
+        "https://kubernetes.default.svc",
+        "http://127.0.0.1:6443",
+        "http://localhost:6443",
+        "http://[::1]:6443",
+    ] {
+        assert!(
+            validate_kubernetes_api_url(allowed, DeploymentProfile::Development).is_ok(),
+            "{allowed} should be allowed"
+        );
+    }
 }

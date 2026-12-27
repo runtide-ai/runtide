@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use ma_domain::sha256_hex;
 use ma_harness::EventDraft;
 use ma_harness::StoredEvent;
 use ma_harness::context::AttemptState;
@@ -11,7 +12,6 @@ use ma_harness::model::{AssistantMessage, ModelUsage};
 use ma_store::harness::{HarnessToolCallRow, HarnessToolCallWrite};
 use ma_store::sessions::NewSessionEvent;
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 pub(super) fn mcp_text_content(text: &str) -> Value {
     json!([{"type": "text", "text": text}])
@@ -19,7 +19,7 @@ pub(super) fn mcp_text_content(text: &str) -> Value {
 
 pub(super) fn snapshot_sha256(snapshot: &Value) -> String {
     match serde_json::to_vec(snapshot) {
-        Ok(bytes) => hex::encode(Sha256::digest(&bytes)),
+        Ok(bytes) => sha256_hex(&bytes),
         Err(_) => String::new(),
     }
 }
@@ -237,25 +237,26 @@ pub(super) fn has_unhandled_interrupt_for_thread(
     pending
 }
 
+pub(super) fn attempt_state(row: &ma_store::harness::HarnessModelAttemptRow) -> AttemptState {
+    let message = row
+        .provider_state
+        .get("message")
+        .cloned()
+        .and_then(|message| serde_json::from_value::<AssistantMessage>(message).ok());
+    AttemptState {
+        provider_id: row.provider_id.clone(),
+        wire_model: row.wire_model.clone(),
+        message,
+        manifest: Some(AttemptManifest::from_value(&row.request_manifest)),
+    }
+}
+
 pub(super) fn attempt_map(
     rows: &[ma_store::harness::HarnessModelAttemptRow],
 ) -> HashMap<String, AttemptState> {
-    let mut map = HashMap::new();
+    let mut map = HashMap::with_capacity(rows.len());
     for row in rows {
-        let message = row
-            .provider_state
-            .get("message")
-            .cloned()
-            .and_then(|message| serde_json::from_value::<AssistantMessage>(message).ok());
-        map.insert(
-            row.start_event_id.clone(),
-            AttemptState {
-                provider_id: row.provider_id.clone(),
-                wire_model: row.wire_model.clone(),
-                message,
-                manifest: Some(AttemptManifest::from_value(&row.request_manifest)),
-            },
-        );
+        map.insert(row.start_event_id.clone(), attempt_state(row));
     }
     map
 }

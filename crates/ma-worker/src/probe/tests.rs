@@ -2,9 +2,13 @@
 
 #![cfg(test)]
 
-use super::*;
+use std::time::Duration;
+
+use ma_probe::ProbeServer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
+
+use super::*;
 
 fn test_config(probe_addr: Option<SocketAddr>) -> WorkerConfig {
     let mut config = WorkerConfig::new("http://127.0.0.1:8080", "env_probe", "ma_env_key");
@@ -44,18 +48,18 @@ fn response_body(response: &str) -> &str {
         .unwrap_or_default()
 }
 
-async fn spawn_test_server() -> (
-    SocketAddr,
-    watch::Sender<bool>,
-    tokio::task::JoinHandle<Result<(), ProbeError>>,
-) {
+async fn spawn_test_server() -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind random probe port");
     let addr = listener.local_addr().expect("local addr");
     let state = Arc::new(WorkerProbe::new(&test_config(Some(addr))));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let server = ProbeServer::new(listener, state, shutdown_rx);
+    let handler = WorkerProbeHandler {
+        probe: state,
+        shutdown: shutdown_rx,
+    };
+    let server = ProbeServer::new(listener, "worker", handler);
     let task = tokio::spawn(server.run());
     (addr, shutdown_tx, task)
 }

@@ -110,25 +110,23 @@ pub(crate) async fn list(
     let (after_created_at, after_id) = decode_composite_cursor(page.as_deref())?;
     filters.after_created_at = after_created_at;
     filters.after_id = after_id;
-    let audit_details = caller.is_owner_scoped().then(|| {
-        json!({
-            "operation": "deployment_run_list",
-            "deployment_id": filters.deployment_id,
-            "trigger_type": filters.trigger_type,
-            "has_error": filters.has_error,
-            "created_gte": filters.created_gte.map(format_timestamp),
-            "created_gt": filters.created_gt.map(format_timestamp),
-            "created_lte": filters.created_lte.map(format_timestamp),
-            "created_lt": filters.created_lt.map(format_timestamp),
-            "after_created_at": filters.after_created_at.map(format_timestamp),
-            "after_id": filters.after_id,
-            "limit": limit,
-        })
+    let audit_details = json!({
+        "operation": "deployment_run_list",
+        "deployment_id": filters.deployment_id,
+        "trigger_type": filters.trigger_type,
+        "has_error": filters.has_error,
+        "created_gte": filters.created_gte.map(format_timestamp),
+        "created_gt": filters.created_gt.map(format_timestamp),
+        "created_lte": filters.created_lte.map(format_timestamp),
+        "created_lt": filters.created_lt.map(format_timestamp),
+        "after_created_at": filters.after_created_at.map(format_timestamp),
+        "after_id": filters.after_id,
+        "limit": limit,
     });
     let access = caller.access();
     let rows = state
         .store
-        .authorized_list_deployment_runs(&access, &filters, limit + 1, audit_details.as_ref())
+        .authorized_list_deployment_runs(&access, &filters, limit + 1, Some(&audit_details))
         .await?;
     let (rows, next_page) = split_run_page(rows, limit);
     let data = rows.iter().map(render::deployment_run).collect();

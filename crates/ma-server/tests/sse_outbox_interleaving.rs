@@ -39,11 +39,9 @@ use ma_server::state::AppState;
 use ma_store::Store;
 use ma_store::blob::LocalBlobStore;
 use ma_store::kms::LocalKms;
-use ma_store::outbox::OUTBOX_NOTIFICATION_CHANNEL;
 use ma_store::sessions::NewSessionEvent;
 use ma_store::work::SessionFence;
 use serde_json::{Value, json};
-use sqlx::postgres::PgListener;
 use tokio::time::Instant;
 use tokio_stream::StreamExt;
 
@@ -52,7 +50,6 @@ type TestResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(25);
 const QUIET_WINDOW: Duration = Duration::from_millis(600);
-const NO_NOTIFICATION_WINDOW: Duration = Duration::from_millis(400);
 
 macro_rules! ensure {
     ($condition:expr, $($arg:tt)*) => {
@@ -445,24 +442,6 @@ async fn outbox_rows(store: &Store, workspace_id: &str) -> TestResult<Vec<Outbox
         .collect())
 }
 
-async fn drain_notifications(
-    listener: &mut PgListener,
-    window: Duration,
-) -> TestResult<Vec<Value>> {
-    let mut payloads = Vec::new();
-    while let Ok(Ok(notification)) = tokio::time::timeout(window, listener.recv()).await {
-        payloads.push(
-            serde_json::from_str::<Value>(notification.payload())
-                .map_err(|error| format!("bad outbox payload: {error}"))?,
-        );
-    }
-    Ok(payloads)
-}
-
-fn payload_key(payload: &Value) -> String {
-    payload["outbox_id"].to_string()
-}
-
 async fn poll_until<F, Fut>(desc: &str, limit: Duration, mut probe: F) -> TestResult
 where
     F: FnMut() -> Fut,
@@ -554,9 +533,6 @@ async fn concurrent_append_stream_and_outbox_deliver_every_event_once() {
                 "sse-ix-pre",
             )
             .await?;
-
-        let mut listener = PgListener::connect(&url).await?;
-        listener.listen(OUTBOX_NOTIFICATION_CHANNEL).await?;
 
         let stream_uri = format!("/v1/sessions/{session_id}/events/stream?replay=1");
         let mut reader =
@@ -742,36 +718,16 @@ async fn concurrent_append_stream_and_outbox_deliver_every_event_once() {
             row_seqs == log_seqs && row_ids == log_ids,
             "outbox rows do not mirror the canonical event log"
         );
-
-        let notifications = drain_notifications(&mut listener, QUIET_WINDOW).await?;
-        let notified_keys: std::collections::HashSet<String> =
-            notifications.iter().map(payload_key).collect();
-        ensure!(
-            notifications.len() == rows.len() && notified_keys.len() == rows.len(),
-            "outbox notifications not exactly-once: {} notifications for {} rows",
-            notifications.len(),
-            rows.len()
-        );
-        let notified_seqs: std::collections::HashSet<i64> = notifications
-            .iter()
-            .map(|payload| payload["event_seq"].as_i64().unwrap_or_default())
-            .collect();
-        let log_seqs: std::collections::HashSet<i64> =
-            log.iter().map(|(seq, _id, _kind)| *seq).collect();
-        ensure!(
-            notified_seqs == log_seqs,
-            "notified event sequences differ from the event log"
-        );
         Ok(())
     })
     .await;
 }
 
 /// Test 2: an injected trigger prevents outbox rows from being marked
-/// processed and backs notifications off; the SSE stream still delivers the
+/// processed and backs retries off; the SSE stream still delivers the
 /// canonical session-event frames, a `Last-Event-ID` reconnect recovers
-/// events appended while disconnected, and recovery emits exactly one
-/// notification per row without duplicate frames.
+/// events appended while disconnected, and recovery processes each row exactly
+/// once without duplicate frames.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outbox_mark_fault_keeps_sse_canonical_and_recovers_once() {
     with_temp_database("sse_ix_fault", |url| async move {
@@ -802,9 +758,6 @@ async fn outbox_mark_fault_keeps_sse_canonical_and_recovers_once() {
         .execute(setup.store.pool())
         .await?;
 
-        let mut listener = PgListener::connect(&url).await?;
-        listener.listen(OUTBOX_NOTIFICATION_CHANNEL).await?;
-
         let stream_uri = format!("/v1/sessions/{session_id}/events/stream?replay=1");
         let mut reader =
             SseReader::open(&setup.router, &stream_uri, Auth::ApiKey(&setup.admin_key), None)
@@ -824,7 +777,7 @@ async fn outbox_mark_fault_keeps_sse_canonical_and_recovers_once() {
             .await?;
 
         // Outbox processing fails under the injected fault: rows stay
-        // unprocessed with a retry backoff and no notification is published.
+        // unprocessed with a retry backoff.
         let faulted = setup
             .store
             .process_event_outbox_batch("worker-fault", 50)
@@ -857,11 +810,6 @@ async fn outbox_mark_fault_keeps_sse_canonical_and_recovers_once() {
         ensure!(
             probe.is_empty(),
             "backed-off rows were re-claimable immediately"
-        );
-        let early = drain_notifications(&mut listener, NO_NOTIFICATION_WINDOW).await?;
-        ensure!(
-            early.is_empty(),
-            "notifications leaked while marks failed: {early:?}"
         );
 
         // The canonical SSE path is independent of outbox delivery: all 13
@@ -953,19 +901,6 @@ async fn outbox_mark_fault_keeps_sse_canonical_and_recovers_once() {
                 row.id
             );
         }
-        let notifications = drain_notifications(&mut listener, QUIET_WINDOW).await?;
-        let keys: std::collections::HashSet<String> =
-            notifications.iter().map(payload_key).collect();
-        ensure!(
-            notifications.len() == 19 && keys.len() == 19,
-            "recovery notifications not exactly-once: {} for 19 rows",
-            notifications.len()
-        );
-        let late = drain_notifications(&mut listener, NO_NOTIFICATION_WINDOW).await?;
-        ensure!(
-            late.is_empty(),
-            "duplicate notifications after recovery: {late:?}"
-        );
 
         // Recovery must not re-emit SSE frames: a fresh stream from the final
         // cursor sees nothing new.
@@ -1130,8 +1065,8 @@ async fn multi_page_replay_stays_ordered_and_canonical_across_subscribers() {
 }
 
 /// Test 4: two outbox workers with different ids drain the same backlog
-/// concurrently; each row is processed exactly once, each notification fires
-/// exactly once, and a live subscriber keeps seeing exactly-once frames.
+/// concurrently; each row is processed exactly once and a live subscriber keeps
+/// seeing exactly-once frames.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_outbox_workers_process_each_row_once() {
     with_temp_database("sse_ix_workers", |url| async move {
@@ -1152,9 +1087,6 @@ async fn concurrent_outbox_workers_process_each_row_once() {
                 "sse-ix-backlog",
             )
             .await?;
-
-        let mut listener = PgListener::connect(&url).await?;
-        listener.listen(OUTBOX_NOTIFICATION_CHANNEL).await?;
 
         let stream_uri = format!("/v1/sessions/{session_id}/events/stream?replay=1");
         let mut reader =
@@ -1208,24 +1140,14 @@ async fn concurrent_outbox_workers_process_each_row_once() {
             processed_total == total_seq as u64,
             "workers processed {processed_total} total (a={processed_a}, b={processed_b}), expected {total_seq}"
         );
-        let notifications = drain_notifications(&mut listener, QUIET_WINDOW).await?;
-        let keys: std::collections::HashSet<String> =
-            notifications.iter().map(payload_key).collect();
-        ensure!(
-            notifications.len() as i64 == total_seq && keys.len() as i64 == total_seq,
-            "notifications not exactly-once: {} for {total_seq} rows",
-            notifications.len()
-        );
-        let notified_event_ids: std::collections::HashSet<String> = notifications
-            .iter()
-            .map(|payload| payload["event_id"].as_str().unwrap_or_default().to_owned())
-            .collect();
         let log = event_log(&setup.store, &setup.workspace_id, &session_id).await?;
         let log_ids: std::collections::HashSet<String> =
             log.iter().map(|(_seq, id, _kind)| id.clone()).collect();
+        let row_event_ids: std::collections::HashSet<String> =
+            rows.iter().map(|row| row.event_id.clone()).collect();
         ensure!(
-            log.len() as i64 == total_seq && notified_event_ids == log_ids,
-            "notified event ids differ from the canonical event log"
+            log.len() as i64 == total_seq && row_event_ids == log_ids,
+            "processed outbox rows differ from the canonical event log"
         );
         Ok(())
     })

@@ -47,51 +47,83 @@ fn native_v1_capabilities_admit_standard_agent_snapshots() {
     assert!(caps.validate_agent_snapshot(&snapshot).is_ok());
     assert!(caps.validate_session_execution(&snapshot).is_ok());
 
-    let unresolved_multiagent_snapshot = json!({
+    let legacy_coordinator_snapshot = json!({
         "name": "coord",
         "model": "claude-sonnet-4-6",
         "multiagent": {"type": "coordinator"}
     });
-    let multiagent_snapshot = json!({
+    let agent_multiagent_config = json!({
         "name": "coord",
         "model": "claude-sonnet-4-6",
         "multiagent": {
-            "type": "coordinator",
-            "agents": [{
-                "type": "agent",
-                "id": "agt_member",
-                "version": 1,
-                "name": "Member",
-                "model": {"id": "claude-sonnet-4-6"},
-                "system": "help",
-                "tools": []
-            }]
+            "type": "multiagent_20261001",
+            "subagents": {
+                "type": "enabled",
+                "inline_agents": {"type": "enabled"},
+                "predefined_agents": [{"type": "agent", "id": "agt_member", "version": 1}]
+            },
+            "workflows": {"type": "disabled"},
+            "advisor": {"type": "disabled"}
+        }
+    });
+    let session_multiagent_snapshot = json!({
+        "name": "coord",
+        "model": "claude-sonnet-4-6",
+        "multiagent": {
+            "type": "multiagent_20261001",
+            "subagents": {
+                "type": "enabled",
+                "inline_agents": {"type": "enabled"},
+                "predefined_agents": [{
+                    "type": "agent",
+                    "id": "agt_member",
+                    "version": 1,
+                    "name": "Member",
+                    "description": null,
+                    "model": {"id": "claude-sonnet-4-6"},
+                    "system": "help",
+                    "tools": [],
+                    "mcp_servers": [],
+                    "skills": [],
+                    "execution_identity": {"type": "service_account"}
+                }]
+            },
+            "workflows": {"type": "disabled"},
+            "advisor": {"type": "disabled"}
         }
     });
     // `native@1` supports multiagent execution (`subagents == true`); drivers with
     // `subagents == false` (such as ACP) still allow agent CRUD while failing closed at session
-    // execution. Legacy unresolved snapshots fail closed even on a capable driver.
-    assert!(caps.validate_agent_snapshot(&multiagent_snapshot).is_ok());
+    // execution. Legacy coordinator snapshots fail closed at both agent and session admission.
     assert!(
-        caps.validate_session_execution(&multiagent_snapshot)
+        caps.validate_agent_snapshot(&agent_multiagent_config)
             .is_ok()
     );
     assert!(
-        caps.validate_session_execution(&unresolved_multiagent_snapshot)
-            .expect_err("unresolved multiagent snapshot must fail closed")
-            .contains("unresolved roster")
+        caps.validate_session_execution(&session_multiagent_snapshot)
+            .is_ok()
+    );
+    assert!(
+        caps.validate_agent_snapshot(&legacy_coordinator_snapshot)
+            .expect_err("legacy coordinator agent config must fail closed")
+            .contains("multiagent_20261001")
+    );
+    assert!(
+        caps.validate_session_execution(&legacy_coordinator_snapshot)
+            .expect_err("legacy coordinator session snapshot must fail closed")
+            .contains("multiagent_20261001")
     );
 
     let mut no_subagents = caps;
     no_subagents.subagents = false;
     assert!(
         no_subagents
-            .validate_agent_snapshot(&multiagent_snapshot)
+            .validate_agent_snapshot(&agent_multiagent_config)
             .is_ok()
     );
     assert!(
         no_subagents
-            .validate_session_execution(&multiagent_snapshot)
+            .validate_session_execution(&session_multiagent_snapshot)
             .expect_err("multiagent execution must fail closed when subagents == false")
             .contains("multiagent/subagent")
     );

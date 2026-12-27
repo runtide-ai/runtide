@@ -230,7 +230,6 @@ pub(super) async fn compact_step(
 
 pub(super) struct PreparedRequest {
     pub(super) request: Arc<ModelRequest>,
-    pub(super) system_prompt: String,
     pub(super) message_count: usize,
     pub(super) tool_count: usize,
     pub(super) tools_sha256: String,
@@ -242,7 +241,7 @@ pub(super) fn prepare_request(
     loop_guard: LoopGuardConfig,
     input: &DriverStepInput,
     route: &dyn ModelProviderRoute,
-    context: ModelContext,
+    mut context: ModelContext,
 ) -> Result<PreparedRequest, DriverStepOutcome> {
     let loop_decision =
         crate::loop_guard::evaluate_for_thread(&input.events, &input.thread_id, &loop_guard);
@@ -266,9 +265,8 @@ pub(super) fn prepare_request(
         &context.messages,
         context.tools.stable_base_tool_count(),
     );
-    let mut request_messages = context.messages.clone();
     if let Some(hint) = loop_decision.hint() {
-        request_messages.push(Message::user(hint));
+        context.messages.push(Message::user(hint));
     }
     let context_window = host
         .context_window_override(route.provider_id(), route.wire_model())
@@ -277,7 +275,7 @@ pub(super) fn prepare_request(
         context_window,
         &context.system,
         &context.tools.tools,
-        &request_messages,
+        &context.messages,
         None,
         context.usage_anchor,
     );
@@ -308,12 +306,12 @@ pub(super) fn prepare_request(
             })));
         }
     };
-    let message_count = request_messages.len();
+    let message_count = context.messages.len();
     let tool_count = context.tools.tools.len();
     let tools_sha256 = crate::manifest::tools_sha256(&context.tools.tools);
     let request = Arc::new(ModelRequest {
-        system: context.system.clone(),
-        messages: request_messages,
+        system: context.system,
+        messages: context.messages,
         tools: context.tools.tools,
         max_tokens,
         session_id: Some(input.session_id.clone()),
@@ -321,7 +319,6 @@ pub(super) fn prepare_request(
     });
     Ok(PreparedRequest {
         request,
-        system_prompt: context.system,
         message_count,
         tool_count,
         tools_sha256,

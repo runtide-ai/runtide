@@ -541,7 +541,9 @@ Rules:
 
 ### Model context derivation
 
-- `derive_model_context(events, snapshot)` is a pure function over committed canonical events.
+- Model context derivation (`context::derive_model_context_with_resources` and
+  `context::derive_model_context_with_mcp_exposure`) is a pure function over committed canonical
+  events.
 - `render_system` starts with the frozen agent `system` prompt and appends deterministic sections
   in order: the thread's skill catalog (`# Skills` + `<available_skills>`), then attached memory
   stores (`# Memory Stores`). Empty sections are omitted and section bytes are stable across turns
@@ -792,37 +794,51 @@ Rules:
   through unchanged to the worker; shell state, Gone handling, `restart`, and path interpretation
   belong to the worker sandbox/claim.
 
-### Multiagent coordinator threads (ADR 0045)
+### Multiagent `multiagent_20261001` subagent and inline threads (ADR 0045 / ADR 0072)
 
 - `native@1` declares `subagents: true`; ACP and other drivers declaring `subagents: false` reject
-  multiagent sessions fail-closed at session creation. Agent `multiagent` rosters resolve to
-  versioned references at create/update; session creation snapshots full `SessionThreadAgent`
-  definitions (self uses the session-effective coordinator snapshot with `multiagent` removed).
-- Only a multiagent coordinator's primary thread receives the reserved server-internal
-  `delegate_to_agent` tool (permission always allow, no confirmation); child snapshots cannot spawn
-  and the store also rejects non-primary spawns. Input schema is `{agent_id, message}`; the catalog
-  description lists roster names/descriptions. The tool is not part of builtin/custom/MCP catalogs.
+  non-null `multiagent` sessions fail-closed at session creation. Agent `multiagent_20261001`
+  configurations merge layer by layer and resolve `subagents.predefined_agents` to versioned
+  references at create/update (legacy `coordinator`, enabled/omitted `workflows`, and enabled
+  `advisor` fail closed with `400`); session creation snapshots full `SessionThreadAgent`
+  definitions (self uses the session-effective primary snapshot with `multiagent` removed).
+- Only a `multiagent_20261001` primary thread with `subagents` enabled receives the reserved
+  server-internal orchestration tools (`list_agents`, `send_to_agent`, and—when `inline_agents` is
+  enabled—`spawn_inline_agent`; permission always allow, no confirmation); `subagents: disabled`
+  and child snapshots receive none of them and the store rejects non-primary dispatches.
+  `list_agents` executes synchronously before delegation planning without parking the parent;
+  `send_to_agent` spawns a predefined `agent_id` or resumes an existing idle, non-archived child
+  `session_thread_id`; `spawn_inline_agent` spawns a `type: "inline"` child thread inheriting
+  primary model, system (unless overridden), tools, MCP servers, skills, and execution identity.
   `ToolCatalog::validate_snapshot_tools` gates catalog construction and capability admission,
   rejecting duplicate toolsets, duplicate custom or config names, custom names colliding with
-  built-in or delegation names, invalid custom names, and MCP configs whose predicted
-  `{server}_{tool}` flattening equals `delegate_to_agent`; discovered MCP flatten collisions remain
-  fail-closed at registration, and legacy snapshots declaring reserved names fail closed at session
-  admission and update.
+  built-in or reserved orchestration names, invalid custom names, and configured MCP configs whose
+  raw or `{server}_{tool}` flattened name matches any reserved orchestration tool; at runtime,
+  `ToolCatalog::register_mcp_tools` enforces the same reserved orchestration name rejection against
+  discovered MCP tools.
+  `HarnessCapabilities` separates agent-config admission (`validate_agent_snapshot` ->
+  `ResolvedAgentMultiagent`), session admission (`validate_session_execution` -> `SessionMultiagent`,
+  run for both primary and child runs), and child thread admission (`validate_child_thread_snapshot`
+  -> `ThreadAgent` without `multiagent`).
 - A mixed-call model output commits atomically: model events, every `agent.tool_use` event,
-  `harness_tool_calls` rows (family `subagent` for delegation), child `session_threads` and queued
-  `harness_runs` rows, and official thread events (`session.thread_created` on primary,
-  `agent.thread_message_sent` on primary, `agent.thread_message_received` on the child,
-  `session.thread_status_running` on the child). Delegation quota/validation failures append no
-  thread events and settle only that call with an `agent.tool_result` error. A failed commit rolls
-  back all rows/events.
+  `harness_tool_calls` rows (family `subagent` for orchestration; `completed` for `list_agents`,
+  `waiting_thread` for `send_to_agent`/`spawn_inline_agent`), child `session_threads` and queued
+  `harness_runs` rows (`ChildThreadDispatch::Spawn | Resume`), and official thread events
+  (`session.thread_created` with `workflow_run_id: null` on spawn, `agent.thread_message_sent` on
+  primary, `agent.thread_message_received` on the child, `session.thread_status_running` on the
+  child). Validation/quota failures append no thread events and settle only that call with an
+  `agent.tool_result` error. A failed commit rolls back all rows/events.
 - Each child executes its own model/tool loop as an ordinary `harness_runs` row with
   `lease.thread_id = child_id`, its thread snapshot and thread-filtered events, against the shared
-  session sandbox/resources. Child completion appends `session.thread_status_idle` (`end_turn`) on
+  session sandbox/resources (with host-level `web_fetch`/`web_search` domain policies layered with
+  the primary agent snapshot). Child completion appends `session.thread_status_idle` (`end_turn`) on
   the child, `agent.thread_message_sent` on the child to primary, and
   `agent.thread_message_received` on primary from the child, then wakes the parent; the parent
-  settlement commit writes `agent.tool_result` with the child's final text (empty placeholder or
-  64 KiB truncation). Child failure emits `session.error` on the child stream only, sets idle
-  `retries_exhausted`, settles the parent call as an error, and does not terminate the session.
+  settlement commit reads `agent.thread_message_sent` strictly after the dispatching `agent.tool_use`
+  sequence (`e.seq > call_seq`) and writes `agent.tool_result` as bounded JSON
+  (`{"session_thread_id", "agent_name", "result"}`, `<= 64 KiB`). Child failure emits
+  `session.error` on the child stream only, sets idle `retries_exhausted`, settles the parent call
+  as an error, and does not terminate the session.
 - Wait-state priority for open calls is `waiting_confirmation` > `waiting_custom_tool` >
   `waiting_worker` > `waiting_thread`. The parent run commits the highest state and releases its
   lease; settlements re-derive the remaining open calls and only start the next model step when
@@ -843,10 +859,11 @@ Rules:
   Targeted primary interrupts (and primary failure/teardown) cancel only active child runs still
   unsettled from that turn, leaving already-idle children intact; targeted child interrupts
   terminate that child.
-- `ma-worker` ignores `delegate_to_agent`, schedules `always_ask` per thread so one child's
-  unconfirmed call never blocks another thread, echoes optional `session_thread_id` on
-  `user.tool_result`, and hydrates the union of coordinator and roster custom skills (failing on
-  version/directory conflicts). Unmodified official workers hydrate only top-level
+- `ma-worker` ignores `list_agents`, `send_to_agent`, and `spawn_inline_agent`, schedules
+  `always_ask` per thread so one child's unconfirmed call never blocks another thread, echoes
+  optional `session_thread_id` on `user.tool_result`, and hydrates the union of primary and
+  `multiagent_20261001.subagents.predefined_agents` custom skills (failing on version/directory
+  conflicts or legacy `coordinator` payloads). Unmodified official workers hydrate only top-level
   `session.agent.skills`.
 
 ### Outcome evaluation (ADR 0047)
@@ -1013,7 +1030,10 @@ ephemeral and never part of the public API.
   event, run state, and runnable flag in one transaction before notifying the scheduler or
   broadcasting SSE.
 - Scheduler claiming uses `FOR UPDATE SKIP LOCKED`, increments `lease_epoch`, and records the
-  owner and expiry. The harness renews the lease while active; renewal checks the epoch.
+  owner and expiry. Unscoped claims interleave eligible runs round-robin across workspaces
+  (oldest-first within each workspace, using the partial claim indexes from migration `0065`)
+  so one workspace backlog cannot fill a batch; workspace-scoped claims stay oldest-first. The
+  harness renews the lease while active; renewal checks the epoch.
 - Every harness commit takes the current run lease in the same transaction and verifies owner,
   epoch, and expiry. A stale owner's commit fails with an internal fencing error and writes
   nothing.
@@ -1096,10 +1116,15 @@ cannot settle a lost evaluation cycle.
 
 - `ma-server` starts one harness dispatcher task with a `MA_HARNESS_CONCURRENCY` semaphore and a
   background maintenance task (pruning expired idempotency records in bounded batches) alongside
-  the HTTP server; all stop on shutdown. Session notifications are routed by workspace into a
+  the HTTP server; all stop on shutdown. The dispatcher and every background task are supervised:
+  a panic or premature exit while serving is a fatal server error naming the task that triggers
+  HTTP shutdown and ordered teardown, while exits after the shutdown signal are expected. Session
+  notifications are routed by workspace into a
   shared queue; the dispatcher claims up to 32 runnable harness runs per `FOR UPDATE SKIP LOCKED`
-  store batch while capacity remains, spawns one task per claimed run holding a semaphore permit,
-  and releases unused permits immediately. A bounded periodic reaper wakes runs whose worker claims
+  store batch while capacity remains, spawning one task per claimed run holding a semaphore
+  permit and releasing unused permits immediately. Unscoped batches interleave workspaces
+  round-robin (one run per workspace per turn, oldest-first inside a workspace), while scoped
+  batches remain oldest-first for that workspace. A bounded periodic reaper wakes runs whose worker claims
   stopped, expired, or were reclaimed, and a bounded 5-second fallback poll (250 ms when
   notifications are unavailable) covers missed notifications. Each run task renews leases across
   multi-step model/tool loops and invokes the pinned harness driver.
@@ -1220,10 +1245,11 @@ defined here.
   server-side adapter and security/egress decisions. The `HarnessDriver` contract and canonical
   event log keep that option open without allowing a second canonical writer.
 - **Per-thread concurrency**: runs are keyed by `(session_id, thread_id)` so the primary
-  coordinator and child threads execute independently. Child concurrency is bounded by
+  thread and child threads execute independently. Child concurrency is bounded by
   `MA_MULTIAGENT_MAX_CONCURRENT_THREADS` and total children by
-  `MA_MULTIAGENT_MAX_THREADS_PER_SESSION`; nested coordinators (depth > 1) and follow-up messages
-  to idle child threads remain out of scope.
+  `MA_MULTIAGENT_MAX_THREADS_PER_SESSION`; nested multiagent sessions (depth > 1) remain out of
+  scope while follow-up messages to non-archived idle child threads are supported via
+  `send_to_agent(session_thread_id)`.
 - **Retry/error vocabulary**: official error types and `retry_status` are mapped conservatively;
   unknown provider failures use `unknown_error` with an explicit retry status, never silent
   success.

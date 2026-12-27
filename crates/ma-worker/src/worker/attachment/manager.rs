@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
+use ma_domain::sha256_hex;
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, warn};
 
@@ -327,7 +327,7 @@ impl AttachmentManager {
 }
 
 fn work_root(config: &WorkerConfig, work_id: &str) -> PathBuf {
-    let work_hash = hex::encode(Sha256::digest(work_id.as_bytes()));
+    let work_hash = sha256_hex(work_id);
     let claim_id = uuid::Uuid::now_v7().simple();
     config
         .work_root

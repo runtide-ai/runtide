@@ -90,8 +90,11 @@ routes.
 - Model provider abstraction with an Anthropic Messages API implementation (configurable base URL
   and API key on the server or through an egress gateway), implemented in `ma-provider` over the
   pinned `opencode-ai` crate; `MA_MODEL_PROVIDER` / `MA_ANTHROPIC_*` server configuration.
-- Multiagent coordinator execution on `native@1` (ADR 0045): resolved roster snapshots, the
-  server-internal `delegate_to_agent` tool, per-thread durable runs/leases, mixed-call wait-state
+- Multiagent `multiagent_20261001` execution on `native@1` (ADR 0045 / ADR 0072): layered config
+  merge, resolved `subagents.predefined_agents` snapshots, inline subagent threads (`type: "inline"`),
+  `workflow_run_id: null` thread parity, server-internal `list_agents` / `send_to_agent` (spawn +
+  follow-up resume) / `spawn_inline_agent` tools, layered host web domain filtering, per-thread
+  durable runs/leases, mixed-call wait-state
   priority, thread status/usage aggregation, and `MA_MULTIAGENT_MAX_*` quotas.
 - Session loop semantics: `requires_action` and custom tools, `user.tool_confirmation`,
   `user.tool_result`, `user.interrupt`, mid-run `user.message` steering, retries, and an execution
@@ -140,6 +143,11 @@ Contract: [ADR 0067](adr/0067-environment-worker-auto-launch.md), executed in
 - Helm wiring (`server.workerLaunch.*`, `launcher.*`, launcher ConfigMap/Deployment/Secret mount,
   work-root volume, and NetworkPolicy) disabled by default; deployment, upgrade, backup/restore,
   testing, and reference documentation cover the current behavior.
+- Remaining follow-up: wire the server-side presence-sweep background loop to
+  `sweep_worker_launch_presence` using `MA_WORKER_LAUNCH_SWEEP_SECONDS` and
+  `MA_WORKER_LAUNCH_SWEEP_BATCH`, and emit
+  `runtide_worker_launch_presence_expired_total`; the storage/RLS layer and its tests exist, but no
+  `ma-server` task runs the sweep yet.
 
 Not implemented (ADR 0067 non-goals): profile discovery or listing APIs, per-Workspace profile
 definitions, short-TTL worker tokens and renewal, multi-replica desired counts, autoscaling,
@@ -346,8 +354,8 @@ documented in [`compatibility.md`](compatibility.md). Remaining planned slices:
   `model_not_budgetable`, pause on `budget_reached`, and resume idle sessions after budget changes.
 - MCP elicitation: persist pending elicitation requests and handle
   `agent.mcp_elicitation` / `user.mcp_elicitation_response` accept/decline/cancel/URL payloads.
-- `multiagent_20261001`: layered config merge with explicit-null defaults, normalized internal
-  roster model, `workflow_run_id`/inline/advisor thread forms, and worker skill hydration updates.
+- Dynamic workflows (`multiagent_20261001.workflows: enabled`): `workflow_run.*` events,
+  workflow run thread lifecycle, server-archived run threads, and open-run idle aggregation.
 - Advisor consultations: primary-thread-only `anthropic.advisor`, automatic termination, quota
   exemption, fail-soft behavior, and budget accounting.
 - User Profiles follow-ups and other newer upstream operations require a separate contract review

@@ -2,6 +2,7 @@
 
 //! Launcher profile validation rules.
 
+use ma_domain::worker_contract::{is_forbidden_credential_argv, is_launcher_owned_worker_env};
 use ma_domain::worker_launch::is_valid_profile_name;
 
 use super::ConfigError;
@@ -34,10 +35,7 @@ fn parse_worker_env(
                 "environment variable values must not contain NUL",
             ));
         }
-        if matches!(
-            key.as_str(),
-            "MA_WORKER_ENVIRONMENT_KEY" | "MA_DEPLOYMENT_PROFILE" | "MA_SANDBOX_PROVIDER"
-        ) {
+        if is_launcher_owned_worker_env(key.as_str()) {
             return Err(profile_error(
                 index,
                 "worker_env",
@@ -51,8 +49,7 @@ fn parse_worker_env(
 
 fn reject_credential_argv(index: usize, field: &str, args: &[String]) -> Result<(), ConfigError> {
     for arg in args {
-        let forbidden_flag = arg == "--environment-key" || arg.starts_with("--environment-key=");
-        if forbidden_flag || arg.contains("MA_WORKER_ENVIRONMENT_KEY") {
+        if is_forbidden_credential_argv(arg) {
             return Err(profile_error(
                 index,
                 field,

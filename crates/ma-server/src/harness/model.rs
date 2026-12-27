@@ -6,8 +6,8 @@ use ma_harness::events;
 use ma_harness::policy::ToolCatalog;
 use ma_harness::step_commit::output_event_drafts;
 use ma_store::harness::{
-    ChildThreadSpawn, HarnessAttemptWrite, HarnessCommit, HarnessLease, HarnessMcpToolStateWrite,
-    HarnessRunUpdate, HarnessToolCallWrite,
+    ChildThreadDispatch, HarnessAttemptWrite, HarnessCommit, HarnessLease,
+    HarnessMcpToolStateWrite, HarnessRunUpdate, HarnessToolCallWrite,
 };
 use ma_store::sessions::NewSessionEvent;
 use serde_json::{Value, json};
@@ -81,6 +81,8 @@ impl HarnessRuntime {
             &ts,
         );
         self.dispatch_allowed_builtin_calls(commit, &mut evs, &mut state, &ts)
+            .await?;
+        self.execute_list_agents_calls(commit.lease, commit.ctx, &mut evs, &mut state, &ts)
             .await?;
         let (spawns, spawn_evs) = self
             .plan_delegation_calls(
@@ -178,7 +180,7 @@ impl HarnessRuntime {
         commit: &ModelStepContext<'_>,
         mut evs: Vec<NewSessionEvent>,
         spawn_evs: Vec<NewSessionEvent>,
-        spawns: Vec<ChildThreadSpawn>,
+        spawns: Vec<ChildThreadDispatch>,
         writes: Vec<HarnessToolCallWrite>,
         mcp_tool_state: Option<HarnessMcpToolStateWrite>,
         ts: &str,
@@ -267,7 +269,7 @@ impl HarnessRuntime {
         commit: &ModelStepContext<'_>,
         evs: Vec<NewSessionEvent>,
         spawn_evs: Vec<NewSessionEvent>,
-        spawns: Vec<ChildThreadSpawn>,
+        spawns: Vec<ChildThreadDispatch>,
         state: ToolCallState,
         has_dispatched_builtin: bool,
         has_waiting_thread: bool,
@@ -324,7 +326,7 @@ impl HarnessRuntime {
         commit: &ModelStepContext<'_>,
         mut evs: Vec<NewSessionEvent>,
         spawn_evs: Vec<NewSessionEvent>,
-        spawns: Vec<ChildThreadSpawn>,
+        spawns: Vec<ChildThreadDispatch>,
         state: ToolCallState,
         has_dispatched_builtin: bool,
         has_waiting_thread: bool,

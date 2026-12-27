@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use futures_util::stream;
 use serde_json::{Value, json};
 
-use crate::context::{AttemptState, derive_model_context};
+use crate::context::AttemptState;
 use crate::events;
 use crate::model::{
     AssistantContentPart, AssistantMessage, FinishDetails, FinishEvent, FinishReason, Message,
@@ -25,6 +25,8 @@ use crate::retry::{
 };
 use crate::{HarnessError, StoredEvent};
 
+use self::context_helpers::{derive_model_context, derive_model_context_with_mcp};
+
 mod budget;
 mod cache;
 mod collisions;
@@ -34,6 +36,7 @@ mod compaction_driver;
 mod compaction_guard;
 mod content;
 mod context_compaction;
+mod context_helpers;
 #[cfg(feature = "local-runner")]
 mod local_runner;
 #[cfg(feature = "local-runner")]
@@ -54,9 +57,12 @@ mod native_failures;
 mod native_retry;
 #[cfg(feature = "local-runner")]
 mod native_streaming;
+#[cfg(feature = "mcp")]
+mod outbound;
 mod outcome;
 mod policy_effective;
 mod skills;
+mod support;
 mod thinking;
 mod truncation;
 mod web;
@@ -729,7 +735,7 @@ fn mcp_events_round_trip_into_model_context() {
             input_schema: json!({"type": "object"}),
         }],
     );
-    let context = crate::context::derive_model_context_with_mcp(
+    let context = derive_model_context_with_mcp(
         &stored,
         &snapshot,
         "thread",

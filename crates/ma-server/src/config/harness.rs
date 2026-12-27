@@ -17,6 +17,7 @@ pub(crate) const ENV_HARNESS_LEASE_TTL_SECONDS: &str = "MA_HARNESS_LEASE_TTL_SEC
 pub(crate) const ENV_HARNESS_MAX_MODEL_ATTEMPTS: &str = "MA_HARNESS_MAX_MODEL_ATTEMPTS";
 pub(crate) const ENV_HARNESS_MODEL_TIMEOUT_SECONDS: &str = "MA_HARNESS_MODEL_TIMEOUT_SECONDS";
 pub(crate) const ENV_HARNESS_CONCURRENCY: &str = "MA_HARNESS_CONCURRENCY";
+pub(crate) const ENV_HARNESS_CLAIM_BATCH_SIZE: &str = "MA_HARNESS_CLAIM_BATCH_SIZE";
 pub(crate) const ENV_THINKING_CONTENT_ENABLED: &str = "MA_THINKING_CONTENT_ENABLED";
 pub(crate) const ENV_THINKING_CONTENT_MAX_BYTES: &str = "MA_THINKING_CONTENT_MAX_BYTES";
 pub(crate) const ENV_ACP_HARNESSES_JSON: &str = "MA_ACP_HARNESSES_JSON";
@@ -27,6 +28,8 @@ const MIN_HARNESS_LEASE_TTL_SECONDS: i64 = 3;
 pub(crate) const DEFAULT_HARNESS_MAX_MODEL_ATTEMPTS: u32 = 3;
 pub(crate) const DEFAULT_HARNESS_MODEL_TIMEOUT_SECONDS: u64 = 300;
 const DEFAULT_HARNESS_CONCURRENCY: u32 = 4;
+pub(crate) const DEFAULT_HARNESS_CLAIM_BATCH_SIZE: u32 = 32;
+pub(crate) const MAX_HARNESS_CLAIM_BATCH_SIZE: u32 = 256;
 pub(crate) const DEFAULT_THINKING_CONTENT_MAX_BYTES: usize =
     ma_harness::ThinkingContentPolicy::DEFAULT_MAX_BYTES;
 
@@ -41,6 +44,8 @@ pub struct HarnessConfig {
     pub model_timeout_seconds: u64,
     /// Number of concurrent harness run workers.
     pub concurrency: u32,
+    /// Maximum runs claimed in one dispatcher batch (`1..=256`).
+    pub claim_batch_size: u32,
     /// Deployment-default enablement for the opt-in `runtide.thinking` extension (ADR 0059).
     pub thinking_content_enabled: bool,
     /// Maximum UTF-8 bytes per readable thinking block (`1024..=1048576`).
@@ -58,6 +63,7 @@ impl Default for HarnessConfig {
             max_model_attempts: DEFAULT_HARNESS_MAX_MODEL_ATTEMPTS,
             model_timeout_seconds: DEFAULT_HARNESS_MODEL_TIMEOUT_SECONDS,
             concurrency: DEFAULT_HARNESS_CONCURRENCY,
+            claim_batch_size: DEFAULT_HARNESS_CLAIM_BATCH_SIZE,
             thinking_content_enabled: false,
             thinking_content_max_bytes: DEFAULT_THINKING_CONTENT_MAX_BYTES,
             acp_harnesses: Vec::new(),
@@ -108,6 +114,12 @@ impl HarnessConfig {
             optional(lookup, ENV_HARNESS_CONCURRENCY),
             DEFAULT_HARNESS_CONCURRENCY,
         )?;
+        let claim_batch_size = parse_bounded_positive::<u32>(
+            ENV_HARNESS_CLAIM_BATCH_SIZE,
+            optional(lookup, ENV_HARNESS_CLAIM_BATCH_SIZE),
+            DEFAULT_HARNESS_CLAIM_BATCH_SIZE,
+            MAX_HARNESS_CLAIM_BATCH_SIZE,
+        )?;
         let thinking_content_enabled = match optional(lookup, ENV_THINKING_CONTENT_ENABLED) {
             None => false,
             Some(value) => parse_bool(ENV_THINKING_CONTENT_ENABLED, &value)?,
@@ -132,6 +144,7 @@ impl HarnessConfig {
             max_model_attempts,
             model_timeout_seconds,
             concurrency,
+            claim_batch_size,
             thinking_content_enabled,
             thinking_content_max_bytes,
             acp_harnesses,
@@ -219,6 +232,12 @@ impl HarnessConfig {
         push_plain(
             rows,
             loaded,
+            "harness_claim_batch_size",
+            self.claim_batch_size.to_string(),
+        );
+        push_plain(
+            rows,
+            loaded,
             "thinking_content_enabled",
             self.thinking_content_enabled.to_string(),
         );
@@ -275,6 +294,11 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
         "harness_concurrency",
         ENV_HARNESS_CONCURRENCY,
         "Number of concurrent harness run workers (must be positive).",
+    ),
+    plain(
+        "harness_claim_batch_size",
+        ENV_HARNESS_CLAIM_BATCH_SIZE,
+        "Maximum runnable harness runs claimed per dispatcher batch (range 1-256).",
     ),
     plain(
         "thinking_content_enabled",

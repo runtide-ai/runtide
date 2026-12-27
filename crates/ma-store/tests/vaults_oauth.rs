@@ -10,18 +10,18 @@
     clippy::unwrap_used
 )]
 
-use std::error::Error;
-use std::time::Duration;
+use std::{error::Error, time::Duration};
 
-use ma_store::Store;
-use ma_store::StoreError;
 use ma_store::kms::LocalKms;
 use ma_store::vaults::{
     CommitRotatedOutcome, CredentialUpdate, RotatedOAuthToken, public_oauth_refresh,
 };
+use ma_store::{Store, StoreError};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
+#[path = "vaults_oauth/auth_edges.rs"]
+mod auth_edges;
 #[path = "../../../tests/support/mod.rs"]
 mod support;
 

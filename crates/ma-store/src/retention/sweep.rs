@@ -6,6 +6,7 @@
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 
+use super::candidates::workspaces_with_retention_work;
 use super::{RetentionPolicy, RetentionSweepResult};
 use crate::{Store, StoreError};
 
@@ -14,8 +15,10 @@ impl Store {
     /// expired audit rows according to each workspace's effective policy, and
     /// prunes expired queue auxiliary rows and terminal work.
     ///
-    /// Each workspace runs in its own transaction with explicit workspace RLS
-    /// context; every statement is bounded by `batch_limit`. Queue cleanup
+    /// Workspaces with no expired row or enqueueable tombstone are skipped
+    /// without opening a scoped transaction; each workspace with pending work
+    /// runs in its own transaction with explicit workspace RLS context. Every
+    /// statement is bounded by `batch_limit`. Queue cleanup
     /// removes only idle `environment_work_workers` rows, `session_tokens` of
     /// terminal (`stopped`) work once the work terminal timestamp and any
     /// `revoked_at` exceed the token window, and terminal (`stopped`)
@@ -34,9 +37,9 @@ impl Store {
             sqlx::query_as("SELECT id, retention_overrides FROM workspaces ORDER BY id ASC")
                 .fetch_all(self.pool())
                 .await?;
+        let workspaces = workspaces_with_retention_work(self, workspaces).await?;
         let mut totals = RetentionSweepResult::default();
-        for (workspace_id, overrides) in workspaces {
-            let policy = RetentionPolicy::from_overrides(&overrides);
+        for (workspace_id, policy) in workspaces {
             let mut tx = self.begin_scoped_tx(&workspace_id).await?;
             let counts = sweep_workspace(&mut tx, &workspace_id, policy, batch_limit).await?;
             if counts.audit_rows_deleted > 0 {
@@ -63,15 +66,18 @@ impl Store {
             totals.worker_launches_deleted += counts.worker_launches_deleted;
             totals.worker_launch_credentials_deleted += counts.worker_launch_credentials_deleted;
             totals.worker_rate_lane_windows_deleted += counts.worker_rate_lane_windows_deleted;
+            totals.rate_windows_deleted += counts.rate_windows_deleted;
         }
         if totals.work_workers_deleted > 0
             || totals.session_tokens_deleted > 0
             || totals.terminal_work_deleted > 0
+            || totals.rate_windows_deleted > 0
         {
             tracing::info!(
                 work_workers_deleted = totals.work_workers_deleted,
                 session_tokens_deleted = totals.session_tokens_deleted,
                 terminal_work_deleted = totals.terminal_work_deleted,
+                rate_windows_deleted = totals.rate_windows_deleted,
                 "queue retention sweep cleaned rows"
             );
         }
@@ -131,6 +137,7 @@ async fn sweep_workspace(
             batch_limit,
         )
         .await?;
+    let rate_windows_deleted = delete_expired_rate_windows(tx, workspace_id, batch_limit).await?;
     Ok(RetentionSweepResult {
         event_tombstones,
         session_tombstones,
@@ -142,6 +149,7 @@ async fn sweep_workspace(
         worker_launches_deleted: worker_retention.worker_launches_deleted,
         worker_launch_credentials_deleted: worker_retention.worker_launch_credentials_deleted,
         worker_rate_lane_windows_deleted: worker_retention.worker_rate_lane_windows_deleted,
+        rate_windows_deleted,
     })
 }
 
@@ -345,6 +353,33 @@ async fn delete_expired_terminal_work(
     )
     .bind(workspace_id)
     .bind(days)
+    .bind(batch_limit)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+    Ok(rows)
+}
+
+async fn delete_expired_rate_windows(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: &str,
+    batch_limit: i64,
+) -> Result<u64, StoreError> {
+    let rows = sqlx::query(
+        "WITH expired AS ( \
+           SELECT workspace_id, window_start FROM workspace_rate_windows \
+           WHERE workspace_id = $1 \
+             AND window_start < now() - interval '1 day' \
+           ORDER BY window_start ASC \
+           LIMIT $2 \
+           FOR UPDATE SKIP LOCKED \
+         ) \
+         DELETE FROM workspace_rate_windows AS target \
+         USING expired \
+         WHERE target.workspace_id = expired.workspace_id \
+           AND target.window_start = expired.window_start",
+    )
+    .bind(workspace_id)
     .bind(batch_limit)
     .execute(&mut **tx)
     .await?

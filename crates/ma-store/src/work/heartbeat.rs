@@ -2,6 +2,7 @@
 
 //! Worker heartbeats, lease extension, and work stop transitions.
 
+use ma_domain::WorkState;
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -25,6 +26,26 @@ fn format_timestamp_ms(timestamp: OffsetDateTime) -> String {
 }
 
 impl Store {
+    async fn validate_heartbeat_ttl(
+        &self,
+        workspace_id: &str,
+        environment_id: &str,
+        desired_ttl_seconds: Option<i32>,
+    ) -> Result<(), StoreError> {
+        if let Some(ttl) = desired_ttl_seconds
+            && ttl <= 0
+        {
+            // Preserve error precedence: an archived or missing environment is
+            // NotFound before an invalid TTL is rejected.
+            self.ensure_environment_active(workspace_id, environment_id)
+                .await?;
+            return Err(StoreError::Invalid(
+                "desired_ttl_seconds must be positive".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Processes a worker heartbeat with expected-heartbeat and lease checks.
     pub async fn heartbeat_environment_work(
         &self,
@@ -35,15 +56,8 @@ impl Store {
         desired_ttl_seconds: Option<i32>,
         fence: Option<&SessionFence>,
     ) -> Result<WorkHeartbeat, StoreError> {
-        self.ensure_environment_active(workspace_id, environment_id)
+        self.validate_heartbeat_ttl(workspace_id, environment_id, desired_ttl_seconds)
             .await?;
-        if let Some(ttl) = desired_ttl_seconds
-            && ttl <= 0
-        {
-            return Err(StoreError::Invalid(
-                "desired_ttl_seconds must be positive".to_owned(),
-            ));
-        }
         let now = OffsetDateTime::now_utc();
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let locked = lock_environment_work_row(
@@ -97,16 +111,16 @@ impl Store {
                 ));
             }
         }
-        if row.state == "stopped" {
+        if row.state == WorkState::Stopped.as_str() {
             tx.commit().await?;
             return Ok(WorkHeartbeat {
                 last_heartbeat: row.latest_heartbeat_at.or(row.claimed_at).unwrap_or(now),
                 lease_extended: false,
-                state: "stopped",
+                state: WorkState::Stopped.as_str(),
                 ttl_seconds: row.heartbeat_ttl_seconds,
             });
         }
-        if row.state == "stopping" {
+        if row.state == WorkState::Stopping.as_str() {
             let ttl = desired_ttl_seconds.unwrap_or(row.heartbeat_ttl_seconds);
             sqlx::query(
                 "UPDATE environment_work \
@@ -125,11 +139,11 @@ impl Store {
             return Ok(WorkHeartbeat {
                 last_heartbeat: now,
                 lease_extended: false,
-                state: "stopping",
+                state: WorkState::Stopping.as_str(),
                 ttl_seconds: ttl,
             });
         }
-        if row.state == "queued" {
+        if row.state == WorkState::Queued.as_str() {
             return Err(StoreError::PreconditionFailed(
                 "work must be acknowledged before heartbeating".to_owned(),
             ));
@@ -146,8 +160,8 @@ impl Store {
             ));
         }
         let ttl = desired_ttl_seconds.unwrap_or(row.heartbeat_ttl_seconds);
-        let new_state = if row.state == "starting" {
-            "active"
+        let new_state = if row.state == WorkState::Starting.as_str() {
+            WorkState::Active.as_str()
         } else {
             row.state.as_str()
         };
@@ -172,10 +186,10 @@ impl Store {
         Ok(WorkHeartbeat {
             last_heartbeat: now,
             lease_extended: true,
-            state: if new_state == "starting" {
-                "starting"
+            state: if new_state == WorkState::Starting.as_str() {
+                WorkState::Starting.as_str()
             } else {
-                "active"
+                WorkState::Active.as_str()
             },
             ttl_seconds: ttl,
         })
@@ -190,8 +204,6 @@ impl Store {
         force: bool,
         fence: Option<&SessionFence>,
     ) -> Result<EnvironmentWorkRow, StoreError> {
-        self.ensure_environment_active(workspace_id, environment_id)
-            .await?;
         let now = OffsetDateTime::now_utc();
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let locked = lock_environment_work_row(
@@ -221,15 +233,23 @@ impl Store {
                 row.heartbeat_ttl_seconds,
                 now,
             );
-            if !matches!(row.state.as_str(), "starting" | "active" | "stopping") || !lease_live {
+            if !matches!(
+                WorkState::parse(&row.state),
+                Some(WorkState::Starting | WorkState::Active | WorkState::Stopping)
+            ) || !lease_live
+            {
                 return Err(StoreError::SessionTokenStale);
             }
         }
-        if row.state == "stopped" {
+        if row.state == WorkState::Stopped.as_str() {
             return Err(StoreError::Conflict("work is already stopped".to_owned()));
         }
-        let immediate = force || row.state == "queued";
-        let new_state = if immediate { "stopped" } else { "stopping" };
+        let immediate = force || row.state == WorkState::Queued.as_str();
+        let new_state = if immediate {
+            WorkState::Stopped.as_str()
+        } else {
+            WorkState::Stopping.as_str()
+        };
         let updated = sqlx::query_as::<_, EnvironmentWorkRow>(&format!(
             "UPDATE environment_work \
              SET state = $4, stop_requested_at = COALESCE(stop_requested_at, $5), \

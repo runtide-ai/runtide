@@ -10,8 +10,8 @@ use ma_harness::truncation;
 use std::collections::HashSet;
 
 use ma_harness::policy::{
-    EvaluatedPermission, McpToolBinding, ToolCatalog, is_delegation_tool_name,
-    is_mcp_meta_tool_name, is_web_tool_name,
+    EvaluatedPermission, LIST_AGENTS_TOOL_NAME, McpToolBinding, ToolCatalog, is_mcp_meta_tool_name,
+    is_orchestration_tool_name, is_web_tool_name,
 };
 use ma_harness::provider::ToolCallOutput;
 use ma_store::harness::{HarnessMcpToolStateWrite, HarnessToolCallWrite};
@@ -33,8 +33,15 @@ pub(in crate::harness) struct PendingBuiltinCall {
     pub(super) draft: ma_harness::EventDraft,
 }
 
+pub(in crate::harness) struct PendingListAgentsCall {
+    pub(in crate::harness) id: String,
+    pub(in crate::harness) input: Value,
+    pub(in crate::harness) draft: ma_harness::EventDraft,
+}
+
 pub(in crate::harness) struct PendingDelegationCall {
     pub(in crate::harness) id: String,
+    pub(in crate::harness) name: String,
     pub(in crate::harness) input: Value,
     pub(in crate::harness) draft: ma_harness::EventDraft,
 }
@@ -61,6 +68,7 @@ pub(in crate::harness) struct ToolCallState {
     pub(in crate::harness) has_pending_confirmation: bool,
     pub(in crate::harness) has_custom: bool,
     pub(in crate::harness) allow_builtin: Vec<PendingBuiltinCall>,
+    pub(in crate::harness) allow_list_agents: Vec<PendingListAgentsCall>,
     pub(in crate::harness) allow_delegations: Vec<PendingDelegationCall>,
     pub(in crate::harness) allow_mcp: Vec<PendingMcpCall>,
     pub(in crate::harness) allow_web: Vec<PendingWebCall>,
@@ -95,8 +103,8 @@ impl ToolCallCollector<'_> {
             }
         } else if self.context.is_custom(&tool_call.name) {
             self.record_custom_call(tool_call, evs);
-        } else if is_delegation_tool_name(&tool_call.name) {
-            self.record_delegation_call(tool_call, evs);
+        } else if is_orchestration_tool_name(&tool_call.name) {
+            self.record_orchestration_call(tool_call, evs);
         } else if is_web_tool_name(&tool_call.name) {
             self.record_web_call(tool_call, evs);
         } else {
@@ -104,7 +112,7 @@ impl ToolCallCollector<'_> {
         }
     }
 
-    fn record_delegation_call(
+    fn record_orchestration_call(
         &mut self,
         tool_call: &ToolCallOutput,
         evs: &mut Vec<NewSessionEvent>,
@@ -118,11 +126,20 @@ impl ToolCallCollector<'_> {
         );
         let id = draft.id.clone();
         if permission == EvaluatedPermission::Allow {
-            self.state.allow_delegations.push(PendingDelegationCall {
-                id,
-                input: tool_call.input.clone(),
-                draft,
-            });
+            if tool_call.name == LIST_AGENTS_TOOL_NAME {
+                self.state.allow_list_agents.push(PendingListAgentsCall {
+                    id,
+                    input: tool_call.input.clone(),
+                    draft,
+                });
+            } else {
+                self.state.allow_delegations.push(PendingDelegationCall {
+                    id,
+                    name: tool_call.name.clone(),
+                    input: tool_call.input.clone(),
+                    draft,
+                });
+            }
         } else {
             evs.push(new_event(draft));
             let result = events::agent_tool_result(

@@ -1,12 +1,89 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Workspace limit persistence, cached reads, and audit.
+//! Workspace limit and rate-limit types, limit persistence with cached reads,
+//! fixed-window rate limiting, and monthly token budget queries.
 
-use super::{
-    RateLimitDecision, TokenBudgetStatus, WorkspaceLimits, WorkspaceLimitsUpdate, validate_limits,
-};
+use sqlx::FromRow;
+use time::OffsetDateTime;
+
+use super::validate_limits;
 use crate::Store;
 use crate::StoreError;
+
+/// Stored per-workspace limits. `None` means the limit is not configured.
+#[derive(Debug, Clone, PartialEq, Eq, FromRow)]
+pub struct WorkspaceLimits {
+    /// Owning workspace.
+    pub workspace_id: String,
+    /// Maximum authenticated API requests per fixed 60-second window.
+    pub requests_per_minute: Option<i32>,
+    /// Maximum tokens per UTC calendar month.
+    pub monthly_token_budget: Option<i64>,
+    /// Maximum concurrently active (non-archived, non-terminated) sessions.
+    pub max_active_sessions: Option<i32>,
+    /// Maximum concurrently active auto-launched workers; `None` uses the
+    /// deployment default.
+    pub max_active_workers: Option<i32>,
+    /// Last update timestamp.
+    pub updated_at: OffsetDateTime,
+}
+
+/// Replacement values for [`WorkspaceLimits`]; `None` clears a limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkspaceLimitsUpdate {
+    /// Requests per fixed 60-second window.
+    pub requests_per_minute: Option<i32>,
+    /// Monthly token budget.
+    pub monthly_token_budget: Option<i64>,
+    /// Maximum active sessions.
+    pub max_active_sessions: Option<i32>,
+    /// Maximum active auto-launched workers.
+    pub max_active_workers: Option<i32>,
+}
+
+/// Result of checking the workspace fixed-window rate limiter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitDecision {
+    /// Whether the request may proceed.
+    pub allowed: bool,
+    /// Configured requests-per-minute limit, if any.
+    pub limit: Option<i32>,
+    /// Requests counted in the current window, if a limit is configured.
+    pub request_count: Option<i32>,
+    /// Seconds until the current window resets when rejected.
+    pub retry_after_seconds: Option<i64>,
+}
+
+impl RateLimitDecision {
+    /// Decision used when no workspace limit is configured.
+    #[must_use]
+    pub const fn unlimited() -> Self {
+        Self {
+            allowed: true,
+            limit: None,
+            request_count: None,
+            retry_after_seconds: None,
+        }
+    }
+}
+
+/// Result of checking a workspace's monthly token budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenBudgetStatus {
+    /// Configured monthly token budget, if any.
+    pub monthly_token_budget: Option<i64>,
+    /// Tokens recorded in the current UTC calendar month.
+    pub tokens_used: i64,
+}
+
+impl TokenBudgetStatus {
+    /// Whether the workspace has reached or exceeded its configured budget.
+    #[must_use]
+    pub fn exceeded(&self) -> bool {
+        self.monthly_token_budget
+            .is_some_and(|budget| self.tokens_used >= budget)
+    }
+}
 
 impl Store {
     async fn cached_workspace_limits(

@@ -2,6 +2,7 @@
 
 //! Work queries, metadata updates, and queue statistics.
 
+use ma_domain::WorkState;
 use time::OffsetDateTime;
 
 use super::WORK_COLUMNS;
@@ -54,12 +55,14 @@ impl Store {
         environment_id: &str,
         work_id: &str,
     ) -> Result<EnvironmentWorkRow, StoreError> {
-        self.ensure_environment_active(workspace_id, environment_id)
-            .await?;
         let mut conn = self.scoped_conn(workspace_id).await?;
         sqlx::query_as::<_, EnvironmentWorkRow>(&format!(
             "SELECT {WORK_COLUMNS} FROM environment_work \
-             WHERE workspace_id = $1 AND environment_id = $2 AND id = $3"
+             WHERE workspace_id = $1 AND environment_id = $2 AND id = $3 \
+               AND EXISTS ( \
+                   SELECT 1 FROM environments e \
+                   WHERE e.workspace_id = $1 AND e.id = $2 AND e.archived_at IS NULL \
+               )"
         ))
         .bind(workspace_id)
         .bind(environment_id)
@@ -102,13 +105,16 @@ impl Store {
         work_id: &str,
         patch: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<EnvironmentWorkRow, StoreError> {
-        self.ensure_environment_active(workspace_id, environment_id)
-            .await?;
         let now = OffsetDateTime::now_utc();
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
         let row = sqlx::query_as::<_, EnvironmentWorkRow>(&format!(
             "SELECT {WORK_COLUMNS} FROM environment_work \
-             WHERE workspace_id = $1 AND environment_id = $2 AND id = $3 FOR UPDATE"
+             WHERE workspace_id = $1 AND environment_id = $2 AND id = $3 \
+               AND EXISTS ( \
+                   SELECT 1 FROM environments e \
+                   WHERE e.workspace_id = $1 AND e.id = $2 AND e.archived_at IS NULL \
+               ) \
+             FOR UPDATE"
         ))
         .bind(workspace_id)
         .bind(environment_id)
@@ -140,41 +146,38 @@ impl Store {
         workspace_id: &str,
         environment_id: &str,
     ) -> Result<WorkQueueStats, StoreError> {
-        self.ensure_environment_active(workspace_id, environment_id)
-            .await?;
         let now = OffsetDateTime::now_utc();
         let five_minutes_ago = now - time::Duration::seconds(300);
         let thirty_seconds_ago = now - time::Duration::seconds(30);
         let mut conn = self.scoped_conn(workspace_id).await?;
-        let (depth, pending, oldest_queued_at, workers_total, workers_active): (
-            i64,
-            i64,
-            Option<OffsetDateTime>,
-            i64,
-            i64,
-        ) = sqlx::query_as(
+        let queued = WorkState::Queued.as_str();
+        let stats: Option<(i64, i64, Option<OffsetDateTime>, i64, i64)> = sqlx::query_as(&format!(
             "SELECT \
-                 (SELECT COUNT(*) FROM environment_work \
-                  WHERE workspace_id = $1 AND environment_id = $2 \
-                    AND state = 'queued' AND claimed_at IS NULL), \
-                 (SELECT COUNT(*) FROM environment_work \
-                  WHERE workspace_id = $1 AND environment_id = $2 \
-                    AND state = 'queued' AND claimed_at IS NOT NULL), \
-                 (SELECT MIN(created_at) FROM environment_work \
-                  WHERE workspace_id = $1 AND environment_id = $2 AND state = 'queued'), \
-                 (SELECT COUNT(*) FROM environment_work_workers \
-                  WHERE workspace_id = $1 AND environment_id = $2 \
-                    AND last_polled_at >= $3), \
-                 (SELECT COUNT(*) FROM environment_work_workers \
-                  WHERE workspace_id = $1 AND environment_id = $2 \
-                    AND last_polled_at >= $4)",
-        )
+                     (SELECT COUNT(*) FROM environment_work \
+                      WHERE workspace_id = $1 AND environment_id = $2 \
+                        AND state = '{queued}' AND claimed_at IS NULL), \
+                     (SELECT COUNT(*) FROM environment_work \
+                      WHERE workspace_id = $1 AND environment_id = $2 \
+                        AND state = '{queued}' AND claimed_at IS NOT NULL), \
+                     (SELECT MIN(created_at) FROM environment_work \
+                      WHERE workspace_id = $1 AND environment_id = $2 AND state = '{queued}'), \
+                     (SELECT COUNT(*) FROM environment_work_workers \
+                      WHERE workspace_id = $1 AND environment_id = $2 \
+                        AND last_polled_at >= $3), \
+                     (SELECT COUNT(*) FROM environment_work_workers \
+                      WHERE workspace_id = $1 AND environment_id = $2 \
+                        AND last_polled_at >= $4) \
+                 FROM environments e \
+                 WHERE e.workspace_id = $1 AND e.id = $2 AND e.archived_at IS NULL",
+        ))
         .bind(workspace_id)
         .bind(environment_id)
         .bind(five_minutes_ago)
         .bind(thirty_seconds_ago)
-        .fetch_one(&mut *conn)
+        .fetch_optional(&mut *conn)
         .await?;
+        let (depth, pending, oldest_queued_at, workers_total, workers_active) =
+            stats.ok_or(StoreError::NotFound)?;
         Ok(WorkQueueStats {
             depth,
             pending,

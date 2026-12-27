@@ -17,7 +17,7 @@ use super::common::{
     deserialize_null_default_string, invalid, reject_unknown_keys, require_limited_string,
     require_non_empty, require_object, validate_execution_identity, validate_metadata,
 };
-use super::multiagent::validate_multiagent;
+use super::multiagent::{validate_multiagent_create, validate_multiagent_update};
 
 const MAX_AGENT_TOOLS: usize = 128;
 const MAX_AGENT_MCP_SERVERS: usize = 20;
@@ -304,7 +304,7 @@ impl CreateAgentRequest {
         validate_mcp_servers(&self.mcp_servers)?;
         validate_agent_mcp_references(&self.tools, &self.mcp_servers)?;
         validate_skills(&self.skills)?;
-        validate_multiagent(self.multiagent.as_ref())?;
+        validate_multiagent_create(self.multiagent.as_ref())?;
         validate_execution_identity(self.execution_identity.as_ref(), "execution_identity")
     }
 }
@@ -395,8 +395,8 @@ impl UpdateAgentRequest {
         if let Some(metadata) = &self.metadata.value {
             validate_metadata(metadata, "metadata", true)?;
         }
-        if let Some(multiagent) = &self.multiagent.value {
-            validate_multiagent(Some(multiagent))?;
+        if self.multiagent.present {
+            validate_multiagent_update(self.multiagent.value.as_ref())?;
         }
         if self.execution_identity.present {
             validate_execution_identity(

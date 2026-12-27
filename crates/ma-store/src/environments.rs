@@ -9,6 +9,9 @@ use time::OffsetDateTime;
 use crate::attribution::ResourceAttribution;
 use crate::{Store, StoreError, map_foreign_key_conflict, map_unique_conflict, merge_metadata};
 
+const ENVIRONMENT_COLUMNS: &str = "id, workspace_id, name, description, config, metadata, scope, \
+    archived_at, created_at, updated_at";
+
 /// Stored environment row.
 #[derive(Debug, Clone, FromRow)]
 pub struct EnvironmentRow {
@@ -111,11 +114,10 @@ impl Store {
         id: &str,
     ) -> Result<EnvironmentRow, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        sqlx::query_as::<_, EnvironmentRow>(
-            "SELECT id, workspace_id, name, description, config, metadata, scope, \
-                    archived_at, created_at, updated_at \
-             FROM environments WHERE workspace_id = $1 AND id = $2",
-        )
+        sqlx::query_as::<_, EnvironmentRow>(&format!(
+            "SELECT {ENVIRONMENT_COLUMNS} \
+             FROM environments WHERE workspace_id = $1 AND id = $2"
+        ))
         .bind(workspace_id)
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -132,15 +134,14 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<EnvironmentRow>, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        sqlx::query_as::<_, EnvironmentRow>(
-            "SELECT id, workspace_id, name, description, config, metadata, scope, \
-                    archived_at, created_at, updated_at \
+        sqlx::query_as::<_, EnvironmentRow>(&format!(
+            "SELECT {ENVIRONMENT_COLUMNS} \
              FROM environments \
              WHERE workspace_id = $1 \
                AND ($2 OR archived_at IS NULL) \
                AND ($3::text IS NULL OR id > $3) \
-             ORDER BY id ASC LIMIT $4",
-        )
+             ORDER BY id ASC LIMIT $4"
+        ))
         .bind(workspace_id)
         .bind(include_archived)
         .bind(after_id)
@@ -159,11 +160,10 @@ impl Store {
         actor: &str,
     ) -> Result<EnvironmentRow, StoreError> {
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        let current = sqlx::query_as::<_, EnvironmentRow>(
-            "SELECT id, workspace_id, name, description, config, metadata, scope, \
-                    archived_at, created_at, updated_at \
-             FROM environments WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
-        )
+        let current = sqlx::query_as::<_, EnvironmentRow>(&format!(
+            "SELECT {ENVIRONMENT_COLUMNS} \
+             FROM environments WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
+        ))
         .bind(workspace_id)
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -189,14 +189,13 @@ impl Store {
             ));
         }
         let scope = update.scope.as_deref().unwrap_or(&current.scope);
-        let row = sqlx::query_as::<_, EnvironmentRow>(
+        let row = sqlx::query_as::<_, EnvironmentRow>(&format!(
             "UPDATE environments \
              SET name = $3, description = $4, config = $5, metadata = $6, scope = $7, \
                  updated_at = now() \
              WHERE workspace_id = $1 AND id = $2 \
-             RETURNING id, workspace_id, name, description, config, metadata, scope, \
-                       archived_at, created_at, updated_at",
-        )
+             RETURNING {ENVIRONMENT_COLUMNS}"
+        ))
         .bind(workspace_id)
         .bind(id)
         .bind(name)
@@ -248,13 +247,12 @@ impl Store {
             OffsetDateTime::now_utc(),
         )
         .await?;
-        let row = sqlx::query_as::<_, EnvironmentRow>(
+        let row = sqlx::query_as::<_, EnvironmentRow>(&format!(
             "UPDATE environments \
              SET archived_at = COALESCE(archived_at, now()), updated_at = now() \
              WHERE workspace_id = $1 AND id = $2 \
-             RETURNING id, workspace_id, name, description, config, metadata, scope, \
-                       archived_at, created_at, updated_at",
-        )
+             RETURNING {ENVIRONMENT_COLUMNS}"
+        ))
         .bind(workspace_id)
         .bind(id)
         .fetch_optional(&mut *tx)

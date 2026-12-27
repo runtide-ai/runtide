@@ -2,6 +2,9 @@
 
 //! Desired-state read/write, supersede, and terminalization transactions.
 
+use ma_domain::worker_launch::{
+    CredentialRevocationReason, blocked_by_launch_id, desired_running_requires_replacement,
+};
 use ma_domain::{ErrorCode, LaunchTerminalReason, WorkerDesiredState};
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
@@ -60,7 +63,7 @@ async fn transition_launch_for_desired_state_tx(
                     &mut *tx,
                     context.workspace_id,
                     &row.id,
-                    "desired_stopped",
+                    CredentialRevocationReason::DesiredStopped.as_str(),
                     context.actor,
                     context.now,
                 )
@@ -68,8 +71,11 @@ async fn transition_launch_for_desired_state_tx(
             }
         }
         WorkerDesiredState::Running => {
-            let changed = context.previous_profile != context.profile
-                || context.previous_desired != WorkerDesiredState::Running;
+            let changed = desired_running_requires_replacement(
+                context.previous_desired,
+                context.previous_profile,
+                context.profile,
+            );
             match current_launch {
                 Some(row) if changed => {
                     let replacement = ReplacementContext {
@@ -142,7 +148,7 @@ async fn replace_current_launch_tx(
         &mut *tx,
         context.workspace_id,
         &current.id,
-        "superseded",
+        CredentialRevocationReason::Superseded.as_str(),
         context.actor,
         context.now,
     )
@@ -157,7 +163,7 @@ async fn replace_current_launch_tx(
         None,
     )
     .await?;
-    let blocked = stopped.cleanup_required.then_some(current.id.as_str());
+    let blocked = blocked_by_launch_id(&current.id, stopped.cleanup_required);
     let new_row = insert_launch_tx(
         tx,
         context.workspace_id,

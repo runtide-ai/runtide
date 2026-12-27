@@ -12,7 +12,6 @@ use ma_store::harness::HarnessLease;
 use super::super::history::HarnessHistory;
 use super::super::mcp_exposure::{McpThreadExposure, PreparedStepTools};
 use super::super::subagent::ThreadContext;
-use super::super::support::attempt_map;
 use super::super::{HarnessError, HarnessRuntime, StepRuntimeSettings};
 
 pub(super) struct PreparedDriverStep {
@@ -52,7 +51,6 @@ impl HarnessRuntime {
             &ctx.thread.agent_snapshot,
         )
         .await?;
-        let thread_attempts = history.attempts_for_thread(&lease.thread_id);
         let input = DriverStepInput {
             workspace_id: lease.workspace_id.clone(),
             session_id: ctx.session.id.clone(),
@@ -61,7 +59,7 @@ impl HarnessRuntime {
             idle_requires_action,
             agent_snapshot: ctx.thread.agent_snapshot.clone(),
             events: history.thread_events_arc(&lease.thread_id),
-            attempts: attempt_map(&thread_attempts),
+            attempts: history.take_attempt_states(&lease.thread_id),
             discovered_mcp,
             mcp_exposure: mcp_exposure
                 .as_ref()

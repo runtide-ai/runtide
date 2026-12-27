@@ -16,7 +16,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::StatusCode;
 use base64::Engine;
-use common::{Auth, SetupOptions, TestContext};
+use common::{Auth, SetupOptions, TestContext, auth_raw_send, auth_send};
 use ma_server::build_router_with_shutdown;
 use ma_server::state::AppState;
 use ma_store::Store;
@@ -36,28 +36,8 @@ async fn setup() -> (AppState, Store, String, String) {
     )
 }
 
-async fn send(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    auth: Auth<'_>,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    common::send(router, method, uri, auth, body, &[]).await
-}
-
-async fn raw_send(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    auth: Auth<'_>,
-    body: Option<Value>,
-) -> axum::response::Response {
-    common::raw_send(router, method, uri, auth, body, &[]).await
-}
-
 async fn create_agent(router: &Router, key: &str) -> String {
-    let (status, agent) = send(
+    let (status, agent) = auth_send(
         router,
         "POST",
         "/v1/agents",
@@ -70,7 +50,7 @@ async fn create_agent(router: &Router, key: &str) -> String {
 }
 
 async fn create_environment(router: &Router, key: &str) -> String {
-    let (status, environment) = send(
+    let (status, environment) = auth_send(
         router,
         "POST",
         "/v1/environments",
@@ -83,7 +63,7 @@ async fn create_environment(router: &Router, key: &str) -> String {
 }
 
 async fn create_env_key(router: &Router, admin_key: &str, env_id: &str) -> String {
-    let (status, issued) = send(
+    let (status, issued) = auth_send(
         router,
         "POST",
         &format!("/v1/runtide/admin/environments/{env_id}/keys"),
@@ -113,7 +93,7 @@ async fn expired_session_token_cannot_stop_or_heartbeat_work() {
     let agent_id = create_agent(&router, &admin_key).await;
     let env_id = create_environment(&router, &admin_key).await;
     let env_key = create_env_key(&router, &admin_key, &env_id).await;
-    let (status, session) = send(
+    let (status, session) = auth_send(
         &router,
         "POST",
         "/v1/sessions",
@@ -131,7 +111,7 @@ async fn expired_session_token_cannot_stop_or_heartbeat_work() {
     .await;
     assert_eq!(status, StatusCode::OK, "{session}");
     let session_id = session["id"].as_str().expect("session id").to_owned();
-    let (status, claimed) = send(
+    let (status, claimed) = auth_send(
         &router,
         "GET",
         &format!("/v1/environments/{env_id}/work/poll"),
@@ -142,7 +122,7 @@ async fn expired_session_token_cannot_stop_or_heartbeat_work() {
     assert_eq!(status, StatusCode::OK, "{claimed}");
     let work_id = claimed["id"].as_str().expect("work id").to_owned();
     let token = parsed_secret_token(&claimed);
-    let (status, _) = send(
+    let (status, _) = auth_send(
         &router,
         "POST",
         &format!("/v1/environments/{env_id}/work/{work_id}/ack"),
@@ -151,7 +131,7 @@ async fn expired_session_token_cannot_stop_or_heartbeat_work() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status, heartbeat) = send(
+    let (status, heartbeat) = auth_send(
         &router,
         "POST",
         &format!("/v1/environments/{env_id}/work/{work_id}/heartbeat"),
@@ -173,7 +153,7 @@ async fn expired_session_token_cannot_stop_or_heartbeat_work() {
     .await
     .expect("expire lease");
 
-    let (status, rejected_stop) = send(
+    let (status, rejected_stop) = auth_send(
         &router,
         "POST",
         &format!("/v1/environments/{env_id}/work/{work_id}/stop"),
@@ -190,7 +170,7 @@ async fn expired_session_token_cannot_stop_or_heartbeat_work() {
     assert_eq!(work.state, "active");
     assert!(work.stop_requested_at.is_none());
 
-    let (status, rejected_heartbeat) = send(
+    let (status, rejected_heartbeat) = auth_send(
         &router,
         "POST",
         &format!("/v1/environments/{env_id}/work/{work_id}/heartbeat"),
@@ -245,7 +225,7 @@ async fn graceful_shutdown_closes_open_sse_streams_promptly() {
     let router = build_router_with_shutdown(state, shutdown_rx);
     let agent_id = create_agent(&router, &admin_key).await;
     let env_id = create_environment(&router, &admin_key).await;
-    let (status, session) = send(
+    let (status, session) = auth_send(
         &router,
         "POST",
         "/v1/sessions",
@@ -255,7 +235,7 @@ async fn graceful_shutdown_closes_open_sse_streams_promptly() {
     .await;
     assert_eq!(status, StatusCode::OK, "{session}");
     let session_id = session["id"].as_str().expect("session id").to_owned();
-    let response = raw_send(
+    let response = auth_raw_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events/stream"),

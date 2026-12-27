@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use super::validation::parse_bool;
 use super::{ConfigError, WorkerConfig};
 use crate::sandbox::{
     SandboxEgressMode, parse_egress_allowlist, validate_container_cpus, validate_container_disk_mb,
@@ -225,14 +226,4 @@ where
             "invalid {name} value {value:?}: expected a positive number"
         ))
     })
-}
-
-fn parse_bool(name: &str, value: &str) -> Result<bool, ConfigError> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(ConfigError::Invalid(format!(
-            "invalid {name} value {value:?}: expected true or false"
-        ))),
-    }
 }

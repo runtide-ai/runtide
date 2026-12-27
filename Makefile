@@ -22,7 +22,7 @@ help:
 	@echo "  make db-down    stop local Postgres"
 	@echo "  make migrate    apply pending database migrations"
 	@echo "  make run-server run the ma-server binary"
-	@echo "  make quickstart start local stack (Postgres/server/worker) and bootstrap it"
+	@echo "  make quickstart start local stack (Postgres/server/worker launcher) and bootstrap it"
 	@echo "  make doctor     run ma-server configuration/connectivity diagnostics"
 	@echo "  make smoke-default-stack run post-deploy default-stack session acceptance smoke"
 	@echo "  make smoke-acp   run post-deploy registered ACP harness acceptance smoke"
@@ -36,6 +36,8 @@ fmt-check:
 lint:
 	$(CARGO) clippy --workspace --all-targets --all-features -- -D warnings
 	$(CARGO) clippy --workspace --lib --bins --all-features -- -D clippy::too_many_lines -D clippy::cognitive_complexity
+	$(CARGO) clippy -p ma-harness --no-default-features --all-targets -- -D warnings
+	$(CARGO) clippy -p ma-harness --no-default-features --features local-runner --all-targets -- -D warnings
 
 test:
 	@if [ -n "$${MA_DATABASE_URL:-}" ]; then \
@@ -46,6 +48,8 @@ test:
 		$(CARGO) test -p ma-api --test contract --all-features; \
 		$(CARGO) test -p ma-worker --test sandbox_conformance --all-features; \
 	fi
+	$(CARGO) test -p ma-harness --no-default-features
+	$(CARGO) test -p ma-harness --no-default-features --features local-runner --all-targets
 
 doc:
 	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --workspace --no-deps --all-features

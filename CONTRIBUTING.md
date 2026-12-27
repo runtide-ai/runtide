@@ -23,8 +23,10 @@ CI runs the same commands plus secret scanning.
 
 ## Commits and pull requests
 
-- Commit subjects are imperative and crate-scoped: `ma-store: add idempotency query` or
-  `docs: document readiness probe`.
+- Commit subjects are imperative and scope-prefixed, taking the form `<scope>: <description>`, e.g.
+  `ma-store: add idempotency query` or `docs: document readiness probe`. The scope is a workspace
+  crate or one of the repository scopes `docs`, `ci`, `test`, `deploy`, `charts`, `scripts`, and
+  `repo`; comma-separated scopes are accepted for cross-crate changes.
 - Keep each pull request to one logical change and fill in the template.
 - Update `docs/` in the same change when behavior or a contract changes. Anything deferred belongs in
   `docs/roadmap.md`.

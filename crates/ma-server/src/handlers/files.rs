@@ -11,9 +11,9 @@ use axum::http::{HeaderValue, Response};
 use bytes::Bytes;
 use ma_api::ApiError;
 use ma_api::ids::{IdPrefix, new_id};
+use ma_domain::sha256_hex;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::authz::{PrivacyRead, PrivacyWrite, ScopedRead};
 use crate::error::{ApiFailure, ApiResult};
@@ -39,9 +39,9 @@ const BLOCKING_HASH_THRESHOLD: usize = 256 * 1024;
 /// Hex SHA-256 of an upload payload.
 async fn content_sha256(bytes: Bytes) -> ApiResult<String> {
     if bytes.len() <= BLOCKING_HASH_THRESHOLD {
-        return Ok(hex::encode(Sha256::digest(&bytes)));
+        return Ok(sha256_hex(&bytes));
     }
-    tokio::task::spawn_blocking(move || hex::encode(Sha256::digest(&bytes)))
+    tokio::task::spawn_blocking(move || sha256_hex(bytes))
         .await
         .map_err(|_| ApiFailure(ApiError::Api("failed to hash upload".to_owned())))
 }
@@ -135,14 +135,12 @@ pub(crate) async fn list(
         }
         Some(limit) => i64::from(limit),
     };
-    let audit_details = caller.is_owner_scoped().then(|| {
-        json!({
-            "operation": "list",
-            "scope_id": params.scope_id,
-            "after_id": params.after_id,
-            "before_id": params.before_id,
-            "limit": limit,
-        })
+    let audit_details = json!({
+        "operation": "list",
+        "scope_id": params.scope_id,
+        "after_id": params.after_id,
+        "before_id": params.before_id,
+        "limit": limit,
     });
     let access = caller.access();
     let mut rows = state
@@ -153,7 +151,7 @@ pub(crate) async fn list(
             params.after_id.as_deref(),
             params.before_id.as_deref(),
             limit + 1,
-            audit_details.as_ref(),
+            Some(&audit_details),
         )
         .await?;
     let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);

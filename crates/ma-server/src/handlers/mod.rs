@@ -36,11 +36,11 @@ pub(crate) mod worker_launch;
 pub(crate) mod workspaces;
 
 use ma_api::ApiError;
+use ma_api::pagination::PageLimit;
 use ma_domain::identity::Permission;
-use ma_domain::{AuthContext, Principal, Scope};
+use ma_domain::{AuthContext, Principal, Scope, sha256_hex};
 use ma_store::authority::ActorAuthority;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::error::ApiFailure;
 use crate::middleware::encode_page_cursor;
@@ -123,9 +123,25 @@ pub(crate) fn require_credential_rotate(context: &AuthContext) -> Result<(), Api
     require_permission(context, Permission::CredentialRotate)
 }
 
-/// Clamps a caller-supplied page size to 1..=100, defaulting to 20.
+/// Clamps a caller-supplied page size to the standard 1..=100 range, defaulting to 20.
 pub(crate) fn page_limit(limit: Option<u32>) -> i64 {
-    i64::from(limit.unwrap_or(20).clamp(1, 100))
+    PageLimit::STANDARD.clamp(limit)
+}
+
+/// Parses and clamps a raw `limit` query value against endpoint-specific bounds.
+pub(crate) fn parse_limit_value(value: &str, bounds: PageLimit) -> Result<i64, ApiFailure> {
+    bounds.parse(value).map_err(ApiFailure)
+}
+
+/// Truncates `rows` to `limit` and reports whether an extra row was present.
+fn truncate_page<T>(rows: &mut Vec<T>, limit: i64) -> bool {
+    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+    if rows.len() > limit_usize {
+        rows.truncate(limit_usize);
+        true
+    } else {
+        false
+    }
 }
 
 /// Splits a `limit + 1` result set into a page and an optional next cursor.
@@ -134,10 +150,22 @@ pub(crate) fn split_page<T>(
     limit: i64,
     id_of: impl Fn(&T) -> &str,
 ) -> (Vec<T>, Option<String>) {
-    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
-    if rows.len() > limit_usize {
-        rows.truncate(limit_usize);
+    if truncate_page(&mut rows, limit) {
         let next = rows.last().map(|row| encode_page_cursor(id_of(row)));
+        (rows, next)
+    } else {
+        (rows, None)
+    }
+}
+
+/// Splits a `limit + 1` result set into a page and a cursor built from the last row.
+pub(crate) fn split_page_owned<T>(
+    mut rows: Vec<T>,
+    limit: i64,
+    id_of: impl Fn(&T) -> String,
+) -> (Vec<T>, Option<String>) {
+    if truncate_page(&mut rows, limit) {
+        let next = rows.last().map(|row| encode_page_cursor(&id_of(row)));
         (rows, next)
     } else {
         (rows, None)
@@ -175,21 +203,19 @@ pub(crate) fn list_body_nullable_next(data: Vec<Value>, next_page: Option<String
 pub(crate) fn parse_limit_page(
     query: &[(String, String)],
 ) -> Result<(i64, Option<String>), ApiFailure> {
+    parse_limit_page_with_bounds(query, PageLimit::STANDARD)
+}
+
+/// Parses a strict `limit` + `page` query pair with endpoint-specific limit bounds.
+pub(crate) fn parse_limit_page_with_bounds(
+    query: &[(String, String)],
+    bounds: PageLimit,
+) -> Result<(i64, Option<String>), ApiFailure> {
     let mut limit = None;
     let mut page = None;
     for (key, value) in query {
         match key.as_str() {
-            "limit" => {
-                let parsed = value.parse::<u32>().map_err(|_| {
-                    ApiFailure(ApiError::InvalidRequest("invalid limit".to_owned()))
-                })?;
-                if parsed == 0 {
-                    return Err(ApiFailure(ApiError::InvalidRequest(
-                        "limit must be at least 1".to_owned(),
-                    )));
-                }
-                limit = Some(parsed);
-            }
+            "limit" => limit = Some(bounds.parse(value)?),
             "page" => page = Some(value.clone()),
             "beta" => {}
             other => {
@@ -200,7 +226,7 @@ pub(crate) fn parse_limit_page(
         }
     }
     let after = crate::middleware::decode_cursor(page.as_deref())?;
-    Ok((page_limit(limit), after))
+    Ok((limit.unwrap_or(bounds.clamp(None)), after))
 }
 
 /// Parses a boolean query value accepting `true`/`false` and `1`/`0`.
@@ -250,9 +276,7 @@ pub(crate) fn split_composite_page<T>(
     limit: i64,
     key_of: impl Fn(&T) -> (time::OffsetDateTime, &str),
 ) -> (Vec<T>, Option<String>) {
-    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
-    if rows.len() > limit_usize {
-        rows.truncate(limit_usize);
+    if truncate_page(&mut rows, limit) {
         let next = rows.last().map(|row| {
             let (created_at, id) = key_of(row);
             encode_page_cursor(&format!("{}|{id}", cursor_timestamp(created_at)))
@@ -277,7 +301,7 @@ pub(crate) fn parse_timestamp_param(value: &str) -> Result<time::OffsetDateTime,
 /// Verifies downloaded bytes against stored size and SHA-256 metadata.
 pub(crate) fn verify_blob(bytes: &[u8], size_bytes: i64, sha256: &str) -> Result<(), ApiFailure> {
     let actual_size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
-    let actual_sha = hex::encode(Sha256::digest(bytes));
+    let actual_sha = sha256_hex(bytes);
     if actual_size != size_bytes || actual_sha != sha256 {
         tracing::error!("stored blob failed integrity check");
         return Err(ApiFailure(ApiError::Api(

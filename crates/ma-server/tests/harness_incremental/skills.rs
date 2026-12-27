@@ -400,7 +400,7 @@ async fn multiagent_threads_expose_only_their_own_skills() {
         "Coordinator",
         "SYS_COORD",
         json!([{"type": "custom", "skill_id": coord_skill}]),
-        Some(json!({"type": "coordinator", "agents": [child_id]})),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [child_id]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let environment_id = create_environment(&router, &admin_key).await;
@@ -411,7 +411,7 @@ async fn multiagent_threads_expose_only_their_own_skills() {
             "SYS_COORD",
             vec![
                 ScriptedReply::Tool {
-                    name: "delegate_to_agent".to_owned(),
+                    name: "send_to_agent".to_owned(),
                     input: json!({"agent_id": child_id, "message": "do child work"}),
                 },
                 ScriptedReply::Text("coordinator done".to_owned()),

@@ -14,8 +14,8 @@ use thiserror::Error;
 use crate::mcp_types::McpDiscoveredTool;
 use crate::model::ModelUsage;
 use crate::policy::{
-    EvaluatedPermission, PermissionPolicy, ToolCatalog, active_mcp_server_names,
-    is_delegation_tool_name, is_mcp_meta_tool_name,
+    PermissionPolicy, ToolCatalog, active_mcp_server_names, is_mcp_meta_tool_name,
+    is_orchestration_tool_name,
 };
 use crate::provider::{ModelOutput, ModelProviderRoute, ProviderFailure};
 use crate::thinking::{ThinkingContentBlock, ThinkingContentPolicy};
@@ -24,7 +24,10 @@ mod compaction;
 mod multiagent;
 mod step_input;
 pub use self::compaction::{CompactionTrigger, DriverCompaction};
-use self::multiagent::{snapshot_has_multiagent, validate_resolved_multiagent_snapshot};
+use self::multiagent::{
+    snapshot_has_multiagent, snapshot_requires_confirmation, validate_child_thread_agent,
+    validate_resolved_agent_multiagent, validate_resolved_multiagent_snapshot,
+};
 pub use self::step_input::DriverStepInput;
 
 /// Execution lane for a harness driver.
@@ -92,16 +95,7 @@ impl HarnessCapabilities {
         }
     }
 
-    /// Validates that an agent configuration does not require control-plane capabilities missing
-    /// from this driver at creation, update, or Admin binding time.
-    ///
-    /// Fails closed for `server_loop`, built-in `worker_tool_dispatch`, `custom_tools`,
-    /// `tool_confirmation` (`always_ask`), and active `mcp_tools`. `multiagent` execution is
-    /// checked separately in [`Self::validate_session_execution`] so official Anthropic
-    /// `/v1/agents` CRUD can continue persisting `multiagent` fields on `native@1`.
-    /// `mcp_tool_exposure` is a runtime gate only: exposure mode is deployment policy, not
-    /// snapshot data, so drivers without it stay eager legacy instead of rejecting snapshots.
-    pub fn validate_agent_snapshot(&self, snapshot: &Value) -> Result<(), String> {
+    fn validate_common_snapshot_capabilities(&self, snapshot: &Value) -> Result<(), String> {
         if !self.server_loop {
             return Err("selected harness does not support server-loop execution".to_owned());
         }
@@ -130,20 +124,46 @@ impl HarnessCapabilities {
         Ok(())
     }
 
+    /// Validates that an agent configuration does not require control-plane capabilities missing
+    /// from this driver at creation, update, or Admin binding time.
+    ///
+    /// Also validates any non-null `multiagent` field against the persisted
+    /// `ResolvedAgentMultiagent` (`multiagent_20261001`) shape so legacy `coordinator` or
+    /// malformed objects fail closed. `self.subagents` is checked separately in
+    /// [`Self::validate_session_execution`] so agents can store `multiagent` metadata independently
+    /// of execution.
+    pub fn validate_agent_snapshot(&self, snapshot: &Value) -> Result<(), String> {
+        self.validate_common_snapshot_capabilities(snapshot)?;
+        validate_resolved_agent_multiagent(snapshot)?;
+        Ok(())
+    }
+
     /// Validates that a session snapshot is admissible for live execution by this driver.
     ///
-    /// Runs [`Self::validate_agent_snapshot`] and additionally rejects `multiagent` configurations
-    /// when `subagents` is `false` so multiagent configs are never silently ignored at runtime.
+    /// Rejects non-null `multiagent` configurations when `subagents` is `false`, and validates
+    /// non-null `multiagent` against the materialized `SessionMultiagent` shape.
     pub fn validate_session_execution(&self, snapshot: &Value) -> Result<(), String> {
-        self.validate_agent_snapshot(snapshot)?;
+        self.validate_common_snapshot_capabilities(snapshot)?;
         if snapshot_has_multiagent(snapshot) {
             if !self.subagents {
                 return Err(
                     "selected harness does not support multiagent/subagent execution".to_owned(),
                 );
             }
-            validate_resolved_multiagent_snapshot(snapshot)?;
+            if let Some(multiagent) = validate_resolved_multiagent_snapshot(snapshot)? {
+                for member in multiagent.predefined_agents() {
+                    self.validate_common_snapshot_capabilities(&member.snapshot)?;
+                }
+            }
         }
+        Ok(())
+    }
+
+    /// Validates that a child thread's own `agent_snapshot` is admissible for execution
+    /// (no nested `multiagent`, valid `ThreadAgent` union, and supported tool capabilities).
+    pub fn validate_child_thread_snapshot(&self, snapshot: &Value) -> Result<(), String> {
+        self.validate_common_snapshot_capabilities(snapshot)?;
+        validate_child_thread_agent(snapshot)?;
         Ok(())
     }
 
@@ -177,14 +197,14 @@ impl HarnessCapabilities {
             catalog.policies.retain(|name, _| {
                 custom.contains_key(name)
                     || mcp.contains_key(name)
-                    || is_delegation_tool_name(name)
+                    || is_orchestration_tool_name(name)
                     || is_mcp_meta_tool_name(name)
             });
         }
         if !self.subagents {
             catalog
                 .policies
-                .retain(|name, _| !is_delegation_tool_name(name));
+                .retain(|name, _| !is_orchestration_tool_name(name));
         }
         if !self.custom_tools {
             let custom = &catalog.custom;
@@ -211,48 +231,6 @@ impl HarnessCapabilities {
             catalog.reset_stable_base_tool_count();
         }
     }
-}
-
-fn snapshot_requires_confirmation(snapshot: &Value, catalog: &ToolCatalog) -> bool {
-    if catalog
-        .policies
-        .keys()
-        .any(|name| catalog.permission(name) == EvaluatedPermission::Ask)
-    {
-        return true;
-    }
-    let Some(entries) = snapshot.get("tools").and_then(Value::as_array) else {
-        return false;
-    };
-    for entry in entries {
-        if entry.get("type").and_then(Value::as_str) != Some("mcp_toolset") {
-            continue;
-        }
-        let default_ask = entry
-            .get("default_config")
-            .and_then(|cfg| cfg.get("permission_policy"))
-            .and_then(|pol| pol.get("type"))
-            .and_then(Value::as_str)
-            == Some("always_ask");
-        if default_ask {
-            return true;
-        }
-        if entry
-            .get("configs")
-            .and_then(Value::as_array)
-            .is_some_and(|configs| {
-                configs.iter().any(|cfg| {
-                    cfg.get("permission_policy")
-                        .and_then(|pol| pol.get("type"))
-                        .and_then(Value::as_str)
-                        == Some("always_ask")
-                })
-            })
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// Publicly inspectable metadata describing one registered harness driver.

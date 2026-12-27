@@ -549,7 +549,7 @@ async fn zed_acp_default_capabilities_admission_is_fail_closed() {
         Some(json!({
             "name": "acp-multiagent",
             "model": "claude-sonnet-4-6",
-            "multiagent": {"type": "coordinator", "agents": [{"type": "self"}]}
+            "multiagent": {"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [{"type": "self"}]}, "workflows": {"type": "disabled"}}
         })),
         &[],
     )

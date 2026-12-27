@@ -22,7 +22,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode};
-use common::{Auth, SetupOptions, TestServer};
+use common::{SetupOptions, TestServer, key_raw_send, key_send, key_send_with_headers};
 use ma_api::MANAGED_AGENTS_BETA;
 use ma_api::ids::{IdPrefix, new_id};
 use ma_store::SessionPreview;
@@ -41,40 +41,8 @@ async fn setup() -> (Router, Store, String, String) {
     )
 }
 
-async fn send(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    key: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    common::send(router, method, uri, Auth::ApiKey(key), body, &[]).await
-}
-
-async fn raw_send(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    key: &str,
-    body: Option<Value>,
-    extra_headers: &[(&str, &str)],
-) -> axum::response::Response {
-    common::raw_send(router, method, uri, Auth::ApiKey(key), body, extra_headers).await
-}
-
-async fn send_with_headers(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    key: &str,
-    body: Option<Value>,
-    headers: &[(&str, &str)],
-) -> (StatusCode, Value) {
-    common::send(router, method, uri, Auth::ApiKey(key), body, headers).await
-}
-
 async fn create_agent_and_environment(router: &Router, key: &str) -> (String, String) {
-    let (status, agent) = send(
+    let (status, agent) = key_send(
         router,
         "POST",
         "/v1/agents",
@@ -83,7 +51,7 @@ async fn create_agent_and_environment(router: &Router, key: &str) -> (String, St
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{agent}");
-    let (status, environment) = send(
+    let (status, environment) = key_send(
         router,
         "POST",
         "/v1/environments",
@@ -104,7 +72,7 @@ async fn create_session(
     agent_id: &str,
     environment_id: &str,
 ) -> String {
-    let (status, session) = send(
+    let (status, session) = key_send(
         router,
         "POST",
         "/v1/sessions",
@@ -167,7 +135,7 @@ async fn read_sse_frame(
 async fn sessions_crud_threads_and_archive() {
     let (router, _store, _workspace, key) = setup().await;
     let (agent_id, environment_id) = create_agent_and_environment(&router, &key).await;
-    let (status, session) = send(
+    let (status, session) = key_send(
         &router,
         "POST",
         "/v1/sessions",
@@ -195,18 +163,19 @@ async fn sessions_crud_threads_and_archive() {
     assert!(session_id.starts_with("sesn_"));
     let newer_session_id = create_session(&router, &key, &agent_id, &environment_id).await;
 
-    let (status, listed) = send(&router, "GET", "/v1/sessions", &key, None).await;
+    let (status, listed) = key_send(&router, "GET", "/v1/sessions", &key, None).await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(listed["data"].as_array().expect("data").len(), 2);
     // Official beta resources append ?beta=true to every request.
-    let (status, beta_listed) = send(&router, "GET", "/v1/sessions?beta=true", &key, None).await;
+    let (status, beta_listed) =
+        key_send(&router, "GET", "/v1/sessions?beta=true", &key, None).await;
     assert_eq!(status, StatusCode::OK, "{beta_listed}");
     assert_eq!(beta_listed["data"].as_array().expect("data").len(), 2);
     assert_eq!(listed["data"][0]["id"], newer_session_id);
     assert_eq!(listed["data"][1]["id"], session_id);
     assert!(listed["next_page"].is_null());
 
-    let (status, updated) = send(
+    let (status, updated) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}"),
@@ -227,7 +196,7 @@ async fn sessions_crud_threads_and_archive() {
         1
     );
 
-    let (status, appended) = send(
+    let (status, appended) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -240,7 +209,7 @@ async fn sessions_crud_threads_and_archive() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{appended}");
-    let (status, _locked) = send(
+    let (status, _locked) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}"),
@@ -250,7 +219,7 @@ async fn sessions_crud_threads_and_archive() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    let (status, threads) = send(
+    let (status, threads) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/threads"),
@@ -267,7 +236,7 @@ async fn sessions_crud_threads_and_archive() {
     let thread_id = thread["id"].as_str().expect("thread id").to_owned();
     assert!(thread_id.starts_with("sthr_"));
 
-    let (status, thread_events) = send(
+    let (status, thread_events) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/threads/{thread_id}/events"),
@@ -280,7 +249,7 @@ async fn sessions_crud_threads_and_archive() {
     assert_eq!(thread_events["data"][0]["type"], "session.updated");
     assert_eq!(thread_events["data"][1]["type"], "user.message");
 
-    let (status, primary_archive_rejected) = send(
+    let (status, primary_archive_rejected) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/threads/{thread_id}/archive"),
@@ -290,7 +259,7 @@ async fn sessions_crud_threads_and_archive() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{primary_archive_rejected}");
 
-    let (status, archived) = send(
+    let (status, archived) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/archive"),
@@ -301,7 +270,7 @@ async fn sessions_crud_threads_and_archive() {
     assert_eq!(status, StatusCode::OK, "{archived}");
     assert!(archived["archived_at"].is_string());
 
-    let (status, rejected_thread) = send(
+    let (status, rejected_thread) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/threads/{thread_id}/archive"),
@@ -311,7 +280,7 @@ async fn sessions_crud_threads_and_archive() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{rejected_thread}");
 
-    let (status, rejected) = send(
+    let (status, rejected) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -321,7 +290,7 @@ async fn sessions_crud_threads_and_archive() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
 
-    let (status, deleted) = send(
+    let (status, deleted) = key_send(
         &router,
         "DELETE",
         &format!("/v1/sessions/{session_id}"),
@@ -331,7 +300,7 @@ async fn sessions_crud_threads_and_archive() {
     .await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
     assert_eq!(deleted["type"], "session_deleted");
-    let (status, _missing) = send(
+    let (status, _missing) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}"),
@@ -348,7 +317,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
     let (agent_id, environment_id) = create_agent_and_environment(&router, &key).await;
     let session_id = create_session(&router, &key, &agent_id, &environment_id).await;
 
-    let (status, rejected) = send(
+    let (status, rejected) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -364,7 +333,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
             {"type": "system.message", "content": [{"type": "text", "text": "ctx"}]}
         ]
     });
-    let (status, sent) = send_with_headers(
+    let (status, sent) = key_send_with_headers(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -380,7 +349,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
     assert_eq!(sent["data"][0]["type"], "user.message");
     assert!(sent["data"][0]["processed_at"].is_string());
 
-    let (status, repeated) = send_with_headers(
+    let (status, repeated) = key_send_with_headers(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -391,7 +360,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
     .await;
     assert_eq!(status, StatusCode::OK, "{repeated}");
     assert_eq!(repeated["data"][0]["id"], first_id);
-    let (_, after_replay) = send(
+    let (_, after_replay) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events?limit=100"),
@@ -416,7 +385,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
     let original = json!({"events": [
         {"id": explicit_id, "type": "user.message", "content": [{"type": "text", "text": "once"}]}
     ]});
-    let (status, first) = send(
+    let (status, first) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -425,7 +394,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{first}");
-    let (status, duplicate) = send(
+    let (status, duplicate) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -436,7 +405,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
-    let (status, identical) = send(
+    let (status, identical) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -446,7 +415,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
     .await;
     assert_eq!(status, StatusCode::OK, "{identical}");
     assert_eq!(identical["data"][0]["content"][0]["text"], "once");
-    let (status, invalid_thread) = send(
+    let (status, invalid_thread) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -458,7 +427,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{invalid_thread}");
 
-    let (status, outcome) = send(
+    let (status, outcome) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -479,7 +448,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
     );
     assert!(outcome["data"][0]["max_iterations"].is_null());
 
-    let (_, session) = send(
+    let (_, session) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}"),
@@ -495,7 +464,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
         1
     );
 
-    let (status, listed) = send(
+    let (status, listed) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events?order=desc&limit=2"),
@@ -508,7 +477,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
     assert_eq!(listed["data"][0]["type"], "user.define_outcome");
     assert!(listed["next_page"].is_string());
     let cursor = listed["next_page"].as_str().expect("cursor");
-    let (status, next) = send(
+    let (status, next) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events?order=desc&limit=2&page={cursor}"),
@@ -519,7 +488,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
     assert_eq!(status, StatusCode::OK, "{next}");
     assert!(!next["data"].as_array().expect("data").is_empty());
 
-    let (status, filtered) = send(
+    let (status, filtered) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events?types[]=user.define_outcome"),
@@ -544,7 +513,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
         )
         .await
         .expect("idle");
-    let (status, blocked) = send(
+    let (status, blocked) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -553,7 +522,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{blocked}");
-    let (status, settled_retry) = send(
+    let (status, settled_retry) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -564,7 +533,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{settled_retry}");
-    let (status, settled) = send(
+    let (status, settled) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -594,7 +563,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
                 "type": "user.message",
                 "content": [{"type": "text", "text": format!("message {index}")}]
             }]});
-            let (status, response) = send(
+            let (status, response) = key_send(
                 &router,
                 "POST",
                 &format!("/v1/sessions/{session_id}/events"),
@@ -608,7 +577,7 @@ async fn session_events_validation_dedupe_filters_and_settle_gate() {
     for handle in handles {
         handle.await.expect("join");
     }
-    let (status, all) = send(
+    let (status, all) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events?limit=100"),
@@ -636,7 +605,7 @@ async fn session_sse_streaming_multi_subscriber_and_resume() {
     let (agent_id, environment_id) = create_agent_and_environment(&router, &key).await;
     let session_id = create_session(&router, &key, &agent_id, &environment_id).await;
 
-    let response = raw_send(
+    let response = key_raw_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events/stream"),
@@ -650,7 +619,7 @@ async fn session_sse_streaming_multi_subscriber_and_resume() {
     let mut stream_a = response.into_body().into_data_stream();
     let mut buffer_a = String::new();
 
-    let response = raw_send(
+    let response = key_raw_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events/stream"),
@@ -662,7 +631,7 @@ async fn session_sse_streaming_multi_subscriber_and_resume() {
     let mut stream_b = response.into_body().into_data_stream();
     let mut buffer_b = String::new();
 
-    let (status, sent) = send(
+    let (status, sent) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -681,7 +650,7 @@ async fn session_sse_streaming_multi_subscriber_and_resume() {
     assert_eq!(frame_b.data["id"], sent_id);
     assert_eq!(frame_b.id.as_deref(), Some("1"));
 
-    let response = raw_send(
+    let response = key_raw_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events/stream?replay=1"),
@@ -695,7 +664,7 @@ async fn session_sse_streaming_multi_subscriber_and_resume() {
     let replay = read_sse_frame(&mut replay_stream, &mut replay_buffer).await;
     assert_eq!(replay.data["id"], sent_id);
 
-    let response = raw_send(
+    let response = key_raw_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events/stream"),
@@ -706,7 +675,7 @@ async fn session_sse_streaming_multi_subscriber_and_resume() {
     .await;
     let mut resume_stream = response.into_body().into_data_stream();
     let mut resume_buffer = String::new();
-    let (status, second) = send(
+    let (status, second) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -718,7 +687,7 @@ async fn session_sse_streaming_multi_subscriber_and_resume() {
     let resumed = read_sse_frame(&mut resume_stream, &mut resume_buffer).await;
     assert_eq!(resumed.id.as_deref(), Some("2"));
 
-    let (_, threads) = send(
+    let (_, threads) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/threads"),
@@ -730,7 +699,7 @@ async fn session_sse_streaming_multi_subscriber_and_resume() {
         .as_str()
         .expect("thread")
         .to_owned();
-    let response = raw_send(
+    let response = key_raw_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/threads/{thread_id}/stream?replay=1"),
@@ -751,7 +720,7 @@ async fn session_thread_sse_immediate_preview_is_received_without_delay() {
     let (router, store, _workspace, key) = setup().await;
     let (agent_id, environment_id) = create_agent_and_environment(&router, &key).await;
     let session_id = create_session(&router, &key, &agent_id, &environment_id).await;
-    let (status, threads) = send(
+    let (status, threads) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/threads"),
@@ -764,7 +733,7 @@ async fn session_thread_sse_immediate_preview_is_received_without_delay() {
         .as_str()
         .expect("thread id")
         .to_owned();
-    let response = raw_send(
+    let response = key_raw_send(
         &router,
         "GET",
         &format!(
@@ -800,7 +769,7 @@ async fn session_thread_sse_previews_do_not_require_database_polling() {
     let (router, store, _workspace, key) = setup().await;
     let (agent_id, environment_id) = create_agent_and_environment(&router, &key).await;
     let session_id = create_session(&router, &key, &agent_id, &environment_id).await;
-    let (status, threads) = send(
+    let (status, threads) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/threads"),
@@ -813,7 +782,7 @@ async fn session_thread_sse_previews_do_not_require_database_polling() {
         .as_str()
         .expect("thread id")
         .to_owned();
-    let (status, sent) = send(
+    let (status, sent) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -823,7 +792,7 @@ async fn session_thread_sse_previews_do_not_require_database_polling() {
     .await;
     assert_eq!(status, StatusCode::OK, "{sent}");
 
-    let response = raw_send(
+    let response = key_raw_send(
         &router,
         "GET",
         &format!(
@@ -876,7 +845,7 @@ async fn session_sse_stream_wakes_on_notifications_before_fallback_poll() {
     let (router, _store, _workspace, key) = setup().await;
     let (agent_id, environment_id) = create_agent_and_environment(&router, &key).await;
     let session_id = create_session(&router, &key, &agent_id, &environment_id).await;
-    let (status, first) = send(
+    let (status, first) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -886,7 +855,7 @@ async fn session_sse_stream_wakes_on_notifications_before_fallback_poll() {
     .await;
     assert_eq!(status, StatusCode::OK, "{first}");
 
-    let response = raw_send(
+    let response = key_raw_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events/stream?replay=1"),
@@ -904,7 +873,7 @@ async fn session_sse_stream_wakes_on_notifications_before_fallback_poll() {
 
     // With the replay drained, live delivery relies on the session notification
     // channel; the fallback poll interval (5s) is longer than the read timeout.
-    let (status, second) = send(
+    let (status, second) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -926,7 +895,7 @@ async fn session_sse_streams_canonical_backlog_larger_than_buffer() {
     let session_id = create_session(&router, &key, &agent_id, &environment_id).await;
 
     let events: Vec<Value> = (0..20).map(|_| json!({"type": "user.interrupt"})).collect();
-    let (status, sent) = send(
+    let (status, sent) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -936,7 +905,7 @@ async fn session_sse_streams_canonical_backlog_larger_than_buffer() {
     .await;
     assert_eq!(status, StatusCode::OK, "{sent}");
 
-    let response = raw_send(
+    let response = key_raw_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events/stream?replay=1"),
@@ -960,7 +929,7 @@ async fn session_routes_are_workspace_isolated() {
     let (router, _store, _workspace, key) = setup().await;
     let (other_router, _other_store, _other_workspace, other_key) = setup().await;
     let (agent_id, environment_id) = create_agent_and_environment(&router, &key).await;
-    let (status, session) = send(
+    let (status, session) = key_send(
         &router,
         "POST",
         "/v1/sessions",
@@ -973,7 +942,7 @@ async fn session_routes_are_workspace_isolated() {
     .await;
     assert_eq!(status, StatusCode::OK, "{session}");
     let session_id = session["id"].as_str().expect("session id").to_owned();
-    let (status, threads) = send(
+    let (status, threads) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/threads"),
@@ -986,7 +955,7 @@ async fn session_routes_are_workspace_isolated() {
         .as_str()
         .expect("thread id")
         .to_owned();
-    let (status, store) = send(
+    let (status, store) = key_send(
         &router,
         "POST",
         "/v1/memory_stores",
@@ -996,7 +965,7 @@ async fn session_routes_are_workspace_isolated() {
     .await;
     assert_eq!(status, StatusCode::OK, "{store}");
     let store_id = store["id"].as_str().expect("store id").to_owned();
-    let (status, resource) = send(
+    let (status, resource) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/resources"),
@@ -1070,10 +1039,10 @@ async fn session_routes_are_workspace_isolated() {
         ),
     ];
     for (method, uri, body) in checks {
-        let (status, response) = send(&other_router, method, &uri, &other_key, body).await;
+        let (status, response) = key_send(&other_router, method, &uri, &other_key, body).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}: {response}");
     }
-    let (status, listed) = send(&other_router, "GET", "/v1/sessions", &other_key, None).await;
+    let (status, listed) = key_send(&other_router, "GET", "/v1/sessions", &other_key, None).await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(listed["data"], json!([]));
 }
@@ -1096,7 +1065,7 @@ async fn session_resources_crud_and_secret_protection() {
         )
         .await
         .expect("file");
-    let (status, memory_store) = send(
+    let (status, memory_store) = key_send(
         &router,
         "POST",
         "/v1/memory_stores",
@@ -1107,7 +1076,7 @@ async fn session_resources_crud_and_secret_protection() {
     assert_eq!(status, StatusCode::OK, "{memory_store}");
     let memory_store_id = memory_store["id"].as_str().expect("store id").to_owned();
 
-    let (status, session) = send(
+    let (status, session) = key_send(
         &router,
         "POST",
         "/v1/sessions",
@@ -1155,7 +1124,7 @@ async fn session_resources_crud_and_secret_protection() {
         .to_owned();
     let session_id = session["id"].as_str().expect("session id").to_owned();
 
-    let (status, listed) = send(
+    let (status, listed) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/resources"),
@@ -1166,7 +1135,7 @@ async fn session_resources_crud_and_secret_protection() {
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(listed["data"].as_array().expect("data").len(), 3);
 
-    let (status, fetched) = send(
+    let (status, fetched) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/resources/{file_resource_id}"),
@@ -1175,7 +1144,7 @@ async fn session_resources_crud_and_secret_protection() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{fetched}");
-    let (status, fetched_memory) = send(
+    let (status, fetched_memory) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/resources/{memory_store_id}"),
@@ -1185,7 +1154,7 @@ async fn session_resources_crud_and_secret_protection() {
     .await;
     assert_eq!(status, StatusCode::OK, "{fetched_memory}");
 
-    let (status, updated) = send(
+    let (status, updated) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/resources/{github_id}"),
@@ -1196,7 +1165,7 @@ async fn session_resources_crud_and_secret_protection() {
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert!(!updated.to_string().contains("ghp_rotated"));
 
-    let (status, rejected) = send(
+    let (status, rejected) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/resources/{file_resource_id}"),
@@ -1206,7 +1175,7 @@ async fn session_resources_crud_and_secret_protection() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
 
-    let (status, added) = send(
+    let (status, added) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/resources"),
@@ -1220,7 +1189,7 @@ async fn session_resources_crud_and_secret_protection() {
         format!("/mnt/session/uploads/{file_id}")
     );
     let added_id = added["id"].as_str().expect("added id").to_owned();
-    let (status, deleted) = send(
+    let (status, deleted) = key_send(
         &router,
         "DELETE",
         &format!("/v1/sessions/{session_id}/resources/{added_id}"),
@@ -1230,7 +1199,7 @@ async fn session_resources_crud_and_secret_protection() {
     .await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
 
-    let (status, duplicate) = send(
+    let (status, duplicate) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/resources"),
@@ -1239,7 +1208,7 @@ async fn session_resources_crud_and_secret_protection() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
-    let (status, deleted_memory) = send(
+    let (status, deleted_memory) = key_send(
         &router,
         "DELETE",
         &format!("/v1/sessions/{session_id}/resources/{memory_store_id}"),
@@ -1249,7 +1218,7 @@ async fn session_resources_crud_and_secret_protection() {
     .await;
     assert_eq!(status, StatusCode::OK, "{deleted_memory}");
 
-    let (_, session) = send(
+    let (_, session) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}"),
@@ -1266,7 +1235,7 @@ async fn configured_body_limit_above_axum_default_applies() {
     let (agent_id, environment_id) = create_agent_and_environment(&router, &key).await;
     let session_id = create_session(&router, &key, &agent_id, &environment_id).await;
     let large_text = "x".repeat(2_300_000);
-    let (status, sent) = send(
+    let (status, sent) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -1341,10 +1310,10 @@ async fn session_initial_events_preserve_explicit_ids() {
             "content": [{"type": "text", "text": "hello initial"}]
         }]
     });
-    let (status, session) = send(&router, "POST", "/v1/sessions", &key, Some(initial)).await;
+    let (status, session) = key_send(&router, "POST", "/v1/sessions", &key, Some(initial)).await;
     assert_eq!(status, StatusCode::OK, "{session}");
     let session_id = session["id"].as_str().expect("session id").to_owned();
-    let (status, events) = send(
+    let (status, events) = key_send(
         &router,
         "GET",
         &format!("/v1/sessions/{session_id}/events?limit=100"),
@@ -1364,7 +1333,7 @@ async fn session_initial_events_preserve_explicit_ids() {
         "type": "user.message",
         "content": [{"type": "text", "text": "hello initial"}]
     }]});
-    let (status, replayed) = send(
+    let (status, replayed) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -1374,7 +1343,7 @@ async fn session_initial_events_preserve_explicit_ids() {
     .await;
     assert_eq!(status, StatusCode::OK, "{replayed}");
     assert_eq!(replayed["data"][0]["id"], explicit_id);
-    let (status, conflict) = send(
+    let (status, conflict) = key_send(
         &router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),

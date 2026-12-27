@@ -12,6 +12,8 @@ use time::Duration;
 
 #[path = "run_ownership.rs"]
 mod run_ownership;
+#[path = "scheduler_pagination.rs"]
+mod scheduler_pagination;
 
 async fn tick(
     server: &TestServer,
@@ -39,7 +41,7 @@ async fn create_scheduled_deployment(
 }
 
 async fn runs_for(server: &TestServer, key: &str, deployment_id: &str) -> Vec<Value> {
-    let (status, body) = send(
+    let (status, body) = srv_key_send(
         server,
         "GET",
         &format!("/v1/deployment_runs?deployment_id={deployment_id}&limit=100"),
@@ -100,7 +102,7 @@ async fn scheduler_catches_up_due_occurrences_oldest_first_and_continues() {
     session_ids.sort_unstable();
     session_ids.dedup();
     assert_eq!(session_ids.len(), 9);
-    let (status, refreshed) = send(
+    let (status, refreshed) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployments/{deployment_id}"),
@@ -144,7 +146,7 @@ async fn scheduler_caps_catch_up_at_twenty_and_skips_older_backlog() {
     assert_eq!(summary.failed, 0, "{summary:?}");
     let runs = runs_for(&server, &key, &deployment_id).await;
     assert_eq!(scheduled_times(&runs), minute_times(base, 1..=20));
-    let (status, refreshed) = send(
+    let (status, refreshed) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployments/{deployment_id}"),
@@ -323,7 +325,7 @@ async fn scheduler_failure_behavior_continues_then_stops_on_auto_pause() {
     for run in &runs {
         assert_eq!(run["error"]["type"], "session_rate_limited_error", "{run}");
     }
-    let (status, active) = send(
+    let (status, active) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployments/{rate_id}"),
@@ -336,7 +338,7 @@ async fn scheduler_failure_behavior_continues_then_stops_on_auto_pause() {
     assert!(active["paused_reason"].is_null());
 
     // A fatal failure on the first occurrence auto-pauses and stops the remaining catch-up batch.
-    let (status, env) = send(
+    let (status, env) = srv_key_send(
         &server,
         "POST",
         "/v1/environments",
@@ -351,7 +353,7 @@ async fn scheduler_failure_behavior_continues_then_stops_on_auto_pause() {
         vault_id: deps.vault_id.clone(),
     };
     let fatal_id = create_scheduled_deployment(&server, &fatal_deps, "* * * * *").await;
-    let (status, _) = send(
+    let (status, _) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/environments/{}/archive", fatal_deps.environment_id),
@@ -371,7 +373,7 @@ async fn scheduler_failure_behavior_continues_then_stops_on_auto_pause() {
         runs[0]["error"]["type"], "environment_archived_error",
         "{runs:?}"
     );
-    let (status, paused) = send(
+    let (status, paused) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployments/{fatal_id}"),
@@ -421,7 +423,7 @@ async fn archived_workspace_skips_scheduled_runs_but_still_sweeps_pending_runs()
         .expect("claim before archive");
     assert!(claimed.is_some());
 
-    let (status, archived) = send(
+    let (status, archived) = srv_key_send(
         &server,
         "POST",
         "/v1/runtide/admin/workspaces/archive",

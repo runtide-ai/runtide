@@ -72,8 +72,8 @@ version bump.
 
 ## Release artifacts
 
-- Container images are built from the multi-stage `Dockerfile`, include `ma-server` and `ma-worker`,
-  run as non-root UID/GID `10001`, and expose port `8080`.
+- Container images are built from the multi-stage `Dockerfile`, include `ma-server`, `ma-worker`,
+  and `ma-worker-launcher`, run as non-root UID/GID `10001`, and expose port `8080`.
 - Release automation generates a CycloneDX SBOM from `Cargo.lock`, writes `SHA256SUMS`, and signs
   artifacts/images when repository signing secrets are configured. See
   [`release-checklist.md`](release-checklist.md).

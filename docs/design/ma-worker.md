@@ -18,14 +18,15 @@ a model and never writes `agent.*` events. It:
    optional internal `claim_generation` hint; ADR 0055);
 3. acknowledges the work item, starts heartbeating, and keeps the lease alive;
 4. retrieves the claimed session and hydrates attached files, declared custom skills (the
-   deduplicated union of coordinator and resolved multiagent roster skills for multiagent
-   sessions), and attached memory stores into its sandbox workspace;
+   deduplicated union of primary agent and resolved predefined roster skills from
+   `agent.multiagent.subagents.predefined_agents[].skills` for `multiagent_20261001` sessions), and
+   attached memory stores into its sandbox workspace;
 5. streams the session event log from the server (with replay/resume);
 6. executes open built-in `agent.tool_use` calls (`bash`, `read`, `write`, `edit`, `glob`, `grep`)
    through a `Sandbox` trait and submits `user.tool_result` events with deterministic event IDs;
    `agent.tool_use` events for server-executed `web_fetch`/`web_search` (ADR 0044) and the
-   server-internal `delegate_to_agent` orchestration tool (ADR 0045) are ignored and never
-   dispatched to the sandbox;
+   server-internal multiagent orchestration tools (`list_agents`, `send_to_agent`,
+   `spawn_inline_agent`; ADR 0072) are ignored and never dispatched to the sandbox;
 7. stops tool execution and cleans up when the server reports `stopping`/`stopped`, when its token
    is fenced (`412`) or revoked, or when the worker process shuts down.
 
@@ -273,10 +274,11 @@ before tool execution:
   resolved through the workspace logical path (API `/workspace/repo/a.txt` and `/data/a.txt` write
   to `repo/a.txt` and `data/a.txt` under the root; `/workspace` never becomes a duplicate
   `workspace/` directory).
-- custom skills declared in the session agent snapshot (custom-only hydration): for multiagent
-  coordinator sessions, collect the deduplicated union across `agent.skills` and resolved
-  `agent.multiagent.agents[].skills`; a `skill_id` mapped to conflicting versions, or two skills
-  resolving to the same target directory, fails hydration closed. Fetch version metadata and zip
+- custom skills declared in the session agent snapshot (custom-only hydration): for
+  `multiagent_20261001` sessions, collect the deduplicated union across `agent.skills` and
+  resolved `agent.multiagent.predefined_agents[].skills`; a `skill_id` mapped to conflicting
+  versions, or two skills resolving to the same target directory, fails hydration closed. Fetch
+  version metadata and zip
   content, validate the zip, strip the archive's raw top-level directory (matching metadata
   `directory`), sanitize the final directory name, and extract under
   `<root>/skills/<sanitized-directory>/`. Built-in `type: anthropic` entries are skipped without

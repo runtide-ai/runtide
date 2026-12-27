@@ -4,13 +4,14 @@
 
 use ma_domain::authorization::{
     Action, AuthorizationExplanation, AuthorizationReason, BreakGlassContext, ListAccess,
-    ResourceDescriptor, ResourceType, Subject,
+    ResourceDescriptor, ResourceType,
 };
 use serde_json::{Map, Value, json};
-use sqlx::{PgConnection, Postgres, Transaction};
+use sqlx::{Postgres, Transaction};
 
 use crate::audit::{AuthorizationAudit, AuthorizationOutcome, AuthorizationReason as AuditReason};
-use crate::resource_access::{PointAuthorization, ResourceAccess};
+use crate::resource_access::ResourceAccess;
+use crate::resource_access::resource_authorization::PointAuthorization;
 use crate::{Store, StoreError};
 
 /// Appends an allow audit row for grant, admin override, or break-glass access.
@@ -34,22 +35,6 @@ pub(crate) async fn append_point_allow_audit(
         AuthorizationOutcome::Allow,
     )
     .await
-}
-
-/// Appends a point audit row only when `explanation.visible` is true.
-pub(crate) async fn append_visible_point_audit(
-    store: &Store,
-    tx: &mut Transaction<'_, Postgres>,
-    access: &ResourceAccess<'_>,
-    descriptor: &ResourceDescriptor,
-    action: Action,
-    explanation: &AuthorizationExplanation,
-    outcome: AuthorizationOutcome,
-) -> Result<(), StoreError> {
-    if !explanation.visible {
-        return Ok(());
-    }
-    append_point_audit(store, tx, access, descriptor, action, explanation, outcome).await
 }
 
 /// Fields for one ownership-management mutation audit row (`grant.*`,
@@ -174,6 +159,10 @@ pub(crate) async fn append_point_audit(
 /// Appends one list audit row when the list used admin override, break-glass, or
 /// an active grant. `resource_ids` is the returned page; grant audits only when
 /// a returned row is backed by an applicable grant.
+///
+/// Operation `details` are emitted only for owner-scoped profiles, matching the
+/// visibility semantics of filter context; workspace-shared callers may pass
+/// them unconditionally.
 pub(crate) async fn append_list_audit(
     store: &Store,
     tx: &mut Transaction<'_, Postgres>,
@@ -183,6 +172,7 @@ pub(crate) async fn append_list_audit(
     resource_ids: &[String],
     details: Option<&Value>,
 ) -> Result<(), StoreError> {
+    let details = details.filter(|_| access.profile.is_owner_scoped());
     let (reason, isolation_action) = match list.reason {
         Some(AuthorizationReason::AdminOverride) => (AuditReason::AdminOverride, "owner_view"),
         Some(AuthorizationReason::BreakGlass) => (AuditReason::BreakGlass, "break_glass"),
@@ -193,7 +183,7 @@ pub(crate) async fn append_list_audit(
             {
                 return Ok(());
             }
-            if !has_active_grant_for_resources(
+            if !crate::resource_access::grant_activity::has_active_grant_for_resources(
                 &mut *tx,
                 access.subject.workspace_id.as_str(),
                 resource_type,
@@ -237,42 +227,6 @@ pub(crate) async fn append_list_audit(
             },
         )
         .await
-}
-
-async fn has_active_grant_for_resources(
-    conn: &mut PgConnection,
-    workspace_id: &str,
-    resource_type: ResourceType,
-    resource_ids: &[String],
-    subjects: &[Subject],
-    allowed_roles: &[String],
-) -> Result<bool, StoreError> {
-    let grantee_types: Vec<String> = subjects
-        .iter()
-        .map(|subject| subject.subject_type.as_str().to_owned())
-        .collect();
-    let grantee_ids: Vec<String> = subjects
-        .iter()
-        .map(|subject| subject.subject_id.clone())
-        .collect();
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM resource_grants g \
-         WHERE g.workspace_id = $1 AND g.resource_type = $2 \
-           AND g.resource_id = ANY($3::text[]) \
-           AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) \
-           AND (g.grantee_type, g.grantee_id) IN \
-               (SELECT * FROM unnest($4::text[], $5::text[])) \
-           AND g.role_ref = ANY($6::text[]))",
-    )
-    .bind(workspace_id)
-    .bind(resource_type.as_str())
-    .bind(resource_ids)
-    .bind(grantee_types)
-    .bind(grantee_ids)
-    .bind(allowed_roles)
-    .fetch_one(conn)
-    .await?;
-    Ok(exists)
 }
 
 fn audit_reason_for_allow(reason: AuthorizationReason) -> Option<AuditReason> {

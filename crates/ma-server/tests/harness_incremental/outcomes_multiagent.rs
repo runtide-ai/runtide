@@ -118,8 +118,9 @@ async fn multiagent_outcome_evaluates_primary_visible_child_evidence() {
         "OUTCOME_COORD",
         json!([]),
         Some(json!({
-            "type": "coordinator",
-            "agents": [child_id.clone()]
+            "type": "multiagent_20261001",
+            "subagents": {"type": "enabled", "predefined_agents": [child_id.clone()]},
+            "workflows": {"type": "disabled"}
         })),
     )
     .await;
@@ -141,7 +142,7 @@ async fn multiagent_outcome_evaluates_primary_visible_child_evidence() {
     let route = OutcomeMultiRoute::new(
         vec![
             ScriptedReply::Tool {
-                name: "delegate_to_agent".to_owned(),
+                name: "send_to_agent".to_owned(),
                 input: json!({"agent_id": child_id, "message": "research"}),
             },
             ScriptedReply::Text("coordinator summary".to_owned()),
