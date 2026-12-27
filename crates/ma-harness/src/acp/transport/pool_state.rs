@@ -215,16 +215,9 @@ impl PoolInner {
     }
 
     pub(super) async fn shutdown(&self) {
-        struct ShutdownSignal<'a>(&'a AtomicBool);
-        impl Drop for ShutdownSignal<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
-            }
-        }
         if let Some(reaper) = lock(&self.reaper).take() {
             reaper.abort();
         }
-        let _signal = ShutdownSignal(&self.shutting_down);
         let entries: Vec<Arc<ProcessEntry>> = {
             let mut state = lock(&self.state);
             self.shutting_down.store(true, Ordering::SeqCst);
@@ -240,6 +233,9 @@ impl PoolInner {
             )
             .await;
         }
+        // Keep the latch set until every entry has been reaped: dropping this future at an
+        // await point must leave the pool closed so no new process can be opened mid-teardown.
+        self.shutting_down.store(false, Ordering::SeqCst);
     }
 
     pub(super) fn finalize_session(

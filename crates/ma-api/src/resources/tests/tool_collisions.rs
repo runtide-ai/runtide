@@ -128,13 +128,12 @@ fn custom_tools_reject_builtin_and_reserved_names() {
             &["tools[0].name", builtin, "built-in tool"],
         );
     }
-    assert_invalid_tools(
-        vec![custom_tool("delegate_to_agent")],
-        &[
-            "tools[0].name \"delegate_to_agent\"",
-            "reserved coordinator tool",
-        ],
-    );
+    for reserved in RESERVED_ORCHESTRATION_TOOL_NAMES {
+        assert_invalid_tools(
+            vec![custom_tool(reserved)],
+            &["tools[0].name", reserved, "reserved orchestration tool"],
+        );
+    }
     for meta in MCP_META_TOOL_NAMES {
         assert_invalid_tools(
             vec![custom_tool(meta)],
@@ -163,28 +162,39 @@ fn custom_tool_names_must_match_spec_pattern() {
 }
 
 #[test]
-fn mcp_configs_reject_reserved_delegate_tool_names() {
-    let flattened = vec![mcp_toolset("delegate", json!([{"name": "to_agent"}]))];
-    assert_invalid_tools(
-        flattened.clone(),
-        &[
-            "tools[0].configs[0].name \"to_agent\"",
-            "mcp_server_name \"delegate\"",
-            "delegate_to_agent",
-        ],
-    );
-    let servers = vec![json!({"type": "url", "name": "delegate", "url": "https://example.com"})];
-    let error = validate_agent_mcp_references(&flattened, &servers)
-        .expect_err("reference validation must also reject reserved MCP flattening");
-    assert!(error.message().contains("delegate_to_agent"), "{error}");
+fn mcp_configs_reject_reserved_orchestration_tool_names() {
+    for (server, tool, flattened_name) in [
+        ("list", "agents", "list_agents"),
+        ("send", "to_agent", "send_to_agent"),
+        ("spawn", "inline_agent", "spawn_inline_agent"),
+    ] {
+        let flattened = vec![mcp_toolset(server, json!([{"name": tool}]))];
+        assert_invalid_tools(
+            flattened.clone(),
+            &[
+                "tools[0].configs[0].name",
+                server,
+                flattened_name,
+                "reserved orchestration tool",
+            ],
+        );
+        let servers = vec![json!({"type": "url", "name": server, "url": "https://example.com"})];
+        let error = validate_agent_mcp_references(&flattened, &servers)
+            .expect_err("reference validation must also reject reserved MCP flattening");
+        assert!(error.message().contains(flattened_name), "{error}");
+    }
 
-    assert_invalid_tools(
-        vec![mcp_toolset("docs", json!([{"name": "delegate_to_agent"}]))],
-        &[
-            "tools[0].configs[0].name \"delegate_to_agent\"",
-            "mcp_server_name \"docs\"",
-        ],
-    );
+    for reserved in RESERVED_ORCHESTRATION_TOOL_NAMES {
+        assert_invalid_tools(
+            vec![mcp_toolset("docs", json!([{"name": reserved}]))],
+            &[
+                "tools[0].configs[0].name",
+                reserved,
+                "mcp_server_name \"docs\"",
+                "reserved orchestration tool",
+            ],
+        );
+    }
 }
 
 #[test]

@@ -5,7 +5,7 @@
 use axum::http::StatusCode;
 use ma_api::ids::{IdPrefix, new_id};
 use ma_store::StoreError;
-use ma_store::harness::{ChildThreadSpawn, HarnessCommit};
+use ma_store::harness::{ChildThreadDispatch, HarnessCommit};
 use ma_store::sessions::NewSessionEvent;
 use serde_json::{Value, json};
 
@@ -46,7 +46,7 @@ async fn agent_api_rejects_reserved_tools_and_session_admission_rejects_conflict
         "Coordinator",
         "SYS_COORD",
         json!([]),
-        Some(json!({"type": "coordinator", "agents": [member, {"type": "self"}]})),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [member, {"type": "self"}]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let env_id = create_environment(&router, &admin_key).await;
@@ -66,7 +66,7 @@ async fn agent_api_rejects_reserved_tools_and_session_admission_rejects_conflict
     .await;
     assert_eq!(status, StatusCode::OK, "{session}");
     let session_id = session["id"].as_str().expect("session id").to_owned();
-    let roster = session["agent"]["multiagent"]["agents"]
+    let roster = session["agent"]["multiagent"]["subagents"]["predefined_agents"]
         .as_array()
         .expect("full roster");
     assert_eq!(roster.len(), 2);
@@ -86,10 +86,10 @@ async fn agent_api_rejects_reserved_tools_and_session_admission_rejects_conflict
 
     // Session updates cannot introduce a reserved custom or MCP tool collision.
     for tools in [
-        json!([{"type": "custom", "name": "delegate_to_agent", "description": "bad", "input_schema": {"type": "object"}}]),
+        json!([{"type": "custom", "name": "send_to_agent", "description": "bad", "input_schema": {"type": "object"}}]),
         json!([{
             "type": "mcp_toolset",
-            "mcp_server_name": "delegate",
+            "mcp_server_name": "send",
             "configs": [{"name": "to_agent"}]
         }]),
     ] {
@@ -97,7 +97,7 @@ async fn agent_api_rejects_reserved_tools_and_session_admission_rejects_conflict
             json!({
                 "agent": {
                     "tools": tools,
-                    "mcp_servers": [{"type": "url", "name": "delegate", "url": "https://example.com"}]
+                    "mcp_servers": [{"type": "url", "name": "send", "url": "https://example.com"}]
                 }
             })
         } else {
@@ -127,11 +127,11 @@ async fn agent_api_rejects_reserved_tools_and_session_admission_rejects_conflict
             "model": "claude-sonnet-4-6",
             "tools": [{
                 "type": "custom",
-                "name": "delegate_to_agent",
+                "name": "send_to_agent",
                 "description": "collides with orchestration",
                 "input_schema": {"type": "object"}
             }],
-            "multiagent": {"type": "coordinator", "agents": [member]}
+            "multiagent": {"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [member]}, "workflows": {"type": "disabled"}}
         })),
         &[],
     )
@@ -141,7 +141,7 @@ async fn agent_api_rejects_reserved_tools_and_session_admission_rejects_conflict
     assert!(
         rejected["error"]["message"]
             .as_str()
-            .is_some_and(|message| message.contains("delegate_to_agent")),
+            .is_some_and(|message| message.contains("send_to_agent")),
         "{rejected}"
     );
 
@@ -153,13 +153,13 @@ async fn agent_api_rejects_reserved_tools_and_session_admission_rejects_conflict
         Some(json!({
             "name": "ReservedMcpServer",
             "model": "claude-sonnet-4-6",
-            "mcp_servers": [{"type": "url", "name": "delegate", "url": "https://example.com"}],
+            "mcp_servers": [{"type": "url", "name": "send", "url": "https://example.com"}],
             "tools": [{
                 "type": "mcp_toolset",
-                "mcp_server_name": "delegate",
+                "mcp_server_name": "send",
                 "configs": [{"name": "to_agent"}]
             }],
-            "multiagent": {"type": "coordinator", "agents": [member]}
+            "multiagent": {"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [member]}, "workflows": {"type": "disabled"}}
         })),
         &[],
     )
@@ -169,7 +169,7 @@ async fn agent_api_rejects_reserved_tools_and_session_admission_rejects_conflict
     assert!(
         rejected["error"]["message"]
             .as_str()
-            .is_some_and(|message| message.contains("delegate_to_agent")),
+            .is_some_and(|message| message.contains("send_to_agent")),
         "{rejected}"
     );
 
@@ -201,7 +201,7 @@ async fn agent_api_rejects_reserved_tools_and_session_admission_rejects_conflict
         "SkillCoord",
         "SYS_SKILL_COORD",
         json!([{"type": "custom", "name": "other_tool", "description": "x", "input_schema": {"type": "object"}}]),
-        Some(json!({"type": "coordinator", "agents": [skill_member]})),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [skill_member]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let (status, updated_coordinator) = send(
@@ -302,7 +302,7 @@ async fn failed_spawn_commit_rolls_back_child_threads_runs_and_events() {
         "RollbackCoord",
         "SYS_ROLLBACK_COORD",
         json!([]),
-        Some(json!({"type": "coordinator", "agents": [member]})),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [member]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let env_id = create_environment(&router, &admin_key).await;
@@ -347,7 +347,7 @@ async fn failed_spawn_commit_rolls_back_child_threads_runs_and_events() {
         thread_id: Some("sthr_missing_target".to_owned()),
         outcome: None,
     };
-    let spawn = ChildThreadSpawn {
+    let spawn = ChildThreadDispatch::Spawn {
         child_thread_id: child_id.clone(),
         spawn_tool_use_id: "sevt_rollback_spawn".to_owned(),
         agent_snapshot: json!({
@@ -436,7 +436,7 @@ async fn budget_exhaustion_terminates_child_and_pauses_parent_with_budget_error(
         "BudgetCoord",
         "SYS_BUDGET_COORD",
         json!([]),
-        Some(json!({"type": "coordinator", "agents": [child]})),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [child]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let env_id = create_environment(&router, &admin_key).await;
@@ -457,7 +457,7 @@ async fn budget_exhaustion_terminates_child_and_pauses_parent_with_budget_error(
             "SYS_BUDGET_COORD",
             vec![MultiReply::Tools(vec![(
                 "budget_del".to_owned(),
-                "delegate_to_agent".to_owned(),
+                "send_to_agent".to_owned(),
                 json!({"agent_id": child, "message": "do not run"}),
             )])],
         ),
@@ -567,7 +567,7 @@ async fn child_custom_tool_uses_explicit_thread_routing_from_primary_stream() {
         "CustomCoord",
         "SYS_CUSTOM_COORD",
         json!([]),
-        Some(json!({"type": "coordinator", "agents": [child]})),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [child]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let env_id = create_environment(&router, &admin_key).await;
@@ -589,7 +589,7 @@ async fn child_custom_tool_uses_explicit_thread_routing_from_primary_stream() {
             vec![
                 MultiReply::Tools(vec![(
                     "custom_del".to_owned(),
-                    "delegate_to_agent".to_owned(),
+                    "send_to_agent".to_owned(),
                     json!({"agent_id": child, "message": "run custom"}),
                 )]),
                 MultiReply::Text("parent final after custom".to_owned()),

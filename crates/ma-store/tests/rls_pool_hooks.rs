@@ -125,6 +125,56 @@ async fn release_does_not_spend_a_roundtrip_resetting_workspace_context() {
                 "expected one set_config call per checkout, observed {calls}"
             ));
         }
+
+        // Reusing the same connection for the same workspace leaves the GUC
+        // untouched while still observing the active workspace.
+        let repeated = read_context(&store, Some(&ws)).await;
+        if repeated.as_deref() != Some(ws.as_str()) {
+            return Err(format!(
+                "unexpected repeated workspace context: {repeated:?}"
+            ));
+        }
+        let calls_after_repeat: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM rls_probe.calls WHERE setting = 'app.workspace_id'",
+        )
+        .fetch_one(&mut setup)
+        .await
+        .map_err(|error| format!("count repeated calls: {error}"))?;
+        if calls_after_repeat != 1 {
+            return Err(format!(
+                "expected unchanged workspace reuse to skip set_config, observed {calls_after_repeat}"
+            ));
+        }
+
+        // Clearing and switching each issue one write, and the cleared
+        // connection never leaks the previous workspace into the next checkout.
+        let cleared = read_context(&store, None).await;
+        if cleared.as_deref() != Some("") {
+            return Err(format!("unexpected cleared workspace context: {cleared:?}"));
+        }
+        let cleared_again = read_context(&store, None).await;
+        if cleared_again.as_deref() != Some("") {
+            return Err(format!(
+                "unexpected repeated cleared workspace context: {cleared_again:?}"
+            ));
+        }
+        let switched = read_context(&store, Some(&ws)).await;
+        if switched.as_deref() != Some(ws.as_str()) {
+            return Err(format!(
+                "unexpected switched workspace context: {switched:?}"
+            ));
+        }
+        let calls_after_switch: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM rls_probe.calls WHERE setting = 'app.workspace_id'",
+        )
+        .fetch_one(&mut setup)
+        .await
+        .map_err(|error| format!("count switched calls: {error}"))?;
+        if calls_after_switch != 3 {
+            return Err(format!(
+                "expected one set_config per workspace change, observed {calls_after_switch}"
+            ));
+        }
         store.pool().close().await;
         store.lock_pool().close().await;
         drop(setup);

@@ -3,17 +3,15 @@
 //! Ownership transfer and owner-null claim transactions.
 
 use ma_domain::ErrorCode;
-use ma_domain::authorization::{Action, AuthorizationDecision, ResourceType, Subject, SubjectType};
+use ma_domain::authorization::{Action, ResourceType, Subject, SubjectType};
 use serde_json::json;
 use sqlx::PgConnection;
 
-use super::access::{
-    commit_visible_denial, descriptor, evaluate_action, load_active_grants, load_creator_facts,
-};
 use crate::mutation_guard::{LockedPrincipal, lock_principals, sorted_unique_ids};
-use crate::resource_access::{
-    ResourceAccess, load_resource_attribution, resource_table, transaction_now,
+use crate::resource_access::resource_authorization::{
+    DenialKind, GateAction, GrantSelection, PointGateConfig, WorkspaceGate,
 };
+use crate::resource_access::{ResourceAccess, load_resource_attribution, resource_table};
 use crate::resource_audit::{MutationAudit, append_mutation_audit, mutation_reason};
 use crate::{Store, StoreError};
 
@@ -95,58 +93,57 @@ impl Store {
         target_principal_id: &str,
     ) -> Result<Subject, StoreError> {
         let workspace_id = access.subject.workspace_id.as_str();
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        crate::mutation_guard::lock_workspace_for_mutation(&mut tx, workspace_id).await?;
-        let now = transaction_now(&mut tx).await?;
-        let pre =
-            load_resource_attribution(&mut tx, workspace_id, resource_type, resource_id, false)
-                .await?
-                .ok_or(StoreError::NotFound)?;
-        let descriptor = descriptor(workspace_id, resource_type, resource_id, pre.owner.clone());
-        let grants =
-            load_active_grants(&mut tx, workspace_id, resource_type, resource_id, now).await?;
-        let explanation = evaluate_action(access, &descriptor, Action::Share, &grants, None, now);
-        match explanation.decision {
-            AuthorizationDecision::Allow => {}
-            AuthorizationDecision::NotFound => return Err(StoreError::NotFound),
-            AuthorizationDecision::Deny => {
-                return Err(commit_visible_denial(
-                    self,
-                    tx,
-                    access,
-                    &descriptor,
-                    Action::Share,
-                    &explanation,
-                    super::access::share_denial_error(&explanation, pre.owner.as_ref()),
-                )
-                .await);
-            }
-        }
+        let mut gate = self
+            .begin_authorized_point_operation(
+                access,
+                PointGateConfig {
+                    resource_type,
+                    resource_id,
+                    action: GateAction::Fixed(Action::Share),
+                    workspace_gate: WorkspaceGate::LockForMutation,
+                    lock_resource: false,
+                    post_lock: false,
+                    grant_selection: GrantSelection::MatchingSubjects,
+                    load_creator: false,
+                    load_owner: true,
+                    denial: DenialKind::Share,
+                },
+            )
+            .await?;
+        let pre_owner = gate.auth.descriptor.owner.clone();
+        let reason = mutation_reason(&gate.auth.explanation);
         let target_id = target_principal_id.trim();
         if target_id.is_empty() {
             return Err(invalid_transfer_target(
                 "target_principal_id must not be empty",
             ));
         }
-        let owner = pre.owner.as_ref().ok_or_else(|| {
+        let owner = pre_owner.as_ref().ok_or_else(|| {
             StoreError::conflict(
                 ErrorCode::ResourceNotOwned,
                 "resource has no owner; claim it before transferring",
             )
         })?;
         let ids = sorted_unique_ids([owner.subject_id.as_str(), target_id]);
-        let locked = lock_principals(&mut tx, workspace_id, &ids).await?;
+        let locked = lock_principals(&mut gate.tx, workspace_id, &ids).await?;
         let locked_attr =
-            load_resource_attribution(&mut tx, workspace_id, resource_type, resource_id, true)
+            load_resource_attribution(&mut gate.tx, workspace_id, resource_type, resource_id, true)
                 .await?
                 .ok_or(StoreError::NotFound)?;
-        if locked_attr.owner != pre.owner {
+        if locked_attr.owner != pre_owner {
             return Err(StoreError::Conflict(
                 "resource ownership changed; retry the transfer".to_owned(),
             ));
         }
-        validate_transfer_target(&mut tx, workspace_id, target_id, &locked).await?;
-        update_owner(&mut tx, workspace_id, resource_type, resource_id, target_id).await?;
+        validate_transfer_target(&mut gate.tx, workspace_id, target_id, &locked).await?;
+        update_owner(
+            &mut gate.tx,
+            workspace_id,
+            resource_type,
+            resource_id,
+            target_id,
+        )
+        .await?;
         let details = json!({
             "previous_owner_subject_type": owner.subject_type.as_str(),
             "previous_owner_subject_id": owner.subject_id,
@@ -154,7 +151,7 @@ impl Store {
         });
         append_mutation_audit(
             self,
-            &mut tx,
+            &mut gate.tx,
             access,
             &MutationAudit {
                 resource_type,
@@ -162,12 +159,12 @@ impl Store {
                 event: "owner.transferred",
                 subject_type: "principal",
                 subject_id: target_id,
-                reason: mutation_reason(&explanation),
+                reason,
                 details: Some(&details),
             },
         )
         .await?;
-        tx.commit().await?;
+        gate.commit_mutation().await?;
         Ok(Subject::principal(target_id))
     }
 
@@ -180,55 +177,40 @@ impl Store {
         resource_id: &str,
     ) -> Result<Subject, StoreError> {
         let workspace_id = access.subject.workspace_id.as_str();
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        crate::mutation_guard::lock_workspace_for_mutation(&mut tx, workspace_id).await?;
-        let now = transaction_now(&mut tx).await?;
-        let attribution =
-            load_resource_attribution(&mut tx, workspace_id, resource_type, resource_id, true)
-                .await?
-                .ok_or(StoreError::NotFound)?;
-        let descriptor = descriptor(
-            workspace_id,
-            resource_type,
-            resource_id,
-            attribution.owner.clone(),
-        );
-        let grants =
-            load_active_grants(&mut tx, workspace_id, resource_type, resource_id, now).await?;
-        let creator = load_creator_facts(
-            &mut tx,
-            workspace_id,
-            attribution.created_by_principal_id.as_deref(),
-        )
-        .await?;
-        let creator_claim = creator.as_ref().is_some_and(|facts| {
+        let mut gate = self
+            .begin_authorized_point_operation(
+                access,
+                PointGateConfig {
+                    resource_type,
+                    resource_id,
+                    action: GateAction::Fixed(Action::Claim),
+                    workspace_gate: WorkspaceGate::LockForMutation,
+                    lock_resource: true,
+                    post_lock: false,
+                    grant_selection: GrantSelection::MatchingSubjects,
+                    load_creator: true,
+                    load_owner: true,
+                    denial: DenialKind::Claim,
+                },
+            )
+            .await?;
+        let creator_claim = gate.auth.recorded_creator.as_ref().is_some_and(|facts| {
             facts.active && facts.principal_id == access.subject.primary.subject_id
         });
-        let explanation =
-            evaluate_action(access, &descriptor, Action::Claim, &grants, creator, now);
-        match explanation.decision {
-            AuthorizationDecision::Allow => {}
-            AuthorizationDecision::NotFound => return Err(StoreError::NotFound),
-            AuthorizationDecision::Deny => {
-                return Err(commit_visible_denial(
-                    self,
-                    tx,
-                    access,
-                    &descriptor,
-                    Action::Claim,
-                    &explanation,
-                    super::access::claim_denial_error(&explanation, attribution.owner.as_ref()),
-                )
-                .await);
-            }
-        }
         if access.subject.primary.subject_type != SubjectType::Principal {
             return Err(StoreError::Forbidden(
                 "claim requires a principal subject".to_owned(),
             ));
         }
         let claimant = access.subject.primary.subject_id.as_str();
-        update_owner(&mut tx, workspace_id, resource_type, resource_id, claimant).await?;
+        update_owner(
+            &mut gate.tx,
+            workspace_id,
+            resource_type,
+            resource_id,
+            claimant,
+        )
+        .await?;
         let reason = if creator_claim {
             crate::audit::AuthorizationReason::Owner
         } else if access
@@ -243,7 +225,7 @@ impl Store {
         };
         append_mutation_audit(
             self,
-            &mut tx,
+            &mut gate.tx,
             access,
             &MutationAudit {
                 resource_type,
@@ -256,7 +238,7 @@ impl Store {
             },
         )
         .await?;
-        tx.commit().await?;
+        gate.commit_mutation().await?;
         Ok(Subject::principal(claimant))
     }
 }

@@ -108,6 +108,12 @@ def main() -> int:
                 f"{path}: inline #[cfg(test)] grew from {allowed} to {count} line(s); "
                 "move new tests to tests.rs or crates/*/tests/"
             )
+    for path, allowed in sorted(baseline.items()):
+        if path not in current:
+            failures.append(
+                f"{path}: stale baseline entry ({int(allowed)} line(s)) has no inline "
+                "#[cfg(test)] code; run with --write-baseline to prune"
+            )
     if failures:
         for failure in failures:
             print(failure, file=sys.stderr)

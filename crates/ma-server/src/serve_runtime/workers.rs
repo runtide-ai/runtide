@@ -1,22 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Structured background task supervision and periodic maintenance loops for
-//! the long-running server.
+//! Periodic maintenance and harness support workers for the long-running server.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::Duration;
 
-use ma_server::harness::HarnessRuntime;
 use ma_store::Store;
 use ma_store::idempotency::DEFAULT_IDEMPOTENCY_CLEANUP_BATCH;
 use ma_store::kms::Kms;
 use ma_store::outbox::{DEFAULT_OUTBOX_BATCH, DEFAULT_OUTBOX_RETENTION_HOURS};
 use ma_store::retention::{DEFAULT_RETENTION_BATCH, DEFAULT_TOMBSTONE_MAX_ATTEMPTS};
 use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+
+use crate::harness::HarnessRuntime;
+
+use super::tasks::BackgroundTasks;
 
 const IDEMPOTENCY_CLEANUP_INTERVAL: Duration = Duration::from_secs(300);
 const IDEMPOTENCY_CLEANUP_MAX_BATCHES: usize = 20;
@@ -26,121 +24,6 @@ const OUTBOX_CLEANUP_INTERVAL: Duration = Duration::from_secs(300);
 const OUTBOX_MAX_BATCHES: usize = 20;
 const RETENTION_MAX_BATCHES: usize = 10;
 const DEPLOYMENT_SCHEDULER_INTERVAL: Duration = Duration::from_secs(15);
-
-/// A tracked background task that finished while the server was running.
-#[derive(Debug)]
-pub(crate) struct BackgroundTaskExit {
-    /// Stable task name.
-    pub(crate) name: &'static str,
-    /// Join result; panics and normal early returns are both unexpected.
-    pub(crate) result: Result<(), tokio::task::JoinError>,
-}
-
-impl BackgroundTaskExit {
-    /// Converts an unexpected task exit into the server error returned before
-    /// remaining infrastructure is torn down.
-    pub(crate) fn into_error(self) -> anyhow::Error {
-        match self.result {
-            Ok(()) => anyhow::anyhow!("background task {} exited unexpectedly", self.name),
-            Err(error) if error.is_panic() => {
-                anyhow::anyhow!("background task {} panicked: {error}", self.name)
-            }
-            Err(error) => anyhow::anyhow!("background task {} failed: {error}", self.name),
-        }
-    }
-}
-
-/// Tracks every background task registered with the server supervisor so a
-/// premature exit stops the server and shutdown aborts and joins all handles.
-/// The harness dispatcher remains explicitly joined by `serve` via
-/// `shutdown_harness`.
-pub(crate) struct BackgroundTasks {
-    shutdown: watch::Receiver<bool>,
-    handles: Vec<(&'static str, JoinHandle<()>)>,
-}
-
-impl BackgroundTasks {
-    pub(crate) fn new(shutdown: watch::Receiver<bool>) -> Self {
-        Self {
-            shutdown,
-            handles: Vec::new(),
-        }
-    }
-
-    /// Spawns a future and tracks its handle under `name`.
-    pub(crate) fn spawn<F>(&mut self, name: &'static str, future: F)
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        self.handles.push((name, tokio::spawn(future)));
-    }
-
-    /// Resolves when any tracked task finishes during normal server operation.
-    ///
-    /// Tracks finished handles out of the set so shutdown only aborts and
-    /// joins tasks that are still running.
-    pub(crate) async fn next_exit(&mut self) -> BackgroundTaskExit {
-        std::future::poll_fn(|cx| {
-            for index in 0..self.handles.len() {
-                let (_, handle) = &mut self.handles[index];
-                if let Poll::Ready(result) = Pin::new(handle).poll(cx) {
-                    let (name, _) = self.handles.swap_remove(index);
-                    return Poll::Ready(BackgroundTaskExit { name, result });
-                }
-            }
-            Poll::Pending
-        })
-        .await
-    }
-
-    /// Spawns a shutdown-aware periodic loop with `MissedTickBehavior::Delay`.
-    pub(crate) fn spawn_periodic<F, Fut>(
-        &mut self,
-        name: &'static str,
-        interval: Duration,
-        mut tick: F,
-    ) where
-        F: FnMut() -> Fut + Send + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
-    {
-        let mut shutdown = self.shutdown.clone();
-        self.spawn(name, async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                if *shutdown.borrow() {
-                    break;
-                }
-                tokio::select! {
-                    changed = shutdown.changed() => {
-                        if changed.is_err() || *shutdown.borrow() {
-                            break;
-                        }
-                    }
-                    _ = ticker.tick() => {
-                        tick().await;
-                    }
-                }
-            }
-        });
-    }
-
-    /// Aborts every tracked background task and joins it, logging panics.
-    pub(crate) async fn shutdown_all(self) {
-        for (_, handle) in &self.handles {
-            handle.abort();
-        }
-        for (name, handle) in self.handles {
-            if let Err(error) = handle.await {
-                if error.is_panic() {
-                    tracing::error!(task = name, %error, "background task panicked");
-                } else if !error.is_cancelled() {
-                    tracing::warn!(task = name, %error, "background task join failed");
-                }
-            }
-        }
-    }
-}
 
 /// Spawns idempotency cleanup, outbox processing, retention sweeps, and
 /// deployment scheduling on `tasks`.
@@ -350,7 +233,7 @@ async fn run_retention_tick(store: &Store) {
 }
 
 async fn run_deployment_scheduler_tick(store: &Store, kms: &dyn Kms) {
-    match ma_server::deployment_scheduler::run_deployment_scheduler_tick(
+    match crate::deployment_scheduler::run_deployment_scheduler_tick(
         store,
         kms,
         time::OffsetDateTime::now_utc(),

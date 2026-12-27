@@ -6,9 +6,9 @@
 
 use std::collections::HashMap;
 
+use super::context_helpers::derive_model_context;
 use super::event;
 use crate::StoredEvent;
-use crate::context::derive_model_context;
 use crate::events::RUNTIDE_THINKING_EVENT_TYPE;
 use crate::model::{AssistantContentPart, ReasoningPart};
 use crate::thinking::{

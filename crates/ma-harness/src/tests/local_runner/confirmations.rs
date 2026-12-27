@@ -88,7 +88,7 @@ fn confirmed_tool_revalidation_rejects_disabled_unknown_or_changed_tools() {
 /// must never reach the executor.
 #[tokio::test]
 async fn always_ask_confirmation_allow_executes_the_tool() {
-    let route = ScriptedRoute::new(vec![tool("bash", json!({"command": "ls"})), text("listed")]);
+    let route = scripted_route(vec![tool("bash", json!({"command": "ls"})), text("listed")]);
     let host = Arc::new(InMemoryHost::new(
         Arc::clone(&route) as Arc<dyn ModelProviderRoute>
     ));
@@ -141,7 +141,7 @@ async fn always_ask_without_grant_denies_execution() {
     })]);
 
     // No confirmation handler registered at all.
-    let route = ScriptedRoute::new(vec![
+    let route = scripted_route(vec![
         tool("bash", json!({"command": "ls"})),
         text("skipped"),
     ]);
@@ -172,7 +172,7 @@ async fn always_ask_without_grant_denies_execution() {
     );
 
     // Explicit user denial.
-    let route = ScriptedRoute::new(vec![
+    let route = scripted_route(vec![
         tool("bash", json!({"command": "ls"})),
         text("skipped"),
     ]);

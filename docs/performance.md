@@ -11,6 +11,7 @@ still requires target-hardware measurement, is in [`capacity-and-failure.md`](ca
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `MA_DATABASE_MAX_CONNECTIONS` | `10` | Primary pool shared by HTTP handlers, harness commits, and event reads/writes |
+| `MA_DATABASE_BACKGROUND_MAX_CONNECTIONS` | `MA_DATABASE_MAX_CONNECTIONS` | Optional independent size for the background worker pool (harness commits, reapers, outbox); falls back to `MA_DATABASE_MAX_CONNECTIONS` when unset |
 | `MA_IDEMPOTENCY_LOCK_CONNECTIONS` | `4` | Separate pool for idempotency advisory locks |
 | `MA_DATABASE_ACQUIRE_TIMEOUT_MS` | `5000` | How long one operation waits for a pooled connection |
 | `MA_DATABASE_STATEMENT_TIMEOUT_MS` | `120000` | Per-statement Postgres timeout for primary and lock pools (`1..=3600000`); bounds one running SQL statement |
@@ -31,18 +32,22 @@ idle-in-transaction timeouts through PostgreSQL startup `options` on every new c
 same sqlx pool `max_lifetime`; `transaction_pooler` deployments must pass or apply startup
 `options` through the pooler for these session defaults to reach PostgreSQL. Timeout failures
 surface as database errors (for example SQLSTATE `57014` for cancellation) rather than successful
-responses. The idle-in-transaction timeout must also exceed the slowest end-to-end idempotent
-write request because middleware holds its transaction and `pg_advisory_xact_lock` while the
-handler runs; set the statement timeout above the hardcoded five-second idempotency
-`lock_timeout` as well, otherwise lock waits surface as statement cancellation (`57014`) instead
-of the intended conflict response. Migration files execute as one simple query each under the
+responses. Idempotency middleware no longer holds a lock-pool transaction while the handler runs:
+claim, lease-renewal, finalize, and release transactions are short, so the idle-in-transaction
+timeout only has to cover short record operations. Keep the statement timeout above the hardcoded
+five-second idempotency `lock_timeout`, otherwise lock waits surface as statement cancellation
+(`57014`) instead of the intended conflict response. In-progress markers renew their 60-second
+lease every 15 seconds while the handler runs; an abandoned claim expires with its lease instead of
+holding a connection. Migration files execute as one simple query each under the
 migration role's statement timeout; long backfills should be split into bounded statements or
 `-- no-transaction` files with an explicitly validated migration timeout.
 
 Per server replica, the process opens two `Store` handles (primary request pool and background
 worker pool). The background store's advisory-lock pool is lazy and unused, so in `direct` mode
-budget `2 * MA_DATABASE_MAX_CONNECTIONS + MA_IDEMPOTENCY_LOCK_CONNECTIONS + 2` (two `LISTEN`
-connections: primary SSE fan-out and background harness wakeup) Postgres connections per replica.
+budget `MA_DATABASE_MAX_CONNECTIONS + MA_DATABASE_BACKGROUND_MAX_CONNECTIONS + MA_IDEMPOTENCY_LOCK_CONNECTIONS + 2`
+(where `MA_DATABASE_BACKGROUND_MAX_CONNECTIONS` defaults to `MA_DATABASE_MAX_CONNECTIONS`, and the
+`+ 2` accounts for the two `LISTEN` connections: primary SSE fan-out and background harness wakeup)
+Postgres connections per replica.
 Across replicas, the total connection count must fit within Postgres `max_connections` or route
 `MA_DATABASE_URL` and `MA_DATABASE_BACKGROUND_URL` through PgBouncer in transaction pooling mode
 with `MA_DATABASE_POOL_MODE=transaction_pooler` and a direct `MA_DATABASE_LISTEN_URL` (using only
@@ -54,13 +59,17 @@ idempotent retries cannot starve normal request queries.
 `MA_HARNESS_CONCURRENCY` (default `4`) bounds concurrent harness run tasks per server replica; the
 server runs one dispatcher task holding a semaphore of that size instead of that many competing
 claim loops. The dispatcher wakes on workspace notifications (or a 5-second fallback poll, 250 ms
-when notifications are unavailable), waits when no permit is free, claims up to 32 runnable runs
+when notifications are unavailable), waits when no permit is free, claims up to
+`MA_HARNESS_CLAIM_BATCH_SIZE` (default `32`, range `1..=256`) runnable runs
 per `FOR UPDATE SKIP LOCKED` store batch while capacity remains, and returns unused permits
-immediately. Raise `MA_HARNESS_CONCURRENCY` together with `MA_DATABASE_MAX_CONNECTIONS` and
-model-provider rate limits: both the primary and background stores use
-`MA_DATABASE_MAX_CONNECTIONS`, and each in-flight run ultimately renews leases and commits through
-the background pool. The server logs its effective harness concurrency, pool sizes, and a warning
-when concurrency exceeds the background pool size. For thousands of concurrent streams also raise
+immediately. Unscoped batches interleave eligible workspaces round-robin (oldest-first within
+each workspace, matching the partial claim indexes), so one workspace backlog cannot fill a
+batch; workspace-scoped batches stay oldest-first. Raise `MA_HARNESS_CONCURRENCY` together with
+`MA_DATABASE_BACKGROUND_MAX_CONNECTIONS` (or `MA_DATABASE_MAX_CONNECTIONS` when unset) and
+model-provider rate limits: each in-flight run ultimately renews leases and commits through the
+background pool, while HTTP request traffic stays isolated on the primary pool. The server logs
+its effective harness concurrency, claim batch size, primary and background pool sizes, and a
+warning when concurrency exceeds the background pool size. For thousands of concurrent streams also raise
 `ulimit -n` well above the stream count (the benchmark helper checks and warns).
 
 Harness streaming interrupt checks are event-driven: each active run registers a session
@@ -75,9 +84,10 @@ database query; otherwise the streaming loop's existing 250 ms tick queries
 `has_unhandled_interrupt`, bounded by a 5-second fallback query. Notification only decides whether
 the next 250 ms tick queries Postgres, so interrupt latency remains roughly 125 ms average and
 250 ms worst case (not a sub-5 ms notification wake). When the notification listener is not ready
-or reconnecting, checks safely fall back to direct queries. MCP discovery/tool waits still use
-their existing 250 ms periodic `has_unhandled_interrupt` database check, which records into the
-same interrupt metrics counters. The harness run's canonical event history is cached once as
+or reconnecting, checks safely fall back to direct queries. MCP discovery, MCP tool waits, and
+web tool waits share the same process interrupt hub subscription inside `run_with_lease`, recording
+into the same interrupt metrics counters and falling back to periodic database checks only when the
+session is marked dirty, the 5-second fallback window elapses, or notifications are unavailable. The harness run's canonical event history is cached once as
 `StoredEvent` entries (no parallel `SessionEventRow` copy); each thread's filtered view is tracked
 incrementally and shared with the driver as an immutable snapshot that stays shared across
 appends belonging to other threads. The harness runtime publishes ephemeral preview frames through the request
@@ -105,9 +115,11 @@ for process-level isolation.
 
 ## SSE fan-out and previews
 
-- Each server keeps one shared per-session canonical fan-out pump while that session has SSE
-  subscribers. One `list_session_events_after` query and one frame serialization per canonical
-  event feed all local subscribers.
+- Each server keeps one shared per-session canonical fan-out channel while that session has SSE
+  subscribers. Local post-commit event appends and harness commits push contiguous frames directly
+  into the active local session channel without an extra database query; cross-replica commits,
+  sequence gaps, lag, and reconnects wake the shared per-session pump (`list_session_events_after`)
+  so one query and one frame serialization per canonical event feed all local subscribers.
 - Session streams subscribe before the response is returned, avoiding lost preview frames.
 - Subscribers replay from `session_events` on initial connect, reconnect, broadcast lag, or a
   sequence gap; fan-out never becomes the durable source of truth.
@@ -128,16 +140,22 @@ for process-level isolation.
   per-connection catch-up queries; they replay on initial connect, fanout lag, sequence gap, or
   receiver closure. Per-connection 500 ms fallback is used only when fanout subscription is
   unavailable. Keepalive frames are sent after 15 seconds of idle.
-- Session-token streams share one workspace-batched fence liveness check per second in the fanout
-  layer; API-key streams do not run fence queries. Lease/revocation semantics remain 1 second.
+- Session-token streams share one bounded cross-workspace fence liveness batch per second in the
+  fanout layer; roles subject to forced workspace RLS fall back to per-workspace scoped checks.
+  API-key streams do not run fence queries. Lease/revocation semantics remain 1 second.
 - Canonical frames remain replayable from `session_events` after reconnect or lag; preview frames
   are ephemeral and may be dropped for slow subscribers.
 
 ## Harness notifications and recovery
 
-Session event notifications carry `{workspace_id, session_id}` and feed a routed workspace queue.
+Session event notifications carry `{workspace_id, session_id, max_seq}` (when the commit's
+highest sequence is known) and feed both the routed harness workspace queue and the SSE fan-out
+listener (which skips waking a session's DB pump when local post-commit push has already published
+through `max_seq`).
 The single dispatcher receives wakes and claims a batch rather than every slot waking on every
-session change; batched claims cap at 32 runs to avoid one replica draining a shared queue.
+session change; batched claims default to 32 runs (`MA_HARNESS_CLAIM_BATCH_SIZE`, capped at 256)
+to avoid one replica draining a shared queue and interleave workspaces round-robin so one
+workspace backlog cannot fill a batch.
 Expired-worker recovery runs in a bounded reaper task every 5 seconds rather than from every empty
 claim; the notification-listener readiness watch marks active interrupt subscriptions dirty on an
 observed reconnect transition, and the dispatcher fallback poll remains a safety net when
@@ -147,8 +165,7 @@ A claimed harness run loads canonical events and attempts once and fetches only 
 subsequent model/tool rounds, avoiding full-history reloads for long sessions. Open tool-call
 queries select only open schema states (`pending_confirmation`, `dispatched`,
 `waiting_custom_result`). Canonical event appends combine thread/sequence lookup, dedupe checks,
-and session/notification updates; outbox delivery marks a claimed batch in one transaction and
-emits notifications in one statement.
+and session/notification updates; outbox delivery marks a claimed batch in one transaction.
 
 Worker work-queue fencing checks take a shared row lock on `environment_work` while checking the
 claim generation, token revocation, and session status in one joined query. Poll/claim, heartbeat,
@@ -230,8 +247,13 @@ JSON. Unless `--no-cleanup` is given, the JSON also includes a `cleanup` object 
 `failed`, and `errors` entries (`type`, optional HTTP `status`, and `count`) so session deletion
 failures are reported instead of discarded; cleanup failures do not change load-phase metrics.
 Use `--processes N` to run independent keep-alive load-generator processes when one client
-process would otherwise become the bottleneck. Record the server build, replica count, Postgres
-pool settings, and `/metrics` counters with every result.
+process would otherwise become the bottleneck. Pass `--scrape-metrics` (and optional
+`--metrics-token`) to capture before/after `/metrics` counter deltas and computed
+`fanout_queries_per_frame` and `interrupt_db_check_ratio` directly in the JSON output; pass
+`--pg-stat-statements` (with `--database-url` or `MA_DATABASE_URL`) to capture top-SQL deltas from
+PostgreSQL `pg_stat_statements` via `psql` when the extension is installed (degrading gracefully
+when unavailable). Record the server build, replica count, Postgres pool settings, and `/metrics`
+counters with every result.
 
 Capacity and bottleneck metrics exposed by `ma-server` (in addition to HTTP/SSE and fan-out
 counters):

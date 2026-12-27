@@ -8,10 +8,10 @@
 use serde_json::json;
 
 use super::{
-    Auth, Env, MockReply, MockRoute, TestResult, call_state, claim_work, confirmation_toolset,
-    count_type, create_agent, create_env_key, create_environment, create_session, data_of,
-    event_rows, expire_harness_lease, field, post_session_events, run_row, runtime, send,
-    session_row, text_at, with_env,
+    Auth, Env, MockReply, MockRoute, TestResult, auth_send, call_state, claim_work,
+    confirmation_toolset, count_type, create_agent, create_env_key, create_environment,
+    create_session, data_of, event_rows, expire_harness_lease, field, post_session_events, run_row,
+    runtime, session_row, text_at, with_env,
 };
 use axum::http::StatusCode;
 use serde_json::Value;
@@ -592,7 +592,7 @@ async fn confirmation_for_an_unknown_call_is_rejected() {
         let agent_id = create_agent(&env.router, &env.admin_key, confirmation_toolset()).await?;
         let env_id = create_environment(&env.router, &env.admin_key).await?;
         let session_id = create_session(&env.router, &env.admin_key, &agent_id, &env_id).await?;
-        let (status, body) = send(
+        let (status, body) = auth_send(
             &env.router,
             "POST",
             &format!("/v1/sessions/{session_id}/events"),

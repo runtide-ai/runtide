@@ -16,25 +16,15 @@ mod referenced_delete_semantics;
 
 use axum::Router;
 use axum::http::StatusCode;
-use common::{Auth, SetupOptions, TestServer};
+use common::{SetupOptions, TestServer, key_send};
 use serde_json::{Value, json};
 
 async fn setup() -> TestServer {
     TestServer::connect(SetupOptions::new(false, 4 * 1024 * 1024)).await
 }
 
-async fn send(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    key: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    common::send(router, method, uri, Auth::ApiKey(key), body, &[]).await
-}
-
 async fn create_agent_and_environment(router: &Router, key: &str) -> (String, String) {
-    let (status, agent) = send(
+    let (status, agent) = key_send(
         router,
         "POST",
         "/v1/agents",
@@ -43,7 +33,7 @@ async fn create_agent_and_environment(router: &Router, key: &str) -> (String, St
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{agent}");
-    let (status, environment) = send(
+    let (status, environment) = key_send(
         router,
         "POST",
         "/v1/environments",
@@ -59,7 +49,7 @@ async fn create_agent_and_environment(router: &Router, key: &str) -> (String, St
 }
 
 async fn create_memory_store(router: &Router, key: &str, name: &str) -> String {
-    let (status, store) = send(
+    let (status, store) = key_send(
         router,
         "POST",
         "/v1/memory_stores",
@@ -79,7 +69,7 @@ async fn resource_mounts_overlap_and_memory_paths_are_unique() {
     let first_store = create_memory_store(&server.router, &server.admin_key, "Notes").await;
     let second_store = create_memory_store(&server.router, &server.admin_key, "Notes").await;
 
-    let (status, session) = send(
+    let (status, session) = key_send(
         &server.router,
         "POST",
         "/v1/sessions",
@@ -106,7 +96,7 @@ async fn resource_mounts_overlap_and_memory_paths_are_unique() {
     assert_ne!(paths[0], paths[1], "{session}");
     assert_eq!(paths[0], "/mnt/memory/notes");
 
-    let (status, _) = send(
+    let (status, _) = key_send(
         &server.router,
         "POST",
         &format!("/v1/sessions/{session_id}/resources"),
@@ -116,7 +106,7 @@ async fn resource_mounts_overlap_and_memory_paths_are_unique() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
 
-    let (status, github) = send(
+    let (status, github) = key_send(
         &server.router,
         "POST",
         &format!("/v1/sessions/{session_id}/resources"),
@@ -132,7 +122,7 @@ async fn resource_mounts_overlap_and_memory_paths_are_unique() {
     assert_eq!(status, StatusCode::OK, "{github}");
 
     for overlapping in ["/workspace/repo", "/workspace/repo/sub"] {
-        let (status, body) = send(
+        let (status, body) = key_send(
             &server.router,
             "POST",
             &format!("/v1/sessions/{session_id}/resources"),
@@ -153,7 +143,7 @@ async fn resource_mounts_overlap_and_memory_paths_are_unique() {
         "/workspace//repo",
         "/workspace/./repo",
     ] {
-        let (status, body) = send(
+        let (status, body) = key_send(
             &server.router,
             "POST",
             &format!("/v1/sessions/{session_id}/resources"),
@@ -177,7 +167,7 @@ async fn resource_mounts_overlap_and_memory_paths_are_unique() {
     .into_iter()
     .enumerate()
     {
-        let (status, body) = send(
+        let (status, body) = key_send(
             &server.router,
             "POST",
             &format!("/v1/sessions/{session_id}/resources"),
@@ -197,7 +187,7 @@ async fn resource_mounts_overlap_and_memory_paths_are_unique() {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         }
     }
-    let (status, added) = send(
+    let (status, added) = key_send(
         &server.router,
         "POST",
         &format!("/v1/sessions/{session_id}/resources"),
@@ -227,7 +217,7 @@ async fn github_resources_require_https_urls_without_credentials_or_fragments() 
         "https://github.com/example/repo.git#main",
         "not-a-url",
     ] {
-        let (status, body) = send(
+        let (status, body) = key_send(
             &server.router,
             "POST",
             "/v1/sessions",
@@ -245,7 +235,7 @@ async fn github_resources_require_https_urls_without_credentials_or_fragments() 
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{url}: {body}");
     }
-    let (status, session) = send(
+    let (status, session) = key_send(
         &server.router,
         "POST",
         "/v1/sessions",
@@ -271,7 +261,7 @@ async fn memory_paths_are_case_insensitively_unique_and_referenced_environment_d
     let (agent_id, environment_id) =
         create_agent_and_environment(&server.router, &server.admin_key).await;
     let store_id = create_memory_store(&server.router, &server.admin_key, "CaseNotes").await;
-    let (status, created) = send(
+    let (status, created) = key_send(
         &server.router,
         "POST",
         &format!("/v1/memory_stores/{store_id}/memories"),
@@ -280,7 +270,7 @@ async fn memory_paths_are_case_insensitively_unique_and_referenced_environment_d
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{created}");
-    let (status, conflict) = send(
+    let (status, conflict) = key_send(
         &server.router,
         "POST",
         &format!("/v1/memory_stores/{store_id}/memories"),
@@ -294,7 +284,7 @@ async fn memory_paths_are_case_insensitively_unique_and_referenced_environment_d
         "{conflict}"
     );
 
-    let (status, session) = send(
+    let (status, session) = key_send(
         &server.router,
         "POST",
         "/v1/sessions",
@@ -303,7 +293,7 @@ async fn memory_paths_are_case_insensitively_unique_and_referenced_environment_d
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{session}");
-    let (status, deleted) = send(
+    let (status, deleted) = key_send(
         &server.router,
         "DELETE",
         &format!("/v1/environments/{environment_id}"),

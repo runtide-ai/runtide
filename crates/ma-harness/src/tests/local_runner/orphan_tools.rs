@@ -12,7 +12,7 @@ const TS: &str = "2026-01-01T00:00:00Z";
 
 #[test]
 fn settle_orphan_tool_uses_appends_family_error_results_once() {
-    let route = ScriptedRoute::new(Vec::new());
+    let route = scripted_route(Vec::new());
     let host = InMemoryHost::new(route as Arc<dyn ModelProviderRoute>);
     let builtin = host.append_draft(events::agent_tool_use(
         "read",
@@ -115,7 +115,7 @@ fn settle_orphan_tool_uses_appends_family_error_results_once() {
 
 #[test]
 fn partial_results_settle_only_missing_calls() {
-    let route = ScriptedRoute::new(Vec::new());
+    let route = scripted_route(Vec::new());
     let host = InMemoryHost::new(route as Arc<dyn ModelProviderRoute>);
     let first = host.append_draft(events::agent_tool_use(
         "read",
@@ -157,7 +157,7 @@ fn partial_results_settle_only_missing_calls() {
 
 #[tokio::test]
 async fn resume_settles_crashed_tool_call_without_rerunning_it() {
-    let route = ScriptedRoute::new(vec![text("recovered after orphan tool")]);
+    let route = scripted_route(vec![text("recovered after orphan tool")]);
     let host = Arc::new(InMemoryHost::new(
         Arc::clone(&route) as Arc<dyn ModelProviderRoute>
     ));
@@ -249,7 +249,7 @@ async fn resume_settles_crashed_tool_call_without_rerunning_it() {
 
 #[tokio::test]
 async fn resume_settles_crashed_custom_tool_call_without_rerunning_it() {
-    let route = ScriptedRoute::new(vec![text("recovered after orphan custom tool")]);
+    let route = scripted_route(vec![text("recovered after orphan custom tool")]);
     let host = Arc::new(InMemoryHost::new(
         Arc::clone(&route) as Arc<dyn ModelProviderRoute>
     ));

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::json;
 
+use super::context_helpers::derive_model_context;
 use super::event;
 use crate::cache::{
     MAX_PROMPT_CACHE_BREAKPOINTS, request_cache_breakpoints,
@@ -266,15 +267,9 @@ fn context_projection_is_append_only() {
         ),
     ];
     let snapshot = json!({"system": "sys", "tools": []});
-    let base_context = crate::context::derive_model_context(
-        &base,
-        &snapshot,
-        "thread",
-        &HashMap::new(),
-        "mock",
-        "model",
-    )
-    .expect("base context");
+    let base_context =
+        derive_model_context(&base, &snapshot, "thread", &HashMap::new(), "mock", "model")
+            .expect("base context");
     let mut extended = base.clone();
     extended.push(event(
         5,
@@ -282,7 +277,7 @@ fn context_projection_is_append_only() {
         "user.message",
         json!({"type": "user.message", "content": [{"type": "text", "text": "steer"}]}),
     ));
-    let extended_context = crate::context::derive_model_context(
+    let extended_context = derive_model_context(
         &extended,
         &snapshot,
         "thread",

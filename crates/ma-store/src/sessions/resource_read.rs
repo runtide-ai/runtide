@@ -22,6 +22,15 @@ use crate::Store;
 use crate::authorization::{ResourceTarget, push_access_scope};
 use crate::resource_access::ResourceAccess;
 
+fn session_resources_query(workspace_id: &str) -> QueryBuilder<'_, Postgres> {
+    let mut builder = QueryBuilder::<Postgres>::new(format!(
+        "SELECT {RESOURCE_COLUMNS} FROM session_resources sr \
+         WHERE sr.workspace_id = "
+    ));
+    builder.push_bind(workspace_id);
+    builder
+}
+
 impl Store {
     /// Lists session resources under the caller's compiled parent `session` `view` scope.
     pub async fn authorized_list_session_resources(
@@ -113,11 +122,7 @@ impl Store {
         let scopes = AttachmentViewScopes::for_access(access);
         let file_target = ResourceTarget::for_table("f", ResourceType::File)?;
         let store_target = ResourceTarget::for_table("m", ResourceType::MemoryStore)?;
-        let mut builder = QueryBuilder::<Postgres>::new(format!(
-            "SELECT {RESOURCE_COLUMNS} FROM session_resources sr \
-             WHERE sr.workspace_id = "
-        ));
-        builder.push_bind(workspace_id);
+        let mut builder = session_resources_query(workspace_id);
         builder.push(" AND sr.session_id = ").push_bind(session_id);
         builder.push(" AND ");
         scopes.push_visibility(
@@ -149,11 +154,7 @@ impl Store {
         let scopes = AttachmentViewScopes::for_access(access);
         let file_target = ResourceTarget::for_table("f", ResourceType::File)?;
         let store_target = ResourceTarget::for_table("m", ResourceType::MemoryStore)?;
-        let mut builder = QueryBuilder::<Postgres>::new(format!(
-            "SELECT {RESOURCE_COLUMNS} FROM session_resources sr \
-             WHERE sr.workspace_id = "
-        ));
-        builder.push_bind(workspace_id);
+        let mut builder = session_resources_query(workspace_id);
         builder.push(" AND sr.session_id = ANY(");
         builder.push_bind(session_ids.to_vec());
         builder.push(") AND ");
@@ -227,11 +228,7 @@ async fn list_session_resources_visible(
 ) -> Result<Vec<SessionResourceRow>, StoreError> {
     let file_target = ResourceTarget::for_table("f", ResourceType::File)?;
     let store_target = ResourceTarget::for_table("m", ResourceType::MemoryStore)?;
-    let mut builder = QueryBuilder::<Postgres>::new(format!(
-        "SELECT {RESOURCE_COLUMNS} FROM session_resources sr \
-         WHERE sr.workspace_id = "
-    ));
-    builder.push_bind(workspace_id);
+    let mut builder = session_resources_query(workspace_id);
     builder.push(" AND sr.session_id = ").push_bind(session_id);
     builder.push(" AND ");
     scopes.push_visibility(
@@ -262,11 +259,7 @@ async fn get_session_resource_scoped(
     resource_id: &str,
 ) -> Result<SessionResourceRow, StoreError> {
     let target = ResourceTarget::for_table("s", ResourceType::Session)?;
-    let mut builder = QueryBuilder::<Postgres>::new(format!(
-        "SELECT {RESOURCE_COLUMNS} FROM session_resources sr \
-         WHERE sr.workspace_id = "
-    ));
-    builder.push_bind(workspace_id);
+    let mut builder = session_resources_query(workspace_id);
     builder.push(" AND sr.session_id = ");
     builder.push_bind(session_id);
     builder.push(" AND (sr.id = ");

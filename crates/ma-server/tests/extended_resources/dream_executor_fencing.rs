@@ -248,7 +248,7 @@ async fn dream_cancel_races_are_not_overwritten_and_leave_no_output() {
     let workspace_id = server.workspace_id.clone();
 
     let pending_id = create_dream(&server, json!([]), json!("dream-model"), None).await;
-    let (status, canceled) = send(
+    let (status, canceled) = srv_send(
         &server,
         "POST",
         &format!("/v1/dreams/{pending_id}/cancel?beta=true"),
@@ -276,7 +276,7 @@ async fn dream_cancel_races_are_not_overwritten_and_leave_no_output() {
         .await
         .expect("claim for cancel");
     assert_eq!(leases.len(), 1);
-    let (status, canceled) = send(
+    let (status, canceled) = srv_send(
         &server,
         "POST",
         &format!("/v1/dreams/{claimed_id}/cancel"),
@@ -308,7 +308,7 @@ async fn dream_cancel_races_are_not_overwritten_and_leave_no_output() {
     let lease = leases[0].clone();
     let task = tokio::spawn(async move { task_executor.execute_lease(lease).await });
     gate.wait_entered().await;
-    let (status, canceled) = send(
+    let (status, canceled) = srv_send(
         &server,
         "POST",
         &format!("/v1/dreams/{gated_id}/cancel"),

@@ -7,7 +7,6 @@ use axum::body::Bytes;
 use axum::extract::{Extension, Path, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use ma_api::ApiError;
 use ma_store::worker_launch::{
     ClaimWorkerLaunches, IssueWorkerLaunchCredential, ReportWorkerLaunch, WorkerLaunchSnapshotQuery,
 };
@@ -15,10 +14,10 @@ use serde::Serialize;
 
 use crate::error::{ApiFailure, ApiResult, error_response};
 use crate::extract::ApiRawQuery;
+use crate::launcher_operations::LauncherOperation;
 use crate::metrics;
 use crate::middleware::launcher::{
-    LauncherContext, LauncherLog, LauncherOperation, launcher_error_outcome,
-    record_launcher_operation,
+    LauncherContext, LauncherLog, launcher_error_outcome, record_launcher_operation,
 };
 use crate::state::AppState;
 
@@ -229,14 +228,4 @@ pub(crate) async fn snapshot(
     }
     .await;
     finish(context.operation, result, log)
-}
-
-/// Catch-all registered for unmatched `/internal/launcher/**` paths.
-///
-/// `launcher_pipeline` rejects unknown method/path pairs before routing, so
-/// normal traffic never reaches this handler; the explicit catch-all keeps the
-/// unknown-path route inside the no-store launcher layer if router composition
-/// changes.
-pub(crate) async fn not_found() -> Response {
-    error_response(&ApiError::NotFound("route not found".to_owned()))
 }

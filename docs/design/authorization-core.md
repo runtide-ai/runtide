@@ -188,8 +188,13 @@ pub trait PolicyProvider: Send + Sync {
   built-in or commercial.
 - Every authenticated request entry (pinned `/v1/**` and `/v1/runtide/**`) builds `SubjectContext`
   from the authenticated credential.
-  Workspace membership and principal activity are validated at request entry; hot-path resource
-  queries do not join `principals` or `workspace_memberships`.
+  Workspace membership and principal activity are validated at request entry: OIDC authentication
+  validates active membership in the same request and request authorization reuses those facts
+  with the deterministic global user id, while Workspace API-key authentication returns the key
+  context, archived state, bound principal id and kind, and human membership activity in its
+  single pre-context security-definer lookup and request authorization reuses those same-request
+  facts without another query. Hot-path resource queries do not join `principals` or
+  `workspace_memberships`.
 - Unsupported resource actions (for example `use` or `edit` on a file) are denied and compile to
   `AccessScope::None`; a resource owner still never exceeds its Workspace RBAC role.
 - `AuthorizationDecision` may later gain reason, policy id, obligations, or expiry fields; the core

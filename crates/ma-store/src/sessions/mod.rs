@@ -4,16 +4,19 @@
 
 use std::collections::HashSet;
 
+use ma_domain::{SessionStatus, WorkState};
 use serde_json::{Map, Value};
 use sqlx::{FromRow, Postgres, Transaction};
 use time::OffsetDateTime;
 
 use crate::StoreError;
+use crate::work::STOPPING_ACTIVE_PREDICATE;
 
 mod authorized;
 mod deleted;
 mod event_seq;
 mod events;
+pub mod fence_probe;
 mod lifecycle;
 mod outcome;
 pub mod projection;
@@ -30,10 +33,12 @@ mod update;
 mod util;
 
 pub use deleted::SESSION_DELETED_EVENT_TYPE;
+pub(crate) use event_seq::load_max_event_seq_unscoped;
 pub(crate) use resource_targets::ResourceTargetAuth;
 use snapshot::resolve_session_agent;
 pub(crate) use status::{SessionStatusWrite, archive_session_row_tx, transition_session_status_tx};
-pub use threads::thread_cursor_key;
+pub(crate) use threads::terminate_thread_tx;
+pub use threads::{SessionStreamState, thread_cursor_key};
 use util::{
     mount_paths_overlap, normalize_mount_path, repo_name, resource_id_for, slugify,
     validate_mount_path,
@@ -46,11 +51,12 @@ pub(crate) const SESSION_COLUMNS: &str = "id, workspace_id, environment_id, depl
     agent_version, agent_snapshot, title, metadata, status, stop_reason, vault_ids, \
     outcome_evaluations, usage, revision, archived_at, created_at, updated_at, harness_id, \
     harness_version, active_since, active_seconds";
-pub(crate) const THREAD_COLUMNS: &str = "id, workspace_id, session_id, parent_thread_id, status, \
-    agent_snapshot, usage, stats, archived_at, created_at, updated_at, harness_id, \
-    harness_version, spawn_tool_use_id, spawn_seq, stop_reason, active_since, active_seconds";
-const EVENT_COLUMNS: &str = "workspace_id, session_id, seq, id, thread_id, type AS event_type, \
-    data, primary_visible, created_at";
+pub(crate) const THREAD_COLUMNS: &str = "id, workspace_id, session_id, parent_thread_id, \
+    workflow_run_id, status, agent_snapshot, usage, stats, archived_at, created_at, updated_at, \
+    harness_id, harness_version, spawn_tool_use_id, spawn_seq, stop_reason, active_since, \
+    active_seconds";
+pub(crate) const EVENT_COLUMNS: &str = "workspace_id, session_id, seq, id, thread_id, \
+    type AS event_type, data, primary_visible, created_at";
 const RESOURCE_COLUMNS: &str = "id, workspace_id, session_id, type, file_id, memory_store_id, \
     mount_path, access, name, description, instructions, url, checkout, token_nonce, \
     token_ciphertext, token_dek_version, created_at, updated_at";
@@ -115,6 +121,8 @@ pub struct SessionThreadRow {
     pub session_id: String,
     /// Parent thread for child threads; null for primary.
     pub parent_thread_id: Option<String>,
+    /// Workflow run that spawned this thread; always null while dynamic workflows are disabled.
+    pub workflow_run_id: Option<String>,
     /// Thread status.
     pub status: String,
     /// Resolved agent snapshot.
@@ -328,16 +336,9 @@ pub struct SessionFilters {
     pub after_id: Option<String>,
 }
 
-pub(super) fn parse_domain_status(value: &str) -> Result<ma_domain::SessionStatus, StoreError> {
-    match value {
-        "rescheduling" => Ok(ma_domain::SessionStatus::Rescheduling),
-        "running" => Ok(ma_domain::SessionStatus::Running),
-        "idle" => Ok(ma_domain::SessionStatus::Idle),
-        "terminated" => Ok(ma_domain::SessionStatus::Terminated),
-        other => Err(StoreError::Invalid(format!(
-            "unknown session status {other:?}"
-        ))),
-    }
+pub(super) fn parse_domain_status(value: &str) -> Result<SessionStatus, StoreError> {
+    SessionStatus::parse(value)
+        .ok_or_else(|| StoreError::Invalid(format!("unknown session status {value:?}")))
 }
 
 pub(super) fn now_rfc3339() -> String {
@@ -392,14 +393,20 @@ pub(super) async fn ensure_session_work_idle(
     status: &str,
     message: &str,
 ) -> Result<(), StoreError> {
-    if matches!(status, "running" | "rescheduling") {
+    if matches!(
+        SessionStatus::parse(status),
+        Some(SessionStatus::Running | SessionStatus::Rescheduling)
+    ) {
         return Err(StoreError::Invalid(message.to_owned()));
     }
-    let active_work: Option<String> = sqlx::query_scalar(
+    let queued = WorkState::Queued.as_str();
+    let starting = WorkState::Starting.as_str();
+    let active = WorkState::Active.as_str();
+    let active_work: Option<String> = sqlx::query_scalar(&format!(
         "SELECT id FROM environment_work \
          WHERE workspace_id = $1 AND data_type = 'session' AND data_id = $2 \
-           AND (state IN ('queued', 'starting', 'active') OR (state = 'stopping' AND (stop_requested_at IS NULL OR stop_requested_at + interval '300 seconds' > now()))) LIMIT 1",
-    )
+           AND (state IN ('{queued}', '{starting}', '{active}') OR ({STOPPING_ACTIVE_PREDICATE})) LIMIT 1",
+    ))
     .bind(workspace_id)
     .bind(session_id)
     .fetch_optional(&mut **tx)

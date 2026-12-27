@@ -9,14 +9,15 @@
 use std::collections::HashSet;
 use std::fmt;
 
+use ma_domain::worker_contract::{
+    LAUNCHER_CREDENTIAL_PREFIX, is_valid_launcher_credential_plaintext, mode_allows_only_owner,
+};
 use ma_store::identity::hash_secret;
 
 use super::worker_launch::ENV_WORKER_LAUNCH_CREDENTIAL_FILE;
 use super::{Config, ConfigError};
 
-const PLAINTEXT_PREFIX: &str = "ma_lau_";
 const PREHASH_PREFIX: &str = "sha256:";
-const PLAINTEXT_SUFFIX_LEN: usize = 43;
 const SHA256_HEX_LEN: usize = 64;
 
 /// One accepted launcher credential: a stable label and its SHA-256 digest.
@@ -64,16 +65,12 @@ pub(super) fn parse_credential_value(value: &str) -> Result<[u8; 32], &'static s
             .map_err(|_| "a pre-hashed credential must be 32 bytes")?;
         return Ok(digest);
     }
-    let Some(suffix) = value.strip_prefix(PLAINTEXT_PREFIX) else {
+    if !value.starts_with(LAUNCHER_CREDENTIAL_PREFIX) {
         return Err(
             "a credential must be a plaintext ma_lau_... value or sha256:<64 hex characters>",
         );
-    };
-    if suffix.len() != PLAINTEXT_SUFFIX_LEN
-        || !suffix
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
+    }
+    if !is_valid_launcher_credential_plaintext(value) {
         return Err(
             "a plaintext credential must be ma_lau_ followed by 43 url-safe base64 characters",
         );
@@ -152,7 +149,7 @@ async fn load_credential_file(path: &str) -> Result<Vec<LauncherCredential>, Con
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
+        if !mode_allows_only_owner(metadata.permissions().mode()) {
             return Err(credential_file_error(format!(
                 "{path}: must not be accessible by group or others (mode 0600 or stricter)"
             )));
@@ -172,7 +169,7 @@ async fn load_credential_file(path: &str) -> Result<Vec<LauncherCredential>, Con
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if opened.permissions().mode() & 0o077 != 0 {
+        if !mode_allows_only_owner(opened.permissions().mode()) {
             return Err(credential_file_error(format!(
                 "{path}: must not be accessible by group or others (mode 0600 or stricter)"
             )));

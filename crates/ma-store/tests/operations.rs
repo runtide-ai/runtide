@@ -52,6 +52,9 @@ mod work_retention_plan;
 #[path = "operations/work_retention_rls.rs"]
 mod work_retention_rls;
 
+#[path = "operations/work_environment.rs"]
+mod work_environment;
+
 #[path = "operations/runtime_settings.rs"]
 mod runtime_settings;
 
@@ -94,6 +97,13 @@ mod deployment_secrets;
 #[path = "operations/dream_execution_authz.rs"]
 mod dream_execution_authz;
 
+#[path = "operations/authorization_fixtures.rs"]
+mod authorization_fixtures;
+
+#[path = "operations/authorization_matrix.rs"]
+mod authorization_matrix;
+#[path = "operations/authorization_matrix_actions.rs"]
+mod authorization_matrix_actions;
 #[path = "operations/authorization_sharing.rs"]
 mod authorization_sharing;
 #[path = "operations/authorization_sharing_race.rs"]

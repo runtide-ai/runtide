@@ -52,7 +52,7 @@ services:
   # deployments use the Helm chart (charts/runtide) and external Postgres/S3/
   # Vault services. Use scripts/validate-production-deployment.sh against the
   # target topology to verify the production profile.
-  # Start with: docker compose --profile app up --build migrate server
+  # Start with: docker compose --profile app --profile worker up --build server launcher
   migrate:
     profiles: ["app"]
     build:
@@ -84,6 +84,31 @@ services:
         condition: service_healthy
     restart: "no"
 
+  launcher-credential-init:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: dev
+    image: runtide:dev
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        if [ ! -s /etc/runtide/launcher-secret/credential ]; then
+          umask 077
+          {
+            printf 'ma_lau_'
+            head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n'
+            printf '\n'
+          } > /etc/runtide/launcher-secret/credential
+          chmod 600 /etc/runtide/launcher-secret/credential
+        fi
+    volumes:
+      - launcher-credential:/etc/runtide/launcher-secret
+    restart: "no"
+
   server:
     profiles: ["app"]
     build:
@@ -94,19 +119,32 @@ services:
     image: runtide:dev
     init: true
     stop_grace_period: 30s
-    environment: *runtide-server-env
+    environment:
+      <<: *runtide-server-env
+      MA_WORKER_LAUNCH_ENABLED: ${MA_WORKER_LAUNCH_ENABLED:-true}
+      MA_WORKER_LAUNCH_CREDENTIAL_FILE: /etc/runtide/launcher-secret/credential
+      MA_WORKER_LAUNCH_DEFAULT_PROFILE: ${MA_WORKER_LAUNCH_DEFAULT_PROFILE:-default}
+      MA_OIDC_ISSUER: ${MA_OIDC_ISSUER:-}
+      MA_OIDC_AUDIENCE: ${MA_OIDC_AUDIENCE:-}
+      MA_OIDC_JWKS_URI: ${MA_OIDC_JWKS_URI:-}
+      MA_OIDC_WORKSPACE_CLAIM: ${MA_OIDC_WORKSPACE_CLAIM:-workspace_id}
+      MA_OIDC_ROLES_CLAIM: ${MA_OIDC_ROLES_CLAIM:-roles}
+      MA_OIDC_SUBJECT_CLAIM: ${MA_OIDC_SUBJECT_CLAIM:-sub}
     ports:
       - "8080:8080"
     volumes:
       - blob-data:/app/data/blobs
+      - launcher-credential:/etc/runtide/launcher-secret:ro
     depends_on:
       postgres:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+      launcher-credential-init:
+        condition: service_completed_successfully
 
   worker:
-    profiles: ["worker"]
+    profiles: ["worker-direct"]
     build:
       context: .
       dockerfile: Dockerfile
@@ -130,7 +168,36 @@ services:
       RUST_LOG: ${RUST_LOG:-info,ma_worker=debug}
     restart: "no"
 
+  launcher:
+    profiles: ["worker"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: dev
+    image: runtide:dev
+    init: true
+    stop_grace_period: 30s
+    entrypoint: ["/usr/local/bin/ma-worker-launcher"]
+    network_mode: "service:server"
+    command:
+      - --config
+      - /etc/runtide/launcher/runtide-launcher.toml
+    environment:
+      MA_LAUNCHER_ID: ${MA_LAUNCHER_ID:-quickstart-launcher}
+      RUST_LOG: ${RUST_LOG:-info,ma_worker_launcher=debug}
+    volumes:
+      - ./deploy/quickstart/launcher.toml:/etc/runtide/launcher/runtide-launcher.toml:ro
+      - launcher-credential:/etc/runtide/launcher-secret:ro
+      - launcher-data:/var/lib/runtide/launcher
+    depends_on:
+      server:
+        condition: service_started
+    restart: "no"
+
 volumes:
   postgres-data:
   minio-data:
   blob-data:
+  launcher-credential:
+  launcher-data:

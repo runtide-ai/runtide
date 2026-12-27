@@ -97,7 +97,7 @@ impl ConfigFile {
         let warning = {
             use std::os::unix::fs::PermissionsExt;
             let mode = metadata.permissions().mode();
-            (mode & 0o077 != 0).then(|| {
+            (!ma_domain::worker_contract::mode_allows_only_owner(mode)).then(|| {
                 format!(
                     "configuration file {} is accessible by group or others (mode {:04o}); restrict to 0600 because it may contain secrets",
                     path.display(),

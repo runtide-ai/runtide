@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::PathBuf;
 
+pub use ma_domain::worker_contract::{DeploymentProfile, SandboxProvider};
 use ma_domain::worker_launch::is_valid_profile_name;
 use serde::Deserialize;
 
@@ -38,74 +39,6 @@ impl ProfileProvider {
             Self::LocalProcess => "local-process",
             Self::ExternalSpec => "external-spec",
         }
-    }
-}
-
-/// Profile deployment profile controlling sandbox admission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeploymentProfile {
-    /// Production requires an isolation sandbox provider.
-    Production,
-    /// Development allows the local sandbox provider.
-    Development,
-}
-
-impl DeploymentProfile {
-    /// Parses a deployment profile spelling.
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "production" => Some(Self::Production),
-            "development" => Some(Self::Development),
-            _ => None,
-        }
-    }
-
-    /// Stable configuration spelling.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Production => "production",
-            Self::Development => "development",
-        }
-    }
-}
-
-/// Profile sandbox provider.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SandboxProvider {
-    /// Local subprocess sandbox.
-    Local,
-    /// Container isolation sandbox.
-    Container,
-    /// Kubernetes Pod isolation sandbox.
-    Kubernetes,
-}
-
-impl SandboxProvider {
-    /// Parses a sandbox provider spelling.
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "local" => Some(Self::Local),
-            "container" => Some(Self::Container),
-            "kubernetes" => Some(Self::Kubernetes),
-            _ => None,
-        }
-    }
-
-    /// Stable configuration spelling.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Local => "local",
-            Self::Container => "container",
-            Self::Kubernetes => "kubernetes",
-        }
-    }
-
-    pub(super) fn is_isolation(self) -> bool {
-        matches!(self, Self::Container | Self::Kubernetes)
     }
 }
 

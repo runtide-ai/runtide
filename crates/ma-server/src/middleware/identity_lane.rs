@@ -16,9 +16,10 @@ use ma_store::membership::WorkspaceAccess;
 use crate::error::{error_response, store_error};
 use crate::state::AppState;
 
+use super::api_path::ApiPath;
 use super::auth::{
-    api_segments, authenticate_workspace_key, is_jwt_candidate, parse_idempotency_key,
-    presented_key, well_formed_credential,
+    authenticate_workspace_key, is_jwt_candidate, parse_idempotency_key, presented_key,
+    well_formed_credential,
 };
 use super::human_auth::{human_workspace_selection, resolve_active_human_access, verify_oidc_user};
 use super::oidc::OidcVerifier;
@@ -45,9 +46,9 @@ pub(crate) enum IdentityLane {
 }
 
 /// Classifies the new Runtide identity routes.
-pub(crate) fn lane_for(method: &str, path: &str) -> Option<IdentityLane> {
-    let segments = api_segments(path);
-    match segments.as_slice() {
+pub(crate) fn lane_for(method: &str, api: &ApiPath<'_>) -> Option<IdentityLane> {
+    let segments = api.segments();
+    match segments {
         ["runtide", "workspaces"] if matches!(method, "GET" | "POST") => Some(IdentityLane::User),
         ["runtide", "invitations", "lookup" | "accept"] if method == "POST" => {
             Some(IdentityLane::User)
@@ -57,11 +58,11 @@ pub(crate) fn lane_for(method: &str, path: &str) -> Option<IdentityLane> {
     }
 }
 
-fn rejects_idempotency_key(method: &str, path: &str) -> bool {
-    if lane_for(method, path) == Some(IdentityLane::User) {
+fn rejects_idempotency_key(method: &str, api: &ApiPath<'_>) -> bool {
+    if lane_for(method, api) == Some(IdentityLane::User) {
         return true;
     }
-    method == "POST" && api_segments(path).as_slice() == ["runtide", "admin", "invitations"]
+    method == "POST" && api.segments() == ["runtide", "admin", "invitations"]
 }
 
 /// Rejects `Idempotency-Key` with the coded error on user-level routes and
@@ -69,9 +70,9 @@ fn rejects_idempotency_key(method: &str, path: &str) -> bool {
 pub(crate) fn reject_unsupported_idempotency(
     headers: &HeaderMap,
     method: &str,
-    path: &str,
+    api: &ApiPath<'_>,
 ) -> Result<(), ApiError> {
-    if !rejects_idempotency_key(method, path) {
+    if !rejects_idempotency_key(method, api) {
         return Ok(());
     }
     let key = parse_idempotency_key(headers)?;
@@ -211,6 +212,7 @@ async fn run_user(
     oidc: Option<Arc<OidcVerifier>>,
     next: Next,
     permit: tokio::sync::OwnedSemaphorePermit,
+    api: &ApiPath<'_>,
 ) -> Response {
     let user = match authenticate_user_level(&state, oidc.as_deref(), &parts.headers).await {
         Ok(user) => user,
@@ -223,9 +225,7 @@ async fn run_user(
     if let Err(response) = enforce_user_rate_limit(&state, &user.user_id) {
         return response;
     }
-    if let Err(error) =
-        reject_unsupported_idempotency(&parts.headers, parts.method.as_str(), parts.uri.path())
-    {
+    if let Err(error) = reject_unsupported_idempotency(&parts.headers, parts.method.as_str(), api) {
         return error_response(&error);
     }
     let bytes = match body_or_error(&state, body).await {
@@ -297,6 +297,7 @@ async fn run_context(
 }
 
 /// Runs the identity lane pipeline for a classified route.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run(
     state: AppState,
     parts: axum::http::request::Parts,
@@ -305,9 +306,10 @@ pub(crate) async fn run(
     next: Next,
     lane: IdentityLane,
     permit: tokio::sync::OwnedSemaphorePermit,
+    api: &ApiPath<'_>,
 ) -> Response {
     match lane {
-        IdentityLane::User => run_user(state, parts, body, oidc, next, permit).await,
+        IdentityLane::User => run_user(state, parts, body, oidc, next, permit, api).await,
         IdentityLane::Context => run_context(state, parts, body, oidc, next, permit).await,
     }
 }

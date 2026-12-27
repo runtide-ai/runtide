@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use ma_domain::worker_contract::WorkerInvocation;
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, watch};
 
@@ -119,29 +120,19 @@ impl LocalProcessProvider {
         values.set("api_url", request.api_url.clone());
         let worker_args = render_args(&self.profile.worker_args, &values)?;
         let labels = self.labels(request);
+        let invocation = WorkerInvocation {
+            base_url: request.api_url.clone(),
+            environment_id: request.environment_id.clone(),
+            worker_id: request.worker_id.clone(),
+            environment_key_file: request.credential_file.clone(),
+            deployment_profile: self.profile.deployment_profile,
+            sandbox_provider: self.profile.sandbox_provider,
+        };
         let mut command = Command::new(&self.worker_binary);
-        command
-            .arg("--base-url")
-            .arg(&request.api_url)
-            .arg("--environment-id")
-            .arg(&request.environment_id)
-            .arg("--worker-id")
-            .arg(&request.worker_id)
-            .arg("--environment-key-file")
-            .arg(&request.credential_file)
-            .arg("--deployment-profile")
-            .arg(self.profile.deployment_profile.as_str())
-            .arg("--sandbox-provider")
-            .arg(self.profile.sandbox_provider.as_str())
-            .args(worker_args);
-        command.env(
-            "MA_DEPLOYMENT_PROFILE",
-            self.profile.deployment_profile.as_str(),
-        );
-        command.env(
-            "MA_SANDBOX_PROVIDER",
-            self.profile.sandbox_provider.as_str(),
-        );
+        command.args(invocation.argv()).args(worker_args);
+        for (key, value) in invocation.env_vars() {
+            command.env(key, value);
+        }
         for (key, value) in &self.profile.worker_env {
             command.env(key, value);
         }

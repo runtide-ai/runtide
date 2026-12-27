@@ -90,29 +90,44 @@ fn effective_names_include_custom_tools_and_deduplicate() {
 }
 
 #[test]
-fn effective_names_include_coordinator_delegation_as_builtin() {
+fn effective_names_include_orchestration_tools_as_builtin() {
     let snapshot = json!({
         "tools": [{"type": "agent_toolset_20260401"}],
         "multiagent": {
-            "type": "coordinator",
-            "agents": [{
-                "type": "agent",
-                "id": "agt_research",
-                "version": 2,
-                "name": "Researcher",
-                "description": "Searches docs",
-                "model": {"id": "claude-sonnet-4-6"},
-                "system": "Research carefully.",
-                "tools": [{"type": "agent_toolset_20260401"}]
-            }]
+            "type": "multiagent_20261001",
+            "subagents": {
+                "type": "enabled",
+                "inline_agents": {"type": "enabled"},
+                "predefined_agents": [{
+                    "type": "agent",
+                    "id": "agt_research",
+                    "version": 2,
+                    "name": "Researcher",
+                    "description": "Searches docs",
+                    "model": {"id": "claude-sonnet-4-6"},
+                    "system": "Research carefully.",
+                    "tools": [{"type": "agent_toolset_20260401"}],
+                    "mcp_servers": [],
+                    "skills": [],
+                    "execution_identity": {"type": "service_account"}
+                }]
+            },
+            "workflows": {"type": "disabled"},
+            "advisor": {"type": "disabled"}
         }
     });
     let catalog = ToolCatalog::from_snapshot(&snapshot);
     let mut expected = builtin_names();
-    expected.push("delegate_to_agent".to_owned());
+    expected.extend(
+        ma_api::resources::RESERVED_ORCHESTRATION_TOOL_NAMES
+            .iter()
+            .map(|name| (*name).to_owned()),
+    );
     expected.sort();
     assert_eq!(catalog.effective_tool_names(), expected);
-    assert!(!catalog.is_custom("delegate_to_agent"));
+    for tool in ma_api::resources::RESERVED_ORCHESTRATION_TOOL_NAMES {
+        assert!(!catalog.is_custom(tool));
+    }
 }
 
 #[test]

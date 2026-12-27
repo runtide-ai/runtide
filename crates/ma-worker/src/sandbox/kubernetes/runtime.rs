@@ -18,55 +18,9 @@ use thiserror::Error;
 use tokio::io::AsyncWrite;
 
 use super::super::runtime::ContainerRuntimeAvailability;
+use super::super::runtime_shell::{kill_argv, shell_argv};
 use super::super::session::ObservedContainer;
 use super::options::KubernetesWorkVolume;
-
-/// Launcher that records the persistent shell pid and execs `/bin/bash --noprofile --norc`.
-pub(super) const SHELL_LAUNCHER: &str =
-    r#"printf '%s\n' "$$" > "$1"; shift; exec /bin/bash --noprofile --norc"#;
-
-/// Kills the process tree rooted at the pid recorded in `$1` (TERM then KILL).
-const KILL_TREE_SCRIPT: &str = r#"
-pidfile="$1"
-root=$(cat "$pidfile" 2>/dev/null)
-rm -f "$pidfile"
-case "$root" in ''|*[!0-9]*) exit 0 ;; esac
-list=""
-if [ -d /proc ]; then
-  for status in /proc/[0-9]*/status; do
-    [ -r "$status" ] || continue
-    p=${status#/proc/}
-    p=${p%/status}
-    parent=""
-    while IFS=$' \t' read -r key value _; do
-      if [ "$key" = "PPid:" ]; then parent="$value"; break; fi
-    done < "$status" 2>/dev/null
-    if [ -n "$parent" ]; then
-      list="$list$p $parent
-"
-    fi
-  done
-fi
-if [ -z "$list" ] && command -v ps >/dev/null 2>&1; then
-  list=$(ps -ax -o pid=,ppid= 2>/dev/null || true)
-fi
-collect() {
-  local parent="$1" pid ppid
-  while read -r pid ppid; do
-    case "$pid$ppid" in ''|*[!0-9]*) continue ;; esac
-    if [ "$ppid" = "$parent" ]; then
-      collect "$pid"
-      printf '%s\n' "$pid"
-    fi
-  done <<EOF
-$list
-EOF
-}
-victims=$(collect "$root"; printf '%s\n' "$root")
-for victim in $victims; do kill -TERM "$victim" 2>/dev/null || true; done
-for victim in $victims; do kill -KILL "$victim" 2>/dev/null || true; done
-exit 0
-"#;
 
 /// Kubernetes Pod runtime error.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -148,13 +102,7 @@ impl PodExecSpec {
     ) -> Self {
         Self {
             pod: pod.into(),
-            command: vec![
-                "/bin/bash".to_owned(),
-                "-c".to_owned(),
-                SHELL_LAUNCHER.to_owned(),
-                "runtide-shell".to_owned(),
-                pid_file.to_owned(),
-            ],
+            command: shell_argv(pid_file),
             working_dir: Some(working_dir.into()),
             env: Some(env),
             pid_file: pid_file.to_owned(),
@@ -166,13 +114,7 @@ impl PodExecSpec {
     pub(crate) fn kill(pod: &str, pid_file: &str) -> Self {
         Self {
             pod: pod.to_owned(),
-            command: vec![
-                "/bin/bash".to_owned(),
-                "-lc".to_owned(),
-                KILL_TREE_SCRIPT.to_owned(),
-                "runtide-kill".to_owned(),
-                pid_file.to_owned(),
-            ],
+            command: kill_argv(pid_file),
             working_dir: None,
             env: None,
             pid_file: pid_file.to_owned(),

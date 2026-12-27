@@ -45,7 +45,7 @@ impl HarnessRuntime {
         capabilities: &HarnessCapabilities,
         runtime_settings: StepRuntimeSettings,
     ) -> Result<Option<PreparedStepTools>, HarnessError> {
-        let effective_session = ctx.effective_session_for_thread();
+        let effective_session = ctx.effective_session();
         let (discovered_mcp, degraded_discovery) = if capabilities.mcp_tools {
             match Box::pin(self.discover_mcp_tools(
                 lease,

@@ -376,9 +376,9 @@ async fn rejects_bad_profiles_placeholders_and_executables() {
 #[tokio::test]
 async fn rejects_credential_leaks_in_profile_environment_and_argv() {
     for key in [
-        "MA_WORKER_ENVIRONMENT_KEY",
-        "MA_DEPLOYMENT_PROFILE",
-        "MA_SANDBOX_PROVIDER",
+        ma_domain::worker_contract::WORKER_ENV_ENVIRONMENT_KEY,
+        ma_domain::worker_contract::WORKER_ENV_DEPLOYMENT_PROFILE,
+        ma_domain::worker_contract::WORKER_ENV_SANDBOX_PROVIDER,
     ] {
         let error = load_invalid(&base_config(&format!(
             "[[profiles]]\nname = \"default\"\nprovider = \"local-process\"\nworker_env = {{ {key} = \"x\" }}\n"
@@ -386,14 +386,16 @@ async fn rejects_credential_leaks_in_profile_environment_and_argv() {
         .await;
         assert!(format!("{error}").contains("worker_env"), "{error}");
     }
-    let error = load_invalid(&base_config(
-        "[[profiles]]\nname = \"default\"\nprovider = \"local-process\"\nworker_args = [\"--environment-key\", \"ma_env_secret\"]\n",
-    ))
+    let error = load_invalid(&base_config(&format!(
+        "[[profiles]]\nname = \"default\"\nprovider = \"local-process\"\nworker_args = [\"{}\", \"ma_env_secret\"]\n",
+        ma_domain::worker_contract::WORKER_FLAG_ENVIRONMENT_KEY
+    )))
     .await;
     assert!(format!("{error}").contains("credential"), "{error}");
-    let error = load_invalid(&base_config(
-        "[[profiles]]\nname = \"default\"\nprovider = \"external-spec\"\ncommand = \"/usr/bin/docker\"\nrun_args = [\"run\", \"--environment-key=ma_env_secret\"]\ninspect_args = [\"inspect\", \"{provider_ref}\"]\nremove_args = [\"rm\", \"{provider_ref}\"]\n",
-    ))
+    let error = load_invalid(&base_config(&format!(
+        "[[profiles]]\nname = \"default\"\nprovider = \"external-spec\"\ncommand = \"/usr/bin/docker\"\nrun_args = [\"run\", \"{}=ma_env_secret\"]\ninspect_args = [\"inspect\", \"{{provider_ref}}\"]\nremove_args = [\"rm\", \"{{provider_ref}}\"]\n",
+        ma_domain::worker_contract::WORKER_FLAG_ENVIRONMENT_KEY
+    )))
     .await;
     assert!(format!("{error}").contains("credential"), "{error}");
 }

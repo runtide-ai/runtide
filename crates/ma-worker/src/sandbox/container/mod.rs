@@ -56,6 +56,7 @@ use super::contract::{
 };
 use super::egress::{CredentialBinding, EgressCredentialStore, EgressProxyIdentity};
 use super::local::LocalSandbox;
+use super::mounts::{copy_read_only_tree, prepare_private_dir, remove_directory_if_exists};
 use super::proxy_process::SessionProxyHandle;
 use super::session::{SessionContainerLabels, SessionLifecyclePolicy};
 use session::SessionContainerManager;
@@ -65,10 +66,7 @@ pub(crate) use spec::{
     validate_container_memory_mb, validate_container_pids_limit, validate_container_runtime,
 };
 
-use mounts::{
-    copy_read_only_tree, prepare_private_dir, read_only_mirror_root, remove_directory_if_exists,
-    sandbox_runtime_user,
-};
+use mounts::{read_only_mirror_root, sandbox_runtime_user};
 
 /// Default container CPU limit in cores.
 pub const DEFAULT_CONTAINER_CPUS: f64 = 1.0;

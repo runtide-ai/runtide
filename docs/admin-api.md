@@ -273,9 +273,11 @@ paths, and `DELETE`, `transfer`, and `claim` behave as on any other owned resour
 already revoked grant stays idempotent and keeps the first revocation metadata.
 
 Environment keys and claim-bound session tokens are capability credentials and cannot use any
-sharing, transfer, or claim route: they receive `403 permission_error` with the message
-`credential is not allowed on this route` and no resource-specific detail, whether or not the target
-resource exists.
+sharing, transfer, or claim route: they receive `403 permission_error` with no resource-specific
+detail, whether or not the target resource exists. The message depends on how the rejected
+capability credential is presented: an `x-api-key` credential receives `credential is not allowed
+on this route`, a Bearer environment key receives `environment key cannot access this route`, and
+a Bearer session token receives `session token cannot access this route`.
 
 Grant revocation or member removal applies to the next HTTP request, SSE reconnect or newly built
 stream, and list/get results. An already open authenticated SSE stream is not proactively closed
@@ -317,10 +319,11 @@ attempt:
 }
 ```
 
-- `tools` contains only enabled built-in (`agent_toolset_20260401`) and `custom` tools, sorted by
-  name, with `kind` `builtin` or `custom`. Disabled tools and permission policies are not exposed,
-  and coordinator delegation tool names classify as `builtin`. MCP tools are discovered at runtime
-  and appear only through `latest_manifest.tool_count`.
+- `tools` contains only enabled built-in (`agent_toolset_20260401`), multiagent orchestration
+  (`list_agents`, `send_to_agent`, and—when `inline_agents` is enabled—`spawn_inline_agent`), and
+  `custom` tools, sorted by name, with `kind` `builtin` or `custom`. Disabled tools and permission
+  policies are not exposed, and active multiagent orchestration tools classify as `builtin`. MCP
+  tools are discovered at runtime and appear only through `latest_manifest.tool_count`.
 - `mcp_servers` is the deduplicated, name-sorted list of MCP servers declared in the snapshot's
   `mcp_servers`.
 - `latest_manifest` is `null` when the session has no `harness_model_attempts` row. Otherwise it is
@@ -360,7 +363,7 @@ Credential and role checks happen before the handler:
 | Route family | Required scope | Required role permission |
 | --- | --- | --- |
 | `GET /v1/runtide/admin/audit_log` | `workspace_admin` | `AuditRead` (`admin` or `owner`) |
-| `/v1/runtide/admin/principals*` | `workspace_admin` | `PrincipalManage` for list/create/disable/principal API keys; `RoleManage` for role list/grant/revoke; `AssignOwner` to grant or revoke `owner`, create an owner principal, mint an owner key, or disable an owner |
+| `/v1/runtide/admin/principals*` | `workspace_admin` | `PrincipalManage` for list/create/disable/principal API keys and role list; `RoleManage` for role grant/revoke; `AssignOwner` to grant or revoke `owner`, create an owner principal, mint an owner key, revoke an owner-principal key, or disable an owner |
 | `/v1/runtide/admin/members*` | `workspace_admin` | `WorkspaceAdmin` for list; `PrincipalManage` plus the owner/admin role matrix for removal |
 | `/v1/runtide/admin/invitations*` | `workspace_admin` | `WorkspaceAdmin`; invitation creation/revocation follows the owner/admin matrix |
 | `POST /v1/runtide/admin/workspaces/archive` | `workspace_admin` | `AssignOwner` (owner only; repeated archive is denied by the archived gate) |
@@ -455,7 +458,7 @@ All paths below are relative to `/v1/runtide/admin`.
 | `GET /members` | — | none | `{"data": [workspace_member, ...]}` |
 | `DELETE /members/{principal_id}` | — | none | removed `workspace_member` |
 | `GET /invitations` | — | none | `{"data": [invitation, ...]}` |
-| `POST /invitations` | `{"role": "owner"\|"admin"\|"developer"}` | none | issued `invitation` (includes plaintext `token` once) |
+| `POST /invitations` | `{"role": "owner"\|"admin"\|"developer"}` | none | issued `invitation` summary (includes plaintext `token` once) |
 | `DELETE /invitations/{invitation_id}` | — | none | revoked `invitation` |
 | `GET /limits` | — | none | `workspace_limits` |
 | `PUT /limits` | limits replace body | none | `workspace_limits` |
@@ -512,6 +515,8 @@ The body is optional (an empty body means `{}`).
 - `admin: true` adds `workspace_admin` only when `scopes` is omitted.
 - Principal-scoped keys must not exceed the owning principal's role. Owner-principal keys, and
   creating an owner principal, additionally require the owner-only `AssignOwner` permission.
+  Revoking a key bound to an owner principal also requires `AssignOwner`; an admin without it
+  receives `403 permission_error`.
 - The issued response contains the plaintext `key` once; list and revoke responses only expose
   `key_prefix`.
 
@@ -779,7 +784,9 @@ members; admins may remove developer members only; developer/viewer credentials 
 `details.error_code = "owner_role_immutable"`. Removal disables the human principal, sets
 `removed_at` on the membership, revokes principal-bound Workspace API keys, and invalidates pending
 invitations created by that member; shared Workspace API keys remain valid until revoked by an
-operator. The removed response carries the same fields with `"status": "removed"` and `"removed_at"`.
+operator. The removed response carries `type`, `user_id`, `principal_id`, `roles`,
+`"status": "removed"`, and `removed_at`; it omits `display_name`, `email`, `created_at`, and
+`joined_at`.
 
 #### `GET /invitations`, `POST /invitations`, and `DELETE /invitations/{invitation_id}`
 
@@ -800,10 +807,13 @@ computed `status` (`pending` or `expired`) and never returns token material:
 }
 ```
 
-`POST /invitations` accepts `{"role": "owner"|"admin"|"developer"}` and returns the invitation plus
-one-time plaintext `token` (`Cache-Control: no-store`); only its SHA-256 hash is stored, it expires
-after 7 days, and it is single-use. An owner may invite admin/developer once an active human owner
-exists; an admin may invite developer only; while zero active human owners exist only owner
+`POST /invitations` accepts `{"role": "owner"|"admin"|"developer"}` and returns an invitation
+summary containing `type`, `id`, `workspace_id`, `role`, `expires_at`, `created_at`, and the
+one-time plaintext `token` (`Cache-Control: no-store`); only the token's SHA-256 hash is stored, it
+expires after 7 days, and it is single-use. The `created_by_display_name`, `status`, and
+`revoked_at` fields appear on list and revoke responses, not on creation. An owner may invite
+admin/developer once an active human owner exists; an admin may invite developer only; while zero
+active human owners exist only owner
 bootstrap invitations are allowed (`owner_bootstrap_required` for non-owner creation), and once a
 human owner exists owner invitations return `owner_invitation_not_allowed`. Invitation creation is
 secret issuance and rejects `Idempotency-Key` with
@@ -906,7 +916,10 @@ membership validation.
 }
 ```
 
-The legacy completion sentinel session (`sys:v1/complete`) appears as its own `by_session` row.
+`by_session` returns at most the 100 highest-cost sessions in the window, ordered by `cost_micros`
+descending then `session_id` ascending. `totals`, `by_model`, and `by_day` are not truncated and
+aggregate every ledger row in the window. The legacy completion sentinel session
+(`sys:v1/complete`) appears as its own `by_session` row.
 
 #### Harnesses
 

@@ -3,6 +3,7 @@
 //! Work polling, launch presence attribution, and claim issuance.
 
 use base64::Engine;
+use ma_domain::WorkState;
 use sqlx::PgConnection;
 use time::OffsetDateTime;
 
@@ -13,6 +14,9 @@ use crate::worker_launch::{WorkerPollAttribution, sanitize_worker_label};
 use crate::{Store, StoreError};
 
 fn poll_work_sql() -> String {
+    let queued = WorkState::Queued.as_str();
+    let starting = WorkState::Starting.as_str();
+    let active = WorkState::Active.as_str();
     format!(
         "WITH launch AS ( \
              SELECT k.launch_request_id FROM environment_keys k \
@@ -72,7 +76,7 @@ fn poll_work_sql() -> String {
              RETURNING l.id \
          ), claim AS ( \
              UPDATE environment_work SET \
-                 state = 'queued', \
+                 state = '{queued}', \
                  claim_generation = claim_generation + 1, \
                  claim_worker_id = $3, \
                  claimed_at = $4, \
@@ -85,18 +89,18 @@ fn poll_work_sql() -> String {
              WHERE workspace_id = $1 AND environment_id = $2 \
                AND id = ( \
                  SELECT id FROM environment_work \
-                 WHERE workspace_id = $1 AND environment_id = $2 \
-                   AND state IN ('queued', 'starting', 'active') \
-                   AND ( \
-                     (state = 'queued' AND (claimed_at IS NULL OR claimed_at <= $6)) \
-                     OR {HEARTBEAT_PREDICATE} \
-                   ) \
+                  WHERE workspace_id = $1 AND environment_id = $2 \
+                    AND state IN ('{queued}', '{starting}', '{active}') \
+                    AND ( \
+                      (state = '{queued}' AND (claimed_at IS NULL OR claimed_at <= $6)) \
+                      OR {HEARTBEAT_PREDICATE} \
+                    ) \
                  ORDER BY COALESCE(claimed_at, created_at) ASC, created_at ASC, id ASC \
                  LIMIT 1 \
                  FOR UPDATE SKIP LOCKED \
                ) \
                AND ( \
-                 (state = 'queued' AND (claimed_at IS NULL OR claimed_at <= $6)) \
+                 (state = '{queued}' AND (claimed_at IS NULL OR claimed_at <= $6)) \
                  OR {HEARTBEAT_PREDICATE} \
                ) \
              RETURNING {WORK_COLUMNS} \

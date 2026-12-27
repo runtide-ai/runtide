@@ -2,6 +2,7 @@
 
 //! Work admission, polling, claim issuance, and acknowledgement.
 
+use ma_domain::{SessionStatus, WorkState};
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 
@@ -82,10 +83,13 @@ impl Store {
         let Some((archived_at, status)) = session else {
             return Ok(());
         };
-        if archived_at.is_some() || status == "terminated" {
+        if archived_at.is_some() || status == SessionStatus::Terminated.as_str() {
             return Ok(());
         }
         let work_id = format!("work_{}", uuid::Uuid::now_v7().simple());
+        let queued = WorkState::Queued.as_str();
+        let starting = WorkState::Starting.as_str();
+        let active = WorkState::Active.as_str();
         let insert_sql = format!(
             "WITH inserted AS ( \
                  INSERT INTO environment_work \
@@ -94,7 +98,7 @@ impl Store {
                  WHERE NOT EXISTS ( \
                      SELECT 1 FROM environment_work \
                      WHERE workspace_id = $2 AND data_type = 'session' AND data_id = $4 \
-                       AND (state IN ('queued', 'starting', 'active') \
+                       AND (state IN ('{queued}', '{starting}', '{active}') \
                             OR ({STOPPING_ACTIVE_PREDICATE})) \
                  ) \
                  ON CONFLICT DO NOTHING \
@@ -143,7 +147,7 @@ impl Store {
             return Ok(None);
         };
         if archived_at.is_some()
-            || status == "terminated"
+            || status == SessionStatus::Terminated.as_str()
             || session_environment_id != environment_id
         {
             tx.commit().await?;
@@ -165,10 +169,13 @@ impl Store {
             tx.commit().await?;
             return Ok(None);
         }
+        let queued = WorkState::Queued.as_str();
+        let starting = WorkState::Starting.as_str();
+        let active = WorkState::Active.as_str();
         let existing = sqlx::query_as::<_, EnvironmentWorkRow>(&format!(
             "SELECT {WORK_COLUMNS} FROM environment_work \
              WHERE workspace_id = $1 AND data_type = 'session' AND data_id = $2 \
-               AND state IN ('queued', 'starting', 'active') FOR UPDATE"
+               AND state IN ('{queued}', '{starting}', '{active}') FOR UPDATE"
         ))
         .bind(workspace_id)
         .bind(session_id)
@@ -211,7 +218,7 @@ impl Store {
             let existing = sqlx::query_as::<_, EnvironmentWorkRow>(&format!(
                 "SELECT {WORK_COLUMNS} FROM environment_work \
                  WHERE workspace_id = $1 AND data_type = 'session' AND data_id = $2 \
-                   AND state IN ('queued', 'starting', 'active') FOR UPDATE"
+                   AND state IN ('{queued}', '{starting}', '{active}') FOR UPDATE"
             ))
             .bind(workspace_id)
             .bind(session_id)
@@ -268,10 +275,11 @@ impl Store {
                 "work is not a claimed item".to_owned(),
             ));
         }
-        if row.state == "queued" {
+        let starting = WorkState::Starting.as_str();
+        if row.state == WorkState::Queued.as_str() {
             let updated = sqlx::query_as::<_, EnvironmentWorkRow>(&format!(
                 "UPDATE environment_work \
-                 SET state = 'starting', acknowledged_at = $4, \
+                 SET state = '{starting}', acknowledged_at = $4, \
                      revision = revision + 1, updated_at = $4 \
                  WHERE workspace_id = $1 AND environment_id = $2 AND id = $3 \
                  RETURNING {WORK_COLUMNS}"
@@ -285,7 +293,11 @@ impl Store {
             tx.commit().await?;
             return Ok(updated);
         }
-        if matches!(row.state.as_str(), "starting" | "active") && row.acknowledged_at.is_some() {
+        if matches!(
+            WorkState::parse(&row.state),
+            Some(WorkState::Starting | WorkState::Active)
+        ) && row.acknowledged_at.is_some()
+        {
             tx.commit().await?;
             return Ok(row);
         }

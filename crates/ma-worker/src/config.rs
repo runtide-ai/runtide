@@ -4,12 +4,18 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
-use url::{Host, Url};
+use url::Url;
+
+use ma_domain::worker_contract::{
+    WORKER_ENV_DEPLOYMENT_PROFILE as ENV_DEPLOYMENT_PROFILE,
+    WORKER_ENV_SANDBOX_PROVIDER as ENV_SANDBOX_PROVIDER,
+};
+
+pub use ma_domain::worker_contract::{DeploymentProfile, SandboxProvider};
 
 use crate::probe::parse_probe_addr;
 mod attachment;
@@ -26,9 +32,8 @@ use crate::sandbox::{
     DEFAULT_SESSION_IDLE_TIMEOUT, EgressConfig, KubernetesWorkVolume, MAX_LABEL_VALUE_LENGTH,
     MAX_TOOL_TIMEOUT_MS, SandboxEgressMode, SessionLifecyclePolicy,
 };
+use validation::{SchemeVerdict, UrlPart, classify_scheme, first_disallowed_url_part};
 
-const ENV_DEPLOYMENT_PROFILE: &str = "MA_DEPLOYMENT_PROFILE";
-const ENV_SANDBOX_PROVIDER: &str = "MA_SANDBOX_PROVIDER";
 const ENV_WORKER_ID: &str = "MA_WORKER_ID";
 const ENV_CONCURRENCY: &str = "MA_WORKER_CONCURRENCY";
 const ENV_MAX_ATTACHMENTS: &str = "MA_WORKER_MAX_ATTACHMENTS";
@@ -83,90 +88,6 @@ pub fn log_format_from_env() -> Result<LogFormat, ConfigError> {
     match std::env::var(ENV_LOG_FORMAT).ok().as_deref().map(str::trim) {
         None | Some("") => Ok(LogFormat::Text),
         Some(value) => LogFormat::parse(value),
-    }
-}
-
-/// Deployment profile controlling sandbox admission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DeploymentProfile {
-    /// Production profile; refuses the local sandbox provider.
-    #[default]
-    Production,
-    /// Development profile; allows the local sandbox provider.
-    Development,
-}
-
-impl DeploymentProfile {
-    /// Parses a deployment profile value.
-    pub fn parse(value: &str) -> Result<Self, ConfigError> {
-        match value {
-            "production" => Ok(Self::Production),
-            "development" => Ok(Self::Development),
-            other => Err(ConfigError::Invalid(format!(
-                "invalid {ENV_DEPLOYMENT_PROFILE} value {other:?}: expected production or development"
-            ))),
-        }
-    }
-
-    /// Returns the configuration spelling of this profile.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Production => "production",
-            Self::Development => "development",
-        }
-    }
-}
-
-impl FromStr for DeploymentProfile {
-    type Err = ConfigError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::parse(value)
-    }
-}
-
-/// Sandbox provider selected for worker execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SandboxProvider {
-    /// Local subprocess sandbox; allowed only in the development profile.
-    #[default]
-    Local,
-    /// Container sandbox using `docker`/`podman` per command; allowed in production.
-    Container,
-    /// Kubernetes Pod sandbox provider; allowed in production (ADR 0043).
-    Kubernetes,
-}
-
-impl SandboxProvider {
-    /// Parses a sandbox provider value.
-    pub fn parse(value: &str) -> Result<Self, ConfigError> {
-        match value {
-            "local" => Ok(Self::Local),
-            "container" => Ok(Self::Container),
-            "kubernetes" => Ok(Self::Kubernetes),
-            other => Err(ConfigError::Invalid(format!(
-                "invalid {ENV_SANDBOX_PROVIDER} value {other:?}: expected local, container, or kubernetes"
-            ))),
-        }
-    }
-
-    /// Returns the configuration spelling of this sandbox provider.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Local => "local",
-            Self::Container => "container",
-            Self::Kubernetes => "kubernetes",
-        }
-    }
-}
-
-impl FromStr for SandboxProvider {
-    type Err = ConfigError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::parse(value)
     }
 }
 
@@ -426,21 +347,23 @@ impl WorkerConfig {
         }
     }
 
-    /// Applies deployment profile and sandbox provider values from the process environment.
-    #[allow(clippy::disallowed_methods)] // typed config boundary: reads MA_DEPLOYMENT_PROFILE, MA_SANDBOX_*, and worker env vars
-    pub fn apply_env(&mut self) -> Result<(), ConfigError> {
-        self.apply_env_source(|name| std::env::var(name).ok())
-    }
-
     pub(crate) fn apply_env_source<F>(&mut self, lookup: F) -> Result<(), ConfigError>
     where
         F: Fn(&str) -> Option<String>,
     {
         if let Some(value) = lookup(ENV_DEPLOYMENT_PROFILE) {
-            self.deployment_profile = DeploymentProfile::parse(&value)?;
+            self.deployment_profile = DeploymentProfile::parse(&value).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "invalid {ENV_DEPLOYMENT_PROFILE} value {value:?}: expected production or development"
+                ))
+            })?;
         }
         if let Some(value) = lookup(ENV_SANDBOX_PROVIDER) {
-            self.sandbox_provider = SandboxProvider::parse(&value)?;
+            self.sandbox_provider = SandboxProvider::parse(&value).ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "invalid {ENV_SANDBOX_PROVIDER} value {value:?}: expected local, container, or kubernetes"
+                ))
+            })?;
         }
         if let Some(value) = lookup(ENV_WORKER_ID) {
             let trimmed = value.trim();
@@ -515,51 +438,22 @@ fn validate_base_url(raw: &str, profile: DeploymentProfile) -> Result<(), Config
     }
     let parsed = Url::parse(raw)
         .map_err(|_| ConfigError::Invalid("base_url must be a valid URL".to_owned()))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(ConfigError::Invalid(
-            "base_url must not contain credentials".to_owned(),
-        ));
-    }
-    if parsed.query().is_some() {
-        return Err(ConfigError::Invalid(
-            "base_url must not contain a query string".to_owned(),
-        ));
-    }
-    if parsed.fragment().is_some() {
-        return Err(ConfigError::Invalid(
-            "base_url must not contain a fragment".to_owned(),
-        ));
-    }
-    let loopback = matches!(
-        parsed.host(),
-        Some(Host::Domain(domain)) if domain.eq_ignore_ascii_case("localhost")
-    ) || matches!(
-        parsed.host(),
-        Some(Host::Ipv4(ip)) if ip.is_loopback()
-    ) || matches!(
-        parsed.host(),
-        Some(Host::Ipv6(ip)) if ip.is_loopback()
-    );
-    match parsed.scheme() {
-        "https" => Ok(()),
-        "http" => {
-            if profile == DeploymentProfile::Production {
-                return Err(ConfigError::Invalid(
-                    "base_url must use https in the production deployment profile".to_owned(),
-                ));
+    let rejection = match first_disallowed_url_part(&parsed) {
+        Some(UrlPart::Credentials) => "must not contain credentials",
+        Some(UrlPart::Query) => "must not contain a query string",
+        Some(UrlPart::Fragment) => "must not contain a fragment",
+        None => match classify_scheme(&parsed, profile) {
+            SchemeVerdict::Accepted => return Ok(()),
+            SchemeVerdict::PlaintextInProduction => {
+                "must use https in the production deployment profile"
             }
-            if !loopback {
-                return Err(ConfigError::Invalid(
-                    "base_url may use http only for localhost in the development deployment profile"
-                        .to_owned(),
-                ));
+            SchemeVerdict::PlaintextOffLoopback => {
+                "may use http only for localhost in the development deployment profile"
             }
-            Ok(())
-        }
-        _ => Err(ConfigError::Invalid(
-            "base_url must use http or https".to_owned(),
-        )),
-    }
+            SchemeVerdict::Unsupported => "must use http or https",
+        },
+    };
+    Err(ConfigError::Invalid(format!("base_url {rejection}")))
 }
 
 #[cfg(test)]

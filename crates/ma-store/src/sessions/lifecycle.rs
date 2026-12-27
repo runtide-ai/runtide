@@ -124,18 +124,12 @@ impl Store {
         let agent_snapshot = resolved.snapshot;
         let harness_id = resolved.harness_id;
         let harness_version = resolved.harness_version;
-        if let Some(agents) = agent_snapshot
-            .get("multiagent")
-            .and_then(|value| value.get("agents"))
-            .and_then(Value::as_array)
-        {
-            validate_multiagent(&harness_id, harness_version, &agent_snapshot)
-                .map_err(StoreError::Invalid)?;
-            for member in agents {
-                validate_multiagent(&harness_id, harness_version, member)
-                    .map_err(StoreError::Invalid)?;
-            }
-        }
+        super::snapshot::validate_multiagent_admission(
+            &harness_id,
+            harness_version,
+            &agent_snapshot,
+            validate_multiagent,
+        )?;
         let environment: Option<Option<OffsetDateTime>> = sqlx::query_scalar(
             "SELECT archived_at FROM environments \
              WHERE workspace_id = $1 AND id = $2 FOR SHARE",
@@ -556,7 +550,7 @@ impl Store {
             workspace_id,
             session_id,
             &SessionStatusWrite {
-                status,
+                status: next_status.as_str(),
                 stop_reason: stop.as_ref(),
                 usage: None,
                 outcome_evaluations: None,

@@ -11,8 +11,10 @@ use time::OffsetDateTime;
 
 use super::projection::{is_primary_visible, project_event_payload};
 use super::routing::{resolve_user_events_tx, wake_threads_on_events_tx};
+use super::threads::load_primary_thread_id;
 use super::{EVENT_COLUMNS, NewSessionEvent, SessionEventRow, StoreError};
 use crate::Store;
+use crate::pagination::push_created_at_bounds;
 use crate::work::SessionFence;
 
 impl Store {
@@ -54,14 +56,8 @@ impl Store {
         }
     }
 
-    fn same_event_payload(existing: &SessionEventRow, event: &NewSessionEvent) -> bool {
-        existing.event_type == event.event_type
-            && Self::normalized_payloads_equal(&existing.data, &event.payload)
-    }
-
-    fn same_new_event_payload(left: &NewSessionEvent, right: &NewSessionEvent) -> bool {
-        left.event_type == right.event_type
-            && Self::normalized_payloads_equal(&left.payload, &right.payload)
+    fn same_event(left_type: &str, left_data: &Value, right: &NewSessionEvent) -> bool {
+        left_type == right.event_type && Self::normalized_payloads_equal(left_data, &right.payload)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -119,7 +115,7 @@ impl Store {
         };
         for event in events {
             if let Some(row) = existing.get(&event.id) {
-                if !Self::same_event_payload(row, event) {
+                if !Self::same_event(&row.event_type, &row.data, event) {
                     return Err(StoreError::Conflict(format!(
                         "event id {} already exists with different type or payload",
                         event.id
@@ -128,7 +124,7 @@ impl Store {
                 continue;
             }
             if let Some(first) = pending_by_id.get(event.id.as_str()) {
-                if !Self::same_new_event_payload(first, event) {
+                if !Self::same_event(&first.event_type, &first.payload, event) {
                     return Err(StoreError::Conflict(format!(
                         "event id {} already exists with different type or payload",
                         event.id
@@ -187,7 +183,7 @@ impl Store {
         let mut results: Vec<SessionEventRow> = Vec::new();
         if !pending.is_empty() {
             let mut builder = QueryBuilder::<Postgres>::new(
-                "INSERT INTO session_events \
+                "WITH inserted AS (INSERT INTO session_events \
                  (workspace_id, session_id, seq, id, thread_id, type, data, primary_visible) ",
             );
             builder.push_values(
@@ -203,7 +199,14 @@ impl Store {
                         .push_bind(*primary_visible);
                 },
             );
-            builder.push(format!(" RETURNING {EVENT_COLUMNS}"));
+            builder.push(format!(
+                " RETURNING {EVENT_COLUMNS}), \
+                 enqueued AS (INSERT INTO event_outbox \
+                 (workspace_id, session_id, event_id, event_seq, event_type) \
+                 SELECT workspace_id, session_id, id, seq, event_type FROM inserted ORDER BY seq ASC) \
+                 SELECT workspace_id, session_id, seq, id, thread_id, event_type, \
+                 data, primary_visible, created_at FROM inserted ORDER BY seq ASC"
+            ));
             results = builder
                 .build_query_as::<SessionEventRow>()
                 .fetch_all(&mut **tx)
@@ -213,11 +216,6 @@ impl Store {
                     "session event batch returned an unexpected row count".to_owned(),
                 )));
             }
-            // Sequences are assigned consecutively in pending order, so sorting
-            // restores request order without a lookup map.
-            results.sort_by_key(|row| row.seq);
-            crate::outbox::enqueue_event_outbox_batch_tx(tx, workspace_id, session_id, &results)
-                .await?;
         }
         Ok((results, new_count, new_actionable))
     }
@@ -264,27 +262,6 @@ impl Store {
             }
         }
         ordered
-    }
-
-    fn session_notification_payload(workspace_id: &str, session_id: &str) -> String {
-        serde_json::json!({
-            "workspace_id": workspace_id,
-            "session_id": session_id,
-        })
-        .to_string()
-    }
-
-    pub(crate) async fn notify_session(
-        tx: &mut Transaction<'_, Postgres>,
-        workspace_id: &str,
-        session_id: &str,
-    ) -> Result<(), StoreError> {
-        let payload = Self::session_notification_payload(workspace_id, session_id);
-        sqlx::query("SELECT pg_notify('session_events', $1)")
-            .bind(payload)
-            .execute(&mut **tx)
-            .await?;
-        Ok(())
     }
 
     /// Appends a batch of events atomically with the settle-only gate and event-ID dedupe.
@@ -356,8 +333,6 @@ impl Store {
         actor: &str,
         workspace_archived: bool,
     ) -> Result<Vec<SessionEventRow>, StoreError> {
-        // Locked projection: only the columns append_events reads are fetched,
-        // keeping agent_snapshot and other large fields off the wire.
         let row = sqlx::query(
             "SELECT environment_id, status, stop_reason, outcome_evaluations, revision, archived_at \
              FROM sessions WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
@@ -377,7 +352,7 @@ impl Store {
         if archived_at.is_some() {
             return Err(StoreError::Invalid("session is archived".to_owned()));
         }
-        if status == "terminated" {
+        if status == ma_domain::SessionStatus::Terminated.as_str() {
             return Err(StoreError::Conflict("session is terminated".to_owned()));
         }
         if let Some(expected) = expected_revision
@@ -385,8 +360,30 @@ impl Store {
         {
             return Err(StoreError::Conflict("session revision conflict".to_owned()));
         }
-        let existing_events =
-            Self::load_existing_events(tx, workspace_id, session_id, events).await?;
+        // Post-lock snapshot: primary thread, max sequence, and duplicate probe in one roundtrip
+        // (must run as a separate statement after FOR UPDATE so READ COMMITTED takes a fresh snapshot).
+        let event_ids: Vec<&str> = events.iter().map(|event| event.id.as_str()).collect();
+        let (primary, mut next_seq, has_existing) =
+            sqlx::query_as::<_, (Option<String>, i64, bool)>(
+                "SELECT \
+               (SELECT t.id FROM session_threads t \
+                WHERE t.workspace_id = $1 AND t.session_id = $2 AND t.parent_thread_id IS NULL \
+                ORDER BY t.created_at ASC, t.id ASC LIMIT 1), \
+               COALESCE((SELECT MAX(e.seq) FROM session_events e \
+                         WHERE e.workspace_id = $1 AND e.session_id = $2), 0), \
+               EXISTS(SELECT 1 FROM session_events e \
+                      WHERE e.workspace_id = $1 AND e.session_id = $2 AND e.id = ANY($3))",
+            )
+            .bind(workspace_id)
+            .bind(session_id)
+            .bind(&event_ids)
+            .fetch_one(&mut **tx)
+            .await?;
+        let existing_events = if has_existing {
+            Self::load_existing_events(tx, workspace_id, session_id, events).await?
+        } else {
+            HashMap::new()
+        };
         if workspace_archived
             && events.iter().any(|event| {
                 !existing_events.contains_key(&event.id)
@@ -401,7 +398,7 @@ impl Store {
                 "workspace is archived",
             ));
         }
-        if status == "idle"
+        if status == ma_domain::SessionStatus::Idle.as_str()
             && let Some(stop) = &stop_reason
         {
             let kind = stop.get("type").and_then(Value::as_str).unwrap_or("");
@@ -425,16 +422,6 @@ impl Store {
                 }
             }
         }
-        let (primary, mut next_seq) = sqlx::query_as::<_, (Option<String>, i64)>(
-            "SELECT \
-               (SELECT id FROM session_threads \
-                WHERE session_id = $1 AND parent_thread_id IS NULL \
-                ORDER BY created_at ASC, id ASC LIMIT 1), \
-               COALESCE((SELECT MAX(seq) FROM session_events WHERE session_id = $1), 0)",
-        )
-        .bind(session_id)
-        .fetch_one(&mut **tx)
-        .await?;
         let primary = primary.ok_or(StoreError::NotFound)?;
         let mut outcomes: Vec<Value> = match outcome_evaluations {
             Value::Array(items) => items,
@@ -471,38 +458,36 @@ impl Store {
                 &new_rows,
                 &status,
                 stop_reason.as_ref(),
+                workspace_archived,
             )
             .await?;
             if new_actionable {
                 Self::ensure_session_work_in_tx(tx, workspace_id, session_id, &environment_id)
                     .await?;
             }
-            let notification = Self::session_notification_payload(workspace_id, session_id);
+            let max_seq = new_rows.last().map(|row| row.seq);
+            let notification = crate::notifications::session_notification_payload(
+                workspace_id,
+                session_id,
+                max_seq,
+            );
+            let request_id = crate::audit::current_request_id();
             sqlx::query(
-                "WITH updated AS ( \
-                   UPDATE sessions SET outcome_evaluations = $3, \
-                     revision = revision + 1, updated_at = now() \
-                   WHERE workspace_id = $1 AND id = $2 \
-                   RETURNING id \
-                 ) \
+                "WITH updated AS (UPDATE sessions SET outcome_evaluations = $3, \
+                 revision = revision + 1, updated_at = now() \
+                 WHERE workspace_id = $1 AND id = $2 RETURNING id), \
+                 audited AS (INSERT INTO audit_log (workspace_id, actor, action, resource_type, \
+                 resource_id, outcome, request_id, details) \
+                 SELECT $1, $5, 'session.events.send', 'session', $2, 'success', $6, NULL FROM updated) \
                  SELECT pg_notify('session_events', $4) FROM updated",
             )
             .bind(workspace_id)
             .bind(session_id)
             .bind(Value::Array(outcomes))
             .bind(&notification)
+            .bind(actor)
+            .bind(&request_id)
             .execute(&mut **tx)
-            .await?;
-            self.append_audit(
-                tx,
-                workspace_id,
-                actor,
-                "session.events.send",
-                Some("session"),
-                Some(session_id),
-                "success",
-                None,
-            )
             .await?;
         }
         Ok(Self::ordered_event_rows_owned(
@@ -589,15 +574,7 @@ impl Store {
                 return Err(StoreError::NotFound);
             }
         }
-        let primary_thread: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM session_threads \
-             WHERE workspace_id = $1 AND session_id = $2 AND parent_thread_id IS NULL \
-             ORDER BY created_at ASC, id ASC LIMIT 1",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .fetch_optional(&mut *conn)
-        .await?;
+        let primary_thread = load_primary_thread_id(conn, workspace_id, session_id).await?;
         let primary_view = match (thread_id, primary_thread.as_deref()) {
             (None, _) => true,
             (Some(tid), Some(primary)) => tid == primary,
@@ -617,11 +594,11 @@ impl Store {
             builder.push_bind(thread_id);
         }
         if let Some(cursor) = after_seq {
-            if descending {
-                builder.push(" AND seq < ");
+            builder.push(if descending {
+                " AND seq < "
             } else {
-                builder.push(" AND seq > ");
-            }
+                " AND seq > "
+            });
             builder.push_bind(cursor);
         }
         if !types.is_empty() {
@@ -629,28 +606,19 @@ impl Store {
             builder.push_bind(types.to_vec());
             builder.push(")");
         }
-        if let Some(value) = created_gte {
-            builder.push(" AND created_at >= ");
-            builder.push_bind(value);
-        }
-        if let Some(value) = created_gt {
-            builder.push(" AND created_at > ");
-            builder.push_bind(value);
-        }
-        if let Some(value) = created_lte {
-            builder.push(" AND created_at <= ");
-            builder.push_bind(value);
-        }
-        if let Some(value) = created_lt {
-            builder.push(" AND created_at < ");
-            builder.push_bind(value);
-        }
-        if descending {
-            builder.push(" ORDER BY seq DESC");
+        push_created_at_bounds(
+            &mut builder,
+            "created_at",
+            created_gte,
+            created_gt,
+            created_lte,
+            created_lt,
+        );
+        builder.push(if descending {
+            " ORDER BY seq DESC LIMIT "
         } else {
-            builder.push(" ORDER BY seq ASC");
-        }
-        builder.push(" LIMIT ");
+            " ORDER BY seq ASC LIMIT "
+        });
         builder.push_bind(limit);
         let mut rows = builder
             .build_query_as::<SessionEventRow>()

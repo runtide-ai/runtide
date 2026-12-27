@@ -2,7 +2,6 @@
 
 //! Streamable HTTP MCP client and server URL safety checks.
 
-use ma_tls::ensure_crypto_provider;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -164,77 +163,21 @@ pub fn validate_outbound_url(
     production: bool,
     allowed_hosts: &[String],
 ) -> Result<Url, McpError> {
-    let parsed = Url::parse(raw_url)
-        .map_err(|error| McpError::permanent_connection(format!("invalid {subject}: {error}")))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(McpError::permanent_connection(format!(
-            "{subject} must use http or https"
-        )));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(McpError::permanent_connection(format!(
-            "{subject} must not contain embedded credentials"
-        )));
-    }
-    if parsed.fragment().is_some() {
-        return Err(McpError::permanent_connection(format!(
-            "{subject} must not contain a fragment"
-        )));
-    }
-    if production && parsed.scheme() != "https" {
-        return Err(McpError::permanent_connection(format!(
-            "{subject} must use https in production"
-        )));
-    }
-    let host = normalized_host(
-        parsed
-            .host_str()
-            .ok_or_else(|| McpError::permanent_connection(format!("{subject} has no host")))?,
-    );
-    if production && is_private_or_local_host(&host) && !host_allowlisted(&host, allowed_hosts) {
-        return Err(McpError::permanent_connection(format!(
-            "{subject} targets a private or local host without an allowlist entry"
-        )));
-    }
-    Ok(parsed)
+    crate::outbound::validate_outbound_url(raw_url, subject, production, allowed_hosts)
+        .map_err(map_outbound_error)
 }
 
 /// Returns whether `ip` is a globally routable unicast address.
 #[must_use]
 pub fn is_public_ip(ip: IpAddr) -> bool {
-    is_global_ip(ip)
+    crate::outbound::is_public_ip(ip)
 }
 
-/// Lowercases a host and trims trailing DNS root dots and IPv6 brackets.
-fn normalized_host(host: &str) -> String {
-    let host = host.trim().to_ascii_lowercase();
-    let host = host
-        .strip_prefix('[')
-        .and_then(|value| value.strip_suffix(']'))
-        .unwrap_or(&host);
-    host.trim_end_matches('.').to_owned()
-}
-
-fn host_allowlisted(host: &str, allowed_hosts: &[String]) -> bool {
-    let host = normalized_host(host);
-    allowed_hosts
-        .iter()
-        .any(|allowed| normalized_host(allowed.trim()) == host)
-}
-
-fn is_private_or_local_host(host: &str) -> bool {
-    let host = normalized_host(host);
-    if host == "localhost" || host.ends_with(".localhost") || host == "localhost.localdomain" {
-        return true;
+fn map_outbound_error(error: crate::outbound::OutboundError) -> McpError {
+    match error.kind {
+        crate::outbound::OutboundErrorKind::Policy => McpError::permanent_connection(error.message),
+        crate::outbound::OutboundErrorKind::Resolution => McpError::connection(error.message),
     }
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return !is_global_ip(ip);
-    }
-    false
-}
-
-fn is_global_ip(ip: IpAddr) -> bool {
-    ma_domain::net::is_global_ip(ip)
 }
 
 fn map_initialize_error(error: rmcp::service::ClientInitializeError) -> McpError {
@@ -271,46 +214,9 @@ pub async fn resolve_outbound_addrs(
     allowed_hosts: &[String],
     timeout: Duration,
 ) -> Result<(Vec<SocketAddr>, Option<String>), McpError> {
-    let raw_host = parsed
-        .host_str()
-        .ok_or_else(|| McpError::permanent_connection(format!("{subject} has no host")))?;
-    let host = normalized_host(raw_host);
-    let port = parsed
-        .port_or_known_default()
-        .ok_or_else(|| McpError::permanent_connection(format!("{subject} has no port")))?;
-    let address = if let Ok(ip) = host.parse::<IpAddr>() {
-        vec![SocketAddr::new(ip, port)]
-    } else {
-        let resolved =
-            tokio::time::timeout(timeout, tokio::net::lookup_host((host.as_str(), port)))
-                .await
-                .map_err(|_| McpError::connection(format!("{subject} host resolution timed out")))?
-                .map_err(|_| {
-                    McpError::connection(format!("{subject} host could not be resolved"))
-                })?;
-        let addrs: Vec<SocketAddr> = resolved.collect();
-        if addrs.is_empty() {
-            return Err(McpError::connection(format!(
-                "{subject} host resolved to no addresses"
-            )));
-        }
-        addrs
-    };
-    if production
-        && !host_allowlisted(&host, allowed_hosts)
-        && address.iter().any(|addr| !is_global_ip(addr.ip()))
-    {
-        return Err(McpError::permanent_connection(format!(
-            "{subject} host resolves to a non-global address without an allowlist entry"
-        )));
-    }
-    let is_literal_ip = host.parse::<IpAddr>().is_ok();
-    let override_host = if is_literal_ip {
-        None
-    } else {
-        Some(raw_host.to_ascii_lowercase())
-    };
-    Ok((address, override_host))
+    crate::outbound::resolve_outbound_addrs(parsed, subject, production, allowed_hosts, timeout)
+        .await
+        .map_err(map_outbound_error)
 }
 
 async fn connect(
@@ -320,7 +226,6 @@ async fn connect(
     production: bool,
     allowed_hosts: &[String],
 ) -> Result<rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>, McpError> {
-    ensure_crypto_provider();
     let parsed = validate_outbound_url(url, "MCP server URL", production, allowed_hosts)?;
     let (addrs, override_host) = resolve_outbound_addrs(
         &parsed,
@@ -334,15 +239,12 @@ async fn connect(
     if let Some(token) = bearer {
         config = config.auth_header(token);
     }
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(0);
-    if let Some(override_host) = override_host {
-        builder = builder.resolve_to_addrs(&override_host, &addrs);
-    }
-    let http = builder
-        .build()
-        .map_err(|_| McpError::permanent_connection("MCP HTTP client could not be configured"))?;
+    let http = crate::outbound::build_pinned_http_client(
+        override_host.as_deref(),
+        &addrs,
+        crate::outbound::PinnedClientTimeouts::default(),
+    )
+    .map_err(|_| McpError::permanent_connection("MCP HTTP client could not be configured"))?;
     let transport = StreamableHttpClientTransport::with_client(http, config);
     let client = tokio::time::timeout(timeout, ClientConfig::default().serve(transport))
         .await

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Verifies pinned SDK, CLI, and container-image versions match their manifests."""
+"""Verifies pinned SDK, CLI, container-image, and Rust toolchain versions match their manifests."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PINS = ROOT / "spec/pins.md"
 CI = ROOT / ".github/workflows/ci.yml"
+RELEASE = ROOT / ".github/workflows/release-binaries.yml"
+TOOLCHAIN = ROOT / "rust-toolchain.toml"
 
 ROW = re.compile(r"^\|\s*(.+?)\s*\|\s*`([^`]+)`\s*\|$")
 
@@ -121,6 +123,39 @@ def job_needs(ci_text: str, job: str) -> set[str]:
     if not needs_match:
         return set()
     return set(re.findall(r"-\s+(\S+)", needs_match.group(1)))
+
+
+def toolchain_channel() -> str:
+    text = TOOLCHAIN.read_text(encoding="utf-8")
+    section = re.search(r"^\[toolchain\]\n(.*?)(?=^\[|\Z)", text, re.MULTILINE | re.DOTALL)
+    if not section:
+        return "<missing>"
+    match = re.search(r'^\s*channel\s*=\s*"([^"]+)"\s*$', section.group(1), re.MULTILINE)
+    return match.group(1) if match else "<missing>"
+
+
+def workflow_toolchains(path: Path, text: str) -> list[tuple[str, str]]:
+    values: list[tuple[str, str]] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        match = re.match(r"^\s+toolchain:\s*(.+?)\s*$", line)
+        if match:
+            raw = match.group(1).split("#", 1)[0].strip().strip("\"'")
+            values.append((f"{path.relative_to(ROOT)}:{lineno}", raw))
+    return values
+
+
+def check_toolchains(errors: list[str]) -> None:
+    channel = toolchain_channel()
+    if channel == "<missing>":
+        errors.append("Rust toolchain: rust-toolchain.toml is missing a [toolchain] channel")
+        return
+    for workflow in [CI, RELEASE]:
+        text = workflow.read_text(encoding="utf-8")
+        location = str(workflow.relative_to(ROOT))
+        values = workflow_toolchains(workflow, text)
+        if "dtolnay/rust-toolchain@" in text and not values:
+            errors.append(f"Rust toolchain: {location} uses dtolnay/rust-toolchain without a pinned toolchain")
+        check_all(errors, "Rust toolchain", channel, values)
 
 
 def main() -> int:
@@ -246,12 +281,14 @@ def main() -> int:
         for ref in refs:
             check_all(errors, "MinIO image", minio_expected, [(str(path.relative_to(ROOT)), ref)])
 
+    check_toolchains(errors)
+
     if errors:
         for error in errors:
             print(error, file=sys.stderr)
         return 1
 
-    print("pinned SDK, CLI, and image versions verified against spec/pins.md")
+    print("pinned SDK, CLI, image, and Rust toolchain versions verified")
     return 0
 
 

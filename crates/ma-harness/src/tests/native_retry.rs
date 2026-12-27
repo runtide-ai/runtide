@@ -8,16 +8,16 @@
 //! The route and host doubles here are shared with [`super::native_failures`] and
 //! [`super::native_streaming`].
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::{StreamExt, future, stream};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::compaction::{snapshot, turn_at, user_event};
+use super::support::{OnEmpty, RouteIdentity, ScriptedReply, ScriptedRoute};
 use crate::StoredEvent;
 use crate::context::AttemptState;
 use crate::driver::{
@@ -30,192 +30,31 @@ use crate::local_runner::{
     AgentRunner, CancelToken, InMemoryHost, RunOutcome, ToolExecutionResult, ToolExecutor,
     UsageKind,
 };
-use crate::model::{
-    FinishDetails, FinishEvent, FinishReason, ModelEventStream, ModelStreamEvent, ModelUsage,
-    ReasoningDeltaEvent, ReasoningEndEvent, ReasoningStartEvent, TextDeltaEvent, TextEndEvent,
-    TextStartEvent, ToolInputErrorEvent,
-};
+use crate::model::ModelUsage;
 use crate::native::NativeHarnessDriver;
 use crate::provider::ToolCallOutput;
-use crate::provider::{ModelProviderRoute, ModelRequest, ProviderFailure};
+use crate::provider::{ModelProviderRoute, ProviderFailure};
 
 /// Backoff hint used by scripts that must reach the next attempt without slowing the suite.
 const IMMEDIATE_RETRY: Duration = Duration::from_millis(1);
 
-pub(super) enum Scripted {
-    /// Streams one text block, then a terminal finish event.
-    Text(&'static str),
-    /// Streams each entry as its own text block, then a terminal finish event.
-    Blocks(&'static [&'static str]),
-    /// Streams a reasoning block plus a text block, then a terminal finish event.
-    Reasoning {
-        reasoning: &'static str,
-        text: &'static str,
-    },
-    /// Streams a text block and ends the stream without any terminal finish event.
-    Truncated(&'static str),
-    /// Fails before the first stream event.
-    Fail(ProviderFailure),
-    /// Never returns from `stream`, standing in for a hung provider connection.
-    Hang,
-    /// Streams a text block, then never yields another event or the end of the stream.
-    Stall(&'static str),
-    /// Streams a malformed tool-call argument error for one tool call.
-    InvalidTool { name: String, raw: String },
-}
-
-impl Scripted {
-    fn events(&self) -> Vec<ModelStreamEvent> {
-        match self {
-            Scripted::Text(body) => text_blocks(&[body]),
-            Scripted::Blocks(bodies) => text_blocks(bodies),
-            Scripted::Truncated(body) => text_blocks(&[body]),
-            Scripted::Stall(body) => text_blocks(&[body]),
-            Scripted::Reasoning { reasoning, text } => {
-                let mut events = vec![
-                    ModelStreamEvent::ReasoningStart(ReasoningStartEvent {
-                        id: "r0".to_owned(),
-                        native: Some(json!({"signature": "sig-native-1"})),
-                    }),
-                    ModelStreamEvent::ReasoningDelta(ReasoningDeltaEvent {
-                        id: "r0".to_owned(),
-                        text: (*reasoning).to_owned(),
-                        native: None,
-                    }),
-                    ModelStreamEvent::ReasoningEnd(ReasoningEndEvent {
-                        id: "r0".to_owned(),
-                        text: None,
-                        native: None,
-                    }),
-                ];
-                events.extend(text_blocks(&[text]));
-                events
-            }
-            Scripted::InvalidTool { name, raw } => {
-                vec![ModelStreamEvent::ToolInputError(ToolInputErrorEvent {
-                    id: "call_invalid".to_owned(),
-                    name: name.clone(),
-                    namespace: None,
-                    raw: raw.clone(),
-                })]
-            }
-            Scripted::Fail(_) | Scripted::Hang => Vec::new(),
-        }
-    }
-}
-
-fn text_blocks(bodies: &[&'static str]) -> Vec<ModelStreamEvent> {
-    let mut events = Vec::with_capacity(bodies.len() * 3);
-    for (index, body) in bodies.iter().enumerate() {
-        let id = format!("b{index}");
-        events.push(ModelStreamEvent::TextStart(TextStartEvent {
-            id: id.clone(),
-            native: None,
-        }));
-        events.push(ModelStreamEvent::TextDelta(TextDeltaEvent {
-            id: id.clone(),
-            text: (*body).to_owned(),
-            native: None,
-        }));
-        events.push(ModelStreamEvent::TextEnd(TextEndEvent {
-            id,
-            text: None,
-            native: None,
-        }));
-    }
-    events
-}
-
-fn finish_event() -> ModelStreamEvent {
-    ModelStreamEvent::Finish(FinishEvent {
-        finish: FinishDetails::new(FinishReason::Stop),
-        usage: Some(ModelUsage {
+/// Builds the native-step mock route: `mock`/`mock://native-step` identity that fails
+/// once its queued replies drain.
+pub(super) fn scripted_route(steps: Vec<ScriptedReply>) -> Arc<ScriptedRoute> {
+    ScriptedRoute::with_identity(
+        RouteIdentity {
+            provider_id: "mock",
+            route: "mock://native-step",
+            wire_model: "mock-model",
+        },
+        OnEmpty::Fail("scripted route has no remaining steps"),
+        ModelUsage {
             input_tokens: Some(20),
             output_tokens: Some(5),
             ..Default::default()
-        }),
-        message: None,
-        native: None,
-    })
-}
-
-fn exhausted_route() -> ProviderFailure {
-    ProviderFailure {
-        message: "scripted route has no remaining steps".to_owned(),
-        retryable: false,
-        retry_after: None,
-        error_type: "model_request_failed_error".to_owned(),
-        context_overflow: false,
-    }
-}
-
-pub(super) struct ScriptedRoute {
-    steps: Mutex<VecDeque<Scripted>>,
-    calls: AtomicUsize,
-}
-
-impl ScriptedRoute {
-    pub(super) fn new(steps: Vec<Scripted>) -> Arc<Self> {
-        Arc::new(Self {
-            steps: Mutex::new(steps.into()),
-            calls: AtomicUsize::new(0),
-        })
-    }
-
-    pub(super) fn calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
-    }
-}
-
-#[async_trait]
-impl ModelProviderRoute for ScriptedRoute {
-    fn provider_id(&self) -> &str {
-        "mock"
-    }
-
-    fn route(&self) -> &str {
-        "mock://native-step"
-    }
-
-    fn wire_model(&self) -> &str {
-        "mock-model"
-    }
-
-    async fn stream(
-        &self,
-        _request: Arc<ModelRequest>,
-    ) -> Result<ModelEventStream, ProviderFailure> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        let step = self
-            .steps
-            .lock()
-            .expect("steps lock")
-            .pop_front()
-            .ok_or_else(exhausted_route)?;
-        match step {
-            Scripted::Fail(failure) => Err(failure),
-            Scripted::Truncated(body) => Ok(ModelEventStream::new(stream::iter(
-                text_blocks(&[body]).into_iter().map(Ok),
-            ))),
-            Scripted::Hang => {
-                future::pending::<()>().await;
-                unreachable!("a pending connection never resolves")
-            }
-            Scripted::Stall(body) => {
-                let items = text_blocks(&[body]).into_iter().map(Ok);
-                Ok(ModelEventStream::new(
-                    stream::iter(items).chain(stream::pending()),
-                ))
-            }
-            other => {
-                let mut events = other.events();
-                events.push(finish_event());
-                Ok(ModelEventStream::new(stream::iter(
-                    events.into_iter().map(Ok),
-                )))
-            }
-        }
-    }
+        },
+        steps,
+    )
 }
 
 /// [`InMemoryHost`] plus deterministic hooks. Interrupt and lease-loss signals the driver
@@ -457,9 +296,9 @@ pub(super) fn count_event(events: &[StoredEvent], event_type: &str) -> usize {
 
 #[tokio::test]
 async fn retryable_failure_records_retry_events_and_the_rescheduled_attempt_completes() {
-    let route = ScriptedRoute::new(vec![
-        Scripted::Fail(retryable_failure("upstream rate limit", IMMEDIATE_RETRY)),
-        Scripted::Text("recovered"),
+    let route = scripted_route(vec![
+        ScriptedReply::Fail(retryable_failure("upstream rate limit", IMMEDIATE_RETRY)),
+        ScriptedReply::text("recovered"),
     ]);
     let host = Arc::new(InMemoryHost::new(
         Arc::clone(&route) as Arc<dyn ModelProviderRoute>
@@ -550,9 +389,9 @@ async fn retryable_failure_records_retry_events_and_the_rescheduled_attempt_comp
 
 #[tokio::test]
 async fn retry_budget_exhaustion_reports_an_exhausted_step() {
-    let route = ScriptedRoute::new(vec![
-        Scripted::Fail(retryable_failure("upstream unavailable", IMMEDIATE_RETRY)),
-        Scripted::Fail(retryable_failure("upstream unavailable", IMMEDIATE_RETRY)),
+    let route = scripted_route(vec![
+        ScriptedReply::Fail(retryable_failure("upstream unavailable", IMMEDIATE_RETRY)),
+        ScriptedReply::Fail(retryable_failure("upstream unavailable", IMMEDIATE_RETRY)),
     ]);
     let host = HookedHost::new(Arc::clone(&route));
     let input = DriverStepInput {
@@ -587,7 +426,9 @@ async fn retry_budget_exhaustion_reports_an_exhausted_step() {
 
 #[tokio::test]
 async fn terminal_failure_records_no_retry_and_reports_the_attempt() {
-    let route = ScriptedRoute::new(vec![Scripted::Fail(terminal_failure("invalid api key"))]);
+    let route = scripted_route(vec![ScriptedReply::Fail(terminal_failure(
+        "invalid api key",
+    ))]);
     let host = HookedHost::new(Arc::clone(&route));
     let input = DriverStepInput {
         max_attempts: 3,
@@ -614,7 +455,7 @@ async fn terminal_failure_records_no_retry_and_reports_the_attempt() {
 
 #[tokio::test]
 async fn interrupt_during_retry_backoff_stops_before_the_next_attempt() {
-    let route = ScriptedRoute::new(vec![Scripted::Fail(retryable_failure(
+    let route = scripted_route(vec![ScriptedReply::Fail(retryable_failure(
         "upstream unavailable",
         Duration::from_millis(400),
     ))]);
@@ -656,10 +497,10 @@ async fn interrupt_during_retry_backoff_stops_before_the_next_attempt() {
 
 #[tokio::test]
 async fn context_overflow_retry_records_a_retrying_session_error() {
-    let route = ScriptedRoute::new(vec![
-        Scripted::Fail(overflow_failure()),
-        Scripted::Text("## Goal\nkeep going"),
-        Scripted::Text("recovered"),
+    let route = scripted_route(vec![
+        ScriptedReply::Fail(overflow_failure()),
+        ScriptedReply::text("## Goal\nkeep going"),
+        ScriptedReply::text("recovered"),
     ]);
     let host = HookedHost::new(Arc::clone(&route));
     let mut events = turn_at(0, "a", "first question", "noted");
@@ -698,7 +539,7 @@ async fn context_overflow_retry_records_a_retrying_session_error() {
 
 #[tokio::test]
 async fn pending_interrupt_aborts_an_attempt_while_resuming_from_requires_action() {
-    let route = ScriptedRoute::new(vec![Scripted::Text("answer to the pending action")]);
+    let route = scripted_route(vec![ScriptedReply::text("answer to the pending action")]);
     let host = HookedHost::new(Arc::clone(&route));
     host.cancel_token().cancel();
     let input = DriverStepInput {
@@ -726,7 +567,7 @@ async fn pending_interrupt_aborts_an_attempt_while_resuming_from_requires_action
 
 #[tokio::test]
 async fn pending_interrupt_aborts_the_attempt_when_not_resuming_from_requires_action() {
-    let route = ScriptedRoute::new(vec![Scripted::Text("answer")]);
+    let route = scripted_route(vec![ScriptedReply::text("answer")]);
     let host = HookedHost::new(Arc::clone(&route));
     host.cancel_token().cancel();
     let input = DriverStepInput {
@@ -757,12 +598,12 @@ async fn pending_interrupt_aborts_the_attempt_when_not_resuming_from_requires_ac
 
 #[tokio::test]
 async fn overflow_recovery_consumes_an_attempt_and_exhausts_retries() {
-    let route = ScriptedRoute::new(vec![
-        Scripted::Fail(overflow_failure()),
-        Scripted::Text("## Goal\nkeep going"),
-        Scripted::Fail(retryable_failure("upstream unavailable", IMMEDIATE_RETRY)),
-        Scripted::Fail(retryable_failure("upstream unavailable", IMMEDIATE_RETRY)),
-        Scripted::Text("should not run"),
+    let route = scripted_route(vec![
+        ScriptedReply::Fail(overflow_failure()),
+        ScriptedReply::text("## Goal\nkeep going"),
+        ScriptedReply::Fail(retryable_failure("upstream unavailable", IMMEDIATE_RETRY)),
+        ScriptedReply::Fail(retryable_failure("upstream unavailable", IMMEDIATE_RETRY)),
+        ScriptedReply::text("should not run"),
     ]);
     let host = HookedHost::new(Arc::clone(&route));
     let mut events = turn_at(0, "a", "first question", "noted");

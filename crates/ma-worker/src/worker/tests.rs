@@ -102,7 +102,9 @@ fn web_tools_and_delegation_are_ignored_by_worker_tool_dispatch() {
     for (id, name) in [
         ("sevt_fetch", "web_fetch"),
         ("sevt_search", "web_search"),
-        ("sevt_delegate", "delegate_to_agent"),
+        ("sevt_list", "list_agents"),
+        ("sevt_send", "send_to_agent"),
+        ("sevt_inline", "spawn_inline_agent"),
     ] {
         state.apply(&json!({
             "type": "agent.tool_use",

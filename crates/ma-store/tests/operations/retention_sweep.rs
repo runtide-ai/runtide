@@ -296,6 +296,66 @@ async fn retention_sweep_batch_limit_bounds_are_enforced() {
         if recent_kept != 1 {
             return Err("recent deleted-session sentinel was purged".to_owned());
         }
+
+        // Expired workspace rate windows are deleted oldest first within the
+        // same batch limit, keeping any window newer than one day.
+        for (marker, age_hours) in [(1_i32, 72_i32), (2, 48), (3, 1)] {
+            sqlx::query(
+                "INSERT INTO workspace_rate_windows \
+                 (workspace_id, window_start, request_count) \
+                 VALUES ($1, now() - make_interval(hours => $2::int), $3)",
+            )
+            .bind(&workspace_id)
+            .bind(age_hours)
+            .bind(marker)
+            .execute(store.pool())
+            .await
+            .map_err(|error| error.to_string())?;
+        }
+        let rate_sweep = store
+            .sweep_retention(1)
+            .await
+            .map_err(|error| error.to_string())?;
+        if rate_sweep.rate_windows_deleted != 1 {
+            return Err(format!(
+                "rate window deletion must cap at the batch limit: {rate_sweep:?}"
+            ));
+        }
+        let remaining_rate: Vec<i32> = sqlx::query_scalar(
+            "SELECT request_count FROM workspace_rate_windows \
+             WHERE workspace_id = $1 ORDER BY request_count ASC",
+        )
+        .bind(&workspace_id)
+        .fetch_all(store.pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if remaining_rate != [2, 3] {
+            return Err(format!(
+                "bounded rate window sweep must delete the oldest window first, got {remaining_rate:?}"
+            ));
+        }
+        let second_rate_sweep = store
+            .sweep_retention(100)
+            .await
+            .map_err(|error| error.to_string())?;
+        if second_rate_sweep.rate_windows_deleted != 1 {
+            return Err(format!(
+                "second rate window sweep must remove the remaining expired row: {second_rate_sweep:?}"
+            ));
+        }
+        let remaining_rate: Vec<i32> = sqlx::query_scalar(
+            "SELECT request_count FROM workspace_rate_windows \
+             WHERE workspace_id = $1 ORDER BY request_count ASC",
+        )
+        .bind(&workspace_id)
+        .fetch_all(store.pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if remaining_rate != [3] {
+            return Err(format!(
+                "recent rate window must survive the sweep, got {remaining_rate:?}"
+            ));
+        }
         Ok(())
     }
     .await;
@@ -380,4 +440,300 @@ async fn replay_deletion_tombstones_removes_sentinels_and_resurrected_sessions()
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("replay deletion tombstones sentinel cleanup");
+}
+
+#[tokio::test]
+async fn empty_workspaces_are_skipped_without_side_effects() {
+    let base_url = database_url();
+    let admin = Store::connect(&base_url).await.expect("admin connect");
+    let (db_name, fresh_url) = create_temp_database(&admin, "runtide_retention_empty").await;
+    let outcome: Result<(), String> = async {
+        let store = connect_migrated(&fresh_url).await?;
+        let empty_a = unique("ws_retention_empty_a");
+        let empty_b = unique("ws_retention_empty_b");
+        for workspace_id in [&empty_a, &empty_b] {
+            store
+                .bootstrap_workspace(
+                    workspace_id,
+                    &unique("key_retention_empty"),
+                    workspace_id,
+                    true,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        // An active session is not retention work and must stay untouched.
+        let (agent_id, env_id) = seed_agent_and_environment(&store, &empty_a).await;
+        let active = create_session(&store, &empty_a, &agent_id, &env_id).await;
+        let workspace_ids = vec![empty_a.clone(), empty_b.clone()];
+        let audit_before: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE workspace_id = ANY($1)")
+                .bind(&workspace_ids)
+                .fetch_one(store.pool())
+                .await
+                .map_err(|error| error.to_string())?;
+        let tombstones_before: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM deletion_tombstones WHERE workspace_id = ANY($1)",
+        )
+        .bind(&workspace_ids)
+        .fetch_one(store.pool())
+        .await
+        .map_err(|error| error.to_string())?;
+
+        let sweep = store
+            .sweep_retention(100)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !sweep.is_empty() {
+            return Err(format!(
+                "workspaces without eligible work must report an empty sweep: {sweep:?}"
+            ));
+        }
+        let processed = store
+            .process_deletion_tombstones(100, 5)
+            .await
+            .map_err(|error| error.to_string())?;
+        if processed.claimed != 0 || processed.completed != 0 || processed.failed != 0 {
+            return Err(format!(
+                "workspaces without tombstones must claim nothing: {processed:?}"
+            ));
+        }
+        let replay = store
+            .replay_deletion_tombstones()
+            .await
+            .map_err(|error| error.to_string())?;
+        let total_workspaces: i64 = sqlx::query_scalar("SELECT count(*) FROM workspaces")
+            .fetch_one(store.pool())
+            .await
+            .map_err(|error| error.to_string())?;
+        if replay.workspaces as i64 != total_workspaces
+            || replay.sessions_deleted != 0
+            || replay.session_events_deleted != 0
+            || replay.tombstones_completed != 0
+        {
+            return Err(format!(
+                "empty replay must inspect all workspaces without changes: {replay:?}"
+            ));
+        }
+
+        let active_state: (bool, i64) = sqlx::query_as(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE workspace_id = $1 AND id = $2), \
+                    (SELECT count(*) FROM session_events \
+                     WHERE workspace_id = $1 AND session_id = $2)",
+        )
+        .bind(&empty_a)
+        .bind(&active)
+        .fetch_one(store.pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if active_state != (true, 1) {
+            return Err(format!("active session was altered: {active_state:?}"));
+        }
+        let audit_after: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM audit_log WHERE workspace_id = ANY($1)")
+                .bind(&workspace_ids)
+                .fetch_one(store.pool())
+                .await
+                .map_err(|error| error.to_string())?;
+        let tombstones_after: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM deletion_tombstones WHERE workspace_id = ANY($1)",
+        )
+        .bind(&workspace_ids)
+        .fetch_one(store.pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if audit_after != audit_before || tombstones_after != tombstones_before {
+            return Err(format!(
+                "empty sweep wrote audit/tombstone rows: audit {audit_before}->{audit_after}, \
+                 tombstones {tombstones_before}->{tombstones_after}"
+            ));
+        }
+        Ok(())
+    }
+    .await;
+    drop_temp_database(&admin, &db_name).await;
+    outcome.expect("empty workspaces skip");
+}
+
+#[tokio::test]
+async fn tombstone_processing_bounds_event_deletes_oldest_first_and_completes() {
+    let base_url = database_url();
+    let admin = Store::connect(&base_url).await.expect("admin connect");
+    let (db_name, fresh_url) = create_temp_database(&admin, "runtide_tombstone_batch").await;
+    let outcome: Result<(), String> = async {
+        let store = connect_migrated(&fresh_url).await?;
+        let workspace_id = unique("ws_tombstone_batch");
+        store
+            .bootstrap_workspace(
+                &workspace_id,
+                &unique("key_tombstone_batch"),
+                &workspace_id,
+                true,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+        let (agent_id, env_id) = seed_agent_and_environment(&store, &workspace_id).await;
+        // 40 days old: exceeds the 30-day event window but not the 90-day
+        // metadata window, so only a session_events tombstone is enqueued.
+        let session_id =
+            archived_session_backdated(&store, &workspace_id, &agent_id, &env_id, 40).await?;
+        sqlx::query("DELETE FROM session_events WHERE workspace_id = $1 AND session_id = $2")
+            .bind(&workspace_id)
+            .bind(&session_id)
+            .execute(store.pool())
+            .await
+            .map_err(|error| error.to_string())?;
+        sqlx::query("DELETE FROM event_outbox WHERE workspace_id = $1 AND session_id = $2")
+            .bind(&workspace_id)
+            .bind(&session_id)
+            .execute(store.pool())
+            .await
+            .map_err(|error| error.to_string())?;
+        for seq in 1_i64..=6 {
+            let event_id = unique(&format!("sevt_batch_{seq}"));
+            sqlx::query(
+                "INSERT INTO session_events \
+                 (workspace_id, session_id, seq, id, type, data) \
+                 VALUES ($1, $2, $3, $4, 'user.message', '{}'::jsonb)",
+            )
+            .bind(&workspace_id)
+            .bind(&session_id)
+            .bind(seq)
+            .bind(&event_id)
+            .execute(store.pool())
+            .await
+            .map_err(|error| error.to_string())?;
+            sqlx::query(
+                "INSERT INTO event_outbox \
+                 (workspace_id, session_id, event_id, event_seq, event_type) \
+                 VALUES ($1, $2, $3, $4, 'user.message')",
+            )
+            .bind(&workspace_id)
+            .bind(&session_id)
+            .bind(&event_id)
+            .bind(seq)
+            .execute(store.pool())
+            .await
+            .map_err(|error| error.to_string())?;
+        }
+
+        let sweep = store
+            .sweep_retention(100)
+            .await
+            .map_err(|error| error.to_string())?;
+        if sweep.event_tombstones != 1 || sweep.session_tombstones != 0 {
+            return Err(format!("unexpected sweep result: {sweep:?}"));
+        }
+
+        // Two processed batches of 2 rows each; oldest sequence/first outbox
+        // rows go first and the tombstone stays pending without consuming an
+        // attempt while the backlog remains.
+        for expected_remaining in [vec![3_i64, 4, 5, 6], vec![5, 6]] {
+            let batch = store
+                .process_deletion_tombstones(2, 5)
+                .await
+                .map_err(|error| error.to_string())?;
+            if batch.claimed != 1 || batch.completed != 0 || batch.failed != 0 {
+                return Err(format!(
+                    "partial tombstone batch must claim without completing: {batch:?}"
+                ));
+            }
+            let remaining_events: Vec<i64> = sqlx::query_scalar(
+                "SELECT seq FROM session_events \
+                 WHERE workspace_id = $1 AND session_id = $2 ORDER BY seq ASC",
+            )
+            .bind(&workspace_id)
+            .bind(&session_id)
+            .fetch_all(store.pool())
+            .await
+            .map_err(|error| error.to_string())?;
+            let remaining_outbox: Vec<i64> = sqlx::query_scalar(
+                "SELECT event_seq FROM event_outbox \
+                 WHERE workspace_id = $1 AND session_id = $2 ORDER BY id ASC",
+            )
+            .bind(&workspace_id)
+            .bind(&session_id)
+            .fetch_all(store.pool())
+            .await
+            .map_err(|error| error.to_string())?;
+            if remaining_events != expected_remaining || remaining_outbox != expected_remaining {
+                return Err(format!(
+                    "bounded delete must remove oldest rows first: events={remaining_events:?} \
+                     outbox={remaining_outbox:?}"
+                ));
+            }
+            let state: (String, i32, Option<String>) = sqlx::query_as(
+                "SELECT status, attempts, last_error FROM deletion_tombstones \
+                 WHERE workspace_id = $1 AND resource_type = 'session_events' \
+                   AND resource_id = $2",
+            )
+            .bind(&workspace_id)
+            .bind(&session_id)
+            .fetch_one(store.pool())
+            .await
+            .map_err(|error| error.to_string())?;
+            if state.0 != "pending" || state.1 != 0 || state.2.is_some() {
+                return Err(format!(
+                    "partially processed tombstone must stay pending: {state:?}"
+                ));
+            }
+        }
+
+        let final_batch = store
+            .process_deletion_tombstones(2, 5)
+            .await
+            .map_err(|error| error.to_string())?;
+        if final_batch.claimed != 1 || final_batch.completed != 1 || final_batch.failed != 0 {
+            return Err(format!(
+                "draining batch must complete the tombstone: {final_batch:?}"
+            ));
+        }
+        let state: (String, i32, Option<String>, bool) = sqlx::query_as(
+            "SELECT status, attempts, last_error, completed_at IS NOT NULL \
+             FROM deletion_tombstones \
+             WHERE workspace_id = $1 AND resource_type = 'session_events' \
+               AND resource_id = $2",
+        )
+        .bind(&workspace_id)
+        .bind(&session_id)
+        .fetch_one(store.pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if state != ("completed".to_owned(), 1, None, true) {
+            return Err(format!("tombstone did not complete cleanly: {state:?}"));
+        }
+        let leftovers: (i64, i64) = sqlx::query_as(
+            "SELECT \
+               (SELECT count(*) FROM session_events \
+                WHERE workspace_id = $1 AND session_id = $2), \
+               (SELECT count(*) FROM event_outbox \
+                WHERE workspace_id = $1 AND session_id = $2)",
+        )
+        .bind(&workspace_id)
+        .bind(&session_id)
+        .fetch_one(store.pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if leftovers != (0, 0) {
+            return Err(format!("tombstone left rows behind: {leftovers:?}"));
+        }
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log \
+             WHERE workspace_id = $1 AND action = 'session.events.retention_delete' \
+               AND outcome = 'success'",
+        )
+        .bind(&workspace_id)
+        .fetch_one(store.pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if audits != 1 {
+            return Err(format!(
+                "expected one completion audit for the tombstone, got {audits}"
+            ));
+        }
+        Ok(())
+    }
+    .await;
+    drop_temp_database(&admin, &db_name).await;
+    outcome.expect("bounded tombstone event deletion");
 }

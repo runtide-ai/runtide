@@ -7,6 +7,7 @@
 //! field boundaries and sorted object keys so map insertion order and tool declaration order
 //! cannot change the digest.
 
+use ma_domain::sha256_hex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -59,7 +60,7 @@ impl AttemptManifest {
 /// Returns the lowercase hex SHA-256 digest of the rendered system prompt.
 #[must_use]
 pub fn system_sha256(system: &str) -> String {
-    hex::encode(Sha256::digest(system.as_bytes()))
+    sha256_hex(system)
 }
 
 /// Returns the lowercase hex SHA-256 digest of the exposed tool catalog.

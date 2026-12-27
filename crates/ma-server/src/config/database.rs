@@ -22,6 +22,7 @@ pub(crate) const ENV_RETENTION_INTERVAL_SECONDS: &str = "MA_RETENTION_INTERVAL_S
 pub(crate) const ENV_AUTO_MIGRATE: &str = "MA_AUTO_MIGRATE";
 pub(crate) const ENV_LOCK_CONNECTIONS: &str = "MA_IDEMPOTENCY_LOCK_CONNECTIONS";
 pub(crate) const ENV_MAX_CONNECTIONS: &str = "MA_DATABASE_MAX_CONNECTIONS";
+pub(crate) const ENV_BACKGROUND_MAX_CONNECTIONS: &str = "MA_DATABASE_BACKGROUND_MAX_CONNECTIONS";
 pub(crate) const ENV_DATABASE_ACQUIRE_TIMEOUT_MS: &str = "MA_DATABASE_ACQUIRE_TIMEOUT_MS";
 pub(crate) const ENV_DATABASE_STATEMENT_TIMEOUT_MS: &str = "MA_DATABASE_STATEMENT_TIMEOUT_MS";
 pub(crate) const ENV_DATABASE_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS: &str =
@@ -55,6 +56,8 @@ pub struct DatabaseConfig {
     pub auto_migrate: bool,
     /// Maximum handler pool connections.
     pub max_connections: u32,
+    /// Optional maximum background pool connections; defaults to `max_connections`.
+    pub background_max_connections: Option<u32>,
     /// Size of the separate idempotency advisory-lock pool.
     pub lock_connections: u32,
     /// Time to wait for a database connection from either pool, in milliseconds.
@@ -91,6 +94,10 @@ impl fmt::Debug for DatabaseConfig {
             )
             .field("auto_migrate", &self.auto_migrate)
             .field("max_connections", &self.max_connections)
+            .field(
+                "background_max_connections",
+                &self.background_max_connections,
+            )
             .field("lock_connections", &self.lock_connections)
             .field("acquire_timeout_ms", &self.acquire_timeout_ms)
             .field("statement_timeout_ms", &self.statement_timeout_ms)
@@ -114,6 +121,15 @@ impl DatabaseConfig {
     #[must_use]
     pub fn migration_url(&self) -> &SecretString {
         self.migrate_url.as_ref().unwrap_or(&self.url)
+    }
+
+    /// Returns the maximum pool size for the background store, falling back to `max_connections`.
+    #[must_use]
+    pub const fn effective_background_max_connections(&self) -> u32 {
+        match self.background_max_connections {
+            Some(limit) => limit,
+            None => self.max_connections,
+        }
     }
 
     pub(super) fn parse<F>(lookup: &F) -> Result<Self, ConfigError>
@@ -151,6 +167,14 @@ impl DatabaseConfig {
             optional(lookup, ENV_MAX_CONNECTIONS),
             DEFAULT_MAX_CONNECTIONS,
         )?;
+        let background_max_connections = match optional(lookup, ENV_BACKGROUND_MAX_CONNECTIONS) {
+            None => None,
+            Some(value) => Some(parse_positive::<u32>(
+                ENV_BACKGROUND_MAX_CONNECTIONS,
+                Some(value),
+                DEFAULT_MAX_CONNECTIONS,
+            )?),
+        };
         let lock_connections = parse_non_negative::<u32>(
             ENV_LOCK_CONNECTIONS,
             optional(lookup, ENV_LOCK_CONNECTIONS),
@@ -194,6 +218,7 @@ impl DatabaseConfig {
             retention_interval_seconds,
             auto_migrate,
             max_connections,
+            background_max_connections,
             lock_connections,
             acquire_timeout_ms,
             statement_timeout_ms,
@@ -275,6 +300,12 @@ impl DatabaseConfig {
         push_plain(
             rows,
             loaded,
+            "background_max_connections",
+            self.effective_background_max_connections().to_string(),
+        );
+        push_plain(
+            rows,
+            loaded,
             "database_acquire_timeout_ms",
             self.acquire_timeout_ms.to_string(),
         );
@@ -352,6 +383,11 @@ pub(crate) const SETTINGS: &[SettingSpec] = &[
         "max_connections",
         ENV_MAX_CONNECTIONS,
         "Maximum handler Postgres pool connections (must be positive).",
+    ),
+    plain(
+        "background_max_connections",
+        ENV_BACKGROUND_MAX_CONNECTIONS,
+        "Optional maximum background Postgres pool connections; defaults to MA_DATABASE_MAX_CONNECTIONS (must be positive).",
     ),
     plain(
         "database_acquire_timeout_ms",

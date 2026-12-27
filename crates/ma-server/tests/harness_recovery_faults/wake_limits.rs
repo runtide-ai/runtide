@@ -164,7 +164,7 @@ async fn waiting_thread_stays_parked_while_child_requires_action() {
         let (session_id, child_agent, _env_id) = coordinator_session(&env).await?;
         let route = MockRoute::new(vec![MockReply::Tools {
             calls: vec![(
-                "delegate_to_agent".to_owned(),
+                "send_to_agent".to_owned(),
                 json!({"agent_id": child_agent, "message": "work"}),
             )],
         }]);

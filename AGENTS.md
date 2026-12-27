@@ -12,6 +12,7 @@ This file is for coding agents and contributors. `CLAUDE.md` is a symlink to `AG
 | Path                      | What it is                                                                                         |
 | ------------------------- | -------------------------------------------------------------------------------------------------- |
 | `crates/ma-tls/`          | Shared rustls client configuration.                                                               |
+| `crates/ma-probe/`        | Shared HTTP/1.1 probe/metrics listener server used by the worker and launcher.                    |
 | `crates/ma-api/`          | Wire types: error envelope, identifiers, list envelopes. No I/O, no async.                         |
 | `crates/ma-domain/`       | Pure domain state machines (session status, work state, identity types). No I/O.                  |
 | `crates/ma-harness/`      | Provider-neutral model and stream types, event/context projection, retry, policy, MCP client.     |
@@ -25,14 +26,15 @@ This file is for coding agents and contributors. `CLAUDE.md` is a symlink to `AG
 | `docs/roadmap.md`         | The only forward-looking document: planned work and its acceptance bar.                            |
 | `scripts/`                | Repository checks, release helpers, and operational scripts run locally and in CI.                |
 
-Dependency direction: `ma-tls`, `ma-api`, and `ma-domain` are leaves; `ma-harness` depends on
-`ma-api`, `ma-domain`, `ma-tls`, and `rmcp`; `ma-provider` depends on `ma-harness`; `ma-store`
-depends on `ma-domain` and `ma-tls`; `ma-server` depends on `ma-api`, `ma-domain`, `ma-tls`,
-`ma-store`, `ma-harness`, and `ma-provider`; `ma-worker` depends on `ma-api`, `ma-domain`, and
-`ma-tls` plus transport/OS crates; `ma-worker-launcher` depends on `ma-api`, `ma-domain`, and
-`ma-tls` plus transport/OS crates and does not depend on `ma-server`, `ma-store`, `ma-worker`, or
-provider crates. Never add a dependency that points back toward `ma-server` or
-`ma-worker`. Keep `opencode-ai` confined to `ma-provider` behind the ACL described in ADR 0035.
+Dependency direction: `ma-tls`, `ma-api`, `ma-domain`, and `ma-probe` are leaves; `ma-harness`
+depends on `ma-api`, `ma-domain`, `ma-tls`, and `rmcp`; `ma-provider` depends on `ma-harness`;
+`ma-store` depends on `ma-domain` and `ma-tls`; `ma-server` depends on `ma-api`, `ma-domain`,
+`ma-tls`, `ma-store`, `ma-harness`, and `ma-provider`; `ma-worker` depends on `ma-api`,
+`ma-domain`, `ma-tls`, and `ma-probe` plus transport/OS crates; `ma-worker-launcher` depends on
+`ma-api`, `ma-domain`, `ma-tls`, and `ma-probe` plus transport/OS crates and does not depend on
+`ma-server`, `ma-store`, `ma-worker`, or provider crates. Never add a dependency that points back
+toward `ma-server` or `ma-worker`. Keep `opencode-ai` confined to `ma-provider` behind the ACL
+described in ADR 0035.
 
 ## Commands
 
@@ -92,11 +94,16 @@ make run-server   # run ma-server (requires MA_DATABASE_URL)
 
 8. **Validate before review.** Run `make check`; run `make deny` when dependencies change; run
    `make coverage` when adding executable code paths. CI (`.github/workflows/ci.yml`) is the merge
-   gate: `repo-checks`, SDK/worker compatibility jobs, `s3-integration`,
-   `container-sandbox-docker-api`, `fmt`, `clippy`, `test`, `docs`, `deny`, `coverage`, `secrets`,
-   and tag-only `release-check` before `release-gate`.
+   gate: `repo-checks`, `build-server`, `sdk-compat-typescript`, `sdk-compat-clients`,
+   `sdk-compat-tier2`, `official-worker-compat`, `s3-integration`,
+   `container-sandbox-docker-api`, `docker-build`, `fmt`, `clippy`, `test`, `docs`, `deny`,
+   `coverage`, `secrets`, and tag-only `release-check` before `release-gate`.
 
-9. **Commits are imperative and crate-scoped.** Example: `ma-server: add readiness probe`. Bodies
+9. **Commits are imperative and scope-prefixed.** Subjects take the form
+   `<scope>: <description>`, where `<scope>` is a workspace crate (`ma-server: add readiness
+   probe`) or one of the repository scopes `docs`, `ci`, `test`, `deploy`, `charts`, `scripts`,
+   and `repo`; comma-separated scopes are accepted for cross-crate changes.
+   `scripts/check-conventional-commits.py` enforces this in the `repo-checks` job. Bodies
    explain why and call out follow-ups. Never write internal hostnames, private repository names,
    customer names, personal paths, credentials, or AI session links into files or commit messages.
 
@@ -154,8 +161,9 @@ make run-server   # run ma-server (requires MA_DATABASE_URL)
   concurrency through explicit channels or injected clocks.
 - Every behavior change adds or updates a test that would fail without the change. Prefer asserting
   observable contracts (HTTP status, JSON envelope, state transitions) over implementation details.
-- Database tests follow [`docs/testing.md`](docs/testing.md): new tests use `#[sqlx::test]` or a
-  freshly bootstrapped unique workspace per test; the connectivity test requires
-  `MA_DATABASE_URL`. Database tests fail rather than skip when the variable is missing; `make test`
-  runs unit targets only when `MA_DATABASE_URL` is unset, and CI always sets both variables.
+- Database tests follow [`docs/testing.md`](docs/testing.md): new tests use a freshly bootstrapped
+  unique workspace per test; `#[sqlx::test]` is not currently used and `DATABASE_URL` is reserved
+  for its future adoption. The connectivity test requires `MA_DATABASE_URL`. Database tests fail
+  rather than skip when the variable is missing; `make test` runs the unit, contract, and
+  sandbox-conformance targets when `MA_DATABASE_URL` is unset, and CI always sets both variables.
 - Unit suites pass offline and without a database.

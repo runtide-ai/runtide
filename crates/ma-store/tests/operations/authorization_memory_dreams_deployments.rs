@@ -21,6 +21,7 @@ use ma_store::resource_access::ResourceAccess;
 use serde_json::json;
 use sqlx::{Postgres, QueryBuilder};
 
+use super::authorization_fixtures;
 use super::connect_migrated;
 use super::support::db::{create_temp_database, database_url, drop_temp_database, unique};
 
@@ -301,28 +302,20 @@ async fn compiled_memory_dream_deployment_plans_use_expected_indexes() {
 }
 
 pub(super) fn subject_context(workspace_id: &str, principal: &str) -> SubjectContext {
-    let primary = Subject::principal(principal);
-    SubjectContext {
-        workspace_id: workspace_id.to_owned(),
-        primary: primary.clone(),
-        effective_subjects: vec![primary, Subject::workspace_members(workspace_id)],
-        workspace_role: Role::Developer,
-        scopes: Role::Developer.scopes().into(),
-        break_glass: None,
-    }
+    authorization_fixtures::subject_context(workspace_id, principal, Role::Developer, true, None)
 }
 
 pub(super) fn access_for<'a>(
     subject: &'a SubjectContext,
     context: &'a AuthorizationContext,
 ) -> ResourceAccess<'a> {
-    ResourceAccess {
+    authorization_fixtures::access(
         subject,
         context,
-        profile: IsolationProfile::OwnerScoped,
-        actor: "api_key:key_test",
-        user_id: Some("usr_test"),
-    }
+        IsolationProfile::OwnerScoped,
+        "api_key:key_test",
+        Some("usr_test"),
+    )
 }
 
 pub(super) async fn seed_principal(

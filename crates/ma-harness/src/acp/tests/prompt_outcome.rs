@@ -15,11 +15,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 use super::driver::{MockHost, step_input, user_event};
+use super::support::{MockStdio, mock_script};
 use crate::acp::{
     AcpBridgeConfig, AcpBridgeDriver, AcpOpenRequest, AcpPermissionMode, AcpStepEvent,
     AcpStepStream, AcpTransport, AcpTransportConfig, AcpTransportError, ContentBlock,
     HttpAcpConfig, JsonRpcFrame, MAX_STEP_FRAME_BYTES, PooledStdioAcpTransport, RequestId,
-    StdioAcpConfig, TextContent, decode_frame, encode_frame,
+    TextContent, decode_frame, encode_frame,
 };
 use crate::driver::{DriverStepOutcome, HarnessDriver};
 
@@ -296,24 +297,12 @@ async fn http_prompt_5xx_and_429_are_terminal_and_never_replay() {
 }
 
 const HANG_AFTER_PROMPT_MOCK: &str = r#"
-import json, os, sys
-
 log_path = os.environ["MOCK_LOG"]
 log = open(log_path, "a")
 
 def note(obj):
     log.write(json.dumps(obj) + "\n")
     log.flush()
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-def recv():
-    line = sys.stdin.readline()
-    if not line:
-        sys.exit(0)
-    return json.loads(line)
 
 init = recv()
 note({"method": "initialize"})
@@ -339,25 +328,12 @@ async fn stdio_and_pool_prompt_timeout_is_terminal_and_never_replays() {
         let log_path = temp_file(&format!("hang-{ephemeral}.jsonl"));
         let mut env = BTreeMap::new();
         env.insert("MOCK_LOG".to_owned(), log_path.display().to_string());
-        let config = AcpBridgeConfig::new(
-            "acp-stdio-outcome",
-            1,
-            "stdio prompt outcome test driver",
-            AcpTransportConfig::Stdio(StdioAcpConfig {
-                command: "/usr/bin/python3".to_owned(),
-                args: vec!["-c".to_owned(), HANG_AFTER_PROMPT_MOCK.to_owned()],
-                env,
-                cwd: "/tmp".to_owned(),
-                permission_mode: AcpPermissionMode::Deny,
-                max_processes: 1,
-                max_sessions_per_process: if ephemeral { 0 } else { 16 },
-                idle_ttl_seconds: 300,
-                ephemeral,
-                shared_trusted_execution_domain: false,
-            }),
-            AcpBridgeConfig::default_capabilities(),
-        )
-        .with_turn_timeout(TURN_TIMEOUT);
+        let config = MockStdio::python(&mock_script(HANG_AFTER_PROMPT_MOCK))
+            .env(env)
+            .sessions_per_process(if ephemeral { 0 } else { 16 })
+            .ephemeral(ephemeral)
+            .bridge("acp-stdio-outcome", "stdio prompt outcome test driver")
+            .with_turn_timeout(TURN_TIMEOUT);
         let driver = AcpBridgeDriver::new(config).expect("build stdio driver");
         let host = MockHost::new();
         let mut input = step_input(vec![user_event()], Duration::from_secs(5));
@@ -410,8 +386,6 @@ async fn stdio_and_pool_prompt_timeout_is_terminal_and_never_replays() {
 }
 
 const SETUP_HANG_MOCK: &str = r#"
-import json, os, sys
-
 log = open(os.environ["MOCK_LOG"], "a")
 
 def note(method):
@@ -433,25 +407,10 @@ async fn stdio_setup_timeout_stays_retryable_and_never_sends_prompt() {
     let log_path = temp_file("setup-timeout.jsonl");
     let mut env = BTreeMap::new();
     env.insert("MOCK_LOG".to_owned(), log_path.display().to_string());
-    let config = AcpBridgeConfig::new(
-        "acp-stdio-setup-timeout",
-        1,
-        "stdio setup timeout test driver",
-        AcpTransportConfig::Stdio(StdioAcpConfig {
-            command: "/usr/bin/python3".to_owned(),
-            args: vec!["-c".to_owned(), SETUP_HANG_MOCK.to_owned()],
-            env,
-            cwd: "/tmp".to_owned(),
-            permission_mode: AcpPermissionMode::Deny,
-            max_processes: 1,
-            max_sessions_per_process: 16,
-            idle_ttl_seconds: 300,
-            ephemeral: false,
-            shared_trusted_execution_domain: false,
-        }),
-        AcpBridgeConfig::default_capabilities(),
-    )
-    .with_turn_timeout(Duration::from_secs(1));
+    let config = MockStdio::python(&mock_script(SETUP_HANG_MOCK))
+        .env(env)
+        .bridge("acp-stdio-setup-timeout", "stdio setup timeout test driver")
+        .with_turn_timeout(Duration::from_secs(1));
     let driver = AcpBridgeDriver::new(config).expect("build stdio driver");
     let host = MockHost::new();
     let mut input = step_input(vec![user_event()], Duration::from_secs(5));
@@ -484,24 +443,12 @@ async fn stdio_setup_timeout_stays_retryable_and_never_sends_prompt() {
 }
 
 const MULTIPLEX_MOCK: &str = r#"
-import json, os, sys
-
 log_path = os.environ["MOCK_LOG"]
 log = open(log_path, "a")
 
 def note(obj):
     log.write(json.dumps(obj) + "\n")
     log.flush()
-
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-
-def recv():
-    line = sys.stdin.readline()
-    if not line:
-        sys.exit(0)
-    return json.loads(line)
 
 note({"event": "start", "pid": os.getpid()})
 sessions = 0
@@ -536,18 +483,10 @@ async fn pooled_unstarted_stream_drop_and_close_release_slot_without_binding() {
     let transport = PooledStdioAcpTransport::new(
         "acp-pool-unstarted",
         1,
-        StdioAcpConfig {
-            command: "/usr/bin/python3".to_owned(),
-            args: vec!["-c".to_owned(), MULTIPLEX_MOCK.to_owned()],
-            env,
-            cwd: "/tmp".to_owned(),
-            permission_mode: AcpPermissionMode::Deny,
-            max_processes: 1,
-            max_sessions_per_process: 1,
-            idle_ttl_seconds: 300,
-            ephemeral: false,
-            shared_trusted_execution_domain: false,
-        },
+        MockStdio::python(&mock_script(MULTIPLEX_MOCK))
+            .env(env)
+            .sessions_per_process(1)
+            .build(),
     )
     .expect("pooled transport");
 
@@ -639,25 +578,9 @@ fn transport_driver(config: AcpBridgeConfig, transport: Arc<dyn AcpTransport>) -
 }
 
 fn probe_config() -> AcpBridgeConfig {
-    AcpBridgeConfig::new(
-        "acp-prompt-outcome",
-        1,
-        "prompt outcome mock driver",
-        AcpTransportConfig::Stdio(StdioAcpConfig {
-            command: "/bin/true".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: "/tmp".to_owned(),
-            permission_mode: AcpPermissionMode::Deny,
-            max_processes: 1,
-            max_sessions_per_process: 16,
-            idle_ttl_seconds: 300,
-            ephemeral: false,
-            shared_trusted_execution_domain: false,
-        }),
-        AcpBridgeConfig::default_capabilities(),
-    )
-    .with_turn_timeout(Duration::from_secs(5))
+    MockStdio::command("/bin/true")
+        .bridge("acp-prompt-outcome", "prompt outcome mock driver")
+        .with_turn_timeout(Duration::from_secs(5))
 }
 
 struct FailingStream {

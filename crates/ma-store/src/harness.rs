@@ -6,11 +6,14 @@ use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 
-use crate::sessions::{NewSessionEvent, SessionEventRow};
+use crate::sessions::{
+    EVENT_COLUMNS, NewSessionEvent, SessionEventRow, load_max_event_seq_unscoped,
+};
 use crate::{Store, StoreError};
 
 mod aggregate;
 mod claims;
+pub(crate) mod commit_batch;
 mod context;
 mod interrupt;
 mod mcp_state;
@@ -19,13 +22,13 @@ mod multiagent_queries;
 mod outcome;
 mod wake;
 
-pub(crate) use self::aggregate::recompute_session_aggregate_tx;
-pub use self::claims::CLAIM_BATCH_MAX;
+pub(crate) use self::aggregate::{cancel_thread_tool_calls_tx, recompute_session_aggregate_tx};
+pub use self::claims::{CLAIM_BATCH_MAX, DEFAULT_CLAIM_BATCH_SIZE};
 pub use self::mcp_state::{HarnessMcpToolStateRow, HarnessMcpToolStateWrite};
 pub use self::multiagent::{
-    CancelChildrenMode, ChildThreadSpawn, HarnessThreadUpdate, MultiagentQuota,
+    CancelChildrenMode, ChildThreadDispatch, HarnessThreadUpdate, MultiagentQuota,
 };
-pub use self::multiagent_queries::ChildDelegationState;
+pub use self::multiagent_queries::{ChildDelegationState, ChildThreadSummary};
 pub use self::outcome::HarnessUsageWrite;
 pub use self::wake::{WAKE_RUN_BATCH_LIMIT, WAKE_RUN_MAX_BATCHES_PER_WORKSPACE};
 
@@ -263,8 +266,8 @@ pub struct HarnessCommit {
     pub usage_delta: Option<Value>,
     /// Auxiliary usage-ledger entries recorded atomically with this commit (outcome judge calls).
     pub usage_ledger: Vec<HarnessUsageWrite>,
-    /// Child threads and runs to spawn atomically with this commit.
-    pub spawns: Vec<ChildThreadSpawn>,
+    /// Child threads and runs to spawn or resume atomically with this commit.
+    pub spawns: Vec<ChildThreadDispatch>,
     /// Quota enforced when spawning child threads.
     pub spawn_quota: Option<MultiagentQuota>,
     /// Cancel active child threads during primary interrupt/failure/budget commits.
@@ -460,12 +463,11 @@ impl Store {
         session_id: &str,
     ) -> Result<Vec<SessionEventRow>, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        sqlx::query_as::<_, SessionEventRow>(
-            "SELECT workspace_id, session_id, seq, id, thread_id, type AS event_type, \
-                    data, primary_visible, created_at \
+        sqlx::query_as::<_, SessionEventRow>(&format!(
+            "SELECT {EVENT_COLUMNS} \
              FROM session_events WHERE workspace_id = $1 AND session_id = $2 \
-             ORDER BY seq ASC",
-        )
+             ORDER BY seq ASC"
+        ))
         .bind(workspace_id)
         .bind(session_id)
         .fetch_all(&mut *conn)
@@ -481,12 +483,11 @@ impl Store {
         after_seq: i64,
     ) -> Result<Vec<SessionEventRow>, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        sqlx::query_as::<_, SessionEventRow>(
-            "SELECT workspace_id, session_id, seq, id, thread_id, type AS event_type, \
-                    data, primary_visible, created_at \
+        sqlx::query_as::<_, SessionEventRow>(&format!(
+            "SELECT {EVENT_COLUMNS} \
              FROM session_events WHERE workspace_id = $1 AND session_id = $2 AND seq > $3 \
-             ORDER BY seq ASC",
-        )
+             ORDER BY seq ASC"
+        ))
         .bind(workspace_id)
         .bind(session_id)
         .bind(after_seq)
@@ -635,17 +636,8 @@ impl Store {
         )
         .await?;
         let primary_thread = Self::primary_thread_id(&mut tx, &lease.session_id).await?;
-        multiagent::insert_child_threads_tx(
-            &mut tx,
-            &lease.workspace_id,
-            &lease.session_id,
-            &primary_thread,
-            &lease.thread_id,
-            &commit.spawns,
-            commit.spawn_quota,
-            now,
-        )
-        .await?;
+        multiagent::apply_child_dispatches_tx(&mut tx, lease, &primary_thread, &commit, now)
+            .await?;
         let existing = Self::load_existing_events(
             &mut tx,
             &lease.workspace_id,
@@ -653,12 +645,7 @@ impl Store {
             &commit.events,
         )
         .await?;
-        let mut next_seq: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE session_id = $1",
-        )
-        .bind(&lease.session_id)
-        .fetch_one(&mut *tx)
-        .await?;
+        let mut next_seq = load_max_event_seq_unscoped(&mut tx, &lease.session_id).await?;
         let mut outcomes = session
             .outcome_evaluations
             .as_array()
@@ -685,81 +672,9 @@ impl Store {
             &rows,
         )
         .await?;
-        for attempt in &commit.attempts {
-            let terminal = attempt.state != "started";
-            sqlx::query(
-                "INSERT INTO harness_model_attempts \
-                 (id, workspace_id, session_id, thread_id, run_id, start_event_id, provider_id, \
-                  wire_model, request_manifest, state, provider_state, usage, error, ended_at) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13, \
-                    CASE WHEN $14 THEN now() ELSE NULL END) \
-                 ON CONFLICT (id) DO UPDATE SET \
-                    state = EXCLUDED.state, provider_state = EXCLUDED.provider_state, \
-                    usage = EXCLUDED.usage, error = EXCLUDED.error, \
-                    ended_at = CASE WHEN $14 THEN now() ELSE harness_model_attempts.ended_at END",
-            )
-            .bind(&attempt.id)
-            .bind(&lease.workspace_id)
-            .bind(&lease.session_id)
-            .bind(&lease.thread_id)
-            .bind(&lease.run_id)
-            .bind(&attempt.start_event_id)
-            .bind(&attempt.provider_id)
-            .bind(&attempt.wire_model)
-            .bind(&attempt.request_manifest)
-            .bind(&attempt.state)
-            .bind(&attempt.provider_state)
-            .bind(&attempt.usage)
-            .bind(&attempt.error)
-            .bind(terminal)
-            .execute(&mut *tx)
-            .await?;
-            if terminal {
-                crate::usage::record_usage_tx(
-                    &mut tx,
-                    crate::usage::UsageLedgerEntry {
-                        workspace_id: &lease.workspace_id,
-                        session_id: &lease.session_id,
-                        attempt_id: &attempt.id,
-                        provider_id: &attempt.provider_id,
-                        model: &attempt.wire_model,
-                        usage: crate::usage::TokenUsage::from_json(&attempt.usage),
-                    },
-                )
-                .await?;
-            }
-        }
+        commit_batch::upsert_attempts_tx(&mut tx, lease, &commit.attempts).await?;
         outcome::record_usage_ledger_tx(&mut tx, lease, &commit.usage_ledger).await?;
-        for call in &commit.tool_calls {
-            sqlx::query(
-                "INSERT INTO harness_tool_calls \
-                 (tool_use_id, workspace_id, session_id, thread_id, run_id, family, name, state, \
-                  work_id, claim_generation, result_event_id, mcp_snapshot_sha256, child_thread_id) \
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) \
-                 ON CONFLICT (tool_use_id) DO UPDATE SET \
-                    state = EXCLUDED.state, work_id = COALESCE(EXCLUDED.work_id, harness_tool_calls.work_id), \
-                    claim_generation = COALESCE(EXCLUDED.claim_generation, harness_tool_calls.claim_generation), \
-                    result_event_id = COALESCE(EXCLUDED.result_event_id, harness_tool_calls.result_event_id), \
-                    mcp_snapshot_sha256 = COALESCE(EXCLUDED.mcp_snapshot_sha256, harness_tool_calls.mcp_snapshot_sha256), \
-                    child_thread_id = COALESCE(EXCLUDED.child_thread_id, harness_tool_calls.child_thread_id), \
-                    updated_at = now()",
-            )
-            .bind(&call.tool_use_id)
-            .bind(&lease.workspace_id)
-            .bind(&lease.session_id)
-            .bind(&lease.thread_id)
-            .bind(&lease.run_id)
-            .bind(&call.family)
-            .bind(&call.name)
-            .bind(&call.state)
-            .bind(&call.work_id)
-            .bind(call.claim_generation)
-            .bind(&call.result_event_id)
-            .bind(&call.mcp_snapshot_sha256)
-            .bind(&call.child_thread_id)
-            .execute(&mut *tx)
-            .await?;
-        }
+        commit_batch::upsert_tool_calls_tx(&mut tx, lease, &commit.tool_calls).await?;
         mcp_state::apply_commit_tx(
             &mut tx,
             &lease.workspace_id,
@@ -845,7 +760,11 @@ impl Store {
             .await?;
         }
         if new_count > 0 || extra_events > 0 {
-            Self::notify_session(&mut tx, &lease.workspace_id, &lease.session_id).await?;
+            let max_seq = (extra_events == 0)
+                .then(|| rows.last().map(|row| row.seq))
+                .flatten();
+            Self::notify_session_max_seq(&mut tx, &lease.workspace_id, &lease.session_id, max_seq)
+                .await?;
         }
         tx.commit().await?;
         Ok(rows)

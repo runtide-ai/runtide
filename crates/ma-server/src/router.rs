@@ -11,6 +11,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::error;
 use crate::handlers::{self, admin_prices};
+use crate::launcher_operations::register_launcher_routes;
 use crate::middleware;
 use crate::{AppState, OidcVerifier, ShutdownSignal};
 
@@ -524,26 +525,10 @@ fn build_router_inner(
 }
 
 fn internal_launcher_router(state: AppState, max_body_bytes: usize) -> Router<AppState> {
-    Router::new()
-        .route("/internal/launcher/claims", any(handlers::launcher::claims))
-        .route(
-            "/internal/launcher/launches/{launch_request_id}/reports",
-            any(handlers::launcher::reports),
-        )
-        .route(
-            "/internal/launcher/launches/{launch_request_id}/credentials",
-            any(handlers::launcher::credentials),
-        )
-        .route(
-            "/internal/launcher/snapshot",
-            any(handlers::launcher::snapshot),
-        )
-        .route("/internal/launcher", any(handlers::launcher::not_found))
-        .route("/internal/launcher/", any(handlers::launcher::not_found))
-        .route(
-            "/internal/launcher/{*rest}",
-            any(handlers::launcher::not_found),
-        )
+    register_launcher_routes(Router::new())
+        .route("/internal/launcher", any(not_found))
+        .route("/internal/launcher/", any(not_found))
+        .route("/internal/launcher/{*rest}", any(not_found))
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

@@ -59,14 +59,15 @@ fn assert_not_found(status: StatusCode, headers: &HeaderMap, body: &Value) {
 }
 
 async fn create_profile(server: &TestServer, body: Value) -> (String, Value) {
-    let (status, profile) = send(server, "POST", "/v1/user_profiles?beta=true", Some(body)).await;
+    let (status, profile) =
+        srv_send(server, "POST", "/v1/user_profiles?beta=true", Some(body)).await;
     assert_eq!(status, StatusCode::OK, "{profile}");
     let profile_id = profile["id"].as_str().expect("profile id").to_owned();
     (profile_id, profile)
 }
 
 async fn issue_enrollment(server: &TestServer, profile_id: &str) -> (String, String) {
-    let (status, enrollment) = send(
+    let (status, enrollment) = srv_send(
         server,
         "POST",
         &format!("/v1/user_profiles/{profile_id}/enrollment_url?beta=true"),
@@ -136,7 +137,7 @@ async fn enrollment_get_is_read_only_and_complete_consumes_once() {
         })
         .await
         .expect("seed trust grants");
-    let (status, profile_before) = send(
+    let (status, profile_before) = srv_send(
         &server,
         "GET",
         &format!("/v1/user_profiles/{profile_id}?beta=true"),
@@ -195,7 +196,7 @@ async fn enrollment_get_is_read_only_and_complete_consumes_once() {
     assert!(completed.get("workspace_id").is_none());
     assert!(!completed.to_string().contains(&token));
 
-    let (status, profile_after) = send(
+    let (status, profile_after) = srv_send(
         &server,
         "GET",
         &format!("/v1/user_profiles/{profile_id}?beta=true"),

@@ -276,6 +276,31 @@ impl ServedTestServer {
     }
 }
 
+/// The request surface shared by [`TestServer`] and [`ServedTestServer`], so the
+/// `srv_*` helpers accept either flavor of a booted workspace.
+pub trait Served {
+    fn router(&self) -> &Router;
+    fn admin_key(&self) -> &str;
+}
+
+impl Served for TestServer {
+    fn router(&self) -> &Router {
+        &self.router
+    }
+    fn admin_key(&self) -> &str {
+        &self.admin_key
+    }
+}
+
+impl Served for ServedTestServer {
+    fn router(&self) -> &Router {
+        &self.router
+    }
+    fn admin_key(&self) -> &str {
+        &self.admin_key
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Auth<'a> {
     ApiKey(&'a str),
@@ -346,6 +371,106 @@ pub async fn send(
 ) -> (StatusCode, Value) {
     let (status, _, value) = send_with_headers(router, method, uri, auth, body, headers).await;
     (status, value)
+}
+
+/// Sends with an explicit `auth` and no extra headers.
+pub async fn auth_send(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    auth: Auth<'_>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    send(router, method, uri, auth, body, &[]).await
+}
+
+/// Sends with an explicit `auth` and no extra headers, returning the raw
+/// response for status-line, header, or stream assertions.
+pub async fn auth_raw_send(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    auth: Auth<'_>,
+    body: Option<Value>,
+) -> axum::response::Response {
+    raw_send(router, method, uri, auth, body, &[]).await
+}
+
+/// Sends as `Auth::ApiKey(key)` with no extra headers.
+pub async fn key_send(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    key: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    send(router, method, uri, Auth::ApiKey(key), body, &[]).await
+}
+
+/// Sends as `Auth::ApiKey(key)` with extra headers.
+pub async fn key_send_with_headers(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    key: &str,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    send(router, method, uri, Auth::ApiKey(key), body, headers).await
+}
+
+/// Sends as `Auth::ApiKey(key)` with extra headers, returning the raw response
+/// for status-line, header, or stream assertions.
+pub async fn key_raw_send(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    key: &str,
+    body: Option<Value>,
+    extra_headers: &[(&str, &str)],
+) -> axum::response::Response {
+    raw_send(router, method, uri, Auth::ApiKey(key), body, extra_headers).await
+}
+
+/// Sends as the workspace admin key through a booted workspace's router.
+pub async fn srv_send(
+    server: &impl Served,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    srv_key_send(server, method, uri, server.admin_key(), body).await
+}
+
+/// Sends as the workspace admin key through a booted workspace's router with
+/// extra headers.
+pub async fn srv_send_with_headers(
+    server: &impl Served,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    send(
+        server.router(),
+        method,
+        uri,
+        Auth::ApiKey(server.admin_key()),
+        body,
+        headers,
+    )
+    .await
+}
+
+/// Sends `key` through a booted workspace's router.
+pub async fn srv_key_send(
+    server: &impl Served,
+    method: &str,
+    uri: &str,
+    key: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    send(server.router(), method, uri, Auth::ApiKey(key), body, &[]).await
 }
 
 /// Markers that must never appear in a response body: backend endpoints,

@@ -2,8 +2,23 @@
 
 //! Current maximum session/thread event sequence lookups.
 
+use sqlx::{Postgres, Transaction};
+
 use super::StoreError;
 use crate::Store;
+
+/// Returns the current maximum event sequence for a session when the caller
+/// has already established session/workspace scope inside `tx`.
+pub(crate) async fn load_max_event_seq_unscoped(
+    tx: &mut Transaction<'_, Postgres>,
+    session_id: &str,
+) -> Result<i64, StoreError> {
+    sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE session_id = $1")
+        .bind(session_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(Into::into)
+}
 
 impl Store {
     /// Returns the current maximum sequence for a session or thread.

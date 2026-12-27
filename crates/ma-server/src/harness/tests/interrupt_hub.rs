@@ -55,6 +55,7 @@ fn notice(session_id: &str) -> SessionEventNotice {
     SessionEventNotice {
         workspace_id: Some("wrk_test".to_owned()),
         session_id: session_id.to_owned(),
+        max_seq: None,
     }
 }
 

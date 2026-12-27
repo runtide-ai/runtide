@@ -10,9 +10,8 @@
 //! grants.
 
 use ma_domain::authorization::{
-    Action, AuthorizationContext, AuthorizationDecision, AuthorizationFacts, AuthorizationRequest,
-    BuiltinPolicyProvider, CredentialKind, IsolationProfile, PolicyProvider, ResourceDescriptor,
-    ResourceType, ScopeSet, Subject, SubjectContext,
+    Action, AuthorizationContext, AuthorizationDecision, CredentialKind, IsolationProfile,
+    ResourceDescriptor, ResourceGrant, ResourceType, ScopeSet, Subject, SubjectContext,
 };
 use ma_domain::identity::Role;
 use serde_json::{Value, json};
@@ -22,9 +21,11 @@ use super::DreamLease;
 use crate::audit::{
     AuthorizationAudit, AuthorizationOutcome, AuthorizationReason, ExecutionIdentity,
 };
+use crate::resource_access::grant_activity::{load_matching_active_grants, transaction_now};
+use crate::resource_access::resource_policy::explain_resource_action;
 use crate::resource_access::{
     PrincipalActivityFacts, load_principal_activity_facts, load_resource_attribution,
-    parse_timestamp, transaction_now,
+    parse_timestamp,
 };
 use crate::{Store, StoreError};
 
@@ -275,35 +276,33 @@ impl Store {
         now: &str,
         descriptor: ResourceDescriptor,
     ) -> Result<bool, StoreError> {
-        let grants = self
-            .load_matching_grants(
-                tx,
-                &subject.context.workspace_id,
-                descriptor.resource_type,
-                &descriptor.resource_id,
-                &subject.context.effective_subjects,
-            )
-            .await?;
-        let request = AuthorizationRequest {
-            subject: subject.context.clone(),
-            resource: descriptor,
-            action: Action::View,
-            context: AuthorizationContext {
-                credential: subject.credential,
-                request_id: None,
-            },
-        };
-        let facts = AuthorizationFacts {
-            profile,
-            workspace_archived: false,
-            matching_grants: grants,
-            recorded_creator: None,
-            now: now.to_owned(),
-        };
-        Ok(
-            BuiltinPolicyProvider::for_profile(profile).decide(&request, &facts)
-                == AuthorizationDecision::Allow,
+        let grants = load_matching_active_grants(
+            tx,
+            &subject.context.workspace_id,
+            descriptor.resource_type,
+            &descriptor.resource_id,
+            &subject.context.effective_subjects,
         )
+        .await?;
+        let grants: Vec<ResourceGrant> = grants
+            .iter()
+            .map(crate::resource_access::grant_activity::ActiveGrant::resource_grant)
+            .collect();
+        let context = AuthorizationContext {
+            credential: subject.credential,
+            request_id: None,
+        };
+        let explanation = explain_resource_action(
+            profile,
+            &subject.context,
+            &context,
+            &descriptor,
+            Action::View,
+            &grants,
+            None,
+            now,
+        );
+        Ok(explanation.decision == AuthorizationDecision::Allow)
     }
 }
 
@@ -327,20 +326,15 @@ async fn creator_subject(
     tx: &mut Transaction<'_, Postgres>,
 ) -> Result<CreatorSubject, StoreError> {
     let roles = crate::mutation_guard::principal_roles(tx, workspace_id, principal_id).await?;
-    let primary = Subject::principal(principal_id);
-    let mut effective_subjects = vec![primary.clone()];
-    if facts.active_human_member {
-        effective_subjects.push(Subject::workspace_members(workspace_id));
-    }
     Ok(CreatorSubject {
-        context: SubjectContext {
-            workspace_id: workspace_id.to_owned(),
-            primary,
-            effective_subjects,
-            workspace_role: Role::highest(roles).unwrap_or(Role::Viewer),
-            scopes: ScopeSet::empty(),
-            break_glass: None,
-        },
+        context: SubjectContext::from_principal_facts(
+            workspace_id,
+            Subject::principal(principal_id),
+            Role::highest(roles).unwrap_or(Role::Viewer),
+            ScopeSet::empty(),
+            None,
+            facts.active_human_member,
+        ),
         credential: if facts.kind == "user" {
             CredentialKind::HumanBoundKey
         } else {

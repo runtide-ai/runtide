@@ -5,16 +5,26 @@
 //! `event_start`/`event_delta` preview frame shapes, and the sequence watermark a resumed run
 //! continues from. Uses the step doubles in [`super::native_retry`].
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use super::compaction::snapshot;
-use super::native_retry::{Scripted, ScriptedRoute, SilentExecutor};
+use super::native_retry::{SilentExecutor, scripted_route};
+use super::support::ScriptedReply;
 use crate::StoredEvent;
 use crate::events;
-use crate::local_runner::{AgentRunner, InMemoryHost, PreviewFrame, RunOutcome, ToolExecutor};
-use crate::provider::ModelProviderRoute;
+use crate::local_runner::{
+    AgentRunner, InMemoryHost, PreviewFrame, RunOutcome, ToolExecutionResult, ToolExecutor,
+};
+use crate::model::{
+    AssistantContentPart, FinishDetails, FinishEvent, FinishReason, ModelEventStream,
+    ModelStreamEvent, TextDeltaEvent, TextEndEvent, TextStartEvent, ToolCallEvent,
+    ToolInputErrorEvent,
+};
+use crate::provider::{ModelProviderRoute, ModelRequest, ProviderFailure, ToolCallOutput};
 use crate::{EventDraft, stored_event};
 use tokio::sync::broadcast::Receiver;
 
@@ -99,10 +109,10 @@ fn position(events: &[StoredEvent], event_type: &str) -> usize {
 
 #[tokio::test]
 async fn reasoning_stream_persists_agent_thinking_with_the_preview_event_id() {
-    let route = ScriptedRoute::new(vec![Scripted::Reasoning {
-        reasoning: "weighing the tradeoffs",
-        text: "final answer",
-    }]);
+    let route = scripted_route(vec![ScriptedReply::reasoning(
+        "weighing the tradeoffs",
+        "final answer",
+    )]);
     let host = Arc::new(InMemoryHost::new(
         Arc::clone(&route) as Arc<dyn ModelProviderRoute>
     ));
@@ -165,7 +175,7 @@ async fn reasoning_stream_persists_agent_thinking_with_the_preview_event_id() {
 
 #[tokio::test]
 async fn preview_frames_carry_canonical_start_and_delta_shapes() {
-    let route = ScriptedRoute::new(vec![Scripted::Blocks(&["alpha", "beta"])]);
+    let route = scripted_route(vec![ScriptedReply::blocks(&["alpha", "beta"])]);
     let host = Arc::new(InMemoryHost::new(
         Arc::clone(&route) as Arc<dyn ModelProviderRoute>
     ));
@@ -233,7 +243,7 @@ async fn preview_frames_carry_canonical_start_and_delta_shapes() {
 #[tokio::test]
 async fn resume_continues_the_sequence_watermark() {
     let persisted = persisted_turn(41);
-    let route = ScriptedRoute::new(vec![Scripted::Text("continues")]);
+    let route = scripted_route(vec![ScriptedReply::text("continues")]);
     let host = Arc::new(InMemoryHost::with_events(
         persisted.clone(),
         Arc::clone(&route) as Arc<dyn ModelProviderRoute>,
@@ -275,12 +285,9 @@ async fn resume_continues_the_sequence_watermark() {
 async fn invalid_tool_arguments_produce_bounded_error_without_raw_payload() {
     let secret = "SENSITIVE-RAW-TOOL-ARGUMENTS";
     let raw = format!("{secret}{}", "x".repeat(64 * 1024));
-    let route = ScriptedRoute::new(vec![
-        Scripted::InvalidTool {
-            name: "bash".to_owned(),
-            raw,
-        },
-        Scripted::Text("recovered"),
+    let route = scripted_route(vec![
+        ScriptedReply::invalid_tool("bash", raw),
+        ScriptedReply::text("recovered"),
     ]);
     let host = Arc::new(InMemoryHost::new(
         Arc::clone(&route) as Arc<dyn ModelProviderRoute>
@@ -323,18 +330,18 @@ async fn invalid_tool_arguments_produce_bounded_error_without_raw_payload() {
 }
 
 struct OutOfOrderRoute {
-    calls: std::sync::atomic::AtomicUsize,
+    calls: AtomicUsize,
 }
 
 impl OutOfOrderRoute {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            calls: std::sync::atomic::AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
         })
     }
 }
 
-#[async_trait::async_trait]
+#[async_trait]
 impl ModelProviderRoute for OutOfOrderRoute {
     fn provider_id(&self) -> &str {
         "mock"
@@ -350,13 +357,10 @@ impl ModelProviderRoute for OutOfOrderRoute {
 
     async fn stream(
         &self,
-        _request: Arc<crate::provider::ModelRequest>,
-    ) -> Result<crate::model::ModelEventStream, crate::provider::ProviderFailure> {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        use crate::model::{
-            FinishDetails, FinishEvent, FinishReason, ModelStreamEvent, ReasoningDeltaEvent,
-            ReasoningEndEvent, ReasoningStartEvent, TextDeltaEvent, TextEndEvent, TextStartEvent,
-        };
+        _request: Arc<ModelRequest>,
+    ) -> Result<ModelEventStream, ProviderFailure> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        use crate::model::{ReasoningDeltaEvent, ReasoningEndEvent, ReasoningStartEvent};
         let events = vec![
             ModelStreamEvent::TextDelta(TextDeltaEvent {
                 id: "b0".to_owned(),
@@ -393,9 +397,9 @@ impl ModelProviderRoute for OutOfOrderRoute {
                 native: None,
             }),
         ];
-        Ok(crate::model::ModelEventStream::new(
-            futures_util::stream::iter(events.into_iter().map(Ok)),
-        ))
+        Ok(ModelEventStream::new(futures_util::stream::iter(
+            events.into_iter().map(Ok),
+        )))
     }
 }
 
@@ -418,7 +422,7 @@ async fn out_of_order_start_events_do_not_duplicate_or_override_delta_parts() {
             final_message: Some("answer first".to_owned()),
         }
     );
-    assert_eq!(route.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(route.calls.load(Ordering::SeqCst), 1);
 
     let frames = frames(&mut previews);
     let message_id = preview_id_of(&frames, "agent.message");
@@ -461,4 +465,253 @@ async fn out_of_order_start_events_do_not_duplicate_or_override_delta_parts() {
             if reasoning.text == "thought first"
                 && reasoning.native == Some(json!({"signature": "sig-late"}))
     ));
+}
+
+struct DuplicateToolRoute {
+    tool_events: Vec<ModelStreamEvent>,
+    calls: AtomicUsize,
+}
+
+impl DuplicateToolRoute {
+    fn new(tool_events: Vec<ModelStreamEvent>) -> Arc<Self> {
+        Arc::new(Self {
+            tool_events,
+            calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProviderRoute for DuplicateToolRoute {
+    fn provider_id(&self) -> &str {
+        "mock"
+    }
+
+    fn route(&self) -> &str {
+        "mock://duplicate-tool"
+    }
+
+    fn wire_model(&self) -> &str {
+        "mock-model"
+    }
+
+    async fn stream(
+        &self,
+        _request: Arc<ModelRequest>,
+    ) -> Result<ModelEventStream, ProviderFailure> {
+        let events = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let mut events = self.tool_events.clone();
+            events.push(ModelStreamEvent::Finish(FinishEvent {
+                finish: FinishDetails::new(FinishReason::ToolCalls),
+                usage: None,
+                message: None,
+                native: None,
+            }));
+            events
+        } else {
+            vec![
+                ModelStreamEvent::TextStart(TextStartEvent {
+                    id: "t0".to_owned(),
+                    native: None,
+                }),
+                ModelStreamEvent::TextDelta(TextDeltaEvent {
+                    id: "t0".to_owned(),
+                    text: "done".to_owned(),
+                    native: None,
+                }),
+                ModelStreamEvent::TextEnd(TextEndEvent {
+                    id: "t0".to_owned(),
+                    text: None,
+                    native: None,
+                }),
+                ModelStreamEvent::Finish(FinishEvent {
+                    finish: FinishDetails::new(FinishReason::Stop),
+                    usage: None,
+                    message: None,
+                    native: None,
+                }),
+            ]
+        };
+        Ok(ModelEventStream::new(futures_util::stream::iter(
+            events.into_iter().map(Ok),
+        )))
+    }
+}
+
+struct RecordingExecutor {
+    calls: Mutex<Vec<(String, Value)>>,
+}
+
+impl RecordingExecutor {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn calls(&self) -> Vec<(String, Value)> {
+        self.calls.lock().expect("calls lock").clone()
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for RecordingExecutor {
+    async fn execute(&self, call: &ToolCallOutput) -> ToolExecutionResult {
+        self.calls
+            .lock()
+            .expect("calls lock")
+            .push((call.name.clone(), call.input.clone()));
+        ToolExecutionResult::success(format!("{} executed", call.name))
+    }
+}
+
+fn tool_call_event(id: &str, name: &str, input: Value) -> ModelStreamEvent {
+    ModelStreamEvent::ToolCall(ToolCallEvent {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        namespace: None,
+        input,
+        provider_executed: None,
+        native: None,
+    })
+}
+
+fn tool_input_error_event(id: &str, name: &str, raw: &str) -> ModelStreamEvent {
+    ModelStreamEvent::ToolInputError(ToolInputErrorEvent {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        namespace: None,
+        raw: raw.to_owned(),
+    })
+}
+
+async fn run_duplicate_tool_route(
+    events: Vec<ModelStreamEvent>,
+) -> (
+    Arc<DuplicateToolRoute>,
+    Arc<InMemoryHost>,
+    Vec<(String, Value)>,
+) {
+    let route = DuplicateToolRoute::new(events);
+    let host = Arc::new(InMemoryHost::new(
+        Arc::clone(&route) as Arc<dyn ModelProviderRoute>
+    ));
+    let executor = RecordingExecutor::new();
+    let outcome = AgentRunner::new(
+        Arc::clone(&host),
+        Arc::clone(&executor) as Arc<dyn ToolExecutor>,
+    )
+    .run(snapshot(), THREAD, "call the tool")
+    .await
+    .expect("run");
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            final_message: Some("done".to_owned()),
+        }
+    );
+    assert_eq!(route.calls.load(Ordering::SeqCst), 2);
+    (route, host, executor.calls())
+}
+
+#[tokio::test]
+async fn repeated_tool_call_id_keeps_only_the_last_call_and_executes_once() {
+    let (_route, host, calls) = run_duplicate_tool_route(vec![
+        tool_call_event("call_repeat", "read", json!({"file_path": "stale.txt"})),
+        tool_call_event("call_repeat", "read", json!({"file_path": "fresh.txt"})),
+    ])
+    .await;
+    assert_eq!(
+        calls,
+        vec![("read".to_owned(), json!({"file_path": "fresh.txt"}))],
+        "the duplicate tool call executes once with the last input"
+    );
+
+    let events = host.events();
+    let tool_uses: Vec<&StoredEvent> = events
+        .iter()
+        .filter(|event| event.event_type == "agent.tool_use")
+        .collect();
+    assert_eq!(
+        tool_uses.len(),
+        1,
+        "duplicate tool call ids produce one canonical tool_use event"
+    );
+    assert_eq!(
+        tool_uses[0].data["input"],
+        json!({"file_path": "fresh.txt"})
+    );
+    assert_eq!(tool_uses[0].data["evaluated_permission"], "allow");
+    let results: Vec<&StoredEvent> = events
+        .iter()
+        .filter(|event| event.event_type == "agent.tool_result")
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].data["tool_use_id"], tool_uses[0].id.as_str());
+
+    let start = only(&events, "span.model_request_start");
+    let attempts = host.attempts();
+    let provider = attempts[&start.id]
+        .message
+        .as_ref()
+        .expect("replayable provider message");
+    assert_eq!(provider.content.len(), 1, "{:?}", provider.content);
+    assert!(matches!(
+        &provider.content[0],
+        AssistantContentPart::ToolCall(call)
+            if call.id == "call_repeat" && call.input == json!({"file_path": "fresh.txt"})
+    ));
+}
+
+#[tokio::test]
+async fn valid_tool_call_replaces_an_earlier_input_error_for_the_same_id() {
+    let (_route, host, calls) = run_duplicate_tool_route(vec![
+        tool_input_error_event("call_recover", "read", "{not json"),
+        tool_call_event("call_recover", "read", json!({"file_path": "fresh.txt"})),
+    ])
+    .await;
+    assert_eq!(
+        calls,
+        vec![("read".to_owned(), json!({"file_path": "fresh.txt"}))],
+        "the superseding valid call executes once"
+    );
+
+    let events = host.events();
+    let tool_uses: Vec<&StoredEvent> = events
+        .iter()
+        .filter(|event| event.event_type == "agent.tool_use")
+        .collect();
+    assert_eq!(tool_uses.len(), 1);
+    assert_eq!(
+        tool_uses[0].data["input"],
+        json!({"file_path": "fresh.txt"})
+    );
+    assert_eq!(tool_uses[0].data["evaluated_permission"], "allow");
+    let result = only(&events, "agent.tool_result");
+    assert_eq!(result.data["is_error"], false);
+}
+
+#[tokio::test]
+async fn input_error_for_an_already_seen_tool_id_replaces_the_call_and_denies_it() {
+    let (_route, host, calls) = run_duplicate_tool_route(vec![
+        tool_call_event("call_broken", "read", json!({"file_path": "fresh.txt"})),
+        tool_input_error_event("call_broken", "read", "{not json"),
+    ])
+    .await;
+    assert!(calls.is_empty(), "the malformed call must not execute");
+
+    let events = host.events();
+    let tool_uses: Vec<&StoredEvent> = events
+        .iter()
+        .filter(|event| event.event_type == "agent.tool_use")
+        .collect();
+    assert_eq!(tool_uses.len(), 1);
+    assert_eq!(tool_uses[0].data["input"], json!({}));
+    assert_eq!(tool_uses[0].data["evaluated_permission"], "deny");
+    let result = only(&events, "agent.tool_result");
+    assert_eq!(result.data["is_error"], true);
+    let text = result.data["content"][0]["text"]
+        .as_str()
+        .expect("tool result text");
+    assert!(text.contains("Invalid tool arguments"), "{text}");
 }

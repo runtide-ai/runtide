@@ -10,11 +10,12 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+use super::support::{MockStdio, mock_script};
 use crate::StoredEvent;
 use crate::acp::{
     AcpBridgeConfig, AcpBridgeDriver, AcpOpenRequest, AcpPermissionMode, AcpStepEvent,
     AcpStepStream, AcpTransport, AcpTransportConfig, AcpTransportError, HttpAcpConfig,
-    JsonRpcFrame, RequestId, StdioAcpConfig, decode_frame, encode_frame,
+    JsonRpcFrame, RequestId, decode_frame, encode_frame,
 };
 use crate::driver::{
     AttemptStartOutcome, DriverAttemptRef, DriverAttemptRetry, DriverAttemptStart, DriverError,
@@ -207,58 +208,18 @@ fn stdio_config(mode: &str, permission_mode: AcpPermissionMode) -> AcpBridgeConf
     let mut env = BTreeMap::new();
     env.insert("ACP_PROBE".to_owned(), "allowed".to_owned());
     env.insert("MOCK_MODE".to_owned(), mode.to_owned());
-    AcpBridgeConfig::new(
-        "acp-stdio",
-        1,
-        "stdio ACP test driver",
-        AcpTransportConfig::Stdio(StdioAcpConfig {
-            command: "/usr/bin/python3".to_owned(),
-            args: vec!["-c".to_owned(), STDIO_MOCK.to_owned()],
-            env,
-            cwd: "/tmp".to_owned(),
-            permission_mode,
-            max_processes: 1,
-            max_sessions_per_process: 16,
-            idle_ttl_seconds: 300,
-            ephemeral: false,
-            shared_trusted_execution_domain: false,
-        }),
-        AcpBridgeConfig::default_capabilities(),
-    )
+    MockStdio::python(&mock_script(STDIO_MOCK))
+        .env(env)
+        .permission_mode(permission_mode)
+        .bridge("acp-stdio", "stdio ACP test driver")
 }
 
 pub(super) fn transport_probe_config(id: &str, description: &str) -> AcpBridgeConfig {
-    AcpBridgeConfig::new(
-        id,
-        1,
-        description,
-        AcpTransportConfig::Stdio(StdioAcpConfig {
-            command: "/bin/true".to_owned(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd: "/tmp".to_owned(),
-            permission_mode: AcpPermissionMode::Deny,
-            max_processes: 1,
-            max_sessions_per_process: 16,
-            idle_ttl_seconds: 300,
-            ephemeral: false,
-            shared_trusted_execution_domain: false,
-        }),
-        AcpBridgeConfig::default_capabilities(),
-    )
+    MockStdio::command("/bin/true").bridge(id, description)
 }
 
 const STDIO_MOCK: &str = r#"
-import json, os, sys
 mode = os.environ.get("MOCK_MODE", "standard")
-def send(obj):
-    sys.stdout.write(json.dumps(obj) + "\n")
-    sys.stdout.flush()
-def recv():
-    line = sys.stdin.readline()
-    if not line:
-        sys.exit(0)
-    return json.loads(line)
 init = recv()
 send({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": 1}})
 new = recv()
@@ -603,18 +564,7 @@ fn debug_redacts_bearer_and_registry_accepts_driver() {
 fn config_and_transport_debug_do_not_leak_env_values() {
     let mut env = BTreeMap::new();
     env.insert("SECRET".to_owned(), "hidden-value".to_owned());
-    let stdio = StdioAcpConfig {
-        command: "/bin/true".to_owned(),
-        args: Vec::new(),
-        env,
-        cwd: "/tmp".to_owned(),
-        permission_mode: AcpPermissionMode::Deny,
-        max_processes: 1,
-        max_sessions_per_process: 16,
-        idle_ttl_seconds: 300,
-        ephemeral: false,
-        shared_trusted_execution_domain: false,
-    };
+    let stdio = MockStdio::command("/bin/true").env(env).build();
     let debug = format!("{stdio:?}");
     assert!(!debug.contains("hidden-value"));
     assert!(debug.contains("SECRET"));
@@ -692,31 +642,10 @@ fn bridge_validation_covers_invalid_config_and_transport_shapes() {
     }
     assert!(AcpBridgeDriver::new(relative_cwd).is_err());
 
-    let empty_command = crate::acp::StdioAcpTransport::new(StdioAcpConfig {
-        command: " ".to_owned(),
-        args: Vec::new(),
-        env: BTreeMap::new(),
-        cwd: "/tmp".to_owned(),
-        permission_mode: AcpPermissionMode::Deny,
-        max_processes: 1,
-        max_sessions_per_process: 16,
-        idle_ttl_seconds: 300,
-        ephemeral: false,
-        shared_trusted_execution_domain: false,
-    });
+    let empty_command = crate::acp::StdioAcpTransport::new(MockStdio::command(" ").build());
     assert!(empty_command.is_err());
-    let relative = crate::acp::StdioAcpTransport::new(StdioAcpConfig {
-        command: "/bin/true".to_owned(),
-        args: Vec::new(),
-        env: BTreeMap::new(),
-        cwd: "relative".to_owned(),
-        permission_mode: AcpPermissionMode::Deny,
-        max_processes: 1,
-        max_sessions_per_process: 16,
-        idle_ttl_seconds: 300,
-        ephemeral: false,
-        shared_trusted_execution_domain: false,
-    });
+    let relative =
+        crate::acp::StdioAcpTransport::new(MockStdio::command("/bin/true").cwd("relative").build());
     assert!(relative.is_err());
     let bad_http_transport = crate::acp::HttpAcpTransport::new(HttpAcpConfig {
         url: "not a url".to_owned(),

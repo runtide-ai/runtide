@@ -1862,6 +1862,7 @@ dependencies = [
 name = "ma-domain"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1890,6 +1891,15 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "ma-probe"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2000,6 +2010,7 @@ dependencies = [
  "hex",
  "ma-api",
  "ma-domain",
+ "ma-probe",
  "ma-tls",
  "nix",
  "regex",
@@ -2029,6 +2040,7 @@ dependencies = [
  "clap",
  "ma-api",
  "ma-domain",
+ "ma-probe",
  "ma-tls",
  "reqwest",
  "secrecy",

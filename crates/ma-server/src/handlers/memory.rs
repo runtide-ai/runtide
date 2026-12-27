@@ -67,15 +67,13 @@ pub(crate) async fn list_stores(
         .map(parse_timestamp_param)
         .transpose()?;
     let include_archived = params.include_archived.unwrap_or(false);
-    let audit_details = caller.is_owner_scoped().then(|| {
-        json!({
-            "operation": "list",
-            "include_archived": include_archived,
-            "after_id": after,
-            "created_gte": created_gte.map(ma_api::format_timestamp),
-            "created_lte": created_lte.map(ma_api::format_timestamp),
-            "limit": limit,
-        })
+    let audit_details = json!({
+        "operation": "list",
+        "include_archived": include_archived,
+        "after_id": after,
+        "created_gte": created_gte.map(ma_api::format_timestamp),
+        "created_lte": created_lte.map(ma_api::format_timestamp),
+        "limit": limit,
     });
     let access = caller.access();
     let rows = state
@@ -87,7 +85,7 @@ pub(crate) async fn list_stores(
             created_gte,
             created_lte,
             limit + 1,
-            audit_details.as_ref(),
+            Some(&audit_details),
         )
         .await?;
     let (rows, next_page) = split_page(rows, limit, |row| row.id.as_str());

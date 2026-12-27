@@ -10,9 +10,9 @@ Rules:
    with comments stripped. Intentional exceptions need an entry in ``UNUSED_ALLOWLIST`` with an
    explicit reason.
 3. Workspace dependency direction stays within a fail-closed allow-list per crate
-   (``ma-api``/``ma-domain``/``ma-tls`` are leaves; ``ma-store``/``ma-harness``/``ma-provider``/
-   ``ma-worker`` cannot depend on ``ma-server``; ``ma-worker`` stays independent of
-   server/store/harness/provider; unknown crates fail until registered).
+   (``ma-api``/``ma-domain``/``ma-tls``/``ma-probe`` are leaves; ``ma-store``/``ma-harness``/
+   ``ma-provider``/``ma-worker`` cannot depend on ``ma-server``; ``ma-worker`` stays
+   independent of server/store/harness/provider; unknown crates fail until registered).
 4. Controlled external dependencies stay confined to their owning crate boundary
    (``opencode-ai`` in ``ma-provider`` per ADR 0035; ``sqlx`` production deps in ``ma-store``
    per ADR 0034; ``rmcp`` in ``ma-harness``; ``bollard`` in ``ma-worker``; ``axum`` production
@@ -191,11 +191,12 @@ ARCH_ALLOWED_WORKSPACE_DEPS = {
     "ma-api": (set(), set()),
     "ma-domain": (set(), set()),
     "ma-tls": (set(), set()),
+    "ma-probe": (set(), set()),
     "ma-store": ({"ma-domain", "ma-tls"}, set()),
     "ma-harness": ({"ma-api", "ma-domain", "ma-tls"}, set()),
     "ma-provider": ({"ma-harness"}, set()),
-    "ma-worker": ({"ma-api", "ma-domain", "ma-tls"}, set()),
-    "ma-worker-launcher": ({"ma-api", "ma-domain", "ma-tls"}, set()),
+    "ma-worker": ({"ma-api", "ma-domain", "ma-tls", "ma-probe"}, set()),
+    "ma-worker-launcher": ({"ma-api", "ma-domain", "ma-tls", "ma-probe"}, set()),
     "ma-server": (
         {"ma-api", "ma-domain", "ma-tls", "ma-store", "ma-harness", "ma-provider"},
         # ma-worker and ma-worker-launcher are test-only clients for the real

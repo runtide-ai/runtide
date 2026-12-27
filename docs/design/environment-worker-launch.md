@@ -20,7 +20,10 @@
   the reconcile/reaper loop, work root, probes, and metrics. Reference documentation, the Helm
   chart wiring (`server.workerLaunch.*` and `launcher.*`, disabled by default), and the real
   server/launcher contract test are implemented; `docs/roadmap.md` records the feature as
-  implemented.
+  implemented. The one exception is the server-side presence-sweep background loop, which is not
+  wired in this build (§6.4.7, §11.3): `ma-store` implements the sweep and its RLS policy, but no
+  `ma-server` task consumes `MA_WORKER_LAUNCH_SWEEP_SECONDS`/`MA_WORKER_LAUNCH_SWEEP_BATCH` yet;
+  see `docs/roadmap.md`.
 - **Scope**: Server-owned Environment worker desired state and launch records, the Runtide extension
   surface `PUT /v1/runtide/environments/{id}/worker-desired-state`,
   `GET /v1/runtide/environments/{id}/worker-status`,
@@ -1185,10 +1188,10 @@ Rules that follow:
   leases alone would hand that slot to another replica for the length of a TTL and let the deployment exceed
   its own bound under exactly the load the bound exists for. A slot is released only when the row stops
   occupying one: it becomes terminal (`worker_failed` at the threshold, `unknown_profile`, a stop, a supersede,
-  an archive) or the presence sweep terminalizes it (§6.4.7), and the `release` report leaves the state at
-  `provisioning`/`online` precisely so a handover does not double-count the running worker. `is_current`
-  keeps the count aligned with `..._active_uniq`, and the count is served by the same partial index the claim
-  scan uses.
+  an archive) or, once §6.4.7 is wired, the presence sweep terminalizes it; the `release` report leaves the
+  state at `provisioning`/`online` precisely so a handover does not double-count the running worker.
+  `is_current` keeps the count aligned with `..._active_uniq`, and the count is served by the same partial
+  index the claim scan uses.
 - **Per-Environment singleflight.** `..._current_uniq` plus `FOR UPDATE SKIP LOCKED` means two replicas
   can never both hold the same launch, and one launch is the only current row for its Environment.
 - **Reclaim.** A `provisioning` or `online` launch with `lease_expires_at IS NULL` or in the past is
@@ -1326,6 +1329,11 @@ bodies.
 | Unrecognized `event`, label-unsafe `worker_id` or `provider_ref`, oversized `error_code`, malformed body | `400 invalid_request_error` | `launch_event_invalid` |
 
 ## 6. State machine and transactions
+
+> The presence-sweep triggers named in §6.1, §6.2, §6.3, and §6.4.7 are planned contract:
+> `ma-store` implements `sweep_worker_launch_presence` (and the `runtide_bg` grant for it), but
+> `ma-server` does not start the background sweep loop in this build. Until it is wired, the
+> runtime transitions below fire only from the other listed triggers (§11.3, `docs/roadmap.md`).
 
 ### 6.1 States
 
@@ -1536,8 +1544,9 @@ The three extra `SET` columns are not optional and the state list is not cosmeti
   drops the lease and bumps the generation, and the holder's report is fenced. Either way the row ends `online`,
   unleased, and with no cleanup obligation.
 
-**6.4.7 Presence sweep** (background pool, `MA_WORKER_LAUNCH_SWEEP_SECONDS` cadence, mirroring the
-`stopping` work reaper's discovery-then-per-workspace-batch shape):
+**6.4.7 Presence sweep (planned contract; not wired in this build)** (background pool,
+`MA_WORKER_LAUNCH_SWEEP_SECONDS` cadence, mirroring the `stopping` work reaper's
+discovery-then-per-workspace-batch shape):
 
 ```sql
 UPDATE environment_worker_launches l
@@ -1699,7 +1708,7 @@ inside it.
 ### 8.1 Crate and binary
 
 Workspace member `crates/ma-worker-launcher` with one library target and one binary, `ma-worker-launcher`.
-Dependency edges match `ma-worker`: `ma-api`, `ma-domain`, and `ma-tls`, plus `anyhow` (top-level
+Dependency edges match `ma-worker`: `ma-api`, `ma-domain`, `ma-tls`, and `ma-probe`, plus `anyhow` (top-level
 binary errors only), `async-trait`, `clap`, `reqwest`, `secrecy`, `serde`, `serde_json`, `thiserror`,
 `time`, `tokio`, `toml`, `tracing`, and `tracing-subscriber`. There is no direct `ring` or
 `getrandom` dependency: `ma-tls` initializes the shared rustls crypto provider. It never depends on
@@ -1945,8 +1954,8 @@ resulting state in claim/report responses and holds no second copy of any thresh
 | `MA_WORKER_LAUNCH_BACKOFF_MAX_MS` | `600000` | server | delay ceiling (doubling per failure) |
 | `MA_WORKER_LAUNCH_LEASE_SECONDS` | `60` | server | claim lease TTL, clamped to `15..=900`; issued as `lease_ttl_seconds` in claim and report responses (§5.3) |
 | `MA_WORKER_LAUNCH_PRESENCE_TIMEOUT_SECONDS` | `30` | server | staleness bound for `online` (matches `environment_work_stats` active window); must be at most half the lease TTL, enforced at startup (below) |
-| `MA_WORKER_LAUNCH_SWEEP_SECONDS` | `15` | server | presence sweep cadence |
-| `MA_WORKER_LAUNCH_SWEEP_BATCH` | `200` | server | launch rows per sweep batch |
+| `MA_WORKER_LAUNCH_SWEEP_SECONDS` | `15` | server | presence sweep cadence (parsed; background sweep loop not wired) |
+| `MA_WORKER_LAUNCH_SWEEP_BATCH` | `200` | server | launch rows per sweep batch (parsed; background sweep loop not wired) |
 | `MA_WORKER_LAUNCH_CHANGE_LIMIT_PER_MINUTE` | `20` | server | churn lane rate per Workspace (§2.7) |
 | `MA_WORKER_LAUNCH_HISTORY_RETENTION_DAYS` | `30` | server | retention for terminal non-current launches and revoked launch credentials |
 | `MA_LAUNCHER_CONFIG_FILE` (also `--config`) | `runtide-launcher.toml` | launcher | TOML configuration file; `--config` wins over environment and default |
@@ -1973,7 +1982,8 @@ the backoff curve out of launcher configuration.
 
 `MA_WORKER_LAUNCH_*` values are validated in `ma-server::config` (positive, non-zero, threshold ≥ 1,
 `BACKOFF_MAX >= BACKOFF_INITIAL`, lease TTL clamped to `15..=900`); an invalid combination fails startup rather
-than degrading silently. One cross-variable rule is checked too, because the two values are not independent:
+than degrading silently. One cross-variable rule is checked too, because the two values are not independent
+(the presence sweep it constrains is the planned §6.4.7 loop, not a loop running in this build):
 
 ```text
 MA_WORKER_LAUNCH_LEASE_SECONDS >= 2 * MA_WORKER_LAUNCH_PRESENCE_TIMEOUT_SECONDS
@@ -2065,7 +2075,7 @@ no implicit refresh and no fail-open path.
 | `worker_launch.desired_state_update` | `environment_worker` / `environment_id` | extension `PUT` (details: from/to, profile, revision, terminal reason) |
 | `worker_launch.requested` | `environment_worker_launch` / `launch_request_id` | launch row insert |
 | `worker_launch.retry` | `environment_worker_launch` / new id | extension `POST` |
-| `worker_launch.failed` | `environment_worker_launch` / id | report path and sweep threshold transitions |
+| `worker_launch.failed` | `environment_worker_launch` / id | report path (the sweep threshold transition joins it once §6.4.7 is wired) |
 | `worker_launch.superseded` | `environment_worker_launch` / prior id | profile change and retry |
 | `worker_launch.credential_revoked` | `environment_key` / credential id | every launch-credential revocation (details: reason only) |
 | `worker_launch.claimed` | `environment_worker_launch` / id | claim (launcher lane insert, actor `launcher:<launcher_id>`) |
@@ -2084,6 +2094,8 @@ structured logs. Existing `environment_key.create`/`environment_key.revoke` acti
   operator investigation still line up. Deleting a blocked-by row releases the launch waiting on it through
   `ON DELETE SET NULL`, so a cleanup confirmation that never arrived cannot block a replacement forever.
 - `workspace_rate_lane_windows`: rows with `window_start` older than one day (§2.7).
+- `workspace_rate_windows`: rows with `window_start` older than one day, deleted in bounded
+  oldest-first batches by the same sweep.
 - `environment_work_workers` keeps its existing 7-day idle sweep, which now also clears the attribution and
   label columns along with the row.
 

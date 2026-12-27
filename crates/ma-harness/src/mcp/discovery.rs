@@ -5,7 +5,6 @@
 use std::future::Future;
 use std::time::Duration;
 
-use ma_tls::ensure_crypto_provider;
 use rmcp::ServiceExt;
 use rmcp::model::{ClientConfig, PaginatedRequestParams};
 use rmcp::service::ClientInitializeError;
@@ -97,7 +96,6 @@ pub(super) async fn list_tools(
     allowed_hosts: &[String],
     limits: &McpDiscoveryLimits,
 ) -> Result<Vec<McpDiscoveredTool>, McpError> {
-    ensure_crypto_provider();
     let deadline = deadline_after(limits.timeout);
     let client = connect(url, bearer, production, allowed_hosts, limits, deadline).await?;
     let result = discover_pages(&client, limits, deadline).await;
@@ -149,15 +147,12 @@ async fn connect(
     if let Some(token) = bearer {
         config = config.auth_header(token);
     }
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(0);
-    if let Some(override_host) = override_host {
-        builder = builder.resolve_to_addrs(&override_host, &addrs);
-    }
-    let http = builder
-        .build()
-        .map_err(|_| McpError::permanent_connection("MCP HTTP client could not be configured"))?;
+    let http = crate::outbound::build_pinned_http_client(
+        override_host.as_deref(),
+        &addrs,
+        crate::outbound::PinnedClientTimeouts::default(),
+    )
+    .map_err(|_| McpError::permanent_connection("MCP HTTP client could not be configured"))?;
     let transport = StreamableHttpClientTransport::with_client(http, config);
     let served = before_deadline(
         deadline,

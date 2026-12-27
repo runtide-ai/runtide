@@ -167,7 +167,9 @@ fn push_has_grant(
     push_identifier(builder, "g", "resource_id");
     builder.push(" = ");
     push_identifier(builder, target.alias, target.primary_key);
-    builder.push(" AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) AND (g.grantee_type, g.grantee_id) IN (SELECT * FROM unnest(");
+    builder.push(" AND ");
+    crate::resource_access::grant_activity::push_active_grant_filter(builder);
+    builder.push(" AND (g.grantee_type, g.grantee_id) IN (SELECT * FROM unnest(");
     builder.push_bind(grantee_types);
     builder.push("::text[], ");
     builder.push_bind(grantee_ids);

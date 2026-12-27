@@ -8,11 +8,10 @@ use ma_harness::StoredEvent;
 use ma_harness::events;
 use ma_harness::policy::{EvaluatedPermission, ToolCatalog, active_mcp_server_names};
 use ma_store::harness::{HarnessCommit, HarnessLease, HarnessToolCallRow};
-use ma_store::sessions::SessionRow;
 use serde_json::{Value, json};
 
 use super::mcp_runtime::McpRuntimeFailure;
-use super::subagent::ThreadContext;
+use super::subagent::{EffectiveSession, ThreadContext};
 use super::support::{completed_call, mcp_text_content, new_event, snapshot_sha256};
 use super::transitions::build_terminal_failure_commit;
 use super::{
@@ -37,6 +36,8 @@ impl HarnessRuntime {
                 stage: "before MCP operation",
             });
         }
+        let interrupt = self.interrupt_hub().subscribe(&lease.session_id);
+        let _ = interrupt.needs_db_check();
         crate::metrics::global().record_interrupt_check(true);
         if self
             .store
@@ -60,18 +61,29 @@ impl HarnessRuntime {
             tokio::select! {
                 output = &mut future => return Ok(FencedOutcome::Completed(output)),
                 _ = interrupt_check.tick() => {
-                    crate::metrics::global().record_interrupt_check(true);
-                    if self
-                        .store
-                        .has_unhandled_interrupt_for_thread(
-                            &lease.workspace_id,
-                            &lease.session_id,
-                            &lease.thread_id,
-                            lease.turn_start_seq,
-                        )
-                        .await?
-                    {
-                        return Ok(FencedOutcome::Interrupted);
+                    let query_db = interrupt.needs_db_check();
+                    crate::metrics::global().record_interrupt_check(query_db);
+                    if query_db {
+                        match self
+                            .store
+                            .has_unhandled_interrupt_for_thread(
+                                &lease.workspace_id,
+                                &lease.session_id,
+                                &lease.thread_id,
+                                lease.turn_start_seq,
+                            )
+                            .await
+                        {
+                            Ok(true) => {
+                                interrupt.mark_dirty();
+                                return Ok(FencedOutcome::Interrupted);
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                interrupt.mark_dirty();
+                                return Err(error.into());
+                            }
+                        }
                     }
                 }
                 _ = lease_renew.tick() => {
@@ -92,10 +104,10 @@ impl HarnessRuntime {
     pub(super) async fn discover_mcp_tools(
         &self,
         lease: &HarnessLease,
-        session: &SessionRow,
+        session: &EffectiveSession<'_>,
         overrides: RuntimeSettingsOverrides,
     ) -> Result<McpDiscoveryOutcome, HarnessError> {
-        let active_servers = active_mcp_server_names(&session.agent_snapshot);
+        let active_servers = active_mcp_server_names(session.agent_snapshot());
         if active_servers.is_empty() {
             return Ok(McpDiscoveryOutcome::Ready {
                 tools: BTreeMap::new(),
@@ -159,7 +171,7 @@ impl HarnessRuntime {
 
     async fn execute_mcp_call(
         &self,
-        session: &SessionRow,
+        session: &EffectiveSession<'_>,
         server_name: &str,
         tool_name: &str,
         input: Value,
@@ -189,7 +201,7 @@ impl HarnessRuntime {
     pub(super) async fn execute_mcp_call_fenced(
         &self,
         lease: &HarnessLease,
-        session: &SessionRow,
+        session: &EffectiveSession<'_>,
         server_name: &str,
         tool_name: &str,
         input: Value,
@@ -214,7 +226,7 @@ impl HarnessRuntime {
         input: Value,
         overrides: RuntimeSettingsOverrides,
     ) -> Result<bool, HarnessError> {
-        let effective_session = ctx.effective_session_for_thread();
+        let effective_session = ctx.effective_session();
         let outcome = Box::pin(self.execute_mcp_call_fenced(
             lease,
             &effective_session,
@@ -249,7 +261,7 @@ impl HarnessRuntime {
 
     pub(super) fn revalidate_confirmed_mcp(
         &self,
-        session: &SessionRow,
+        snapshot: &Value,
         call: &HarnessToolCallRow,
         event_row: Option<&StoredEvent>,
     ) -> Result<ConfirmedMcpCall, String> {
@@ -275,11 +287,11 @@ impl HarnessRuntime {
             .mcp_snapshot_sha256
             .as_deref()
             .ok_or_else(|| "MCP tool snapshot metadata is missing".to_owned())?;
-        let current_digest = snapshot_sha256(&session.agent_snapshot);
+        let current_digest = snapshot_sha256(snapshot);
         if expected_digest != current_digest {
             return Err("agent snapshot changed while awaiting confirmation".to_owned());
         }
-        let catalog = ToolCatalog::from_snapshot(&session.agent_snapshot);
+        let catalog = ToolCatalog::from_snapshot(snapshot);
         let (composed, permission) = catalog
             .mcp_tool_evaluation(&server_name, &tool_name)
             .ok_or_else(|| "MCP tool is no longer enabled".to_owned())?;
@@ -293,7 +305,7 @@ impl HarnessRuntime {
             return Err("MCP runtime is not configured".to_owned());
         };
         runtime
-            .resolve_server_url(session, &server_name)
+            .resolve_server_url(snapshot, &server_name)
             .map_err(|failure| format!("{}: {}", failure.error_type, failure.message))?;
         Ok(ConfirmedMcpCall {
             tool_use_id: call.tool_use_id.clone(),

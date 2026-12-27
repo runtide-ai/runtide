@@ -4,6 +4,9 @@
 
 mod step;
 mod stream;
+mod stream_accumulator;
+
+pub(crate) use self::stream_accumulator::collect_response;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -182,7 +185,7 @@ impl HarnessDriver for NativeHarnessDriver {
                 .begin_attempt(DriverAttemptStart {
                     provider_id: route.provider_id().to_owned(),
                     wire_model: route.wire_model().to_owned(),
-                    system_prompt: prepared.system_prompt.clone(),
+                    system_prompt: prepared.request.system.clone(),
                     message_count: prepared.message_count,
                     tool_count: prepared.tool_count,
                     tools_sha256: prepared.tools_sha256.clone(),

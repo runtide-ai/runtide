@@ -12,11 +12,11 @@ use ma_domain::ErrorCode;
 use crate::error::{error_response, store_error};
 use crate::state::AppState;
 
-use super::auth::api_segments;
+use super::api_path::ApiPath;
 
-fn is_churn_route(method: &str, path: &str) -> bool {
-    let segments = api_segments(path);
-    match (method, segments.as_slice()) {
+fn is_churn_route(method: &str, api: &ApiPath<'_>) -> bool {
+    let segments = api.segments();
+    match (method, segments) {
         ("POST", ["environments"]) => true,
         ("DELETE", ["environments", environment_id]) if !environment_id.is_empty() => true,
         (
@@ -41,9 +41,9 @@ pub(super) async fn enforce(
     state: &AppState,
     workspace_id: &str,
     method: &str,
-    path: &str,
+    api: &ApiPath<'_>,
 ) -> Option<Response> {
-    if !is_churn_route(method, path) {
+    if !is_churn_route(method, api) {
         return None;
     }
     let decision = match state

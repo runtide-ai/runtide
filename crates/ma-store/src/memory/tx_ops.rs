@@ -4,14 +4,16 @@
 //! capability paths and the authorized user-facing paths.
 
 use ma_domain::authorization::ResourceType;
+use ma_domain::sha256_hex;
 use sqlx::{Postgres, Transaction};
 
-use super::{MemoryRow, MemoryStoreRow, MemoryStoreUpdate, MemoryVersionRow};
+use super::{
+    MEMORY_COLUMNS, MEMORY_STORE_COLUMNS, MEMORY_VERSION_COLUMNS, MemoryRow, MemoryStoreRow,
+    MemoryStoreUpdate, MemoryVersionRow,
+};
 use crate::Store;
 use crate::StoreError;
-use crate::memory_tx::{
-    content_sha256, content_size, ensure_store_active, insert_memory, map_path_conflict,
-};
+use crate::memory_tx::{content_size, ensure_store_active, insert_memory, map_path_conflict};
 use crate::resource_access::revoke_resource_grants_tx;
 use crate::work::SessionFence;
 
@@ -22,11 +24,10 @@ impl Store {
         workspace_id: &str,
         id: &str,
     ) -> Result<MemoryStoreRow, StoreError> {
-        sqlx::query_as::<_, MemoryStoreRow>(
-            "SELECT id, workspace_id, name, description, metadata, archived_at, \
-                    created_at, updated_at \
-             FROM memory_stores WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
-        )
+        sqlx::query_as::<_, MemoryStoreRow>(&format!(
+            "SELECT {MEMORY_STORE_COLUMNS} \
+             FROM memory_stores WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
+        ))
         .bind(workspace_id)
         .bind(id)
         .fetch_optional(&mut **tx)
@@ -58,13 +59,12 @@ impl Store {
             }
             None => current.metadata.clone(),
         };
-        let row = sqlx::query_as::<_, MemoryStoreRow>(
+        let row = sqlx::query_as::<_, MemoryStoreRow>(&format!(
             "UPDATE memory_stores \
              SET name = $3, description = $4, metadata = $5, updated_at = now() \
              WHERE workspace_id = $1 AND id = $2 \
-             RETURNING id, workspace_id, name, description, metadata, archived_at, \
-                       created_at, updated_at",
-        )
+             RETURNING {MEMORY_STORE_COLUMNS}"
+        ))
         .bind(workspace_id)
         .bind(id)
         .bind(update.name.as_deref().unwrap_or(&current.name))
@@ -99,13 +99,12 @@ impl Store {
         actor: &str,
         revoked_by_principal_id: Option<&str>,
     ) -> Result<MemoryStoreRow, StoreError> {
-        let row = sqlx::query_as::<_, MemoryStoreRow>(
+        let row = sqlx::query_as::<_, MemoryStoreRow>(&format!(
             "UPDATE memory_stores \
              SET archived_at = COALESCE(archived_at, now()), updated_at = now() \
              WHERE workspace_id = $1 AND id = $2 \
-             RETURNING id, workspace_id, name, description, metadata, archived_at, \
-                       created_at, updated_at",
-        )
+             RETURNING {MEMORY_STORE_COLUMNS}"
+        ))
         .bind(workspace_id)
         .bind(id)
         .fetch_optional(&mut **tx)
@@ -217,12 +216,11 @@ impl Store {
     ) -> Result<MemoryRow, StoreError> {
         crate::work::check_session_memory_fence_tx(tx, workspace_id, fence).await?;
         ensure_store_active(tx, workspace_id, store_id).await?;
-        let current = sqlx::query_as::<_, MemoryRow>(
-            "SELECT id, workspace_id, memory_store_id, path, content, content_sha256, \
-                    content_size_bytes, version, memory_version_id, created_at, updated_at \
+        let current = sqlx::query_as::<_, MemoryRow>(&format!(
+            "SELECT {MEMORY_COLUMNS} \
              FROM memories \
-             WHERE workspace_id = $1 AND memory_store_id = $2 AND id = $3 FOR UPDATE",
-        )
+             WHERE workspace_id = $1 AND memory_store_id = $2 AND id = $3 FOR UPDATE"
+        ))
         .bind(workspace_id)
         .bind(store_id)
         .bind(memory_id)
@@ -260,17 +258,16 @@ impl Store {
                 return Err(StoreError::MemoryPathConflict);
             }
         }
-        let sha = content_sha256(&new_content);
+        let sha = sha256_hex(&new_content);
         let size = content_size(&new_content)?;
         let new_version = current.version + 1;
-        let row = sqlx::query_as::<_, MemoryRow>(
+        let row = sqlx::query_as::<_, MemoryRow>(&format!(
             "UPDATE memories \
              SET path = $4, content = $5, content_sha256 = $6, content_size_bytes = $7, \
                  version = $8, memory_version_id = $9, updated_at = now() \
              WHERE workspace_id = $1 AND memory_store_id = $2 AND id = $3 \
-             RETURNING id, workspace_id, memory_store_id, path, content, content_sha256, \
-                       content_size_bytes, version, memory_version_id, created_at, updated_at",
-        )
+             RETURNING {MEMORY_COLUMNS}"
+        ))
         .bind(workspace_id)
         .bind(store_id)
         .bind(memory_id)
@@ -328,12 +325,11 @@ impl Store {
     ) -> Result<String, StoreError> {
         crate::work::check_session_memory_fence_tx(tx, workspace_id, fence).await?;
         ensure_store_active(tx, workspace_id, store_id).await?;
-        let current = sqlx::query_as::<_, MemoryRow>(
-            "SELECT id, workspace_id, memory_store_id, path, content, content_sha256, \
-                    content_size_bytes, version, memory_version_id, created_at, updated_at \
+        let current = sqlx::query_as::<_, MemoryRow>(&format!(
+            "SELECT {MEMORY_COLUMNS} \
              FROM memories \
-             WHERE workspace_id = $1 AND memory_store_id = $2 AND id = $3 FOR UPDATE",
-        )
+             WHERE workspace_id = $1 AND memory_store_id = $2 AND id = $3 FOR UPDATE"
+        ))
         .bind(workspace_id)
         .bind(store_id)
         .bind(memory_id)
@@ -390,14 +386,13 @@ impl Store {
         fence: Option<&SessionFence>,
     ) -> Result<MemoryVersionRow, StoreError> {
         crate::work::check_session_memory_fence_tx(tx, workspace_id, fence).await?;
-        let row = sqlx::query_as::<_, MemoryVersionRow>(
+        let row = sqlx::query_as::<_, MemoryVersionRow>(&format!(
             "UPDATE memory_versions \
              SET path = NULL, content = NULL, content_size_bytes = NULL, content_sha256 = NULL, \
                  redacted_at = COALESCE(redacted_at, now()) \
              WHERE workspace_id = $1 AND memory_store_id = $2 AND id = $3 \
-             RETURNING id, workspace_id, memory_store_id, memory_id, version, path, operation, \
-                       content, content_size_bytes, content_sha256, created_at, redacted_at",
-        )
+             RETURNING {MEMORY_VERSION_COLUMNS}"
+        ))
         .bind(workspace_id)
         .bind(store_id)
         .bind(version_id)

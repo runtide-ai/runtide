@@ -9,23 +9,10 @@ use serde_json::json;
 
 use super::matrix::{expect_error, expect_ok};
 use super::support::{
-    BREAK_GLASS, EDITOR, Fixture, MANAGER, OPERATOR, VIEWER, active_grants, audit_rows,
-    collect_paged, create_dream, create_memory_store, fixture, revoke_grants, set_grant,
+    EDITOR, Fixture, MANAGER, OPERATOR, VIEWER, active_grants, audit_rows, collect_paged,
+    create_dream, create_memory_store, fixture, revoke_grants, send_with_break_glass, set_grant,
 };
 use crate::common::{Auth, send};
-
-async fn send_with_break_glass(
-    router: &axum::Router,
-    method: &str,
-    uri: &str,
-    key: &str,
-    body: Option<serde_json::Value>,
-    status: StatusCode,
-) -> serde_json::Value {
-    let (actual, response) = send(router, method, uri, Auth::ApiKey(key), body, BREAK_GLASS).await;
-    assert_eq!(actual, status, "{method} {uri}: {response}");
-    response
-}
 
 async fn assert_owner_baseline(fixture: &Fixture, profile: IsolationProfile) {
     let router = &fixture.router;

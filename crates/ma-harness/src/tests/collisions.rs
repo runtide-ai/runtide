@@ -143,13 +143,12 @@ fn custom_tools_reject_builtin_reserved_and_invalid_names() {
             &["tools[0].name", builtin, "built-in tool"],
         );
     }
-    assert_invalid_snapshot(
-        &snapshot(json!([custom_tool("delegate_to_agent")])),
-        &[
-            "tools[0].name \"delegate_to_agent\"",
-            "reserved coordinator tool",
-        ],
-    );
+    for reserved in ma_api::resources::RESERVED_ORCHESTRATION_TOOL_NAMES {
+        assert_invalid_snapshot(
+            &snapshot(json!([custom_tool(reserved)])),
+            &["tools[0].name", reserved, "reserved orchestration tool"],
+        );
+    }
     for meta in ma_api::resources::MCP_META_TOOL_NAMES {
         assert_invalid_snapshot(
             &snapshot(json!([custom_tool(meta)])),
@@ -166,30 +165,41 @@ fn custom_tools_reject_builtin_reserved_and_invalid_names() {
 }
 
 #[test]
-fn mcp_configs_reject_reserved_delegate_flattening() {
-    assert_invalid_snapshot(
-        &snapshot(json!([{
-            "type": "mcp_toolset",
-            "mcp_server_name": "delegate",
-            "configs": [{"name": "to_agent"}]
-        }])),
-        &[
-            "tools[0].configs[0].name \"to_agent\"",
-            "mcp_server_name \"delegate\"",
-            "delegate_to_agent",
-        ],
-    );
-    assert_invalid_snapshot(
-        &snapshot(json!([{
-            "type": "mcp_toolset",
-            "mcp_server_name": "docs",
-            "configs": [{"name": "delegate_to_agent"}]
-        }])),
-        &[
-            "tools[0].configs[0].name \"delegate_to_agent\"",
-            "mcp_server_name \"docs\"",
-        ],
-    );
+fn mcp_configs_reject_reserved_orchestration_flattening() {
+    for (server, tool, flattened) in [
+        ("list", "agents", "list_agents"),
+        ("send", "to_agent", "send_to_agent"),
+        ("spawn", "inline_agent", "spawn_inline_agent"),
+    ] {
+        assert_invalid_snapshot(
+            &snapshot(json!([{
+                "type": "mcp_toolset",
+                "mcp_server_name": server,
+                "configs": [{"name": tool}]
+            }])),
+            &[
+                "tools[0].configs[0].name",
+                server,
+                flattened,
+                "reserved orchestration tool",
+            ],
+        );
+    }
+    for reserved in ma_api::resources::RESERVED_ORCHESTRATION_TOOL_NAMES {
+        assert_invalid_snapshot(
+            &snapshot(json!([{
+                "type": "mcp_toolset",
+                "mcp_server_name": "docs",
+                "configs": [{"name": reserved}]
+            }])),
+            &[
+                "tools[0].configs[0].name",
+                reserved,
+                "mcp_server_name \"docs\"",
+                "reserved orchestration tool",
+            ],
+        );
+    }
 }
 
 #[test]

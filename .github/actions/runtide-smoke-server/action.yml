@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: runtide-smoke-server
+description: >-
+  Download the ma-server artifact, migrate and bootstrap a smoke workspace, then start
+  the mock provider and ma-server and wait for both health endpoints.
+
+inputs:
+  workspace-name:
+    description: Workspace name passed to `ma-server bootstrap`
+    required: true
+  artifact-name:
+    description: Name of the workflow artifact that contains the ma-server binary
+    required: false
+    default: ma-server
+  mock-args:
+    description: Whitespace-separated extra arguments appended to compat/worker/mock_provider.py
+    required: false
+    default: ""
+  log-prefix:
+    description: >-
+      Prefix for the server log file (/tmp/<prefix>-server.log); the mock provider always
+      logs to /tmp/runtide-mock-provider.log
+    required: false
+    default: runtide-sdk
+
+runs:
+  using: composite
+  steps:
+    - name: Download ma-server binary
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        name: ${{ inputs.artifact-name }}
+        path: target/debug
+    - name: Prepare server binary and migrate
+      shell: bash
+      run: |
+        chmod +x target/debug/ma-server
+        ./target/debug/ma-server migrate
+    - name: Bootstrap workspace, start mock provider and server
+      shell: bash
+      env:
+        SMOKE_WORKSPACE_NAME: ${{ inputs.workspace-name }}
+        SMOKE_MOCK_ARGS: ${{ inputs.mock-args }}
+        SMOKE_LOG_PREFIX: ${{ inputs.log-prefix }}
+      run: |
+        set -euo pipefail
+        out=$(./target/debug/ma-server bootstrap --workspace-name "$SMOKE_WORKSPACE_NAME" --admin)
+        key=$(printf '%s\n' "$out" | sed -n 's/^api_key=//p')
+        test -n "$key"
+        echo "RUNTIDE_API_KEY=$key" >> "$GITHUB_ENV"
+        mock_log="/tmp/runtide-mock-provider.log"
+        server_log="/tmp/${SMOKE_LOG_PREFIX}-server.log"
+        # SMOKE_MOCK_ARGS is a whitespace-separated argument list; empty expands to no arguments.
+        python3 compat/worker/mock_provider.py --host 127.0.0.1 --port 18081 ${SMOKE_MOCK_ARGS:-} > "$mock_log" 2>&1 &
+        ./target/debug/ma-server > "$server_log" 2>&1 &
+        for _ in $(seq 1 60); do
+          if curl -fsS http://127.0.0.1:18081/healthz >/dev/null 2>&1 && \
+             curl -fsS http://127.0.0.1:18080/readyz >/dev/null 2>&1; then
+            exit 0
+          fi
+          sleep 0.25
+        done
+        cat "$mock_log" >&2 || true
+        cat "$server_log" >&2 || true
+        exit 1

@@ -81,7 +81,7 @@ async fn setup_admin() -> TestServer {
 }
 
 async fn create_session(server: &TestServer, body: Value) -> Value {
-    let (status, session) = send(
+    let (status, session) = key_send(
         &server.router,
         "POST",
         "/v1/sessions",
@@ -94,7 +94,7 @@ async fn create_session(server: &TestServer, body: Value) -> Value {
 }
 
 async fn list_resources(server: &TestServer, session_id: &str) -> Vec<Value> {
-    let (status, listed) = send(
+    let (status, listed) = key_send(
         &server.router,
         "GET",
         &format!("/v1/sessions/{session_id}/resources"),
@@ -122,7 +122,7 @@ async fn deleting_a_mounted_memory_store_clears_the_reference_but_keeps_the_moun
     let (agent_id, environment_id) =
         create_agent_and_environment(&server.router, &server.admin_key).await;
     let store_id = create_memory_store(&server.router, &server.admin_key, "cascade-store").await;
-    let (status, memory) = send(
+    let (status, memory) = key_send(
         &server.router,
         "POST",
         &format!("/v1/memory_stores/{store_id}/memories"),
@@ -143,7 +143,7 @@ async fn deleting_a_mounted_memory_store_clears_the_reference_but_keeps_the_moun
     let session_id = session["id"].as_str().expect("session id").to_owned();
     assert_eq!(session["resources"].as_array().expect("resources").len(), 1);
 
-    let (status, deleted) = send(
+    let (status, deleted) = key_send(
         &server.router,
         "DELETE",
         &format!("/v1/memory_stores/{store_id}"),
@@ -155,7 +155,7 @@ async fn deleting_a_mounted_memory_store_clears_the_reference_but_keeps_the_moun
     assert_eq!(deleted["type"], "memory_store_deleted", "{deleted}");
 
     // The store and its memories are gone.
-    let (status, gone) = send(
+    let (status, gone) = key_send(
         &server.router,
         "GET",
         &format!("/v1/memory_stores/{store_id}"),
@@ -200,7 +200,7 @@ async fn deleting_a_mounted_memory_store_clears_the_reference_but_keeps_the_moun
             .is_some_and(|path| !path.is_empty()),
         "the mount path must remain reported: {resources:?}"
     );
-    let (status, session) = send(
+    let (status, session) = key_send(
         &server.router,
         "GET",
         &format!("/v1/sessions/{session_id}"),
@@ -231,7 +231,7 @@ async fn deleting_a_mounted_file_loses_the_content_but_keeps_the_mount() {
     let resources = list_resources(&server, &session_id).await;
     assert_eq!(resources[0]["file_id"], file_id, "{resources:?}");
 
-    let (status, deleted) = send(
+    let (status, deleted) = key_send(
         &server.router,
         "DELETE",
         &format!("/v1/files/{file_id}"),
@@ -246,7 +246,7 @@ async fn deleting_a_mounted_file_loses_the_content_but_keeps_the_mount() {
         format!("/v1/files/{file_id}"),
         format!("/v1/files/{file_id}/content"),
     ] {
-        let (status, body) = send(&server.router, "GET", &uri, &server.admin_key, None).await;
+        let (status, body) = key_send(&server.router, "GET", &uri, &server.admin_key, None).await;
         common::assert_error(
             status,
             StatusCode::NOT_FOUND,
@@ -272,7 +272,7 @@ async fn deleting_a_mounted_file_loses_the_content_but_keeps_the_mount() {
 
     // The mount can be replaced through the documented delete/add cycle.
     let resource_id = resources[0]["id"].as_str().expect("resource id").to_owned();
-    let (status, unmounted) = send(
+    let (status, unmounted) = key_send(
         &server.router,
         "DELETE",
         &format!("/v1/sessions/{session_id}/resources/{resource_id}"),
@@ -289,7 +289,7 @@ async fn deleting_a_referenced_vault_never_cascades_session_history() {
     let server = setup_admin().await;
     let (agent_id, environment_id) =
         create_agent_and_environment(&server.router, &server.admin_key).await;
-    let (status, vault) = send(
+    let (status, vault) = key_send(
         &server.router,
         "POST",
         "/v1/vaults",
@@ -299,7 +299,7 @@ async fn deleting_a_referenced_vault_never_cascades_session_history() {
     .await;
     assert_eq!(status, StatusCode::OK, "{vault}");
     let vault_id = vault["id"].as_str().expect("vault id").to_owned();
-    let (status, credential) = send(
+    let (status, credential) = key_send(
         &server.router,
         "POST",
         &format!("/v1/vaults/{vault_id}/credentials"),
@@ -327,7 +327,7 @@ async fn deleting_a_referenced_vault_never_cascades_session_history() {
     .await;
     let session_id = session["id"].as_str().expect("session id").to_owned();
     assert_eq!(session["vault_ids"], json!([vault_id]), "{session}");
-    let (status, appended) = send(
+    let (status, appended) = key_send(
         &server.router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -337,7 +337,7 @@ async fn deleting_a_referenced_vault_never_cascades_session_history() {
     .await;
     assert_eq!(status, StatusCode::OK, "{appended}");
 
-    let (status, deleted) = send(
+    let (status, deleted) = key_send(
         &server.router,
         "DELETE",
         &format!("/v1/vaults/{vault_id}"),
@@ -355,7 +355,7 @@ async fn deleting_a_referenced_vault_never_cascades_session_history() {
 
     // The session keeps its history; only the credential store is gone, so the
     // named vault id is left dangling rather than rewritten.
-    let (status, session) = send(
+    let (status, session) = key_send(
         &server.router,
         "GET",
         &format!("/v1/sessions/{session_id}"),
@@ -365,7 +365,7 @@ async fn deleting_a_referenced_vault_never_cascades_session_history() {
     .await;
     assert_eq!(status, StatusCode::OK, "{session}");
     assert_eq!(session["vault_ids"], json!([vault_id]), "{session}");
-    let (status, events) = send(
+    let (status, events) = key_send(
         &server.router,
         "GET",
         &format!("/v1/sessions/{session_id}/events"),
@@ -407,7 +407,7 @@ async fn deleting_a_skill_referenced_by_an_agent_leaves_the_agent_readable() {
         .expect("body");
     let skill: Value = serde_json::from_slice(&bytes).expect("json");
     let skill_id = skill["id"].as_str().expect("skill id").to_owned();
-    let (status, agent) = send(
+    let (status, agent) = key_send(
         &server.router,
         "POST",
         "/v1/agents",
@@ -422,7 +422,7 @@ async fn deleting_a_skill_referenced_by_an_agent_leaves_the_agent_readable() {
     assert_eq!(status, StatusCode::OK, "{agent}");
     let agent_id = agent["id"].as_str().expect("agent id").to_owned();
 
-    let (status, deleted) = send(
+    let (status, deleted) = key_send(
         &server.router,
         "DELETE",
         &format!("/v1/skills/{skill_id}"),
@@ -432,7 +432,7 @@ async fn deleting_a_skill_referenced_by_an_agent_leaves_the_agent_readable() {
     .await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
     assert_eq!(deleted["type"], "skill_deleted", "{deleted}");
-    let (status, gone) = send(
+    let (status, gone) = key_send(
         &server.router,
         "GET",
         &format!("/v1/skills/{skill_id}"),
@@ -450,7 +450,7 @@ async fn deleting_a_skill_referenced_by_an_agent_leaves_the_agent_readable() {
 
     // The agent snapshot still names the skill, and the agent stays readable:
     // skill deletion must not rewrite agent configuration or drop versions.
-    let (status, fetched) = send(
+    let (status, fetched) = key_send(
         &server.router,
         "GET",
         &format!("/v1/agents/{agent_id}"),
@@ -464,7 +464,7 @@ async fn deleting_a_skill_referenced_by_an_agent_leaves_the_agent_readable() {
         json!([{"type": "custom", "skill_id": skill_id, "version": "1"}]),
         "{fetched}"
     );
-    let (status, versions) = send(
+    let (status, versions) = key_send(
         &server.router,
         "GET",
         &format!("/v1/agents/{agent_id}/versions"),

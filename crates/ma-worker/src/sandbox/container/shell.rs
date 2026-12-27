@@ -12,7 +12,8 @@ use tokio::sync::watch;
 
 use super::super::contract::ToolExecution;
 use super::super::shell::{
-    ShellChunk, ShellExitFuture, ShellKiller, ShellOutput, ShellProcess, ShellSpawned, ShellSpawner,
+    RuntimeShellKiller, ShellChunk, ShellExitFuture, ShellKillRuntime, ShellOutput, ShellProcess,
+    ShellSpawned, ShellSpawner, kill_failed_shell_exec,
 };
 use super::ContainerSandbox;
 use super::backend::{ContainerRuntime, ExecChunk, ExecProcess, ExecSpec};
@@ -30,37 +31,10 @@ impl ContainerSandbox {
     }
 }
 
-struct ContainerShellKiller {
-    runtime: Arc<dyn ContainerRuntime>,
-    container: String,
-    pid_file: String,
-    timeout: Duration,
-}
-
 #[async_trait]
-impl ShellKiller for ContainerShellKiller {
-    async fn kill(&self) {
-        let _ = tokio::time::timeout(
-            self.timeout,
-            self.runtime
-                .kill_exec(&self.container, &self.pid_file, self.timeout),
-        )
-        .await;
-    }
-
-    fn kill_now(&self) {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let runtime = Arc::clone(&self.runtime);
-        let container = self.container.clone();
-        let pid_file = self.pid_file.clone();
-        let timeout = self.timeout;
-        handle.spawn(async move {
-            let _ =
-                tokio::time::timeout(timeout, runtime.kill_exec(&container, &pid_file, timeout))
-                    .await;
-        });
+impl ShellKillRuntime for dyn ContainerRuntime {
+    async fn kill_exec(&self, target: &str, pid_file: &str, timeout: Duration) {
+        let _ = ContainerRuntime::kill_exec(self, target, pid_file, timeout).await;
     }
 }
 
@@ -84,11 +58,7 @@ impl ShellSpawner for ContainerSandbox {
         let process = match runtime.start_exec(&exec_spec).await {
             Ok(process) => process,
             Err(error) => {
-                let _ = tokio::time::timeout(
-                    cleanup_timeout,
-                    runtime.kill_exec(&name, &pid_file, cleanup_timeout),
-                )
-                .await;
+                kill_failed_shell_exec(&runtime, &name, &pid_file, cleanup_timeout).await;
                 self.manager.mark_broken(&name).await;
                 self.clear_container_if(&name);
                 return Err(format!("container exec failed: {error}"));
@@ -100,11 +70,7 @@ impl ShellSpawner for ContainerSandbox {
             stdin,
         } = process;
         let Some(stdin) = stdin else {
-            let _ = tokio::time::timeout(
-                cleanup_timeout,
-                runtime.kill_exec(&name, &pid_file, cleanup_timeout),
-            )
-            .await;
+            kill_failed_shell_exec(&runtime, &name, &pid_file, cleanup_timeout).await;
             self.manager.mark_broken(&name).await;
             self.clear_container_if(&name);
             return Err("container exec did not attach stdin".to_owned());
@@ -121,12 +87,12 @@ impl ShellSpawner for ContainerSandbox {
                 .map(|code| i32::try_from(code).unwrap_or(-1))
                 .map_err(|error| error.to_string())
         });
-        let killer = Arc::new(ContainerShellKiller {
+        let killer = Arc::new(RuntimeShellKiller::new(
             runtime,
-            container: name,
+            name,
             pid_file,
-            timeout: cleanup_timeout,
-        });
+            cleanup_timeout,
+        ));
         Ok(ShellSpawned {
             process: ShellProcess {
                 stdin,

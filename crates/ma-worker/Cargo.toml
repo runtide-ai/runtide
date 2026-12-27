@@ -28,6 +28,7 @@ futures-util.workspace = true
 hex.workspace = true
 ma-api = { path = "../ma-api", version = "0.1.0" }
 ma-domain = { path = "../ma-domain", version = "0.1.0" }
+ma-probe = { path = "../ma-probe", version = "0.1.0" }
 regex.workspace = true
 reqwest.workspace = true
 ring.workspace = true

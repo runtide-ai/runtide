@@ -28,6 +28,8 @@ pub mod media;
 pub mod model;
 mod model_usage;
 pub mod native;
+#[cfg(feature = "mcp")]
+pub mod outbound;
 pub mod outcome;
 pub mod policy;
 pub mod provider;

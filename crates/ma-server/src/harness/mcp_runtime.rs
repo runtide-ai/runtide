@@ -10,7 +10,6 @@ use ma_harness::mcp::{self, McpCallResult, McpDiscoveredTool, McpDiscoveryLimits
 use ma_harness::policy::active_mcp_server_names;
 use ma_store::Store;
 use ma_store::kms::Kms;
-use ma_store::sessions::SessionRow;
 use ma_store::vaults::ResolvedMcpCredential;
 
 use crate::config::McpExposureConfig;
@@ -20,6 +19,7 @@ use time::OffsetDateTime;
 
 pub(crate) use super::mcp_cache::canonical_credential_url;
 use super::mcp_cache::{DiscoveryCache, DiscoveryCacheConfig};
+use super::subagent::EffectiveSession;
 
 mod policy;
 mod support;
@@ -153,13 +153,9 @@ impl McpRuntime {
         self
     }
 
-    fn servers(session: &SessionRow) -> HashMap<String, String> {
+    fn servers(snapshot: &Value) -> HashMap<String, String> {
         let mut servers = HashMap::new();
-        if let Some(entries) = session
-            .agent_snapshot
-            .get("mcp_servers")
-            .and_then(Value::as_array)
-        {
+        if let Some(entries) = snapshot.get("mcp_servers").and_then(Value::as_array) {
             for entry in entries {
                 if let (Some(name), Some(url)) = (
                     entry.get("name").and_then(Value::as_str),
@@ -172,16 +168,16 @@ impl McpRuntime {
         servers
     }
 
-    fn active_servers(session: &SessionRow) -> Vec<String> {
-        active_mcp_server_names(&session.agent_snapshot)
+    fn active_servers(snapshot: &Value) -> Vec<String> {
+        active_mcp_server_names(snapshot)
     }
 
     pub(crate) fn resolve_server_url(
         &self,
-        session: &SessionRow,
+        snapshot: &Value,
         server_name: &str,
     ) -> Result<String, McpRuntimeFailure> {
-        let mut servers = Self::servers(session);
+        let mut servers = Self::servers(snapshot);
         let url = servers.remove(server_name).ok_or_else(|| {
             McpRuntimeFailure::connection(server_name, "MCP server is not configured")
         })?;
@@ -192,15 +188,15 @@ impl McpRuntime {
 
     async fn matched_credential(
         &self,
-        session: &SessionRow,
+        session: &EffectiveSession<'_>,
         server_name: &str,
         url: &str,
     ) -> Result<Option<ResolvedMcpCredential>, McpRuntimeFailure> {
         let credentials = self
             .store
             .resolve_session_mcp_credentials(
-                session.workspace_id.as_str(),
-                &session.vault_ids,
+                session.workspace_id(),
+                session.vault_ids(),
                 self.kms.as_ref(),
             )
             .await
@@ -237,7 +233,7 @@ impl McpRuntime {
 
     async fn prepare_auth(
         &self,
-        session: &SessionRow,
+        session: &EffectiveSession<'_>,
         server_name: &str,
         url: &str,
         overrides: RuntimeSettingsOverrides,
@@ -259,7 +255,7 @@ impl McpRuntime {
 
     async fn refresh_for_runtime(
         &self,
-        session: &SessionRow,
+        session: &EffectiveSession<'_>,
         server_name: &str,
         auth: &mut McpAuth,
         overrides: RuntimeSettingsOverrides,
@@ -272,7 +268,7 @@ impl McpRuntime {
             .clone()
             .with_timeout(self.effective_call_timeout(overrides))
             .refresh_credential(
-                session.workspace_id.as_str(),
+                session.workspace_id(),
                 vault_id,
                 credential_id,
                 auth.token.as_deref(),
@@ -324,11 +320,11 @@ impl McpRuntime {
     /// failures remain terminal for the whole discovery pass (ADR 0054).
     pub(crate) async fn discover(
         &self,
-        session: &SessionRow,
+        session: &EffectiveSession<'_>,
         overrides: RuntimeSettingsOverrides,
     ) -> Result<McpDiscoveryBatch, McpRuntimeFailure> {
-        let servers = Self::servers(session);
-        let active = Self::active_servers(session);
+        let servers = Self::servers(session.agent_snapshot());
+        let active = Self::active_servers(session.agent_snapshot());
         let mut batch = McpDiscoveryBatch {
             tools: BTreeMap::new(),
             degraded: Vec::new(),
@@ -353,12 +349,12 @@ impl McpRuntime {
 
     async fn discover_server(
         &self,
-        session: &SessionRow,
+        session: &EffectiveSession<'_>,
         server_name: &str,
         url: &str,
         overrides: RuntimeSettingsOverrides,
     ) -> Result<Vec<McpDiscoveredTool>, McpRuntimeFailure> {
-        let workspace_id = session.workspace_id.as_str();
+        let workspace_id = session.workspace_id();
         mcp::validate_mcp_url(url, self.production, &self.allowed_hosts)
             .map_err(|error| McpRuntimeFailure::from_discovery_mcp(server_name, error))?;
         let mut auth = match self
@@ -433,14 +429,14 @@ impl McpRuntime {
     /// Executes one discovered MCP tool call.
     pub(crate) async fn call_tool(
         &self,
-        session: &SessionRow,
+        session: &EffectiveSession<'_>,
         server_name: &str,
         tool_name: &str,
         input: Value,
         overrides: RuntimeSettingsOverrides,
     ) -> Result<McpCallResult, McpRuntimeFailure> {
-        let url = self.resolve_server_url(session, server_name)?;
-        let workspace_id = session.workspace_id.as_str();
+        let url = self.resolve_server_url(session.agent_snapshot(), server_name)?;
+        let workspace_id = session.workspace_id();
         let mut auth = match self
             .prepare_auth(session, server_name, &url, overrides)
             .await

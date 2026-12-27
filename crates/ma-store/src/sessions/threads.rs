@@ -9,8 +9,29 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Transaction};
 use time::OffsetDateTime;
 
-use super::{NewSessionEvent, SessionThreadRow, StoreError, THREAD_COLUMNS, format_rfc3339};
+use super::{
+    NewSessionEvent, SessionThreadRow, StoreError, THREAD_COLUMNS, format_rfc3339,
+    load_max_event_seq_unscoped,
+};
 use crate::Store;
+
+/// Loads the primary thread id for a workspace-scoped session.
+pub(super) async fn load_primary_thread_id(
+    conn: &mut PgConnection,
+    workspace_id: &str,
+    session_id: &str,
+) -> Result<Option<String>, StoreError> {
+    sqlx::query_scalar(
+        "SELECT id FROM session_threads \
+         WHERE workspace_id = $1 AND session_id = $2 AND parent_thread_id IS NULL \
+         ORDER BY created_at ASC, id ASC LIMIT 1",
+    )
+    .bind(workspace_id)
+    .bind(session_id)
+    .fetch_optional(conn)
+    .await
+    .map_err(Into::into)
+}
 
 /// Builds the opaque position key used for `GET /v1/sessions/{id}/threads` pagination.
 #[must_use]
@@ -18,6 +39,17 @@ pub fn thread_cursor_key(row: &SessionThreadRow) -> String {
     let rank = if row.parent_thread_id.is_none() { 0 } else { 1 };
     let seq = row.spawn_seq.unwrap_or(0);
     format!("{rank}:{seq}:{}", row.id)
+}
+
+/// Single-query session snapshot used to initialize SSE fan-out subscriptions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionStreamState {
+    /// Primary thread id of the session.
+    pub primary_thread_id: String,
+    /// Whether the session status is `terminated`.
+    pub terminated: bool,
+    /// Raw maximum event sequence across all threads in the session.
+    pub max_seq: i64,
 }
 
 fn parse_thread_cursor(raw: &str) -> Result<(i32, i64, &str), StoreError> {
@@ -101,6 +133,40 @@ pub(super) fn thread_terminated_event(
     }
 }
 
+/// Applies one batched termination update to threads, freezing each thread's
+/// duration/active stats from positionally aligned input arrays.
+///
+/// `thread_ids`, `active_seconds`, and `stats` must have equal lengths; each
+/// matching row receives its own frozen values in a single `UNNEST` update.
+pub(crate) async fn terminate_thread_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: &str,
+    session_id: &str,
+    thread_ids: &[&str],
+    active_seconds: &[f64],
+    stats: &[Value],
+) -> Result<(), StoreError> {
+    if thread_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE session_threads AS st \
+         SET status = 'terminated', stop_reason = NULL, active_since = NULL, \
+             active_seconds = u.active_seconds, stats = u.stats, updated_at = now() \
+         FROM UNNEST($3::text[], $4::double precision[], $5::jsonb[]) \
+           AS u(id, active_seconds, stats) \
+         WHERE st.workspace_id = $1 AND st.session_id = $2 AND st.id = u.id",
+    )
+    .bind(workspace_id)
+    .bind(session_id)
+    .bind(thread_ids)
+    .bind(active_seconds)
+    .bind(stats)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Terminates every non-terminated child thread of a session inside an active transaction,
 /// emitting one `session.thread_status_terminated` per child and freezing duration/active stats.
 ///
@@ -127,43 +193,32 @@ pub(crate) async fn terminate_child_threads_tx(
         return Ok(0);
     }
     let primary = Store::primary_thread_id(tx, session_id).await?;
-    let mut next_seq: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE session_id = $1",
-    )
-    .bind(session_id)
-    .fetch_one(&mut **tx)
-    .await?;
+    let mut next_seq = load_max_event_seq_unscoped(tx, session_id).await?;
     let ts = format_rfc3339(now);
+    let thread_ids: Vec<&str> = active_children
+        .iter()
+        .map(|child| child.id.as_str())
+        .collect();
+    let mut active_seconds = Vec::with_capacity(active_children.len());
+    let mut stats = Vec::with_capacity(active_children.len());
     let mut events = Vec::with_capacity(active_children.len());
     for child in &active_children {
-        let (active_seconds, stats) = compute_frozen_thread_stats(child, now);
-        sqlx::query(
-            "UPDATE session_threads \
-             SET status = 'terminated', stop_reason = NULL, active_since = NULL, active_seconds = $4, \
-                 stats = $5, updated_at = now() \
-             WHERE workspace_id = $1 AND session_id = $2 AND id = $3",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(&child.id)
-        .bind(active_seconds)
-        .bind(&stats)
-        .execute(&mut **tx)
-        .await?;
-        sqlx::query(
-            "UPDATE harness_tool_calls \
-             SET state = 'cancelled', updated_at = now() \
-             WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 \
-               AND state IN ('pending_confirmation', 'dispatched', 'waiting_custom_result', 'waiting_thread')",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(&child.id)
-        .execute(&mut **tx)
-        .await?;
+        let (child_active_seconds, child_stats) = compute_frozen_thread_stats(child, now);
+        active_seconds.push(child_active_seconds);
+        stats.push(child_stats);
         let name = thread_agent_name(&child.agent_snapshot);
         events.push(thread_terminated_event(&child.id, &name, &ts));
     }
+    terminate_thread_tx(
+        tx,
+        workspace_id,
+        session_id,
+        &thread_ids,
+        &active_seconds,
+        &stats,
+    )
+    .await?;
+    crate::harness::cancel_thread_tool_calls_tx(tx, workspace_id, session_id, &thread_ids).await?;
     let mut outcomes = Vec::new();
     let (_, count, _) = Store::append_event_rows(
         tx,
@@ -228,16 +283,9 @@ impl Store {
         session_id: &str,
     ) -> Result<String, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        sqlx::query_scalar(
-            "SELECT id FROM session_threads \
-             WHERE workspace_id = $1 AND session_id = $2 AND parent_thread_id IS NULL \
-             ORDER BY created_at ASC, id ASC LIMIT 1",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .fetch_optional(&mut *conn)
-        .await?
-        .ok_or(StoreError::NotFound)
+        load_primary_thread_id(&mut conn, workspace_id, session_id)
+            .await?
+            .ok_or(StoreError::NotFound)
     }
 
     /// Returns the raw maximum sequence across all threads in a session (for fan-out pumps).
@@ -265,6 +313,40 @@ impl Store {
         .fetch_one(&mut *conn)
         .await
         .map_err(Into::into)
+    }
+
+    /// Fetches the primary thread id, termination flag, and raw maximum event
+    /// sequence for one session in a single query (for SSE fan-out setup).
+    pub async fn session_stream_state(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<SessionStreamState, StoreError> {
+        let mut conn = self.scoped_conn(workspace_id).await?;
+        let (primary_thread_id, terminated, max_seq) =
+            sqlx::query_as::<_, (Option<String>, bool, i64)>(
+                "SELECT \
+                     (SELECT t.id FROM session_threads t \
+                       WHERE t.workspace_id = s.workspace_id AND t.session_id = s.id \
+                         AND t.parent_thread_id IS NULL \
+                       ORDER BY t.created_at ASC, t.id ASC LIMIT 1), \
+                     s.status = 'terminated', \
+                     (SELECT COALESCE(MAX(e.seq), 0) FROM session_events e \
+                       WHERE e.workspace_id = s.workspace_id AND e.session_id = s.id) \
+                 FROM sessions s \
+                 WHERE s.workspace_id = $1 AND s.id = $2",
+            )
+            .bind(workspace_id)
+            .bind(session_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        let primary_thread_id = primary_thread_id.ok_or(StoreError::NotFound)?;
+        Ok(SessionStreamState {
+            primary_thread_id,
+            terminated,
+            max_seq,
+        })
     }
 }
 

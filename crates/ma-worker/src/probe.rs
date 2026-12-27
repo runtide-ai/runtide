@@ -4,23 +4,17 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
+use ma_probe::{ProbeHandler, ProbeResponse};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 
 use crate::config::{ConfigError, WorkerConfig};
 use crate::worker::WorkerRuntimeMetrics;
 
 const ENV_WORKER_PROBE_ADDR: &str = "MA_WORKER_PROBE_ADDR";
-const MAX_REQUEST_BYTES: usize = 4096;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_CONNECTIONS: usize = 64;
-const TEXT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
-const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+pub use ma_probe::ProbeHandle;
 
 /// Errors returned when the worker probe listener cannot start or serve.
 #[derive(Debug, Error)]
@@ -36,9 +30,14 @@ pub enum ProbeError {
         #[source]
         source: std::io::Error,
     },
-    /// Accepting or serving a probe connection failed.
-    #[error("worker probe listener I/O error: {0}")]
-    Io(#[from] std::io::Error),
+}
+
+impl From<ma_probe::ProbeError> for ProbeError {
+    fn from(error: ma_probe::ProbeError) -> Self {
+        match error {
+            ma_probe::ProbeError::Bind { addr, source } => Self::Bind { addr, source },
+        }
+    }
 }
 
 /// Parses `MA_WORKER_PROBE_ADDR`; an empty value disables the listener.
@@ -246,18 +245,6 @@ fn escape_label_value(value: &str) -> String {
     escaped
 }
 
-/// Running worker probe listener task; dropping this handle aborts the listener.
-#[derive(Debug)]
-pub struct ProbeHandle {
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for ProbeHandle {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
 /// Starts the probe listener when `MA_WORKER_PROBE_ADDR` is configured.
 pub async fn start_probe(
     config: &WorkerConfig,
@@ -275,207 +262,30 @@ pub async fn start_probe_with_metrics(
     let Some(addr) = config.probe_addr else {
         return Ok(None);
     };
-    let listener = TcpListener::bind(addr)
-        .await
-        .map_err(|source| ProbeError::Bind { addr, source })?;
-    let state = Arc::new(WorkerProbe::with_metrics(config, metrics));
-    let task = tokio::spawn(async move {
-        let server = ProbeServer::new(listener, state, shutdown);
-        if let Err(error) = server.run().await {
-            tracing::warn!(%error, "worker probe listener stopped");
-        }
-    });
-    Ok(Some(ProbeHandle { task }))
+    let handler = WorkerProbeHandler {
+        probe: Arc::new(WorkerProbe::with_metrics(config, metrics)),
+        shutdown,
+    };
+    Ok(Some(ma_probe::start_probe(addr, "worker", handler).await?))
 }
 
-/// Bound worker probe HTTP server.
 #[derive(Debug)]
-pub struct ProbeServer {
-    listener: TcpListener,
-    state: Arc<WorkerProbe>,
+struct WorkerProbeHandler {
+    probe: Arc<WorkerProbe>,
     shutdown: watch::Receiver<bool>,
 }
 
-impl ProbeServer {
-    /// Creates a server from a bound listener, probe metadata, and shutdown watch.
-    #[must_use]
-    pub fn new(
-        listener: TcpListener,
-        state: Arc<WorkerProbe>,
-        shutdown: watch::Receiver<bool>,
-    ) -> Self {
-        Self {
-            listener,
-            state,
-            shutdown,
+impl ProbeHandler for WorkerProbeHandler {
+    fn respond(&self, path: &str) -> ProbeResponse {
+        let shutting_down = *self.shutdown.borrow();
+        match path {
+            "/healthz" => ProbeResponse::ok("ok\n"),
+            "/readyz" if shutting_down => ProbeResponse::service_unavailable("shutting down\n"),
+            "/readyz" => ProbeResponse::ok("ready\n"),
+            "/metrics" => ProbeResponse::metrics(self.probe.render_metrics(!shutting_down)),
+            _ => ProbeResponse::not_found(),
         }
     }
-
-    /// Returns the address the listener is bound to.
-    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.listener.local_addr()
-    }
-
-    /// Serves probe requests until the task is aborted or accepting fails.
-    ///
-    /// The shutdown watch marks `/readyz` as unavailable (`503`) while the worker drains; the
-    /// listener stays open so Kubernetes observes the unready state before process exit.
-    pub async fn run(self) -> Result<(), ProbeError> {
-        let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-        loop {
-            let (stream, _) = match self.listener.accept().await {
-                Ok(connection) => connection,
-                Err(error) => {
-                    tracing::warn!(%error, "worker probe accept failed; retrying");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-            };
-            let Ok(permit) = Arc::clone(&connections).try_acquire_owned() else {
-                tracing::debug!("worker probe connection limit reached");
-                drop(stream);
-                continue;
-            };
-            let state = Arc::clone(&self.state);
-            let shutdown = self.shutdown.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                if let Err(error) = handle_connection(stream, state, shutdown).await {
-                    tracing::debug!(%error, "worker probe connection failed");
-                }
-            });
-        }
-    }
-}
-
-async fn handle_connection(
-    mut stream: TcpStream,
-    state: Arc<WorkerProbe>,
-    shutdown: watch::Receiver<bool>,
-) -> std::io::Result<()> {
-    let request = match tokio::time::timeout(REQUEST_TIMEOUT, read_request(&mut stream)).await {
-        Ok(Ok(Some(request))) => request,
-        Ok(Ok(None)) => return Ok(()),
-        Ok(Err(error)) => {
-            let response = error_response(400, "Bad Request", &format!("{error}\n"));
-            let _ = write_response(&mut stream, &response).await;
-            return Ok(());
-        }
-        Err(_) => {
-            let response = error_response(408, "Request Timeout", "request timed out\n");
-            let _ = write_response(&mut stream, &response).await;
-            return Ok(());
-        }
-    };
-    let shutting_down = *shutdown.borrow();
-    let response = response_for(&request, &state, shutting_down);
-    write_response(&mut stream, &response).await
-}
-
-async fn write_response(stream: &mut TcpStream, response: &str) -> std::io::Result<()> {
-    tokio::time::timeout(RESPONSE_TIMEOUT, async {
-        stream.write_all(response.as_bytes()).await?;
-        stream.shutdown().await
-    })
-    .await
-    .map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "worker probe response timed out",
-        )
-    })?
-}
-
-async fn read_request(stream: &mut TcpStream) -> std::io::Result<Option<String>> {
-    let mut buffer = Vec::with_capacity(1024);
-    loop {
-        if buffer.len() >= MAX_REQUEST_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "request headers too large",
-            ));
-        }
-        let mut chunk = [0_u8; 1024];
-        let read = stream.read(&mut chunk).await?;
-        if read == 0 {
-            return Ok(None);
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-        if let Some(index) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-            buffer.truncate(index);
-            let request = String::from_utf8(buffer).map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "request headers are not valid UTF-8",
-                )
-            })?;
-            return Ok(Some(request));
-        }
-    }
-}
-
-fn response_for(request: &str, state: &WorkerProbe, shutting_down: bool) -> String {
-    let request_line = request.lines().next().unwrap_or_default();
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let target = parts.next().unwrap_or_default();
-    let version = parts.next().unwrap_or_default();
-    if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/1.") {
-        return error_response(400, "Bad Request", "malformed request\n");
-    }
-    if method != "GET" && method != "HEAD" {
-        return build_response(
-            405,
-            "Method Not Allowed",
-            TEXT_CONTENT_TYPE,
-            "method not allowed\n",
-            false,
-            "Allow: GET, HEAD\r\n",
-        );
-    }
-    let path = target.split('?').next().unwrap_or(target);
-    let (status, reason, content_type, body) = match path {
-        "/healthz" => (200, "OK", TEXT_CONTENT_TYPE, "ok\n".to_owned()),
-        "/readyz" if shutting_down => (
-            503,
-            "Service Unavailable",
-            TEXT_CONTENT_TYPE,
-            "shutting down\n".to_owned(),
-        ),
-        "/readyz" => (200, "OK", TEXT_CONTENT_TYPE, "ready\n".to_owned()),
-        "/metrics" => (
-            200,
-            "OK",
-            METRICS_CONTENT_TYPE,
-            state.render_metrics(!shutting_down),
-        ),
-        _ => (
-            404,
-            "Not Found",
-            TEXT_CONTENT_TYPE,
-            "not found\n".to_owned(),
-        ),
-    };
-    build_response(status, reason, content_type, &body, method == "HEAD", "")
-}
-
-fn error_response(status: u16, reason: &str, body: &str) -> String {
-    build_response(status, reason, TEXT_CONTENT_TYPE, body, false, "")
-}
-
-fn build_response(
-    status: u16,
-    reason: &str,
-    content_type: &str,
-    body: &str,
-    head: bool,
-    extra_headers: &str,
-) -> String {
-    let payload = if head { "" } else { body };
-    format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{payload}",
-        body.len()
-    )
 }
 
 mod tests;

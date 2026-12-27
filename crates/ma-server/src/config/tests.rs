@@ -39,6 +39,7 @@ fn accepts_overrides() {
         (ENV_BIND_ADDR, "0.0.0.0:9000"),
         (ENV_AUTO_MIGRATE, "true"),
         (ENV_MAX_CONNECTIONS, "32"),
+        (ENV_BACKGROUND_MAX_CONNECTIONS, "64"),
         (ENV_LOCK_CONNECTIONS, "6"),
         (ENV_DATABASE_ACQUIRE_TIMEOUT_MS, "15000"),
         (ENV_DATABASE_STATEMENT_TIMEOUT_MS, "90000"),
@@ -48,6 +49,7 @@ fn accepts_overrides() {
         ),
         (ENV_DATABASE_MAX_LIFETIME_MS, "3600000"),
         (ENV_HARNESS_CONCURRENCY, "256"),
+        (ENV_HARNESS_CLAIM_BATCH_SIZE, "128"),
         (ENV_MAX_BODY_BYTES, "2048"),
         (ENV_KMS_PROVIDER, "vault"),
         (ENV_KMS_MASTER_KEY, "secret"),
@@ -109,6 +111,8 @@ fn accepts_overrides() {
     assert_eq!(config.http.bind_addr, "0.0.0.0:9000".parse().expect("addr"));
     assert!(config.database.auto_migrate);
     assert_eq!(config.database.max_connections, 32);
+    assert_eq!(config.database.background_max_connections, Some(64));
+    assert_eq!(config.database.effective_background_max_connections(), 64);
     assert_eq!(config.database.lock_connections, 6);
     assert_eq!(config.database.acquire_timeout_ms, 15_000);
     assert_eq!(config.database.statement_timeout_ms, 90_000);
@@ -118,6 +122,7 @@ fn accepts_overrides() {
     );
     assert_eq!(config.database.max_lifetime_ms, 3_600_000);
     assert_eq!(config.harness.concurrency, 256);
+    assert_eq!(config.harness.claim_batch_size, 128);
     assert_eq!(config.http.max_body_bytes, 2048);
     assert_eq!(config.storage.kms_provider, "vault");
     assert_eq!(
@@ -249,6 +254,9 @@ fn rejects_invalid_numeric_and_blob_settings() {
         (ENV_MAX_CONNECTIONS, "0"),
         (ENV_MAX_CONNECTIONS, "-1"),
         (ENV_MAX_CONNECTIONS, "x"),
+        (ENV_BACKGROUND_MAX_CONNECTIONS, "0"),
+        (ENV_BACKGROUND_MAX_CONNECTIONS, "-1"),
+        (ENV_BACKGROUND_MAX_CONNECTIONS, "x"),
         (ENV_LOCK_CONNECTIONS, "0"),
         (ENV_LOCK_CONNECTIONS, "x"),
         (ENV_DATABASE_ACQUIRE_TIMEOUT_MS, "0"),
@@ -274,6 +282,9 @@ fn rejects_invalid_numeric_and_blob_settings() {
         (ENV_DEK_CACHE_TTL_SECONDS, "forever"),
         (ENV_HARNESS_CONCURRENCY, "0"),
         (ENV_HARNESS_CONCURRENCY, "many"),
+        (ENV_HARNESS_CLAIM_BATCH_SIZE, "0"),
+        (ENV_HARNESS_CLAIM_BATCH_SIZE, "257"),
+        (ENV_HARNESS_CLAIM_BATCH_SIZE, "many"),
         (ENV_HARNESS_MAX_MODEL_ATTEMPTS, "0"),
         (ENV_HARNESS_MAX_MODEL_ATTEMPTS, "11"),
         (ENV_HARNESS_MODEL_TIMEOUT_SECONDS, "0"),

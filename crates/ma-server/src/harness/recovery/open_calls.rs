@@ -45,14 +45,18 @@ impl HarnessRuntime {
         event_rows: &[StoredEvent],
         idle_requires_action: bool,
     ) -> Result<RecoveryAction, HarnessError> {
-        let child_ids: Vec<String> = open_calls
+        let open_pairs: Vec<(String, String)> = open_calls
             .iter()
             .filter(|call| call.family == "subagent" || call.state == "waiting_thread")
-            .filter_map(|call| call.child_thread_id.clone())
+            .filter_map(|call| {
+                call.child_thread_id
+                    .as_ref()
+                    .map(|child_id| (call.tool_use_id.clone(), child_id.clone()))
+            })
             .collect();
         let child_states = self
             .store
-            .load_child_delegation_states(&lease.workspace_id, &lease.session_id, &child_ids)
+            .load_child_delegation_states(&lease.workspace_id, &lease.session_id, &open_pairs)
             .await?;
         let mut settlement = OpenCallSettlement::default();
         let ts = events::now_timestamp();
@@ -144,10 +148,7 @@ impl HarnessRuntime {
                 Ok(())
             }
             "waiting_thread" => {
-                let child_state = call
-                    .child_thread_id
-                    .as_deref()
-                    .and_then(|id| child_states.get(id));
+                let child_state = child_states.get(&call.tool_use_id);
                 if let Some(active_id) =
                     settle_subagent_open_call(call, child_state, ts, settlement)
                 {

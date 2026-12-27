@@ -136,7 +136,7 @@ async fn two_servers_expose_disambiguated_tool_names_and_route_independently() {
     )
     .await;
     let server = setup().await;
-    let (status, agent) = send(
+    let (status, agent) = key_send(
         &server.router,
         "POST",
         "/v1/agents",

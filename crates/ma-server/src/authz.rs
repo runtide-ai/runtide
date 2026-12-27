@@ -13,7 +13,9 @@ use ma_domain::authorization::{
 };
 use ma_domain::{AuthContext, Principal};
 use ma_store::attribution::ResourceAttribution;
-use ma_store::resource_access::ResourceAccess;
+use ma_store::resource_access::{
+    ApiKeyAuthentication, ApiKeySubjectFacts, RequestSubjectIdentity, ResourceAccess,
+};
 use ma_store::work::SessionFence;
 
 use crate::error::{ApiFailure, store_error};
@@ -49,13 +51,13 @@ pub(crate) struct PrivacyAccess {
 impl PrivacyAccess {
     /// Builds the store-facing access view.
     pub(crate) fn resource_access(&self) -> ResourceAccess<'_> {
-        ResourceAccess {
-            subject: &self.subject,
-            context: &self.context,
-            profile: self.profile,
-            actor: &self.actor,
-            user_id: self.user_id.as_deref(),
-        }
+        ResourceAccess::from_identity(
+            &self.subject,
+            &self.context,
+            self.profile,
+            &self.actor,
+            self.user_id.as_deref(),
+        )
     }
 
     /// Builds creator attribution reusing the principal kind already resolved
@@ -97,6 +99,40 @@ impl RequestAccess {
     }
 }
 
+/// Authentication result handed to the request pipeline: the credential
+/// context, Workspace archive state, and same-request authorization facts
+/// produced by the credential lookup.
+#[derive(Debug, Clone)]
+pub(crate) struct AuthenticatedRequest {
+    /// Authenticated credential context.
+    pub(crate) auth: AuthContext,
+    /// Whether the owning Workspace is archived.
+    pub(crate) workspace_archived: bool,
+    /// Workspace API-key principal facts from the authentication query.
+    pub(crate) api_key_subject: Option<ApiKeySubjectFacts>,
+}
+
+impl AuthenticatedRequest {
+    /// Wraps a credential authenticated without authorization facts.
+    pub(crate) fn credential(auth: AuthContext) -> Self {
+        Self {
+            auth,
+            workspace_archived: false,
+            api_key_subject: None,
+        }
+    }
+
+    /// Uses a Workspace API-key lookup result, keeping its archive state and
+    /// principal facts bound to the same request.
+    pub(crate) fn workspace_api_key(authenticated: ApiKeyAuthentication) -> Self {
+        Self {
+            auth: authenticated.context,
+            workspace_archived: authenticated.workspace_archived,
+            api_key_subject: Some(authenticated.subject),
+        }
+    }
+}
+
 /// Authenticated user-facing caller for privacy-only routes.
 ///
 /// Extracted via [`PrivacyRead`] or [`PrivacyWrite`], which verify both the
@@ -129,11 +165,6 @@ impl PrivacyCaller {
     /// Legacy audit actor label.
     pub(crate) fn actor(&self) -> &str {
         &self.privacy.actor
-    }
-
-    /// Whether the effective isolation profile is owner-scoped.
-    pub(crate) fn is_owner_scoped(&self) -> bool {
-        self.privacy.profile.is_owner_scoped()
     }
 }
 
@@ -286,29 +317,48 @@ pub(crate) fn parse_break_glass(headers: &HeaderMap) -> Option<BreakGlassContext
 }
 
 /// Builds request access for a request admitted by the API pipeline.
-pub(crate) async fn for_request(
+pub(crate) fn for_request(
     state: &AppState,
     auth: &AuthContext,
     headers: &HeaderMap,
     skip_privacy: bool,
+    api_key_subject: Option<ApiKeySubjectFacts>,
 ) -> Result<RequestAccess, ApiError> {
     if skip_privacy {
         return Ok(RequestAccess::Capability);
     }
-    let (principal_id, role, oidc) = match &auth.principal {
+    let (bound_principal_id, identity, role, oidc) = match &auth.principal {
         Principal::ApiKey {
             principal_id, role, ..
-        } => (principal_id.clone(), *role, false),
-        Principal::Oidc { id, role, .. } => (Some(id.clone()), *role, true),
+        } => {
+            let facts = api_key_subject.ok_or_else(|| {
+                ApiError::Authentication("request authorization facts missing".to_owned())
+            })?;
+            let identity = facts.into_request_identity().map_err(store_error)?;
+            (principal_id.clone(), identity, *role, false)
+        }
+        // OIDC authentication already validated the enabled `kind = "user"`
+        // principal and its active Workspace membership in this request, so
+        // request authorization reuses those facts instead of querying again.
+        Principal::Oidc {
+            id,
+            identity_provider,
+            external_subject,
+            role,
+        } => (
+            Some(id.clone()),
+            RequestSubjectIdentity::for_oidc_principal(
+                id.clone(),
+                identity_provider.as_str(),
+                external_subject.as_str(),
+            ),
+            *role,
+            true,
+        ),
         Principal::EnvironmentKey { .. } | Principal::SessionClaim { .. } => {
             return Ok(RequestAccess::Capability);
         }
     };
-    let identity = state
-        .store
-        .resolve_request_subject_identity(auth.workspace_id.as_str(), principal_id.as_deref())
-        .await
-        .map_err(store_error)?;
     let is_human_owner = identity.kind == "user";
     let credential = if oidc {
         CredentialKind::HumanOidc
@@ -317,19 +367,14 @@ pub(crate) async fn for_request(
     } else {
         CredentialKind::ServiceKey
     };
-    let primary = Subject::principal(identity.principal_id);
-    let mut effective_subjects = vec![primary.clone()];
-    if identity.active_human_member {
-        effective_subjects.push(Subject::workspace_members(auth.workspace_id.as_str()));
-    }
-    let subject = SubjectContext {
-        workspace_id: auth.workspace_id.as_str().to_owned(),
-        primary,
-        effective_subjects,
-        workspace_role: role,
-        scopes: ScopeSet::from(auth.scopes.clone()),
-        break_glass: parse_break_glass(headers),
-    };
+    let subject = SubjectContext::from_principal_facts(
+        auth.workspace_id.as_str(),
+        Subject::principal(identity.principal_id),
+        role,
+        ScopeSet::from(auth.scopes.clone()),
+        parse_break_glass(headers),
+        identity.active_human_member,
+    );
     let context = AuthorizationContext {
         credential,
         request_id: Some(ma_store::audit::current_request_id()),
@@ -340,7 +385,7 @@ pub(crate) async fn for_request(
         profile: state.isolation_guard.local_profile(),
         actor: actor(auth),
         user_id: identity.user_id,
-        bound_principal_id: principal_id,
+        bound_principal_id,
         is_human_owner,
     })))
 }

@@ -2,7 +2,8 @@
 
 //! Archive gates and launch terminalization for Environment and Workspace archive.
 
-use ma_domain::{LaunchTerminalReason, WorkerLaunchState};
+use ma_domain::LaunchTerminalReason;
+use ma_domain::worker_launch::CredentialRevocationReason;
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
@@ -33,7 +34,7 @@ pub(crate) async fn archive_environment_worker_state_tx(
         return Ok(());
     };
     let state = parse_launch_state(&current)?;
-    if state != WorkerLaunchState::Failed && state != WorkerLaunchState::Stopped {
+    if !state.is_terminal() {
         stop_or_supersede_launch_tx(
             tx,
             &current,
@@ -58,7 +59,7 @@ pub(crate) async fn archive_environment_worker_state_tx(
         &mut *tx,
         workspace_id,
         &current.id,
-        "environment_archived",
+        CredentialRevocationReason::EnvironmentArchived.as_str(),
         actor,
         now,
     )
@@ -101,7 +102,7 @@ pub(crate) async fn archive_workspace_worker_state_tx(
         store,
         &mut *tx,
         workspace_id,
-        "workspace_archived",
+        CredentialRevocationReason::WorkspaceArchived.as_str(),
         actor,
         now,
     )

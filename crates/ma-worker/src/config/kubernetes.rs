@@ -4,8 +4,11 @@
 
 use std::path::PathBuf;
 
-use url::{Host, Url};
+use url::Url;
 
+use super::validation::{
+    SchemeVerdict, UrlPart, classify_scheme, first_disallowed_url_part, parse_bool,
+};
 use super::{ConfigError, DeploymentProfile, WorkerConfig};
 use crate::sandbox::{
     KubernetesPodSandboxOptions, KubernetesWorkVolume, LocalSandboxOptions,
@@ -159,44 +162,20 @@ pub(crate) fn validate_kubernetes_api_url(
     profile: DeploymentProfile,
 ) -> Result<(), String> {
     let parsed = Url::parse(raw).map_err(|_| "must be a valid URL".to_owned())?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("must not contain credentials".to_owned());
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err("must not contain a query string or fragment".to_owned());
-    }
-    if parsed.path() != "/" && !parsed.path().is_empty() {
-        return Err("must not contain a path".to_owned());
-    }
-    let loopback = matches!(
-        parsed.host(),
-        Some(Host::Domain(domain)) if domain.eq_ignore_ascii_case("localhost")
-    ) || matches!(parsed.host(), Some(Host::Ipv4(ip)) if ip.is_loopback())
-        || matches!(parsed.host(), Some(Host::Ipv6(ip)) if ip.is_loopback());
-    match parsed.scheme() {
-        "https" => Ok(()),
-        "http" => {
-            if profile == DeploymentProfile::Production {
-                return Err("must use https in the production deployment profile".to_owned());
+    let rejection = match first_disallowed_url_part(&parsed) {
+        Some(UrlPart::Credentials) => "must not contain credentials",
+        Some(UrlPart::Query | UrlPart::Fragment) => "must not contain a query string or fragment",
+        None if parsed.path() != "/" && !parsed.path().is_empty() => "must not contain a path",
+        None => match classify_scheme(&parsed, profile) {
+            SchemeVerdict::Accepted => return Ok(()),
+            SchemeVerdict::PlaintextInProduction => {
+                "must use https in the production deployment profile"
             }
-            if !loopback {
-                return Err(
-                    "may use http only for localhost in the development deployment profile"
-                        .to_owned(),
-                );
+            SchemeVerdict::PlaintextOffLoopback => {
+                "may use http only for localhost in the development deployment profile"
             }
-            Ok(())
-        }
-        _ => Err("must use https".to_owned()),
-    }
-}
-
-fn parse_bool(name: &str, value: &str) -> Result<bool, ConfigError> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(ConfigError::Invalid(format!(
-            "invalid {name} value {value:?}: expected true or false"
-        ))),
-    }
+            SchemeVerdict::Unsupported => "must use https",
+        },
+    };
+    Err(rejection.to_owned())
 }

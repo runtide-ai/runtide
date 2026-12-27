@@ -2,20 +2,19 @@
 
 //! Share view listing and grant revocation transactions.
 
-use ma_domain::authorization::{Action, AuthorizationDecision, ResourceType, SubjectType};
+use ma_domain::authorization::{Action, ResourceGrant, ResourceType, SubjectType};
 use sqlx::{PgConnection, Row};
 use time::OffsetDateTime;
 
 use super::ResourceShareView;
-use super::access::{
-    commit_visible_denial, descriptor, evaluate_action, evaluate_capabilities, load_active_grants,
-    load_creator_facts, share_denial_error,
+use super::ShareGrant;
+use super::access::evaluate_capabilities;
+use crate::resource_access::ResourceAccess;
+use crate::resource_access::grant_activity::ActiveGrant;
+use crate::resource_access::resource_authorization::{
+    DenialKind, GateAction, GrantSelection, PointGateConfig, WorkspaceGate,
 };
-use crate::audit::AuthorizationOutcome;
-use crate::resource_access::{ResourceAccess, load_resource_attribution, transaction_now};
-use crate::resource_audit::{
-    MutationAudit, append_mutation_audit, append_visible_point_audit, mutation_reason,
-};
+use crate::resource_audit::{MutationAudit, append_mutation_audit, mutation_reason};
 use crate::{Store, StoreError};
 
 struct LockedGrant {
@@ -24,6 +23,16 @@ struct LockedGrant {
     grantee_id: String,
     role_ref: String,
     revoked_at: Option<OffsetDateTime>,
+}
+
+fn share_grant(grant: &ActiveGrant) -> ShareGrant {
+    ShareGrant {
+        id: grant.id.clone(),
+        grantee: grant.grantee.clone(),
+        role_ref: grant.role_ref.clone(),
+        created_at: grant.created_at,
+        expires_at: grant.expires_at,
+    }
 }
 
 async fn lock_grant_by_id(
@@ -72,74 +81,43 @@ impl Store {
         resource_type: ResourceType,
         resource_id: &str,
     ) -> Result<ResourceShareView, StoreError> {
-        let workspace_id = access.subject.workspace_id.as_str();
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        crate::mutation_guard::ensure_workspace_readable(&mut tx, workspace_id).await?;
-        let now = transaction_now(&mut tx).await?;
-        let attribution =
-            load_resource_attribution(&mut tx, workspace_id, resource_type, resource_id, false)
-                .await?
-                .ok_or(StoreError::NotFound)?;
-        let descriptor = descriptor(
-            workspace_id,
-            resource_type,
-            resource_id,
-            attribution.owner.clone(),
+        let gate = self
+            .begin_authorized_point_operation(
+                access,
+                PointGateConfig {
+                    resource_type,
+                    resource_id,
+                    action: GateAction::ShareIfOwnedElseView,
+                    workspace_gate: WorkspaceGate::Readable,
+                    lock_resource: false,
+                    post_lock: false,
+                    grant_selection: GrantSelection::AllActive,
+                    load_creator: true,
+                    load_owner: true,
+                    denial: DenialKind::ShareView,
+                },
+            )
+            .await?;
+        let domain_grants: Vec<ResourceGrant> = gate
+            .auth
+            .grants
+            .iter()
+            .map(ActiveGrant::resource_grant)
+            .collect();
+        let capabilities = evaluate_capabilities(
+            access,
+            &gate.auth.descriptor,
+            &domain_grants,
+            gate.auth.recorded_creator.clone(),
+            gate.auth.now,
         );
-        let grants =
-            load_active_grants(&mut tx, workspace_id, resource_type, resource_id, now).await?;
-        let creator = load_creator_facts(
-            &mut tx,
-            workspace_id,
-            attribution.created_by_principal_id.as_deref(),
-        )
-        .await?;
-        let gate = if attribution.owner.is_some() {
-            Action::Share
-        } else {
-            Action::View
-        };
-        let explanation = evaluate_action(access, &descriptor, gate, &grants, creator.clone(), now);
-        match explanation.decision {
-            AuthorizationDecision::Allow => {
-                append_visible_point_audit(
-                    self,
-                    &mut tx,
-                    access,
-                    &descriptor,
-                    gate,
-                    &explanation,
-                    AuthorizationOutcome::Allow,
-                )
-                .await?;
-            }
-            AuthorizationDecision::NotFound => return Err(StoreError::NotFound),
-            AuthorizationDecision::Deny => {
-                let error = if matches!(gate, Action::Share) {
-                    share_denial_error(&explanation, attribution.owner.as_ref())
-                } else if explanation.visible {
-                    StoreError::Forbidden("credential may not view this resource".to_owned())
-                } else {
-                    StoreError::NotFound
-                };
-                return Err(commit_visible_denial(
-                    self,
-                    tx,
-                    access,
-                    &descriptor,
-                    gate,
-                    &explanation,
-                    error,
-                )
-                .await);
-            }
-        }
-        let capabilities = evaluate_capabilities(access, &descriptor, &grants, creator, now);
-        tx.commit().await?;
+        let owner = gate.auth.descriptor.owner.clone();
+        let grants: Vec<ShareGrant> = gate.auth.grants.iter().map(share_grant).collect();
+        gate.commit_allowed(self, access).await?;
         Ok(ResourceShareView {
             resource_type,
             resource_id: resource_id.to_owned(),
-            owner: attribution.owner,
+            owner,
             capabilities,
             grants,
         })
@@ -155,45 +133,38 @@ impl Store {
         grant_id: &str,
     ) -> Result<(), StoreError> {
         let workspace_id = access.subject.workspace_id.as_str();
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        crate::mutation_guard::lock_workspace_for_mutation(&mut tx, workspace_id).await?;
-        let now = transaction_now(&mut tx).await?;
-        let attribution =
-            load_resource_attribution(&mut tx, workspace_id, resource_type, resource_id, true)
-                .await?
-                .ok_or(StoreError::NotFound)?;
-        let descriptor = descriptor(
+        let mut gate = self
+            .begin_authorized_point_operation(
+                access,
+                PointGateConfig {
+                    resource_type,
+                    resource_id,
+                    action: GateAction::Fixed(Action::Share),
+                    workspace_gate: WorkspaceGate::LockForMutation,
+                    lock_resource: true,
+                    post_lock: false,
+                    grant_selection: GrantSelection::MatchingSubjects,
+                    load_creator: false,
+                    load_owner: true,
+                    denial: DenialKind::Share,
+                },
+            )
+            .await?;
+        let now = gate.auth.now;
+        let reason = mutation_reason(&gate.auth.explanation);
+        let Some(grant) = lock_grant_by_id(
+            &mut gate.tx,
             workspace_id,
             resource_type,
             resource_id,
-            attribution.owner.clone(),
-        );
-        let grants =
-            load_active_grants(&mut tx, workspace_id, resource_type, resource_id, now).await?;
-        let explanation = evaluate_action(access, &descriptor, Action::Share, &grants, None, now);
-        match explanation.decision {
-            AuthorizationDecision::Allow => {}
-            AuthorizationDecision::NotFound => return Err(StoreError::NotFound),
-            AuthorizationDecision::Deny => {
-                return Err(commit_visible_denial(
-                    self,
-                    tx,
-                    access,
-                    &descriptor,
-                    Action::Share,
-                    &explanation,
-                    share_denial_error(&explanation, attribution.owner.as_ref()),
-                )
-                .await);
-            }
-        }
-        let Some(grant) =
-            lock_grant_by_id(&mut tx, workspace_id, resource_type, resource_id, grant_id).await?
+            grant_id,
+        )
+        .await?
         else {
             return Err(StoreError::NotFound);
         };
         if grant.revoked_at.is_some() {
-            tx.commit().await?;
+            gate.commit_mutation().await?;
             return Ok(());
         }
         sqlx::query(
@@ -204,7 +175,7 @@ impl Store {
         .bind(now)
         .bind(access.subject.primary.subject_id.as_str())
         .bind(&grant.id)
-        .execute(&mut *tx)
+        .execute(&mut *gate.tx)
         .await?;
         let details = serde_json::json!({
             "grant_id": grant.id,
@@ -215,7 +186,7 @@ impl Store {
         });
         append_mutation_audit(
             self,
-            &mut tx,
+            &mut gate.tx,
             access,
             &MutationAudit {
                 resource_type,
@@ -223,12 +194,12 @@ impl Store {
                 event: "grant.revoked",
                 subject_type: grant.grantee_type.as_str(),
                 subject_id: &grant.grantee_id,
-                reason: mutation_reason(&explanation),
+                reason,
                 details: Some(&details),
             },
         )
         .await?;
-        tx.commit().await?;
+        gate.commit_mutation().await?;
         Ok(())
     }
 }

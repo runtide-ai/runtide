@@ -15,9 +15,10 @@ use futures_util::stream::{self, StreamExt};
 
 use super::compaction::user_event;
 use super::native_retry::{
-    HookedHost, Scripted, ScriptedRoute, completed, count_event, drive, failed, only,
-    retryable_failure, step_input, types,
+    HookedHost, completed, count_event, drive, failed, only, retryable_failure, scripted_route,
+    step_input, types,
 };
+use super::support::ScriptedReply;
 use crate::driver::{DriverError, DriverStepInput, DriverStepOutcome};
 use crate::model::{
     FinishDetails, FinishEvent, FinishReason, ModelEventStream, ModelStreamEvent, ModelUsage,
@@ -27,7 +28,7 @@ use crate::provider::{ModelProviderRoute, ModelRequest, ProviderFailure};
 
 #[tokio::test]
 async fn lease_loss_during_retry_backoff_aborts_the_step() {
-    let route = ScriptedRoute::new(vec![Scripted::Fail(retryable_failure(
+    let route = scripted_route(vec![ScriptedReply::Fail(retryable_failure(
         "upstream unavailable",
         Duration::from_secs(2),
     ))]);
@@ -58,7 +59,7 @@ async fn lease_loss_during_retry_backoff_aborts_the_step() {
 
 #[tokio::test]
 async fn step_timeout_maps_to_a_retryable_model_request_failure() {
-    let route = ScriptedRoute::new(vec![Scripted::Hang]);
+    let route = scripted_route(vec![ScriptedReply::Hang]);
     let host = HookedHost::new(Arc::clone(&route));
     let input = DriverStepInput {
         step_timeout: Duration::from_millis(20),
@@ -89,9 +90,9 @@ async fn step_timeout_maps_to_a_retryable_model_request_failure() {
 
 #[tokio::test]
 async fn stream_without_terminal_finish_is_retried() {
-    let route = ScriptedRoute::new(vec![
-        Scripted::Truncated("half an answer"),
-        Scripted::Text("complete answer"),
+    let route = scripted_route(vec![
+        ScriptedReply::truncated("half an answer"),
+        ScriptedReply::text("complete answer"),
     ]);
     let host = HookedHost::new(Arc::clone(&route));
     let input = DriverStepInput {
@@ -122,7 +123,7 @@ async fn stream_without_terminal_finish_is_retried() {
 
 #[tokio::test]
 async fn lease_loss_while_connecting_reports_the_connect_stage() {
-    let route = ScriptedRoute::new(vec![Scripted::Hang]);
+    let route = scripted_route(vec![ScriptedReply::Hang]);
     let host = HookedHost::new(Arc::clone(&route))
         .lose_lease()
         .with_lease_interval(Duration::from_millis(1));
@@ -148,7 +149,7 @@ async fn lease_loss_while_connecting_reports_the_connect_stage() {
 
 #[tokio::test]
 async fn lease_loss_while_streaming_reports_the_stream_stage() {
-    let route = ScriptedRoute::new(vec![Scripted::Stall("partial")]);
+    let route = scripted_route(vec![ScriptedReply::stall("partial")]);
     let host = HookedHost::new(Arc::clone(&route))
         .lose_lease_after_preview()
         .with_lease_interval(Duration::from_millis(1));
@@ -175,7 +176,7 @@ async fn lease_loss_while_streaming_reports_the_stream_stage() {
 
 #[tokio::test]
 async fn retry_delay_beyond_the_step_deadline_is_exhausted_without_waiting() {
-    let route = ScriptedRoute::new(vec![Scripted::Fail(retryable_failure(
+    let route = scripted_route(vec![ScriptedReply::Fail(retryable_failure(
         "upstream unavailable",
         Duration::from_secs(30),
     ))]);
@@ -203,7 +204,7 @@ async fn retry_delay_beyond_the_step_deadline_is_exhausted_without_waiting() {
 
 #[tokio::test]
 async fn overflowing_step_budget_falls_back_to_immediate_timeout_without_panicking() {
-    let route = ScriptedRoute::new(vec![Scripted::Hang]);
+    let route = scripted_route(vec![ScriptedReply::Hang]);
     let host = HookedHost::new(Arc::clone(&route));
     let input = DriverStepInput {
         max_attempts: 1,

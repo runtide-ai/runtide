@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Agent selection and multiagent session snapshot resolution (ADR 0045).
+//! Agent selection and `multiagent_20261001` session snapshot resolution (ADR 0072).
 
 use std::collections::{BTreeMap, HashSet};
 
+use ma_domain::multiagent::{
+    DisabledOnly, ResolvedAgentMultiagent, ResolvedSubagents, SessionMultiagent,
+    SessionRosterMember, SessionSubagents, is_orchestration_tool_name,
+};
 use serde_json::{Map, Value, json};
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
@@ -111,74 +115,6 @@ fn build_snapshot(
     })
 }
 
-fn parse_resolved_roster(snapshot: &Value) -> Result<Option<Vec<(String, i32)>>, StoreError> {
-    let Some(multiagent) = snapshot.get("multiagent") else {
-        return Ok(None);
-    };
-    if multiagent.is_null() {
-        return Ok(None);
-    }
-    let object = multiagent
-        .as_object()
-        .ok_or_else(|| StoreError::Invalid("multiagent configuration is invalid".to_owned()))?;
-    if object.get("type").and_then(Value::as_str) != Some("coordinator") {
-        return Err(StoreError::Invalid(
-            "multiagent configuration must be a coordinator".to_owned(),
-        ));
-    }
-    let agents = object
-        .get("agents")
-        .and_then(Value::as_array)
-        .ok_or_else(|| StoreError::Invalid("multiagent roster is invalid".to_owned()))?;
-    if agents.is_empty() || agents.len() > 20 {
-        return Err(StoreError::Invalid(
-            "multiagent roster must contain 1-20 resolved agents".to_owned(),
-        ));
-    }
-    let mut resolved = Vec::with_capacity(agents.len());
-    let mut seen = HashSet::with_capacity(agents.len());
-    for entry in agents {
-        let object = entry.as_object().ok_or_else(|| {
-            StoreError::Invalid(
-                "multiagent roster contains unresolved entries; create a new agent version"
-                    .to_owned(),
-            )
-        })?;
-        if object.len() != 3
-            || object.get("type").and_then(Value::as_str) != Some("agent")
-            || !object.contains_key("id")
-            || !object.contains_key("version")
-        {
-            return Err(StoreError::Invalid(
-                "multiagent roster contains unresolved entries; create a new agent version"
-                    .to_owned(),
-            ));
-        }
-        let id = object
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty() && id.chars().count() <= 255)
-            .ok_or_else(|| {
-                StoreError::Invalid("multiagent roster agent id is invalid".to_owned())
-            })?;
-        let version = object
-            .get("version")
-            .and_then(Value::as_i64)
-            .and_then(|version| i32::try_from(version).ok())
-            .filter(|version| *version >= 1)
-            .ok_or_else(|| {
-                StoreError::Invalid("multiagent roster agent version is invalid".to_owned())
-            })?;
-        if !seen.insert(id.to_owned()) {
-            return Err(StoreError::Invalid(format!(
-                "multiagent roster references duplicate agent id {id:?}"
-            )));
-        }
-        resolved.push((id.to_owned(), version));
-    }
-    Ok(Some(resolved))
-}
-
 fn strip_multiagent(mut snapshot: Value) -> Value {
     if let Some(object) = snapshot.as_object_mut() {
         object.remove("multiagent");
@@ -186,13 +122,13 @@ fn strip_multiagent(mut snapshot: Value) -> Value {
     snapshot
 }
 
-const RESERVED_DELEGATION_TOOL: &str = "delegate_to_agent";
-
-fn tool_uses_reserved_name(entry: &Value) -> bool {
+fn tool_reserved_conflict(entry: &Value) -> Option<String> {
     match entry.get("type").and_then(Value::as_str) {
-        Some("custom") => {
-            entry.get("name").and_then(Value::as_str) == Some(RESERVED_DELEGATION_TOOL)
-        }
+        Some("custom") => entry
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| is_orchestration_tool_name(name))
+            .map(str::to_owned),
         Some("mcp_toolset") => {
             let server_name = entry
                 .get("mcp_server_name")
@@ -201,31 +137,30 @@ fn tool_uses_reserved_name(entry: &Value) -> bool {
             entry
                 .get("configs")
                 .and_then(Value::as_array)
-                .is_some_and(|configs| {
-                    configs.iter().any(|config| {
-                        config
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|name| {
-                                name == RESERVED_DELEGATION_TOOL
-                                    || format!("{server_name}_{name}") == RESERVED_DELEGATION_TOOL
-                            })
+                .and_then(|configs| {
+                    configs.iter().find_map(|config| {
+                        let name = config.get("name").and_then(Value::as_str)?;
+                        if is_orchestration_tool_name(name) {
+                            return Some(name.to_owned());
+                        }
+                        let flattened = format!("{server_name}_{name}");
+                        is_orchestration_tool_name(&flattened).then_some(flattened)
                     })
                 })
         }
-        _ => false,
+        _ => None,
     }
 }
 
-/// Rejects snapshots that declare a custom or MCP tool using the reserved delegation name.
+/// Rejects snapshots that declare a custom or MCP tool using a reserved orchestration name.
 pub(super) fn reject_reserved_tool_names(snapshot: &Value, label: &str) -> Result<(), StoreError> {
-    let conflict = snapshot
+    if let Some(conflict) = snapshot
         .get("tools")
         .and_then(Value::as_array)
-        .is_some_and(|tools| tools.iter().any(tool_uses_reserved_name));
-    if conflict {
+        .and_then(|tools| tools.iter().find_map(tool_reserved_conflict))
+    {
         return Err(StoreError::Invalid(format!(
-            "{label} must not define a custom or MCP tool named \"{RESERVED_DELEGATION_TOOL}\""
+            "{label} must not define a custom or MCP tool named {conflict:?}"
         )));
     }
     Ok(())
@@ -233,10 +168,10 @@ pub(super) fn reject_reserved_tool_names(snapshot: &Value, label: &str) -> Resul
 
 fn reject_conflicting_roster_skills(
     coordinator: &Value,
-    members: &[Value],
+    members: &[SessionRosterMember],
 ) -> Result<(), StoreError> {
     let mut versions: BTreeMap<String, String> = BTreeMap::new();
-    for agent in std::iter::once(coordinator).chain(members.iter()) {
+    for agent in std::iter::once(coordinator).chain(members.iter().map(|m| &m.snapshot)) {
         let Some(skills) = agent.get("skills").and_then(Value::as_array) else {
             continue;
         };
@@ -267,7 +202,7 @@ fn reject_conflicting_roster_skills(
     Ok(())
 }
 
-/// Resolves an agent selection into the session snapshot, including full roster definitions.
+/// Resolves an agent selection into the session snapshot, including full `predefined_agents`.
 pub(super) async fn resolve_session_agent(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: &str,
@@ -275,17 +210,88 @@ pub(super) async fn resolve_session_agent(
 ) -> Result<BaseAgentSnapshot, StoreError> {
     let mut base = load_agent_snapshot(tx, workspace_id, selection).await?;
     reject_reserved_tool_names(&base.snapshot, "agent snapshot")?;
-    let Some(roster) = parse_resolved_roster(&base.snapshot)? else {
+    let Some(raw_multiagent) = base
+        .snapshot
+        .get("multiagent")
+        .filter(|value| !value.is_null())
+    else {
         return Ok(base);
     };
-    let member_ids: Vec<String> = roster
+    let resolved = ResolvedAgentMultiagent::from_json(raw_multiagent)
+        .map_err(|error| StoreError::Invalid(error.to_string()))?;
+
+    let session_subagents = match resolved.subagents {
+        ResolvedSubagents::Disabled => SessionSubagents::Disabled,
+        ResolvedSubagents::Enabled {
+            inline_agents,
+            predefined_agents,
+        } => {
+            let members =
+                resolve_predefined_members_tx(tx, workspace_id, &base, &predefined_agents).await?;
+            reject_conflicting_roster_skills(&base.snapshot, &members)?;
+            SessionSubagents::Enabled {
+                inline_agents,
+                predefined_agents: members,
+            }
+        }
+    };
+
+    let materialized = SessionMultiagent {
+        subagents: session_subagents,
+        workflows: DisabledOnly,
+        advisor: DisabledOnly,
+    }
+    .to_json();
+    if let Some(object) = base.snapshot.as_object_mut() {
+        object.insert("multiagent".to_owned(), materialized);
+    }
+    Ok(base)
+}
+
+/// Validates primary and predefined-member session snapshots through the caller's admission gate.
+pub(super) fn validate_multiagent_admission<F>(
+    harness_id: &str,
+    harness_version: i32,
+    agent_snapshot: &Value,
+    validate_multiagent: &F,
+) -> Result<(), StoreError>
+where
+    F: Fn(&str, i32, &Value) -> Result<(), String>,
+{
+    let Some(multiagent) = agent_snapshot
+        .get("multiagent")
+        .filter(|value| !value.is_null())
+    else {
+        return Ok(());
+    };
+    validate_multiagent(harness_id, harness_version, agent_snapshot)
+        .map_err(StoreError::Invalid)?;
+    if let Some(members) = multiagent
+        .get("subagents")
+        .and_then(|value| value.get("predefined_agents"))
+        .and_then(Value::as_array)
+    {
+        for member in members {
+            validate_multiagent(harness_id, harness_version, member)
+                .map_err(StoreError::Invalid)?;
+        }
+    }
+    Ok(())
+}
+
+async fn resolve_predefined_members_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: &str,
+    base: &BaseAgentSnapshot,
+    predefined: &[ma_domain::multiagent::ResolvedAgentRef],
+) -> Result<Vec<SessionRosterMember>, StoreError> {
+    let mut sorted_member_ids: Vec<String> = predefined
         .iter()
-        .map(|(id, _)| id.clone())
+        .map(|entry| entry.id.clone())
         .filter(|id| id != &base.id)
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let mut sorted_member_ids = member_ids;
     sorted_member_ids.sort();
     let mut locked = BTreeMap::new();
     for member_id in &sorted_member_ids {
@@ -299,25 +305,43 @@ pub(super) async fn resolve_session_agent(
         .await?;
         let Some((name, archived_at)) = row else {
             return Err(StoreError::Invalid(format!(
-                "multiagent roster references agent {member_id:?}, which does not exist in this workspace"
+                "multiagent predefined_agents references agent {member_id:?}, which does not exist in this workspace"
             )));
         };
         if archived_at.is_some() {
             return Err(StoreError::Invalid(format!(
-                "multiagent roster references archived agent {member_id:?}"
+                "multiagent predefined_agents references archived agent {member_id:?}"
             )));
         }
         locked.insert(member_id.clone(), name);
     }
-    let mut definitions = Vec::with_capacity(roster.len());
-    for (member_id, member_version) in &roster {
-        if member_id == &base.id {
-            definitions.push(strip_multiagent(base.snapshot.clone()));
+    let mut members = Vec::with_capacity(predefined.len());
+    for entry in predefined {
+        if entry.id == base.id {
+            let stripped = strip_multiagent(base.snapshot.clone());
+            let name = stripped
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("agent")
+                .to_owned();
+            let description = stripped
+                .get("description")
+                .and_then(Value::as_str)
+                .filter(|desc| !desc.is_empty())
+                .map(str::to_owned);
+            members.push(SessionRosterMember {
+                id: base.id.clone(),
+                version: base.version,
+                name,
+                description,
+                snapshot: stripped,
+            });
             continue;
         }
-        let name = locked.get(member_id).ok_or_else(|| {
+        let name = locked.get(&entry.id).ok_or_else(|| {
             StoreError::Invalid(format!(
-                "multiagent roster references agent {member_id:?}, which does not exist in this workspace"
+                "multiagent predefined_agents references agent {:?}, which does not exist in this workspace",
+                entry.id
             ))
         })?;
         let version_row: Option<(Value, String, i32)> = sqlx::query_as(
@@ -325,13 +349,14 @@ pub(super) async fn resolve_session_agent(
              WHERE workspace_id = $1 AND agent_id = $2 AND version = $3",
         )
         .bind(workspace_id)
-        .bind(member_id)
-        .bind(member_version)
+        .bind(&entry.id)
+        .bind(entry.version)
         .fetch_optional(&mut **tx)
         .await?;
         let Some((config, harness_id, harness_version)) = version_row else {
             return Err(StoreError::Invalid(format!(
-                "multiagent roster references missing agent version {member_id:?}@{member_version}"
+                "multiagent predefined_agents references missing agent version {:?}@{}",
+                entry.id, entry.version
             )));
         };
         if config
@@ -339,32 +364,42 @@ pub(super) async fn resolve_session_agent(
             .is_some_and(|value| !value.is_null())
         {
             return Err(StoreError::Invalid(format!(
-                "multiagent roster agent {member_id:?} must not define multiagent (depth limit 1)"
+                "multiagent predefined_agents member {:?} must not define multiagent (depth limit 1)",
+                entry.id
             )));
         }
         if harness_id != base.harness_id || harness_version != base.harness_version {
             return Err(StoreError::Invalid(
-                "multiagent roster agents must use the same harness as the coordinator".to_owned(),
+                "multiagent predefined_agents members must use the same harness as the primary agent"
+                    .to_owned(),
             ));
         }
         let config_object = config.as_object().cloned().unwrap_or_default();
-        let definition = build_snapshot(
-            member_id,
-            *member_version,
+        let definition = strip_multiagent(build_snapshot(
+            &entry.id,
+            entry.version,
             name,
             &config_object,
             Value::Null,
-        );
-        reject_reserved_tool_names(&definition, &format!("roster agent {member_id:?}"))?;
-        definitions.push(strip_multiagent(definition));
+        ));
+        reject_reserved_tool_names(&definition, &format!("roster agent {:?}", entry.id))?;
+        let display_name = definition
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(name)
+            .to_owned();
+        let description = definition
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|desc| !desc.is_empty())
+            .map(str::to_owned);
+        members.push(SessionRosterMember {
+            id: entry.id.clone(),
+            version: entry.version,
+            name: display_name,
+            description,
+            snapshot: definition,
+        });
     }
-    reject_conflicting_roster_skills(&base.snapshot, &definitions)?;
-    let full_roster = json!({
-        "type": "coordinator",
-        "agents": definitions,
-    });
-    if let Some(object) = base.snapshot.as_object_mut() {
-        object.insert("multiagent".to_owned(), full_roster);
-    }
-    Ok(base)
+    Ok(members)
 }

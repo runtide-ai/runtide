@@ -8,7 +8,7 @@ use sqlx::{PgConnection, Postgres, QueryBuilder};
 use super::{DREAM_COLUMNS, DreamListFilters, DreamRow};
 use crate::StoreError;
 use crate::authorization::{ResourceTarget, push_access_scope};
-use crate::pagination::push_composite_cursor;
+use crate::pagination::{push_composite_cursor, push_created_at_bounds};
 
 pub(super) async fn fetch_dream(
     conn: &mut PgConnection,
@@ -55,14 +55,14 @@ pub(super) async fn list_dreams_scoped(
         builder.push_bind(filters.statuses.clone());
         builder.push(")");
     }
-    if let Some(created_gt) = filters.created_gt {
-        builder.push(" AND d.created_at > ");
-        builder.push_bind(created_gt);
-    }
-    if let Some(created_lt) = filters.created_lt {
-        builder.push(" AND d.created_at < ");
-        builder.push_bind(created_lt);
-    }
+    push_created_at_bounds(
+        &mut builder,
+        "d.created_at",
+        None,
+        filters.created_gt,
+        None,
+        filters.created_lt,
+    );
     if let (Some(created_at), Some(id)) = (filters.after_created_at, filters.after_id.as_deref()) {
         push_composite_cursor(&mut builder, created_at, id, false);
     }

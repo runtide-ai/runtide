@@ -15,8 +15,8 @@ use crate::identity_global::{
     WorkspaceMember, map_identity_function_error, validate_principal_identity,
 };
 use crate::mutation_guard::{
-    ensure_workspace_readable, invalidate_pending_invitations, lock_workspace_for_mutation,
-    principal_roles,
+    disable_principal, ensure_workspace_readable, invalidate_pending_invitations,
+    lock_workspace_for_mutation, principal_roles,
 };
 use crate::{Store, StoreError, map_unique_conflict_code};
 
@@ -405,14 +405,7 @@ impl Store {
         .bind(principal_id)
         .fetch_one(&mut *tx)
         .await?;
-        sqlx::query(
-            "UPDATE principals SET disabled_at = COALESCE(disabled_at, now()) \
-             WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(&workspace_id)
-        .bind(principal_id)
-        .execute(&mut *tx)
-        .await?;
+        disable_principal(&mut tx, &workspace_id, principal_id).await?;
         sqlx::query(
             "UPDATE api_keys SET revoked_at = COALESCE(revoked_at, now()) \
              WHERE workspace_id = $1 AND principal_id = $2 AND revoked_at IS NULL",

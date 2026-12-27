@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Launcher profile used by the repository Docker Compose quickstart.
+# It runs ma-worker as a local child process in the launcher container; the
+# launcher shares the server container network namespace so 127.0.0.1:8080 is
+# the ma-server endpoint for both claim/report and worker polling.
+api_url = "http://127.0.0.1:8080"
+launcher_id = "quickstart-launcher"
+credential_file = "/etc/runtide/launcher-secret/credential"
+worker_binary = "/usr/local/bin/ma-worker"
+work_root = "/var/lib/runtide/launcher"
+default_profile = "default"
+reconcile_seconds = 2
+claim_batch = 4
+max_concurrent = 8
+online_timeout_seconds = 60
+reaper_batch = 32
+shutdown_grace_seconds = 10
+probe_addr = "127.0.0.1:9093"
+
+[[profiles]]
+name = "default"
+provider = "local-process"
+worker_args = ["--poll-block-ms", "900"]
+worker_env = { MA_WORKER_CONCURRENCY = "2" }

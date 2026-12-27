@@ -13,6 +13,7 @@ mod mcp_retry_gate;
 mod mcp_runtime;
 mod recovery_confirmations;
 mod runtime_settings;
+mod subagent;
 mod thinking;
 mod transitions;
 mod web_runtime;

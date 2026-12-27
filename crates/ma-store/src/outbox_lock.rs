@@ -3,13 +3,14 @@
 //! Shared `event_outbox` row-lock ordering.
 //!
 //! Every transaction that locks more than one `event_outbox` row acquires the
-//! row locks in ascending `id` order through [`lock_event_outbox_rows_tx`]:
-//! batch marking, session deletion, retention/tombstone deletion, and restore
-//! replay. PostgreSQL's `LockRows` node acquires row locks in the order rows
-//! leave its child plan, so the explicit `ORDER BY id ASC` makes the total
-//! lock order identical across paths; concurrent transactions touching
-//! overlapping rows wait in the same direction instead of forming a deadlock
-//! cycle.
+//! row locks in ascending `id` order: batch marking, session deletion, and
+//! restore replay do so through [`lock_event_outbox_rows_tx`], while bounded
+//! retention/tombstone deletes use the same `ORDER BY id ASC ... FOR UPDATE`
+//! order inline inside their batch query. PostgreSQL's `LockRows` node
+//! acquires row locks in the order rows leave its child plan, so the explicit
+//! `ORDER BY id ASC` makes the total lock order identical across paths;
+//! concurrent transactions touching overlapping rows wait in the same
+//! direction instead of forming a deadlock cycle.
 //!
 //! Single-row fences (`mark_event_outbox_processed`, `fail_event_outbox_row`)
 //! need no ordering. The `FOR UPDATE SKIP LOCKED` paths
@@ -31,11 +32,6 @@ pub(crate) enum OutboxRowsLock<'a> {
         workspace_id: &'a str,
         /// Session whose outbox rows are locked.
         session_id: &'a str,
-    },
-    /// Outbox rows matched by `session` or `session_events` deletion tombstones.
-    TombstonedSessionRows {
-        /// Workspace whose tombstones select the outbox rows.
-        workspace_id: &'a str,
     },
 }
 
@@ -73,22 +69,6 @@ pub(crate) async fn lock_event_outbox_rows_tx(
             )
             .bind(workspace_id)
             .bind(session_id)
-            .fetch_all(&mut **tx)
-            .await?;
-        }
-        OutboxRowsLock::TombstonedSessionRows { workspace_id } => {
-            sqlx::query_scalar::<_, i64>(
-                "SELECT o.id FROM event_outbox AS o \
-                 WHERE o.workspace_id = $1 \
-                   AND EXISTS ( \
-                     SELECT 1 FROM deletion_tombstones AS t \
-                     WHERE t.workspace_id = o.workspace_id \
-                       AND t.resource_type IN ('session', 'session_events') \
-                       AND t.resource_id = o.session_id \
-                   ) \
-                 ORDER BY o.id ASC FOR UPDATE",
-            )
-            .bind(workspace_id)
             .fetch_all(&mut **tx)
             .await?;
         }

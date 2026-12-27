@@ -26,7 +26,7 @@ use axum::http::StatusCode;
 use base64::Engine;
 use common::{
     Auth, SetupOptions, TestContext, TestServer, count_human_principals, create_human_member,
-    global_user_exists,
+    global_user_exists, send,
 };
 use ma_api::format_timestamp;
 use ma_domain::Scope;
@@ -41,17 +41,6 @@ use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Value, json};
 use support::db::{create_temp_database, database_url, drop_temp_database, unique};
 use time::OffsetDateTime;
-
-async fn send(
-    router: &Router,
-    method: &str,
-    uri: &str,
-    auth: Auth<'_>,
-    body: Option<Value>,
-    headers: &[(&str, &str)],
-) -> (StatusCode, Value) {
-    common::send(router, method, uri, auth, body, headers).await
-}
 
 fn parse_secret_token(work: &Value) -> String {
     let secret = work["secret"].as_str().expect("secret string");
@@ -1212,7 +1201,7 @@ async fn non_superuser_role_is_confined_by_rls_and_middleware_context() {
             .authenticate_api_key(&issued_a.key)
             .await
             .map_err(|error| format!("api key auth: {error}"))?
-            .ok_or_else(|| "api key auth returned None".to_owned())?;
+            .ok_or_else(|| "api key auth returned None".to_owned())?.context;
         if context_a.workspace_id.as_str() != ws_a {
             return Err("api key resolved to wrong workspace".to_owned());
         }

@@ -50,11 +50,13 @@ import http.client
 import json
 import math
 import multiprocessing
+import os
 import queue
 import re
 import socket
 import ssl
 import statistics
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -1307,6 +1309,177 @@ def _run_single(mode, api, args, session_ids, context=None):
     )
 
 
+_PROMETHEUS_COUNTERS = (
+    "runtide_sse_fanout_queries_total",
+    "runtide_sse_fanout_frames_total",
+    "runtide_events_appended_total",
+    "runtide_harness_interrupt_checks_total",
+    "runtide_harness_interrupt_db_checks_total",
+)
+_PROMETHEUS_LINE_RE = re.compile(
+    r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+([0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)$"
+)
+_PG_STAT_QUERY = (
+    "SELECT queryid::text, calls, total_exec_time, rows, "
+    "regexp_replace(left(query, 240), E'[\\r\\n\\t]+', ' ', 'g') "
+    "FROM pg_stat_statements WHERE queryid IS NOT NULL"
+)
+
+
+def _parse_prometheus_counters(text):
+    values = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _PROMETHEUS_LINE_RE.match(line)
+        if not match:
+            continue
+        metric, raw_value = match.groups()
+        if metric in _PROMETHEUS_COUNTERS:
+            try:
+                values[metric] = values.get(metric, 0.0) + float(raw_value)
+            except ValueError:
+                continue
+    return values
+
+
+def _scrape_metrics(base_url, metrics_token=None, timeout=10.0):
+    parsed = urllib.parse.urlparse(base_url.rstrip("/"))
+    if parsed.scheme == "https":
+        conn = http.client.HTTPSConnection(
+            parsed.netloc,
+            timeout=timeout,
+            context=ssl.create_default_context(),
+        )
+    else:
+        conn = http.client.HTTPConnection(parsed.netloc, timeout=timeout)
+    headers = {}
+    if metrics_token:
+        headers["authorization"] = f"Bearer {metrics_token}"
+    try:
+        conn.request("GET", "/metrics", headers=headers)
+        response = conn.getresponse()
+        body = response.read().decode(errors="replace")
+        if response.status >= 400:
+            return {"available": False, "error": f"HTTP {response.status}"}
+        return {"available": True, "counters": _parse_prometheus_counters(body)}
+    except (http.client.HTTPException, OSError) as error:
+        return {"available": False, "error": type(error).__name__}
+    finally:
+        conn.close()
+
+
+def _summarize_metrics_delta(before, after):
+    if not before or not after:
+        return None
+    if not before.get("available"):
+        return {"available": False, "error": before.get("error", "unavailable")}
+    if not after.get("available"):
+        return {"available": False, "error": after.get("error", "unavailable")}
+    deltas = {}
+    for metric in _PROMETHEUS_COUNTERS:
+        start_val = before["counters"].get(metric)
+        end_val = after["counters"].get(metric)
+        if start_val is not None and end_val is not None:
+            deltas[metric] = max(0, int(round(end_val - start_val)))
+    fanout_queries = deltas.get("runtide_sse_fanout_queries_total", 0)
+    fanout_frames = deltas.get("runtide_sse_fanout_frames_total", 0)
+    interrupt_checks = deltas.get("runtide_harness_interrupt_checks_total", 0)
+    interrupt_db_checks = deltas.get("runtide_harness_interrupt_db_checks_total", 0)
+    return {
+        "available": True,
+        "deltas": deltas,
+        "fanout_queries_per_frame": (
+            round(fanout_queries / fanout_frames, 4) if fanout_frames > 0 else None
+        ),
+        "interrupt_db_check_ratio": (
+            round(interrupt_db_checks / interrupt_checks, 4)
+            if interrupt_checks > 0
+            else None
+        ),
+    }
+
+
+def _snapshot_pg_stat_statements(db_url):
+    try:
+        completed = subprocess.run(
+            ["psql", db_url, "-X", "-t", "-A", "-F", "\t", "-c", _PG_STAT_QUERY],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except FileNotFoundError:
+        return {"available": False, "reason": "psql_not_found"}
+    except subprocess.TimeoutExpired:
+        return {"available": False, "reason": "psql_timeout"}
+    if completed.returncode != 0:
+        stderr = (completed.stderr or "").strip()
+        if "pg_stat_statements" in stderr and "does not exist" in stderr:
+            reason = "extension_not_installed"
+        elif "permission denied" in stderr.lower():
+            reason = "permission_denied"
+        else:
+            reason = f"psql_exit_{completed.returncode}"
+        return {"available": False, "reason": reason}
+    entries = {}
+    for line in completed.stdout.splitlines():
+        parts = line.split("\t", 4)
+        if len(parts) < 5:
+            continue
+        queryid, calls_raw, total_ms_raw, rows_raw, query = parts
+        try:
+            entries[queryid] = {
+                "calls": int(calls_raw),
+                "total_exec_time_ms": float(total_ms_raw),
+                "rows": int(rows_raw),
+                "query": " ".join(query.split())[:200],
+            }
+        except ValueError:
+            continue
+    return {"available": True, "entries": entries}
+
+
+def _summarize_pg_stat_delta(before, after, top_n):
+    if not before or not after:
+        return None
+    if not before.get("available"):
+        return {"available": False, "reason": before.get("reason", "unavailable")}
+    if not after.get("available"):
+        return {"available": False, "reason": after.get("reason", "unavailable")}
+    before_entries = before["entries"]
+    deltas = []
+    for queryid, current in after["entries"].items():
+        prev = before_entries.get(queryid)
+        calls = current["calls"] - (prev["calls"] if prev else 0)
+        total_ms = current["total_exec_time_ms"] - (
+            prev["total_exec_time_ms"] if prev else 0.0
+        )
+        rows = current["rows"] - (prev["rows"] if prev else 0)
+        if calls <= 0 or total_ms < 0:
+            continue
+        deltas.append(
+            {
+                "queryid": queryid,
+                "calls": calls,
+                "total_exec_time_ms": round(total_ms, 3),
+                "mean_exec_time_ms": round(total_ms / calls, 3),
+                "rows": max(0, rows),
+                "query": current["query"],
+            }
+        )
+    by_time = sorted(
+        deltas, key=lambda item: item["total_exec_time_ms"], reverse=True
+    )[:top_n]
+    by_calls = sorted(deltas, key=lambda item: item["calls"], reverse=True)[:top_n]
+    return {
+        "available": True,
+        "top_by_total_exec_time": by_time,
+        "top_by_calls": by_calls,
+    }
+
+
 def _mode_error_hint(mode, message):
     if mode == "work-poll":
         hint = (
@@ -1437,6 +1610,32 @@ def main():
         default=None,
         help="existing vault for kms-vault mode (else create a benchmark vault)",
     )
+    parser.add_argument(
+        "--scrape-metrics",
+        action="store_true",
+        help="scrape /metrics before and after the load phase and report counter deltas and fan-out ratios",
+    )
+    parser.add_argument(
+        "--metrics-token",
+        default=None,
+        help="optional bearer token for /metrics when --scrape-metrics is set; never printed",
+    )
+    parser.add_argument(
+        "--pg-stat-statements",
+        action="store_true",
+        help="capture pg_stat_statements top-SQL deltas via psql using --database-url or MA_DATABASE_URL",
+    )
+    parser.add_argument(
+        "--database-url",
+        default=None,
+        help="optional Postgres URL for --pg-stat-statements (defaults to MA_DATABASE_URL); never printed",
+    )
+    parser.add_argument(
+        "--pg-stat-top-n",
+        type=int,
+        default=10,
+        help="number of top SQL statements to report when --pg-stat-statements is set (default: 10)",
+    )
     args = parser.parse_args()
     args.cleanup = not args.no_cleanup
     if (
@@ -1475,21 +1674,73 @@ def main():
         parser.error("--work-token requires --work-id")
     if args.work_id and not args.work_token and not args.environment_key:
         parser.error("--work-id requires --work-token or --environment-key")
+    if args.pg_stat_top_n < 1:
+        parser.error("--pg-stat-top-n must be positive")
+    pg_stat_url = (
+        args.database_url or os.environ.get("MA_DATABASE_URL")
+        if args.pg_stat_statements
+        else None
+    )
+    if args.pg_stat_statements and not pg_stat_url:
+        parser.error("--pg-stat-statements requires --database-url or MA_DATABASE_URL")
     api = Api(args.base_url, args.api_key, timeout=args.timeout)
     prefixes = {
         "append": "append-bench",
         "sse": "sse-bench",
         "turn": "turn-bench",
     }
+
+    def run_measured(load_fn):
+        metrics_before = (
+            _scrape_metrics(args.base_url, args.metrics_token, timeout=args.timeout)
+            if args.scrape_metrics
+            else None
+        )
+        append_metrics_before = (
+            _scrape_metrics(
+                args.append_base_url, args.metrics_token, timeout=args.timeout
+            )
+            if args.scrape_metrics and args.append_base_url
+            else None
+        )
+        pg_before = (
+            _snapshot_pg_stat_statements(pg_stat_url) if pg_stat_url else None
+        )
+        measured = load_fn()
+        if args.scrape_metrics:
+            metrics_after = _scrape_metrics(
+                args.base_url, args.metrics_token, timeout=args.timeout
+            )
+            measured["server_metrics"] = _summarize_metrics_delta(
+                metrics_before, metrics_after
+            )
+            if args.append_base_url:
+                append_metrics_after = _scrape_metrics(
+                    args.append_base_url, args.metrics_token, timeout=args.timeout
+                )
+                measured["append_replica_metrics"] = _summarize_metrics_delta(
+                    append_metrics_before, append_metrics_after
+                )
+        if pg_stat_url:
+            pg_after = _snapshot_pg_stat_statements(pg_stat_url)
+            measured["pg_stat_statements"] = _summarize_pg_stat_delta(
+                pg_before, pg_after, args.pg_stat_top_n
+            )
+        return measured
+
     try:
         if args.mode in ("append", "sse", "turn"):
             session_ids = api.create_fixture(args.sessions, prefixes[args.mode])
             cleanup = None
             try:
                 if args.processes == 1:
-                    result = _run_single(args.mode, api, args, session_ids)
+                    result = run_measured(
+                        lambda: _run_single(args.mode, api, args, session_ids)
+                    )
                 else:
-                    result = _run_multiprocess(args.mode, args, session_ids)
+                    result = run_measured(
+                        lambda: _run_multiprocess(args.mode, args, session_ids)
+                    )
             finally:
                 if args.cleanup:
                     cleanup = api.delete_sessions(session_ids)
@@ -1504,12 +1755,14 @@ def main():
             fixture = _create_work_fixture(api, args, work_count)
             cleanup = None
             try:
-                result = _run_single(
-                    args.mode,
-                    api,
-                    args,
-                    fixture["session_ids"],
-                    {"fixture": fixture, "session_ids": fixture["session_ids"]},
+                result = run_measured(
+                    lambda: _run_single(
+                        args.mode,
+                        api,
+                        args,
+                        fixture["session_ids"],
+                        {"fixture": fixture, "session_ids": fixture["session_ids"]},
+                    )
                 )
             finally:
                 cleanup = _cleanup_work_fixture(api, args, fixture, [])
@@ -1526,8 +1779,10 @@ def main():
                         "use_expected": False,
                     }
                 ]
-                result = _run_single(
-                    args.mode, api, args, [], {"work_items": work_items}
+                result = run_measured(
+                    lambda: _run_single(
+                        args.mode, api, args, [], {"work_items": work_items}
+                    )
                 )
             else:
                 fixture = _create_work_fixture(api, args, args.sessions)
@@ -1545,15 +1800,17 @@ def main():
                         for claim in claims.values()
                     ]
                     work_ids = [item["work_id"] for item in work_items]
-                    result = _run_single(
-                        args.mode, api, args, [], {"work_items": work_items}
+                    result = run_measured(
+                        lambda: _run_single(
+                            args.mode, api, args, [], {"work_items": work_items}
+                        )
                     )
                 finally:
                     cleanup = _cleanup_work_fixture(api, args, fixture, work_ids)
                 if cleanup is not None:
                     result["cleanup"] = cleanup
         else:
-            result = _run_single(args.mode, api, args, [])
+            result = run_measured(lambda: _run_single(args.mode, api, args, []))
     except RuntimeError as error:
         if args.mode in new_modes:
             raise SystemExit(_mode_error_hint(args.mode, str(error))) from error

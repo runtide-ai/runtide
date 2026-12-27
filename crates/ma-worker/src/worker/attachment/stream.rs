@@ -17,7 +17,7 @@ use secrecy::ExposeSecret;
 
 use super::super::metrics::WorkerRuntimeMetrics;
 use super::super::sse::{SseDecoder, SseFrame};
-use super::super::wait_for_true;
+use super::super::{sleep_or_cancel, wait_for_true};
 use super::{CanonicalEvent, ControlMessage, StopReason};
 
 const WORKER_STREAM_POLL_MS: u64 = 250;
@@ -97,11 +97,8 @@ async fn run_stream_pump(
                 match disposition {
                     StreamDisposition::Stopped => return,
                     StreamDisposition::Disconnected => {
-                        if sleep_or_cancel(
-                            &mut cancel_rx,
-                            Duration::from_millis(WORKER_STREAM_POLL_MS),
-                        )
-                        .await
+                        if sleep_or_cancel(&cancel_rx, Duration::from_millis(WORKER_STREAM_POLL_MS))
+                            .await
                         {
                             return;
                         }
@@ -116,7 +113,7 @@ async fn run_stream_pump(
                 return;
             }
             StreamConnectOutcome::Retry => {
-                if sleep_or_cancel(&mut cancel_rx, backoff).await {
+                if sleep_or_cancel(&cancel_rx, backoff).await {
                     return;
                 }
                 backoff = next_connect_backoff(backoff);
@@ -326,17 +323,5 @@ where
         biased;
         () = wait_for_true(&mut wait) => None,
         output = future => Some(output),
-    }
-}
-
-async fn sleep_or_cancel(cancel_rx: &mut watch::Receiver<bool>, duration: Duration) -> bool {
-    if *cancel_rx.borrow() {
-        return true;
-    }
-    let mut wait = cancel_rx.clone();
-    tokio::select! {
-        biased;
-        () = wait_for_true(&mut wait) => true,
-        () = tokio::time::sleep(duration) => false,
     }
 }

@@ -12,6 +12,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -62,7 +63,7 @@ pub(crate) struct ShellProcess {
 /// Spawned shell plus its backend kill handle.
 pub(crate) struct ShellSpawned {
     pub(crate) process: ShellProcess,
-    pub(crate) killer: std::sync::Arc<dyn ShellKiller>,
+    pub(crate) killer: Arc<dyn ShellKiller>,
 }
 
 /// Backend-specific shell termination.
@@ -72,6 +73,71 @@ pub(crate) trait ShellKiller: Send + Sync {
     async fn kill(&self);
     /// Non-async best-effort kill used from drop paths without a runtime.
     fn kill_now(&self) {}
+}
+
+/// Backend runtime used by the shared persistent shell killer.
+///
+/// Implementors run the provider's bounded process-tree kill exec. The shared killer owns the
+/// timeout and drop-path spawn semantics so every provider kills shells identically.
+#[async_trait]
+pub(super) trait ShellKillRuntime: Send + Sync {
+    /// Runs the provider process-tree kill exec for `target` and `pid_file`.
+    async fn kill_exec(&self, target: &str, pid_file: &str, timeout: Duration);
+}
+
+/// Shared persistent shell killer backed by a provider runtime.
+pub(super) struct RuntimeShellKiller<R: ShellKillRuntime + ?Sized> {
+    runtime: Arc<R>,
+    target: String,
+    pid_file: String,
+    timeout: Duration,
+}
+
+impl<R: ShellKillRuntime + ?Sized> RuntimeShellKiller<R> {
+    /// Creates a killer for `target`'s shell process tree recorded in `pid_file`.
+    pub(super) fn new(
+        runtime: Arc<R>,
+        target: impl Into<String>,
+        pid_file: String,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            runtime,
+            target: target.into(),
+            pid_file,
+            timeout,
+        }
+    }
+}
+
+/// Runs a best-effort process-tree kill bounded by `timeout`.
+pub(super) async fn kill_failed_shell_exec<R: ShellKillRuntime + ?Sized>(
+    runtime: &Arc<R>,
+    target: &str,
+    pid_file: &str,
+    timeout: Duration,
+) {
+    let _ = tokio::time::timeout(timeout, runtime.kill_exec(target, pid_file, timeout)).await;
+}
+
+#[async_trait]
+impl<R: ShellKillRuntime + ?Sized + 'static> ShellKiller for RuntimeShellKiller<R> {
+    async fn kill(&self) {
+        kill_failed_shell_exec(&self.runtime, &self.target, &self.pid_file, self.timeout).await;
+    }
+
+    fn kill_now(&self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let runtime = Arc::clone(&self.runtime);
+        let target = self.target.clone();
+        let pid_file = self.pid_file.clone();
+        let timeout = self.timeout;
+        handle.spawn(async move {
+            kill_failed_shell_exec(&runtime, &target, &pid_file, timeout).await;
+        });
+    }
 }
 
 /// Backend-specific persistent shell creation.

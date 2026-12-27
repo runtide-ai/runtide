@@ -1,20 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
 
+use super::support::MockStdio;
 use super::{sample_input, stored_event};
 use crate::acp::{
     AcpContextUsage, AcpOpenRequest, AcpPermissionMode, AcpProtocolError, AcpStreamMapper,
     AcpToolCallObservation, AcpTransport, ContentBlock, JsonRpcFrame, RequestId, SessionId,
-    StdioAcpConfig, StdioAcpTransport, build_new_session_request, build_prompt_request,
-    build_set_model_request, decode_frame, parse_initialize_response, parse_new_session,
-    parse_new_session_response, parse_permission_request, parse_prompt_response,
-    parse_session_notification, render_acp_incremental_prompt, render_acp_prompt,
-    resolve_permission_request,
+    build_new_session_request, build_prompt_request, build_set_model_request, decode_frame,
+    parse_initialize_response, parse_new_session, parse_new_session_response,
+    parse_permission_request, parse_prompt_response, parse_session_notification,
+    render_acp_incremental_prompt, render_acp_prompt, resolve_permission_request,
 };
 use crate::model::{FinishReason, TextDeltaEvent, TextEndEvent, TextStartEvent};
 
@@ -393,19 +392,9 @@ async fn model_event_stream_accumulates_all_shapes_and_rejects_missing_finish() 
 
 #[tokio::test]
 async fn stdio_spawn_failure_is_classified_as_retryable() {
-    let transport = StdioAcpTransport::new(StdioAcpConfig {
-        command: "/definitely/not/a/real/command".to_owned(),
-        args: Vec::new(),
-        env: BTreeMap::new(),
-        cwd: "/tmp".to_owned(),
-        permission_mode: AcpPermissionMode::Deny,
-        max_processes: 1,
-        max_sessions_per_process: 16,
-        idle_ttl_seconds: 300,
-        ephemeral: false,
-        shared_trusted_execution_domain: false,
-    })
-    .expect("transport");
+    let transport = MockStdio::command("/definitely/not/a/real/command")
+        .transport()
+        .expect("transport");
     let error = transport
         .open(
             AcpOpenRequest {

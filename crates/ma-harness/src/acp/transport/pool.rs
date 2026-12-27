@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-use super::io::response_result;
+use super::io::{open_via_session, response_result};
 use super::pool_lifecycle::{Reservation, shutdown_entry};
 use super::pool_process::{ProcessEntry, lock, setup_exchange, spawn_process_entry};
 use super::pool_state::{Acquire, PoolInner, PoolKey, try_acquire};
@@ -87,14 +87,7 @@ impl AcpTransport for PooledStdioAcpTransport {
         if let Some(one_shot) = &self.one_shot {
             return one_shot.open(request, timeout).await;
         }
-        let deadline = tokio::time::Instant::now() + timeout;
-        let mut stream = self.open_session(request, timeout).await?;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if let Err(error) = stream.start_prompt(remaining).await {
-            let _ = stream.close().await;
-            return Err(error);
-        }
-        Ok(stream)
+        open_via_session(self, request, timeout).await
     }
 
     async fn open_session(

@@ -9,13 +9,11 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::compaction::{WINDOW, filler, turn_at, user_event};
-use super::compaction_driver::{MockHost, Reply, ScriptedRoute};
+use super::compaction_driver::{MockHost, ScriptedReply, scripted_route, summary_reply};
+use super::context_helpers::derive_model_context_with_resources_checkpoint_and_media;
 use super::event;
 use crate::StoredEvent;
-use crate::context::{
-    MemoryStoreResource, SkillResource, derive_model_context_with_mcp_exposure,
-    derive_model_context_with_resources_checkpoint_and_media,
-};
+use crate::context::{MemoryStoreResource, SkillResource, derive_model_context_with_mcp_exposure};
 use crate::driver::{DriverStepInput, DriverStepOutcome, HarnessDriver};
 use crate::mcp_types::McpDiscoveredTool;
 use crate::native::NativeHarnessDriver;
@@ -221,7 +219,7 @@ fn empty_summary_adds_no_bytes_and_default_plan_stays_eager_legacy() {
 
 #[tokio::test]
 async fn native_step_applies_exposure_plan_to_request_and_cache() {
-    let route = ScriptedRoute::new(vec![Reply::text("ok")]);
+    let route = scripted_route(vec![ScriptedReply::text("ok")]);
     let host = MockHost::new(Arc::clone(&route), None);
     let plan = deferred_plan(&["docs_fetch"]);
     let input = DriverStepInput {
@@ -275,10 +273,10 @@ async fn native_step_applies_exposure_plan_to_request_and_cache() {
 
 #[tokio::test]
 async fn native_step_compaction_clears_active_exposure_for_next_request() {
-    let route = ScriptedRoute::new(vec![
-        Reply::summary("## Goal\nfirst chunk"),
-        Reply::summary("## Goal\nfinal"),
-        Reply::text("final answer"),
+    let route = scripted_route(vec![
+        summary_reply("## Goal\nfirst chunk"),
+        summary_reply("## Goal\nfinal"),
+        ScriptedReply::text("final answer"),
     ]);
     let host = MockHost::new(Arc::clone(&route), Some(WINDOW));
     let mut events = turn_at(0, "a", &filler(12_100), "noted");

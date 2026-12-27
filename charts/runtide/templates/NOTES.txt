@@ -37,10 +37,10 @@ Before starting pods:
 - Set worker.environmentId to an environment id (env_...) and set worker.serverUrl.
 - Run `ma-server migrate` as a pre-deploy step with the same database/KMS settings,
   or set migrations.enabled=true to run it as a Helm pre-install/pre-upgrade hook Job.
-- The production deployment profile requires Vault Transit KMS, S3 blobs, the container
-  sandbox provider, and an https worker.serverUrl. When the runtime daemon runs on the node,
-  enable worker.runtimeSocket and use a matching hostPath work root owned by 10001:10001
-  (`hostPathType: Directory`).
+- The production deployment profile requires Vault Transit KMS, S3 blobs, a supported sandbox
+  provider (container or kubernetes), and an https worker.serverUrl. When the runtime daemon
+  runs on the node, enable worker.runtimeSocket and use a matching hostPath work root owned by
+  10001:10001 (`hostPathType: Directory`).
 {{- if .Values.server.workerLaunch.enabled }}
 - Environment worker auto-launch is enabled on the server (default profile
   {{ .Values.server.workerLaunch.defaultProfile | quote }}). Ensure the launcher profile set

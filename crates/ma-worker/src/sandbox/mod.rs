@@ -11,10 +11,12 @@ mod kubernetes;
 mod local;
 mod local_io;
 mod local_shell;
+mod mounts;
 mod paths;
 #[path = "egress/proxy_process.rs"]
 pub(crate) mod proxy_process;
 mod runtime;
+mod runtime_shell;
 mod session;
 mod shell;
 mod tools;

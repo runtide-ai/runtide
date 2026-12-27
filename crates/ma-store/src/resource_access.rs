@@ -1,27 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Request-scoped resource authorization and scoped existence helpers.
+//! Request-scoped resource authorization facts and shared lookup helpers.
 //!
-//! This module is the single bridge between the pure domain policy provider,
-//! the compiled SQL access scope, and structured authorization audit rows for
-//! user-facing privacy resource requests. Resource queries and mutations use
-//! `resource_gate` (`Store::begin_authorized_point` /
-//! `Store::begin_authorized_list`) rather than open-coding transactions or
-//! parallel predicates.
+//! This module holds the request subject, attribution, and principal-activity
+//! facts shared by the authorization gate and resource modules. Resource
+//! queries and mutations use `resource_authorization`
+//! (`Store::begin_authorized_point` / `Store::begin_authorized_list`) rather
+//! than open-coding transactions or parallel predicates.
 
+use ma_domain::AuthContext;
 use ma_domain::authorization::{
-    AccessScope, Action, AuthorizationContext, AuthorizationDecision, AuthorizationExplanation,
-    AuthorizationFacts, AuthorizationRequest, BuiltinPolicyProvider, IsolationProfile,
-    PolicyProvider, ResourceDescriptor, ResourceGrant, ResourceType, Subject, SubjectContext,
-    SubjectType,
+    AuthorizationContext, IsolationProfile, ResourceType, Subject, SubjectContext, SubjectType,
 };
+use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::audit::AuthorizationOutcome;
-use crate::resource_gate::lock_resource_scoped;
-use crate::{Store, StoreError};
+use crate::StoreError;
+
+pub(crate) mod grant_activity;
+pub(crate) mod resource_authorization;
+pub(crate) mod resource_denial;
+pub(crate) mod resource_policy;
 
 /// Resolved identity facts for an authenticated privacy request principal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +35,84 @@ pub struct RequestSubjectIdentity {
     pub user_id: Option<String>,
     /// Whether the principal is an active human Workspace member.
     pub active_human_member: bool,
+}
+
+impl RequestSubjectIdentity {
+    /// Builds identity facts for an OIDC request whose enabled `kind = "user"`
+    /// principal and active human membership were validated by OIDC
+    /// authentication in the same request.
+    ///
+    /// Global user ids are deterministic over normalized `(issuer, subject)`
+    /// pairs (migration 0054), so authentication already carries every fact
+    /// request-entry authorization needs.
+    #[must_use]
+    pub fn for_oidc_principal(
+        principal_id: impl Into<String>,
+        identity_provider: &str,
+        external_subject: &str,
+    ) -> Self {
+        Self {
+            principal_id: principal_id.into(),
+            kind: "user".to_owned(),
+            user_id: Some(crate::identity_global::derive_user_id(
+                identity_provider,
+                external_subject,
+            )),
+            active_human_member: true,
+        }
+    }
+}
+
+/// Authentication-time principal facts for a Workspace API key request,
+/// returned by the same pre-context lookup as the credential context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiKeySubjectFacts {
+    /// Workspace principal bound to the API key.
+    pub principal_id: String,
+    /// Stored `principals.kind` value (`user`, `service_account`, `system`).
+    pub kind: String,
+    /// Global human user id when the principal has a membership row.
+    pub user_id: Option<String>,
+    /// Whether a human principal has an active Workspace membership.
+    pub active_human_member: bool,
+    /// Whether the principal belongs to the key's Workspace.
+    pub principal_workspace_matched: bool,
+}
+
+impl ApiKeySubjectFacts {
+    /// Converts authenticated API-key facts into request-entry authorization
+    /// identity, rejecting a principal outside its Workspace or a human
+    /// principal without an active membership.
+    pub fn into_request_identity(self) -> Result<RequestSubjectIdentity, StoreError> {
+        if !self.principal_workspace_matched {
+            return Err(StoreError::Forbidden(
+                "credential principal is no longer active".to_owned(),
+            ));
+        }
+        if self.kind == "user" && !self.active_human_member {
+            return Err(StoreError::Forbidden(
+                "workspace membership is not active".to_owned(),
+            ));
+        }
+        let is_user = self.kind == "user";
+        Ok(RequestSubjectIdentity {
+            principal_id: self.principal_id,
+            kind: self.kind,
+            user_id: is_user.then_some(self.user_id).flatten(),
+            active_human_member: self.active_human_member,
+        })
+    }
+}
+
+/// Result of authenticating a Workspace API key in one pre-context query.
+#[derive(Debug, Clone)]
+pub struct ApiKeyAuthentication {
+    /// Authenticated credential context.
+    pub context: AuthContext,
+    /// Whether the owning Workspace is archived.
+    pub workspace_archived: bool,
+    /// Principal and membership facts for same-request authorization.
+    pub subject: ApiKeySubjectFacts,
 }
 
 /// Acting subject, credential context, and audit identity for one request.
@@ -51,28 +130,24 @@ pub struct ResourceAccess<'a> {
     pub user_id: Option<&'a str>,
 }
 
-/// Point authorization result used by authorized store operations.
-pub(crate) struct PointAuthorization {
-    /// Resource descriptor that was evaluated.
-    pub(crate) descriptor: ResourceDescriptor,
-    /// Action that was authorized.
-    pub(crate) action: Action,
-    /// Policy explanation for the requested action.
-    pub(crate) explanation: AuthorizationExplanation,
-    /// Compiled scope for the requested action.
-    pub(crate) scope: AccessScope,
-    /// Archived flag read when `lock = true` acquired `workspaces FOR SHARE`.
-    pub(crate) workspace_archived: Option<bool>,
-}
-
-/// Outcome of point authorization before running a resource query or mutation.
-pub(crate) enum PointAuth {
-    /// Access is allowed; the caller must still execute the scoped query.
-    Allow(PointAuthorization),
-    /// Resource is absent or invisible; return the existing 404.
-    NotFound,
-    /// Visible resource denied with a 403; any deny audit is already written.
-    Denied(StoreError),
+impl<'a> ResourceAccess<'a> {
+    /// Builds the store-facing access view from request identity fields.
+    #[must_use]
+    pub fn from_identity(
+        subject: &'a SubjectContext,
+        context: &'a AuthorizationContext,
+        profile: IsolationProfile,
+        actor: &'a str,
+        user_id: Option<&'a str>,
+    ) -> Self {
+        Self {
+            subject,
+            context,
+            profile,
+            actor,
+            user_id,
+        }
+    }
 }
 
 /// Canonical owner pair and recorded creator for one privacy resource row.
@@ -100,15 +175,6 @@ pub(crate) fn parse_timestamp(value: OffsetDateTime) -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
 
-/// Returns the transaction-scoped Postgres `now()` instant so grant expiry
-/// checks match compiled SQL `AccessScope` predicates on the same clock.
-pub(crate) async fn transaction_now(conn: &mut PgConnection) -> Result<OffsetDateTime, StoreError> {
-    sqlx::query_scalar("SELECT now()")
-        .fetch_one(conn)
-        .await
-        .map_err(StoreError::from)
-}
-
 /// Recorded activity facts for one Workspace principal.
 pub(crate) struct PrincipalActivityFacts {
     /// Stored `principals.kind` value.
@@ -122,6 +188,21 @@ pub(crate) struct PrincipalActivityFacts {
 }
 
 impl PrincipalActivityFacts {
+    fn from_row(row: &PgRow) -> Result<Self, StoreError> {
+        let kind: String = row.try_get("kind")?;
+        let disabled_at: Option<OffsetDateTime> = row.try_get("disabled_at")?;
+        let user_id: Option<String> = row.try_get("user_id")?;
+        let removed_at: Option<OffsetDateTime> = row.try_get("removed_at")?;
+        let is_user = kind == "user";
+        let active_human_member = is_user && user_id.is_some() && removed_at.is_none();
+        Ok(Self {
+            kind,
+            disabled: disabled_at.is_some(),
+            user_id: is_user.then_some(user_id).flatten(),
+            active_human_member,
+        })
+    }
+
     /// Whether the principal is an active human Workspace member or active
     /// service account eligible for grants, ownership, or claims.
     pub(crate) fn is_active_grantee(&self) -> bool {
@@ -152,17 +233,7 @@ pub(crate) async fn load_principal_activity_facts(
     .fetch_optional(conn)
     .await?;
     let Some(row) = row else { return Ok(None) };
-    let kind: String = row.try_get("kind")?;
-    let disabled_at: Option<OffsetDateTime> = row.try_get("disabled_at")?;
-    let user_id: Option<String> = row.try_get("user_id")?;
-    let removed_at: Option<OffsetDateTime> = row.try_get("removed_at")?;
-    let active_human_member = kind == "user" && user_id.is_some() && removed_at.is_none();
-    Ok(Some(PrincipalActivityFacts {
-        kind: kind.clone(),
-        disabled: disabled_at.is_some(),
-        user_id: (kind == "user").then_some(user_id).flatten(),
-        active_human_member,
-    }))
+    Ok(Some(PrincipalActivityFacts::from_row(&row)?))
 }
 
 pub(crate) fn parse_owner(
@@ -210,221 +281,6 @@ pub(crate) async fn load_resource_attribution(
         )?,
         created_by_principal_id: row.try_get("created_by_principal_id")?,
     }))
-}
-
-impl Store {
-    /// Resolves the acting Workspace principal and its human membership facts.
-    ///
-    /// Historical keys without a recorded principal already resolve to the
-    /// canonical Workspace service principal (migration 0013 semantics), so a
-    /// missing principal id uses the same lookup as the context route.
-    pub async fn resolve_request_subject_identity(
-        &self,
-        workspace_id: &str,
-        principal_id: Option<&str>,
-    ) -> Result<RequestSubjectIdentity, StoreError> {
-        let mut conn = self.scoped_conn(workspace_id).await?;
-        let principal_id = match principal_id {
-            Some(principal_id) => principal_id.to_owned(),
-            None => {
-                crate::identity::canonical_workspace_principal_id(&mut *conn, workspace_id).await?
-            }
-        };
-        let facts = load_principal_activity_facts(&mut conn, workspace_id, &principal_id)
-            .await?
-            .ok_or_else(|| {
-                StoreError::Forbidden("credential principal is no longer active".to_owned())
-            })?;
-        if facts.disabled {
-            return Err(StoreError::Forbidden(
-                "credential principal is no longer active".to_owned(),
-            ));
-        }
-        if facts.kind == "user" && !facts.active_human_member {
-            return Err(StoreError::Forbidden(
-                "workspace membership is not active".to_owned(),
-            ));
-        }
-        Ok(RequestSubjectIdentity {
-            principal_id,
-            kind: facts.kind,
-            user_id: facts.user_id,
-            active_human_member: facts.active_human_member,
-        })
-    }
-
-    pub(crate) async fn load_matching_grants(
-        &self,
-        conn: &mut PgConnection,
-        workspace_id: &str,
-        resource_type: ResourceType,
-        resource_id: &str,
-        subjects: &[Subject],
-    ) -> Result<Vec<ResourceGrant>, StoreError> {
-        if subjects.is_empty() {
-            return Ok(Vec::new());
-        }
-        let grantee_types: Vec<String> = subjects
-            .iter()
-            .map(|subject| subject.subject_type.as_str().to_owned())
-            .collect();
-        let grantee_ids: Vec<String> = subjects
-            .iter()
-            .map(|subject| subject.subject_id.clone())
-            .collect();
-        let rows = sqlx::query(
-            "SELECT id, workspace_id, resource_type, resource_id, grantee_type, grantee_id, \
-                    role_ref, created_by_principal_id, created_at, expires_at, revoked_at, \
-                    revoked_by_principal_id \
-             FROM resource_grants g \
-             WHERE g.workspace_id = $1 AND g.resource_type = $2 AND g.resource_id = $3 \
-               AND g.revoked_at IS NULL \
-               AND (g.grantee_type, g.grantee_id) IN \
-                   (SELECT * FROM unnest($4::text[], $5::text[]))",
-        )
-        .bind(workspace_id)
-        .bind(resource_type.as_str())
-        .bind(resource_id)
-        .bind(grantee_types)
-        .bind(grantee_ids)
-        .fetch_all(conn)
-        .await?;
-        rows.into_iter()
-            .map(|row| {
-                let grantee_type: String = row.try_get("grantee_type")?;
-                let typed_grantee = SubjectType::parse(&grantee_type).ok_or_else(|| {
-                    StoreError::Invalid(format!("unknown grantee type {grantee_type:?}"))
-                })?;
-                let stored_type: String = row.try_get("resource_type")?;
-                let stored_type = ResourceType::parse(&stored_type).ok_or_else(|| {
-                    StoreError::Invalid(format!("unknown resource type {stored_type:?}"))
-                })?;
-                let created_at: OffsetDateTime = row.try_get("created_at")?;
-                let expires_at: Option<OffsetDateTime> = row.try_get("expires_at")?;
-                let revoked_at: Option<OffsetDateTime> = row.try_get("revoked_at")?;
-                Ok(ResourceGrant {
-                    id: row.try_get("id")?,
-                    workspace_id: row.try_get("workspace_id")?,
-                    resource_type: stored_type,
-                    resource_id: row.try_get("resource_id")?,
-                    grantee: Subject::new(typed_grantee, row.try_get::<String, _>("grantee_id")?),
-                    role_ref: row.try_get("role_ref")?,
-                    created_by_principal_id: row.try_get("created_by_principal_id")?,
-                    created_at: parse_timestamp(created_at),
-                    expires_at: expires_at.map(parse_timestamp),
-                    revoked_at: revoked_at.map(parse_timestamp),
-                    revoked_by_principal_id: row.try_get("revoked_by_principal_id")?,
-                })
-            })
-            .collect()
-    }
-}
-
-/// Evaluates point authorization inside `tx` using Postgres transaction `now()`
-/// and writes any mandatory deny audit.
-pub(crate) async fn authorize_point_tx(
-    store: &Store,
-    tx: &mut Transaction<'_, Postgres>,
-    access: &ResourceAccess<'_>,
-    resource_type: ResourceType,
-    resource_id: &str,
-    action: Action,
-    lock: bool,
-) -> Result<PointAuth, StoreError> {
-    let workspace_id = access.subject.workspace_id.as_str();
-    let provider = BuiltinPolicyProvider::for_profile(access.profile);
-    let (owner, grants, now) = if access.profile.is_owner_scoped() {
-        let now = transaction_now(&mut *tx).await?;
-        let owner = match load_resource_attribution(
-            &mut *tx,
-            workspace_id,
-            resource_type,
-            resource_id,
-            false,
-        )
-        .await?
-        {
-            Some(facts) => facts.owner,
-            None => return Ok(PointAuth::NotFound),
-        };
-        let grants = store
-            .load_matching_grants(
-                &mut *tx,
-                workspace_id,
-                resource_type,
-                resource_id,
-                &access.subject.effective_subjects,
-            )
-            .await?;
-        (owner, grants, parse_timestamp(now))
-    } else {
-        (None, Vec::new(), String::new())
-    };
-    let descriptor = ResourceDescriptor {
-        workspace_id: workspace_id.to_owned(),
-        resource_type,
-        resource_id: resource_id.to_owned(),
-        owner,
-    };
-    let request = AuthorizationRequest {
-        subject: access.subject.clone(),
-        resource: descriptor.clone(),
-        action,
-        context: access.context.clone(),
-    };
-    let facts = AuthorizationFacts {
-        profile: access.profile,
-        workspace_archived: false,
-        matching_grants: grants,
-        recorded_creator: None,
-        now,
-    };
-    let explanation = provider.explain(&request, &facts);
-    match explanation.decision {
-        AuthorizationDecision::Allow => {
-            let scope = provider.list_scope(access.subject, resource_type, action);
-            let workspace_archived = if lock {
-                // Keep the canonical lock order: Workspace row before any
-                // privacy-resource row, matching grant and membership mutations.
-                let archived =
-                    crate::mutation_guard::lock_workspace_archived_share(&mut *tx, workspace_id)
-                        .await?;
-                if !lock_resource_scoped(&mut *tx, &scope, workspace_id, resource_type, resource_id)
-                    .await?
-                {
-                    return Ok(PointAuth::NotFound);
-                }
-                archived
-            } else {
-                None
-            };
-            Ok(PointAuth::Allow(PointAuthorization {
-                descriptor,
-                action,
-                explanation,
-                scope,
-                workspace_archived,
-            }))
-        }
-        AuthorizationDecision::Deny => {
-            if explanation.visible {
-                crate::resource_audit::append_point_audit(
-                    store,
-                    tx,
-                    access,
-                    &descriptor,
-                    action,
-                    &explanation,
-                    AuthorizationOutcome::Deny,
-                )
-                .await?;
-            }
-            Ok(PointAuth::Denied(StoreError::Forbidden(
-                "resource action not permitted".to_owned(),
-            )))
-        }
-        AuthorizationDecision::NotFound => Ok(PointAuth::NotFound),
-    }
 }
 
 /// Revokes every active grant on a resource inside the caller's mutation tx.

@@ -54,6 +54,7 @@ impl DispatcherBackend for HarnessRuntime {
 pub fn spawn_dispatcher(
     runtime: HarnessRuntime,
     concurrency: usize,
+    claim_batch_size: usize,
     notifications_active: bool,
     workspace_rx: mpsc::Receiver<Option<String>>,
     shutdown: watch::Receiver<bool>,
@@ -66,6 +67,7 @@ pub fn spawn_dispatcher(
     tokio::spawn(run_dispatcher(
         runtime,
         concurrency.max(1),
+        claim_batch_size,
         fallback,
         workspace_rx,
         shutdown,
@@ -76,12 +78,14 @@ pub fn spawn_dispatcher(
 pub(super) async fn run_dispatcher<B: DispatcherBackend>(
     backend: B,
     concurrency: usize,
+    claim_batch_size: usize,
     fallback_interval: Duration,
     mut workspace_rx: mpsc::Receiver<Option<String>>,
     mut shutdown: watch::Receiver<bool>,
     shutdown_grace: Duration,
 ) {
     let semaphore = Arc::new(Semaphore::new(concurrency.max(1)));
+    let max_batch = runtime::effective_batch_cap(claim_batch_size);
     let mut tasks = JoinSet::new();
     let mut workspace: Option<String> = None;
     let mut need_capacity = false;
@@ -111,7 +115,15 @@ pub(super) async fn run_dispatcher<B: DispatcherBackend>(
                 break;
             }
             reap_finished(&mut tasks);
-            match claim_once(&backend, &semaphore, workspace.as_deref(), &mut tasks).await {
+            match claim_once(
+                &backend,
+                &semaphore,
+                max_batch,
+                workspace.as_deref(),
+                &mut tasks,
+            )
+            .await
+            {
                 DrainDecision::Continue => {}
                 DrainDecision::Wait => break,
                 DrainDecision::NeedCapacity => {

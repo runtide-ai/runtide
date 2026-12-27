@@ -9,7 +9,7 @@ This document describes the test strategy enforced locally and in CI.
 | Unit | `#[cfg(test)]` next to code | Hermetic: no database, no network, no wall-clock sleeps. Runs via `cargo test --lib --bins`. |
 | Offline integration | `crates/ma-api/tests/contract.rs`, `crates/ma-worker/tests/sandbox_conformance.rs` | Hermetic: no database or network. Contract fixtures and the public sandbox isolation-provider conformance suite; run by `make test` when `MA_DATABASE_URL` is unset. |
 | Integration (database) | `crates/*/tests/*.rs` | Requires Postgres through `MA_DATABASE_URL`. `DATABASE_URL` is defined by `.env.example` and CI for future `#[sqlx::test]` adoption; current suites read `MA_DATABASE_URL` directly. |
-| Compatibility | `compat/{typescript,python,go,java,csharp,ruby,php}`, `compat/worker`, `scripts/check-spec-surface.py`, `scripts/check-pins.py`, `scripts/check-upstream-drift.py` | Pinned Tier 1 official TypeScript, Python, Go, and Java SDK smokes, Tier 2 official C#, Ruby, and PHP SDK smokes, and official Python/TypeScript/Go `EnvironmentWorker` and `ant` CLI worker smokes against a live local server with a local mock Anthropic Messages provider (the official-worker matrix enables `--probe-unknown-tools` so each worker receives unknown `delegate_to_agent`/`web_search` tool-use events before `bash`); pinned OpenAPI digest/route surface, SDK/CLI/image pin consistency, and the scheduled upstream SDK/CLI/OpenAPI drift report. |
+| Compatibility | `compat/{typescript,python,go,java,csharp,ruby,php}`, `compat/worker`, `scripts/check-spec-surface.py`, `scripts/check-pins.py`, `scripts/check-upstream-drift.py` | Pinned Tier 1 official TypeScript, Python, Go, and Java SDK smokes, Tier 2 official C#, Ruby, and PHP SDK smokes, and official Python/TypeScript/Go `EnvironmentWorker` and `ant` CLI worker smokes against a live local server with a local mock Anthropic Messages provider (the official-worker matrix enables `--probe-unknown-tools` so each worker receives unknown `send_to_agent`/`web_search` tool-use events before `bash`); pinned OpenAPI digest/route surface, SDK/CLI/image pin consistency, and the scheduled upstream SDK/CLI/OpenAPI drift report. |
 
 ## Local CI-equivalent gate
 
@@ -28,8 +28,11 @@ The full gate runs:
 - rustdoc, license, env documentation, pinned OpenAPI/pins, doc drift, test/dependency hygiene,
   and complexity ratchet checks;
 - `cargo deny --offline check bans licenses sources`;
-- migration verification, the full workspace all-targets/all-features test suite, and both
-  `ma-harness` no-default-features test targets;
+- migration verification, a compile-only build of every workspace
+  all-targets/all-features test target (`--no-run`, keeping the full-target compile gate;
+  the coverage command below then executes those tests once under instrumentation), and
+  both `ma-harness` no-default-features test targets, which run in full on their own
+  feature set;
 - database-mode `cargo llvm-cov` with the global 80% line gate and
   `coverage-thresholds.json` ratchet;
 - Docker sandbox validation against `debian:bookworm-slim`.
@@ -64,7 +67,9 @@ container image build/scan, and secrets scan) still require PR CI before merge.
   connectivity test (`crates/ma-store/tests/postgres.rs`) separately requires `MA_DATABASE_URL`
   and fails when it is missing.
 - `make test` runs unit targets, the API contract suite, and the offline sandbox conformance
-  suite when `MA_DATABASE_URL` is unset (printing a notice). `make coverage` measures unit targets
+  suite when `MA_DATABASE_URL` is unset (printing a notice), and in both modes also runs the
+  database-free `ma-harness` no-default-features and `local-runner` suites, mirroring the CI
+  matrix. `make coverage` measures unit targets
   plus the sandbox conformance suite in that mode. CI always sets both database variables and
   therefore runs the full workspace suite, including `sandbox_conformance`; developers who want
   the full suite locally must start Postgres and export the URLs.

@@ -75,7 +75,7 @@ if [[ "${RUNTIDE_LOCAL_CI_CLEAN_ENV:-}" != "1" ]]; then
         "NO_PROXY=127.0.0.1,localhost"
         "no_proxy=127.0.0.1,localhost"
     )
-    for name in USER CARGO_HOME RUSTUP_HOME CARGO_NET_OFFLINE DOCKER_HOST; do
+    for name in USER CARGO_HOME RUSTUP_HOME CARGO_NET_OFFLINE DOCKER_HOST RUNTIDE_LOCAL_CI_MIN_FREE_GIB; do
         value="${!name:-}"
         if [[ -n "$value" ]]; then
             clean_env+=("${name}=${value}")
@@ -135,7 +135,10 @@ run cargo deny --offline check bans licenses sources
 
 # Database-backed CI equivalents.
 run cargo run --locked -p ma-server -- migrate
-run cargo test --locked --workspace --all-targets --all-features
+# Compile-only gate for every workspace test target (examples/benches included);
+# the llvm-cov run below executes the all-features tests a single time under
+# instrumentation, so a separate full run here would duplicate the whole suite.
+run cargo test --locked --workspace --all-targets --all-features --no-run
 run cargo test --locked -p ma-harness --no-default-features
 run cargo test --locked -p ma-harness --no-default-features --features local-runner --all-targets
 

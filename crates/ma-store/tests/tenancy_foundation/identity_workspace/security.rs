@@ -140,6 +140,7 @@ async fn application_and_background_roles_have_no_global_identity_table_dml() {
             return Err("migration 0056 must drop runtide_oidc_principal".to_owned());
         }
         for (signature, expected) in [
+            ("runtide_authenticate_api_key(bytea)", true),
             ("runtide_identity_resolve(text,text,text)", true),
             ("runtide_workspace_member_list()", true),
             ("runtide_workspace_membership_list(text)", true),
@@ -162,6 +163,7 @@ async fn application_and_background_roles_have_no_global_identity_table_dml() {
                 .await
                 .map_err(|error| error.to_string())?;
         for signature in [
+            "runtide_authenticate_api_key(bytea)",
             "runtide_workspace_membership_list(text)",
             "runtide_invitation_lookup(bytea)",
             "runtide_user_profile_enrollment_lookup(bytea)",
@@ -172,6 +174,7 @@ async fn application_and_background_roles_have_no_global_identity_table_dml() {
             }
         }
         for signature in [
+            "runtide_authenticate_api_key(bytea)",
             "runtide_workspace_membership_list(text)",
             "runtide_invitation_lookup(bytea)",
             "runtide_user_profile_enrollment_lookup(bytea)",

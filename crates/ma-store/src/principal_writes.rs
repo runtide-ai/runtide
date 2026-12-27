@@ -10,7 +10,8 @@ use time::OffsetDateTime;
 use crate::authority::ActorAuthority;
 use crate::identity_global::{count_active_human_owners, validate_principal_identity};
 use crate::mutation_guard::{
-    invalidate_pending_invitations, lock_workspace_for_mutation, principal_roles,
+    disable_principal, grant_principal_role_if_absent, invalidate_pending_invitations,
+    lock_workspace_for_mutation, principal_roles,
 };
 use crate::principal::{NewPrincipal, PrincipalRecord, PrincipalRoleRecord, fetch_principal};
 use crate::{Store, StoreError, map_unique_conflict};
@@ -144,16 +145,9 @@ impl Store {
             return Err(StoreError::NotFound);
         }
         if let Some(role) = new.role {
-            sqlx::query(
-                "INSERT INTO principal_roles (principal_id, workspace_id, role) \
-                 VALUES ($1, $2, $3) \
-                 ON CONFLICT (principal_id, workspace_id, role) DO NOTHING",
-            )
-            .bind(principal_id)
-            .bind(workspace_id)
-            .bind(role.as_str())
-            .execute(&mut *tx)
-            .await?;
+            let _ =
+                grant_principal_role_if_absent(&mut tx, workspace_id, principal_id, role.as_str())
+                    .await?;
         }
         let record = fetch_principal(&mut tx, workspace_id, principal_id)
             .await?
@@ -210,15 +204,8 @@ impl Store {
         // Lock order: workspaces (held) -> invitations -> principals.
         invalidate_pending_invitations(&mut tx, workspace_id, principal_id).await?;
         lock_principal_row(&mut tx, workspace_id, principal_id).await?;
-        let updated = sqlx::query(
-            "UPDATE principals SET disabled_at = COALESCE(disabled_at, now()) \
-             WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(workspace_id)
-        .bind(principal_id)
-        .execute(&mut *tx)
-        .await?;
-        if updated.rows_affected() == 0 {
+        let updated = disable_principal(&mut tx, workspace_id, principal_id).await?;
+        if updated == 0 {
             return Err(StoreError::NotFound);
         }
         let actor_user_id =
@@ -293,16 +280,9 @@ impl Store {
         if target.disabled_at.is_some() {
             return Err(StoreError::Invalid("principal is disabled".to_owned()));
         }
-        let inserted = sqlx::query(
-            "INSERT INTO principal_roles (principal_id, workspace_id, role) \
-             VALUES ($1, $2, $3) \
-             ON CONFLICT (principal_id, workspace_id, role) DO NOTHING",
-        )
-        .bind(principal_id)
-        .bind(workspace_id)
-        .bind(role.as_str())
-        .execute(&mut *tx)
-        .await?;
+        let inserted =
+            grant_principal_role_if_absent(&mut tx, workspace_id, principal_id, role.as_str())
+                .await?;
         let record = sqlx::query_as::<_, PrincipalRoleRecord>(
             "SELECT principal_id, workspace_id, role, created_at \
              FROM principal_roles \
@@ -313,7 +293,7 @@ impl Store {
         .bind(role.as_str())
         .fetch_one(&mut *tx)
         .await?;
-        if inserted.rows_affected() > 0 {
+        if inserted > 0 {
             self.append_audit(
                 &mut tx,
                 workspace_id,

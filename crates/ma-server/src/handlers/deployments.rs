@@ -119,23 +119,21 @@ pub(crate) async fn list(
     let (after_created_at, after_id) = decode_composite_cursor(page.as_deref())?;
     filters.after_created_at = after_created_at;
     filters.after_id = after_id;
-    let audit_details = caller.is_owner_scoped().then(|| {
-        json!({
-            "operation": "list",
-            "include_archived": filters.include_archived,
-            "agent_id": filters.agent_id,
-            "status": filters.status,
-            "created_gte": filters.created_gte.map(ma_api::format_timestamp),
-            "created_lte": filters.created_lte.map(ma_api::format_timestamp),
-            "after_created_at": filters.after_created_at.map(ma_api::format_timestamp),
-            "after_id": filters.after_id,
-            "limit": limit,
-        })
+    let audit_details = json!({
+        "operation": "list",
+        "include_archived": filters.include_archived,
+        "agent_id": filters.agent_id,
+        "status": filters.status,
+        "created_gte": filters.created_gte.map(ma_api::format_timestamp),
+        "created_lte": filters.created_lte.map(ma_api::format_timestamp),
+        "after_created_at": filters.after_created_at.map(ma_api::format_timestamp),
+        "after_id": filters.after_id,
+        "limit": limit,
     });
     let access = caller.access();
     let rows = state
         .store
-        .authorized_list_deployments(&access, &filters, limit + 1, audit_details.as_ref())
+        .authorized_list_deployments(&access, &filters, limit + 1, Some(&audit_details))
         .await?;
     let (rows, next_page) =
         split_deployment_page(rows, limit, |row| (row.created_at, row.id.as_str()));

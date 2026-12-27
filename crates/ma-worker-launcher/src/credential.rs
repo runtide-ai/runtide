@@ -9,11 +9,11 @@
 use std::fmt;
 use std::path::Path;
 
+use ma_domain::worker_contract::{
+    LAUNCHER_CREDENTIAL_PREFIX, is_valid_launcher_credential_plaintext, mode_allows_only_owner,
+};
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
-
-const PLAINTEXT_PREFIX: &str = "ma_lau_";
-const PLAINTEXT_SUFFIX_LEN: usize = 43;
 
 /// Launcher credential loading and format errors.
 #[derive(Debug, Error)]
@@ -63,14 +63,10 @@ impl LauncherCredential {
     /// Validates and wraps one plaintext `ma_lau_...` credential.
     pub fn from_plaintext(value: &str) -> Result<Self, String> {
         let trimmed = value.trim();
-        let Some(suffix) = trimmed.strip_prefix(PLAINTEXT_PREFIX) else {
+        if !trimmed.starts_with(LAUNCHER_CREDENTIAL_PREFIX) {
             return Err("credential must be a plaintext ma_lau_... value".to_owned());
-        };
-        if suffix.len() != PLAINTEXT_SUFFIX_LEN
-            || !suffix
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
+        }
+        if !is_valid_launcher_credential_plaintext(trimmed) {
             return Err(
                 "credential must be ma_lau_ followed by 43 url-safe base64 characters".to_owned(),
             );
@@ -133,7 +129,7 @@ fn metadata_mode(_metadata: &std::fs::Metadata) -> u32 {
 }
 
 fn check_mode(path: &str, mode: u32) -> Result<(), CredentialError> {
-    if mode & 0o077 != 0 {
+    if !mode_allows_only_owner(mode) {
         return Err(CredentialError::Permissions {
             path: path.to_owned(),
             reason: "must not be accessible by group or others (mode 0600 or stricter)".to_owned(),

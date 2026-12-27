@@ -4,17 +4,17 @@
 //! ownership at the store layer.
 
 use ma_domain::authorization::{
-    AuthorizationContext, CredentialKind, IsolationProfile, Subject, SubjectContext,
+    AuthorizationContext, CredentialKind, IsolationProfile, SubjectContext,
 };
 use ma_domain::identity::Role;
 use ma_store::Store;
 use ma_store::StoreError;
 use ma_store::attribution::ResourceAttribution;
 use ma_store::kms::LocalKms;
-use ma_store::resource_access::ResourceAccess;
 use ma_store::sessions::{AgentSelection, NewSession};
 use serde_json::json;
 
+use super::authorization_fixtures;
 use super::connect_migrated;
 use super::support::db::{create_temp_database, database_url, drop_temp_database, unique};
 
@@ -28,15 +28,7 @@ fn attribution(principal_id: &str) -> ResourceAttribution {
 }
 
 fn subject_context(workspace_id: &str, principal_id: &str) -> SubjectContext {
-    let primary = Subject::principal(principal_id);
-    SubjectContext {
-        workspace_id: workspace_id.to_owned(),
-        primary: primary.clone(),
-        effective_subjects: vec![primary, Subject::workspace_members(workspace_id)],
-        workspace_role: Role::Developer,
-        scopes: Role::Developer.scopes().into(),
-        break_glass: None,
-    }
+    authorization_fixtures::subject_context(workspace_id, principal_id, Role::Developer, true, None)
 }
 
 async fn privacy_columns(
@@ -223,20 +215,20 @@ async fn session_artifacts_inherit_session_owner_and_never_worker_identity() {
             credential: CredentialKind::HumanBoundKey,
             request_id: Some("req_session_artifact_test".to_owned()),
         };
-        let owner_access = ResourceAccess {
-            subject: &owner_subject,
-            context: &context,
-            profile: IsolationProfile::OwnerScoped,
-            actor: "api_key:owner",
-            user_id: Some("usr_owner"),
-        };
-        let peer_access = ResourceAccess {
-            subject: &peer_subject,
-            context: &context,
-            profile: IsolationProfile::OwnerScoped,
-            actor: "api_key:peer",
-            user_id: Some("usr_peer"),
-        };
+        let owner_access = authorization_fixtures::access(
+            &owner_subject,
+            &context,
+            IsolationProfile::OwnerScoped,
+            "api_key:owner",
+            Some("usr_owner"),
+        );
+        let peer_access = authorization_fixtures::access(
+            &peer_subject,
+            &context,
+            IsolationProfile::OwnerScoped,
+            "api_key:peer",
+            Some("usr_peer"),
+        );
         store
             .authorized_get_file(&owner_access, &file_id)
             .await

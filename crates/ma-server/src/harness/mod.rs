@@ -144,6 +144,7 @@ pub struct HarnessRuntime {
     thinking_content_default: ThinkingContentPolicy,
     multiagent_quota: MultiagentQuota,
     interrupt_hub: Arc<interrupt_hub::InterruptHub>,
+    session_fanout: Option<Arc<crate::session_fanout::SessionEventFanout>>,
 }
 
 impl std::fmt::Debug for HarnessRuntime {
@@ -188,7 +189,19 @@ impl HarnessRuntime {
                 max_threads_per_session: 64,
             },
             interrupt_hub: Arc::new(interrupt_hub::InterruptHub::new()),
+            session_fanout: None,
         }
+    }
+
+    /// Attaches the local SSE fan-out registry so committed harness events push
+    /// directly to active local subscribers after transaction commit.
+    #[must_use]
+    pub fn with_session_fanout(
+        mut self,
+        session_fanout: Arc<crate::session_fanout::SessionEventFanout>,
+    ) -> Self {
+        self.session_fanout = Some(session_fanout);
+        self
     }
 
     /// Configures per-session multiagent thread quotas enforced on delegation spawns.
@@ -378,8 +391,15 @@ impl HarnessRuntime {
         let events = commit.events.len() as u64;
         let started = std::time::Instant::now();
         let result = self.store.commit_harness(lease, commit).await;
-        if result.is_ok() && events > 0 {
-            crate::metrics::global().record_event_append(events, started.elapsed());
+        if let Ok(rows) = &result {
+            if events > 0 {
+                crate::metrics::global().record_event_append(events, started.elapsed());
+            }
+            if let Some(fanout) = &self.session_fanout
+                && !rows.is_empty()
+            {
+                fanout.publish_committed(&lease.session_id, rows);
+            }
         }
         result
     }

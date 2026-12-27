@@ -4,10 +4,12 @@
 //!
 //! Handlers run inside [`with_workspace_context`]; pool hooks set the
 //! session setting `app.workspace_id` before a connection is handed to caller
-//! code. Every checkout overwrites the session setting with the active
-//! workspace or clears it to an empty string, so an idle connection never
-//! needs a separate release-time reset roundtrip. RLS policies compare table
-//! `workspace_id` values to `current_setting('app.workspace_id', true)`.
+//! code. Every checkout ensures the session setting matches the active
+//! workspace (or is cleared to an empty string), and the statement only calls
+//! `set_config` when PostgreSQL's `current_setting` differs, so an idle
+//! connection never needs a separate release-time reset roundtrip or a
+//! redundant setting write. RLS policies compare table `workspace_id` values
+//! to `current_setting('app.workspace_id', true)`.
 
 mod runtime_settings;
 
@@ -119,8 +121,14 @@ pub(crate) async fn apply_transaction_workspace_context(
 
 /// Installs connection hooks that apply the active task-local workspace
 /// context to every pooled PostgreSQL connection.
+///
+/// `before_acquire` always runs the workspace-context statement, so it also
+/// proves a reused connection is alive; sqlx's separate ping roundtrip is
+/// disabled because a failed `before_acquire` query closes the connection and
+/// the pool opens a replacement on the same acquire.
 pub(crate) fn install_pool_hooks(options: PgPoolOptions) -> PgPoolOptions {
     options
+        .test_before_acquire(false)
         .after_connect(|connection, _metadata| {
             Box::pin(async move {
                 apply_workspace_context(connection).await?;
@@ -135,12 +143,24 @@ pub(crate) fn install_pool_hooks(options: PgPoolOptions) -> PgPoolOptions {
         })
 }
 
+/// Ensures the connection's session `app.workspace_id` matches the active
+/// task-local workspace context (or an empty string when there is none).
+///
+/// PostgreSQL's `current_setting` is the source of truth: `set_config` is only
+/// invoked when the stored value differs. Tracking the last workspace on the
+/// client per connection is rejected by ADR 0034 because a cancelled query or
+/// protocol reset could drift from backend session state and leak tenant rows;
+/// checking the backend value keeps the shortcut safe while still saving the
+/// GUC write when consecutive checkouts reuse the same workspace.
 async fn apply_workspace_context(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
     let workspace_id = current_workspace_context().unwrap_or_default();
-    sqlx::query("SELECT set_config('app.workspace_id', $1, false)")
-        .bind(workspace_id)
-        .execute(connection)
-        .await?;
+    sqlx::query(
+        "SELECT set_config('app.workspace_id', $1, false) \
+         WHERE current_setting('app.workspace_id', true) IS DISTINCT FROM $1",
+    )
+    .bind(workspace_id)
+    .execute(connection)
+    .await?;
     Ok(())
 }
 

@@ -15,6 +15,14 @@ mod authorized;
 mod queries;
 mod tx_ops;
 
+pub(crate) const MEMORY_STORE_COLUMNS: &str = "id, workspace_id, name, description, metadata, \
+    archived_at, created_at, updated_at";
+pub(crate) const MEMORY_COLUMNS: &str = "id, workspace_id, memory_store_id, path, content, \
+    content_sha256, content_size_bytes, version, memory_version_id, created_at, updated_at";
+pub(crate) const MEMORY_VERSION_COLUMNS: &str = "id, workspace_id, memory_store_id, memory_id, \
+    version, path, operation, content, content_size_bytes, content_sha256, created_at, \
+    redacted_at";
+
 /// Stored memory store.
 #[derive(Debug, Clone, FromRow)]
 pub struct MemoryStoreRow {

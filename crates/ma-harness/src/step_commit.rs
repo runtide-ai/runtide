@@ -13,7 +13,9 @@ use crate::driver::HarnessCapabilities;
 use crate::events;
 use crate::mcp_types::McpDiscoveredTool;
 use crate::model::ModelUsage;
-use crate::policy::{EvaluatedPermission, ToolCatalog, is_delegation_tool_name, is_web_tool_name};
+use crate::policy::{
+    EvaluatedPermission, ToolCatalog, is_orchestration_tool_name, is_web_tool_name,
+};
 use crate::provider::{ModelOutput, ToolCallOutput};
 use crate::thinking::{ThinkingContentBlock, ThinkingContentPolicy, truncate_utf8_bytes};
 
@@ -99,7 +101,7 @@ pub enum ToolFamily {
     Custom,
     /// Server-executed web search/fetch tool.
     Web,
-    /// Multiagent delegation tool (`delegate_to_agent`).
+    /// Multiagent orchestration tool (`list_agents`, `send_to_agent`, `spawn_inline_agent`).
     Delegation,
     /// Discovered MCP tool bound to a server.
     Mcp {
@@ -136,7 +138,7 @@ pub fn classify_tool_family(catalog: &ToolCatalog, name: &str) -> ToolFamily {
     if catalog.is_custom(name) {
         return ToolFamily::Custom;
     }
-    if is_delegation_tool_name(name) {
+    if is_orchestration_tool_name(name) {
         return ToolFamily::Delegation;
     }
     if is_web_tool_name(name) {

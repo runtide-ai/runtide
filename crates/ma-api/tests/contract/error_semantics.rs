@@ -8,7 +8,7 @@ use ma_api::error::{ErrorDetails, ErrorEnvelope, ErrorKind};
 use ma_api::resources::{
     CreateTunnelRequest, parse_deployment_agent, parse_tunnel_certificate_pem,
     validate_content_sha256, validate_credential_auth, validate_environment_config,
-    validate_memory_path, validate_memory_path_prefix, validate_model, validate_multiagent,
+    validate_memory_path, validate_memory_path_prefix, validate_model, validate_multiagent_create,
     validate_skills, validate_tools,
 };
 use ma_api::sessions::{SendEventsRequest, SessionResourceParams, parse_send_events};
@@ -89,7 +89,8 @@ fn rejections() -> Vec<(&'static str, ApiError)> {
         ),
         (
             "POST /agents",
-            validate_multiagent(Some(&json!({"type": "swarm"}))).expect_err("multiagent kind"),
+            validate_multiagent_create(Some(&json!({"type": "swarm"})))
+                .expect_err("multiagent kind"),
         ),
         (
             "POST /environments",

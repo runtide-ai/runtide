@@ -66,14 +66,7 @@ impl AttachmentManager {
             let Some(entry) = state.entries.get_mut(&id) else {
                 return false;
             };
-            if matches!(
-                entry.state,
-                AttachmentState::Stopping
-                    | AttachmentState::CleanupFailed
-                    | AttachmentState::CleanupRetry
-                    | AttachmentState::Cleaned
-                    | AttachmentState::WaitingPermit
-            ) {
+            if entry.state.is_terminating() || entry.state == AttachmentState::WaitingPermit {
                 return false;
             }
             let was_parked = entry.state == AttachmentState::Parked;
@@ -99,13 +92,7 @@ impl AttachmentManager {
             let Some(entry) = state.entries.get_mut(&id) else {
                 return;
             };
-            if matches!(
-                entry.state,
-                AttachmentState::Stopping
-                    | AttachmentState::CleanupFailed
-                    | AttachmentState::CleanupRetry
-                    | AttachmentState::Cleaned
-            ) {
+            if entry.state.is_terminating() {
                 return;
             }
             let was_parked = entry.state == AttachmentState::Parked;
@@ -133,12 +120,7 @@ impl AttachmentManager {
             let Some(entry) = state.entries.get_mut(&id) else {
                 return;
             };
-            let was_stopping = matches!(
-                entry.state,
-                AttachmentState::Stopping
-                    | AttachmentState::CleanupFailed
-                    | AttachmentState::CleanupRetry
-            );
+            let was_stopping = entry.state.is_terminating();
             let initial = std::mem::replace(&mut entry.initial_waiting, false);
             let waiting = std::mem::replace(&mut entry.waiting_permit, false);
             let parked = entry.state == AttachmentState::Parked;

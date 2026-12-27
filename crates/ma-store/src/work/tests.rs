@@ -3,6 +3,7 @@
 //! Unit tests for work queue fencing and lease predicates.
 
 use super::*;
+use ma_domain::WorkState;
 use time::OffsetDateTime;
 
 fn session_auth(
@@ -31,13 +32,19 @@ fn session_auth(
 
 #[test]
 fn session_fence_state_predicate_allows_stopping_only_for_memory_writes() {
-    for state in ["starting", "active"] {
+    for state in [WorkState::Starting.as_str(), WorkState::Active.as_str()] {
         assert!(session_fence_state_allowed(state, false), "{state}");
         assert!(session_fence_state_allowed(state, true), "{state}");
     }
-    assert!(!session_fence_state_allowed("stopping", false));
-    assert!(session_fence_state_allowed("stopping", true));
-    for state in ["queued", "stopped"] {
+    assert!(!session_fence_state_allowed(
+        WorkState::Stopping.as_str(),
+        false
+    ));
+    assert!(session_fence_state_allowed(
+        WorkState::Stopping.as_str(),
+        true
+    ));
+    for state in [WorkState::Queued.as_str(), WorkState::Stopped.as_str()] {
         assert!(!session_fence_state_allowed(state, false), "{state}");
         assert!(!session_fence_state_allowed(state, true), "{state}");
     }
@@ -46,23 +53,23 @@ fn session_fence_state_predicate_allows_stopping_only_for_memory_writes() {
 #[test]
 fn session_token_fencing_checks_generation_state_and_lease() {
     let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(950);
-    let stopping = session_auth("stopping", 3, 3);
+    let stopping = session_auth(WorkState::Stopping.as_str(), 3, 3);
     assert!(!stopping.session_access_allowed(now));
     assert!(stopping.session_heartbeat_allowed(now));
     assert!(stopping.session_stop_allowed(now));
     assert!(stopping.session_memory_access_allowed(now));
 
-    let stale = session_auth("active", 2, 3);
+    let stale = session_auth(WorkState::Active.as_str(), 2, 3);
     assert!(!stale.session_access_allowed(now));
     assert!(!stale.session_memory_access_allowed(now));
 
-    let mut expired = session_auth("active", 3, 3);
+    let mut expired = session_auth(WorkState::Active.as_str(), 3, 3);
     expired.latest_heartbeat_at =
         Some(now - time::Duration::seconds(i64::from(expired.heartbeat_ttl_seconds)));
     assert!(!expired.session_access_allowed(now));
     assert!(!expired.session_memory_access_allowed(now));
 
-    let mut revoked = session_auth("active", 3, 3);
+    let mut revoked = session_auth(WorkState::Active.as_str(), 3, 3);
     revoked.revoked_at = Some(now);
     assert!(!revoked.session_access_allowed(now));
 }
@@ -84,7 +91,7 @@ fn fence_work(state: &'static str) -> SessionFenceWork<'static> {
 fn shared_fence_predicate_requires_claim_state_token_and_live_lease() {
     let base = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(900);
     let live = SessionFenceToken::Present { revoked_at: None };
-    let work = fence_work("active");
+    let work = fence_work(WorkState::Active.as_str());
     // Lease expiry is exclusive: a lease expiring exactly at `now` is dead.
     assert!(session_fence_live(
         &work,
@@ -122,12 +129,12 @@ fn shared_fence_predicate_requires_claim_state_token_and_live_lease() {
         false,
         base
     ));
-    let stopping = fence_work("stopping");
+    let stopping = fence_work(WorkState::Stopping.as_str());
     assert!(!session_fence_live(
         &stopping, 3, "sesn_1", live, false, base
     ));
     assert!(session_fence_live(&stopping, 3, "sesn_1", live, true, base));
-    for state in ["queued", "stopped"] {
+    for state in [WorkState::Queued.as_str(), WorkState::Stopped.as_str()] {
         let dead = fence_work(state);
         assert!(
             !session_fence_live(&dead, 3, "sesn_1", live, true, base),
@@ -192,7 +199,7 @@ fn stopping_grace_predicate_stays_aligned_with_grace_constant() {
         "STOPPING_ACTIVE_PREDICATE must embed {expected_interval:?}, got {STOPPING_ACTIVE_PREDICATE}"
     );
     assert!(
-        STOPPING_ACTIVE_PREDICATE.contains("state = 'stopping'"),
+        STOPPING_ACTIVE_PREDICATE.contains(&format!("state = '{}'", WorkState::Stopping.as_str())),
         "predicate must be scoped to stopping rows"
     );
     assert!(
@@ -201,6 +208,49 @@ fn stopping_grace_predicate_stays_aligned_with_grace_constant() {
     );
     // A future grace-period change must update the constant, not the literal.
     assert_eq!(STOPPING_GRACE_SECONDS, 300);
+}
+
+#[test]
+fn work_state_strings_match_schema_and_store_sql() {
+    let migration = include_str!("../../../../migrations/0008_environment_work.sql");
+    let mut schema_values: Vec<&str> = migration
+        .split_once("CHECK (state IN (")
+        .expect("environment_work state CHECK constraint present")
+        .1
+        .split_once("))")
+        .expect("closed state CHECK constraint")
+        .0
+        .split(',')
+        .map(|value| value.trim().trim_matches('\''))
+        .collect();
+    schema_values.sort_unstable();
+    let mut domain_values: Vec<&str> = WorkState::ALL
+        .into_iter()
+        .map(|state| state.as_str())
+        .collect();
+    domain_values.sort_unstable();
+    assert_eq!(domain_values, schema_values);
+    for state in WorkState::ALL {
+        assert_eq!(WorkState::parse(state.as_str()), Some(state));
+    }
+    assert_eq!(WorkState::parse("unknown"), None);
+    for state in [WorkState::Starting, WorkState::Active] {
+        assert!(
+            HEARTBEAT_PREDICATE.contains(&format!("'{}'", state.as_str())),
+            "heartbeat predicate must include {state:?}: {HEARTBEAT_PREDICATE}"
+        );
+    }
+    for sql in [reaper::DISCOVERY_SQL, reaper::UPDATE_SQL] {
+        assert!(
+            sql.contains(&format!("'{}'", WorkState::Stopping.as_str())),
+            "reaper query must scope to stopping rows: {sql}"
+        );
+    }
+    assert!(
+        reaper::UPDATE_SQL.contains(&format!("state = '{}'", WorkState::Stopped.as_str())),
+        "reaper update must set stopped: {}",
+        reaper::UPDATE_SQL
+    );
 }
 
 #[test]

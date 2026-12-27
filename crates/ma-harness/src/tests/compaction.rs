@@ -8,6 +8,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Value, json};
 
+use super::context_helpers::{
+    derive_model_context, derive_model_context_with_resources_and_checkpoint,
+};
 use super::event;
 use crate::budget::OUTPUT_FIT_HEADWAY_TOKENS;
 use crate::compaction::{
@@ -17,8 +20,7 @@ use crate::compaction::{
     plan_compaction, serialize_transcript,
 };
 use crate::context::{
-    AttemptState, CompactionCheckpoint, ModelContext, derive_model_context,
-    derive_model_context_with_resources_and_checkpoint, latest_compaction_checkpoint,
+    AttemptState, CompactionCheckpoint, ModelContext, latest_compaction_checkpoint,
 };
 use crate::driver::CompactionTrigger;
 use crate::events;

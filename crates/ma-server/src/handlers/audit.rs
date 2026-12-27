@@ -6,6 +6,7 @@ use axum::Json;
 use axum::extract::{Extension, State};
 use ma_api::ApiError;
 use ma_api::format_timestamp;
+use ma_api::pagination::PageLimit;
 use ma_domain::AuthContext;
 use ma_domain::identity::Permission;
 use ma_store::audit::{AuditQuery, AuditRecord};
@@ -14,8 +15,11 @@ use time::OffsetDateTime;
 
 use crate::error::{ApiFailure, ApiResult};
 use crate::extract::ApiRawQuery;
-use crate::handlers::{parse_timestamp_param, require_permission};
-use crate::middleware::{decode_cursor, encode_page_cursor};
+use crate::handlers::{
+    list_body_with_more, parse_limit_value, parse_timestamp_param, require_permission,
+    split_page_owned,
+};
+use crate::middleware::decode_cursor;
 use crate::state::AppState;
 
 fn audit_record_json(row: &AuditRecord) -> Value {
@@ -63,7 +67,7 @@ async fn list_audit_for(
             "workspace not found".to_owned(),
         )));
     }
-    let mut limit: i64 = 20;
+    let mut limit = PageLimit::STANDARD.clamp(None);
     let mut before_id = None;
     let mut action = None;
     let mut resource_type = None;
@@ -74,17 +78,7 @@ async fn list_audit_for(
     let mut to: Option<OffsetDateTime> = None;
     for (key, value) in query {
         match key.as_str() {
-            "limit" => {
-                let parsed = value.parse::<u32>().map_err(|_| {
-                    ApiFailure(ApiError::InvalidRequest("invalid limit".to_owned()))
-                })?;
-                if parsed == 0 {
-                    return Err(ApiFailure(ApiError::InvalidRequest(
-                        "limit must be at least 1".to_owned(),
-                    )));
-                }
-                limit = i64::from(parsed.min(100));
-            }
+            "limit" => limit = parse_limit_value(value, PageLimit::STANDARD)?,
             "page" | "cursor" => {
                 if let Some(cursor) = decode_cursor(Some(value))? {
                     let parsed = cursor.parse::<i64>().map_err(|_| {
@@ -163,24 +157,9 @@ async fn list_audit_for(
             limit: limit + 1,
         })
         .await?;
-    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
-    let has_more = rows.len() > limit_usize;
-    let mut rows = rows;
-    if has_more {
-        rows.truncate(limit_usize);
-    }
-    let next_page = if has_more {
-        rows.last()
-            .map(|row| encode_page_cursor(&row.id.to_string()))
-    } else {
-        None
-    };
+    let (rows, next_page) = split_page_owned(rows, limit, |row| row.id.to_string());
     let data: Vec<Value> = rows.iter().map(audit_record_json).collect();
-    Ok(Json(json!({
-        "data": data,
-        "has_more": has_more,
-        "next_page": next_page,
-    })))
+    Ok(Json(list_body_with_more(data, next_page)))
 }
 
 /// `GET /v1/runtide/admin/audit_log`

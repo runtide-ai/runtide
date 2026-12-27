@@ -34,6 +34,8 @@ mod multiagent_roster;
 mod session_active;
 #[path = "store_consistency/session_lifecycle.rs"]
 mod session_lifecycle;
+#[path = "store_consistency/thread_cascade.rs"]
+mod thread_cascade;
 
 #[path = "store_consistency/session_deleted.rs"]
 mod session_deleted;

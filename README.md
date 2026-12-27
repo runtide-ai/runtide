@@ -17,7 +17,7 @@
 
 Runtide is a self-hosted Rust implementation of the [Claude Managed Agents API](https://platform.claude.com/docs/en/api/http/beta/agents):
 a stateless control plane, durable append-only event log, pluggable harness runtime, and official
-Environment Work queue. Three static binaries (`ma-server`, `ma-worker`, and the optional
+Environment Work queue. Three binaries (`ma-server`, `ma-worker`, and the optional
 `ma-worker-launcher`) backed by **PostgreSQL** and **S3-compatible object storage** — no Kafka, no
 Redis, and no separate AI gateway required.
 
@@ -74,8 +74,8 @@ scheduling. Organization management, SAML/SCIM, and owner transfer are not imple
 
 ## Quickstart
 
-Requires Docker with Compose v2 and `curl` (development profile; Rust `1.100.1` is pinned in
-`rust-toolchain.toml` for local builds).
+Requires Docker with Compose v2, `curl`, and `python3` (development profile; Rust `1.100.1` is
+pinned in `rust-toolchain.toml` for local builds).
 
 ### One-command local stack
 
@@ -85,9 +85,10 @@ cd runtide
 make quickstart
 ```
 
-This starts PostgreSQL, runs migrations, bootstraps an admin workspace, starts `ma-server` and a
-local development `ma-worker`, and prints `RUNTIDE_BASE_URL`, `RUNTIDE_API_KEY`, and
-`RUNTIDE_ENVIRONMENT_ID`. Stop with `docker compose --profile app --profile worker down`.
+This starts PostgreSQL, runs migrations, bootstraps an admin workspace, starts `ma-server` with
+worker auto-launch enabled and `ma-worker-launcher`, requests an auto-launched local development
+`ma-worker`, and prints `RUNTIDE_BASE_URL`, `RUNTIDE_API_KEY`, and `RUNTIDE_ENVIRONMENT_ID`.
+Stop with `docker compose --profile app --profile worker down`.
 
 Run the starter kits with the printed values (set `MA_ANTHROPIC_API_KEY` before starting the stack
 for live model turns; no mock model provider is bundled):
@@ -158,12 +159,13 @@ and [`docs/roadmap.md`](docs/roadmap.md).
 | Crate | Responsibility |
 | --- | --- |
 | `crates/ma-tls` | Shared rustls `ring` crypto-provider initialization |
+| `crates/ma-probe` | Shared HTTP/1.1 probe and metrics listener server for worker and launcher processes |
 | `crates/ma-api` | Wire types, strict DTO validation, Anthropic error envelope, identifiers |
 | `crates/ma-domain` | Pure domain state machines: identity, session status, work state |
 | `crates/ma-harness` | Standalone event-sourced harness kernel: canonical events, context projection, compaction, loop guard, tool policy, MCP client, Zed ACP v1 pool, `local-runner` |
 | `crates/ma-provider` | Provider routing and Anthropic Messages adapter behind the `opencode-ai` ACL |
 | `crates/ma-store` | Postgres pools, forced RLS, migrations, `object_store` blobs (local + S3), KMS envelopes, idempotency, audit, harness persistence/leases |
-| `crates/ma-server` | axum HTTP/SSE server, handlers, MCP runtime, deployment scheduler, harness dispatcher, CLI (`bootstrap`, `migrate`, `doctor`, `config`) |
+| `crates/ma-server` | axum HTTP/SSE server, handlers, MCP runtime, deployment scheduler, harness dispatcher, CLI (`bootstrap`, `migrate`, `validate-constraints`, `replay-tombstones`, `doctor`, `config`, `api-key`, `env-key`, `workspace`, plus the `admin` alias group) |
 | `crates/ma-worker` | Official-protocol environment worker, resource hydration, session containers, egress proxy, Kubernetes Pod & local sandbox providers |
 | `crates/ma-worker-launcher` | Optional environment worker auto-launch reconciler: TOML profiles, `local-process`/`external-spec` providers, per-launch work root, reaper, and probe/metrics listener |
 

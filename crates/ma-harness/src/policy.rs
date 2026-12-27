@@ -17,10 +17,10 @@ pub use self::mcp_meta::{
     McpSelectOutcome, SEARCH_MCP_TOOLS_TOOL, SELECT_MCP_TOOLS_TOOL, is_mcp_meta_tool_name,
     mcp_meta_tool_definitions, search_mcp_tools, select_mcp_tools,
 };
-pub(crate) use self::multiagent::resolved_member_shape;
 pub use self::multiagent::{
-    DELEGATE_TO_AGENT_TOOL, RosterMember, delegation_tool_definition, is_coordinator_snapshot,
-    is_delegation_tool_name, resolved_roster_members,
+    LIST_AGENTS_TOOL_NAME, RESERVED_ORCHESTRATION_TOOL_NAMES, SEND_TO_AGENT_TOOL_NAME,
+    SPAWN_INLINE_AGENT_TOOL_NAME, is_multiagent_subagents_enabled, is_orchestration_tool_name,
+    orchestration_tool_definitions, parse_session_multiagent, resolved_predefined_agents,
 };
 
 /// Returns whether `name` identifies a server-executed built-in web tool.
@@ -105,13 +105,15 @@ pub struct ToolCatalog {
 }
 
 impl ToolCatalog {
-    /// Builds a catalog from the agent snapshot's `tools` array.
+    /// Builds a catalog from the agent snapshot's `tools` array and `multiagent` configuration.
     #[must_use]
     pub fn from_snapshot(snapshot: &Value) -> Self {
         let mut catalog = Self::default();
-        let Some(entries) = snapshot.get("tools").and_then(Value::as_array) else {
-            return catalog;
-        };
+        let entries = snapshot
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         for entry in entries {
             let Some(kind) = entry.get("type").and_then(Value::as_str) else {
                 continue;
@@ -155,7 +157,7 @@ impl ToolCatalog {
                     let Some(name) = entry.get("name").and_then(Value::as_str) else {
                         continue;
                     };
-                    if is_delegation_tool_name(name) {
+                    if is_orchestration_tool_name(name) {
                         continue;
                     }
                     let description = entry
@@ -218,11 +220,10 @@ impl ToolCatalog {
                 _ => {}
             }
         }
-        if let Some(definition) = delegation_tool_definition(snapshot) {
-            catalog.policies.insert(
-                DELEGATE_TO_AGENT_TOOL.to_owned(),
-                PermissionPolicy::AlwaysAllow,
-            );
+        for definition in orchestration_tool_definitions(snapshot) {
+            catalog
+                .policies
+                .insert(definition.name.clone(), PermissionPolicy::AlwaysAllow);
             catalog.tools.push(ToolEntry::Tool(Box::new(definition)));
         }
         catalog.sort_tools_deterministically();
@@ -264,7 +265,7 @@ impl ToolCatalog {
         self.policies.keys().any(|name| {
             !self.is_custom(name)
                 && !self.is_mcp(name)
-                && !is_delegation_tool_name(name)
+                && !is_orchestration_tool_name(name)
                 && !is_mcp_meta_tool_name(name)
         })
     }
@@ -297,8 +298,8 @@ impl ToolCatalog {
                 continue;
             }
             let model_name = format!("{server_name}_{}", tool.name);
-            if is_delegation_tool_name(&tool.name)
-                || is_delegation_tool_name(&model_name)
+            if is_orchestration_tool_name(&tool.name)
+                || is_orchestration_tool_name(&model_name)
                 || is_mcp_meta_tool_name(&tool.name)
                 || is_mcp_meta_tool_name(&model_name)
                 || self.policies.contains_key(&model_name)
@@ -392,7 +393,7 @@ impl ToolCatalog {
 
     /// Returns the effective non-MCP tool names exposed by this catalog.
     ///
-    /// Built-in, custom, and coordinator delegation tools are included; MCP tools
+    /// Built-in, custom, and multiagent orchestration tools are included; MCP tools
     /// and internal MCP meta-tools are omitted because they depend on runtime
     /// discovery. Names are deduplicated and sorted deterministically.
     #[must_use]

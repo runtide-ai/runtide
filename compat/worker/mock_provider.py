@@ -61,9 +61,9 @@ def tool_use_stream(model: str, probe_unknown_tools: bool = False) -> bytes:
     if probe_unknown_tools:
         for tool_id, name, payload in (
             (
-                "toolu_probe_delegate",
-                "delegate_to_agent",
-                {"agent_id": "agt_probe", "message": "probe unknown delegation tool"},
+                "toolu_probe_orchestration",
+                "send_to_agent",
+                {"agent_id": "agt_probe", "message": "probe unknown orchestration tool"},
             ),
             (
                 "toolu_probe_web_search",
@@ -196,7 +196,7 @@ def main() -> int:
     parser.add_argument(
         "--probe-unknown-tools",
         action="store_true",
-        help="Emit delegate_to_agent and web_search tool_use blocks before bash to probe worker handling",
+        help="Emit send_to_agent and web_search tool_use blocks before bash to probe worker handling",
     )
     args = parser.parse_args()
     Handler.probe_unknown_tools = args.probe_unknown_tools

@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use ma_domain::WorkerLaunchState;
+use ma_domain::worker_launch::{claim_batch_limit, claim_state, claim_work_batch};
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
@@ -17,7 +18,7 @@ use super::{
 };
 use crate::{Store, StoreError, is_database_code};
 
-const MAX_CLAIM_BATCH: i64 = 8;
+const PREVIOUS_STATE_INVALID: &str = "missing or invalid previous launch state";
 
 fn validate_claim_request(request: &ClaimWorkerLaunches<'_>) -> Result<i64, StoreError> {
     validate_launcher_id(request.launcher_id)?;
@@ -32,12 +33,17 @@ fn validate_claim_request(request: &ClaimWorkerLaunches<'_>) -> Result<i64, Stor
             "global cap must be zero or greater".to_owned(),
         ));
     }
-    Ok(request.limit.clamp(1, MAX_CLAIM_BATCH))
+    Ok(claim_batch_limit(request.limit))
+}
+
+fn parse_previous_state(state: &str) -> Result<WorkerLaunchState, StoreError> {
+    WorkerLaunchState::parse(state)
+        .ok_or_else(|| StoreError::Invalid(PREVIOUS_STATE_INVALID.to_owned()))
 }
 
 struct ClaimSelection {
     ordered_ids: Vec<String>,
-    previous_states: HashMap<String, String>,
+    previous_states: HashMap<String, WorkerLaunchState>,
     cleanup_set: HashSet<String>,
 }
 
@@ -56,21 +62,28 @@ async fn select_claim_candidates(
     .bind(limit)
     .fetch_all(&mut **tx)
     .await?;
-    let cleanup_ids: Vec<String> = cleanup_rows.iter().map(|(id, _)| id.clone()).collect();
+    let mut cleanup_ids = Vec::with_capacity(cleanup_rows.len());
+    let mut previous_states = HashMap::with_capacity(cleanup_rows.len());
+    let mut cleanup_set = HashSet::with_capacity(cleanup_rows.len());
+    for (id, state) in cleanup_rows {
+        let parsed = parse_previous_state(&state)?;
+        previous_states.insert(id.clone(), parsed);
+        cleanup_set.insert(id.clone());
+        cleanup_ids.push(id);
+    }
     let active: i64 = sqlx::query_scalar(
         "SELECT count(*)::bigint FROM environment_worker_launches \
          WHERE is_current AND state IN ('provisioning','online')",
     )
     .fetch_one(&mut **tx)
     .await?;
-    let work_batch = (limit - cleanup_ids.len() as i64).min((global_cap - active).max(0));
+    let work_batch = claim_work_batch(limit, cleanup_ids.len() as i64, global_cap, active);
     let work_rows = select_work_claim_ids(tx, now, work_batch).await?;
-    let cleanup_set: HashSet<String> = cleanup_ids.iter().cloned().collect();
     let mut ordered_ids = cleanup_ids;
-    let mut previous_states: HashMap<String, String> = cleanup_rows.into_iter().collect();
     for (id, state) in work_rows {
-        ordered_ids.push(id.clone());
-        previous_states.insert(id, state);
+        let parsed = parse_previous_state(&state)?;
+        previous_states.insert(id.clone(), parsed);
+        ordered_ids.push(id);
     }
     Ok(ClaimSelection {
         ordered_ids,
@@ -178,22 +191,23 @@ async fn select_work_claim_ids(
     .map_err(Into::into)
 }
 
+/// Deployment-wide `requested` backlog and `provisioning`/`online` active count in
+/// one statement over a shared snapshot.
+async fn launch_counts(tx: &mut Transaction<'_, Postgres>) -> Result<(i64, i64), StoreError> {
+    Ok(sqlx::query_as::<_, (i64, i64)>(
+        "SELECT count(*) FILTER (WHERE state = 'requested')::bigint, \
+                count(*) FILTER (WHERE state IN ('provisioning','online'))::bigint \
+         FROM environment_worker_launches WHERE is_current",
+    )
+    .fetch_one(&mut **tx)
+    .await?)
+}
+
 async fn launcher_counts(store: &Store, launcher_id: &str) -> Result<(i64, i64), StoreError> {
     let mut tx = store.begin_launcher_tx(launcher_id).await?;
-    let queue_depth: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM environment_worker_launches \
-         WHERE is_current AND state = 'requested'",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
-    let global_active: i64 = sqlx::query_scalar(
-        "SELECT count(*)::bigint FROM environment_worker_launches \
-         WHERE is_current AND state IN ('provisioning','online')",
-    )
-    .fetch_one(&mut *tx)
-    .await?;
+    let counts = launch_counts(&mut tx).await?;
     tx.commit().await?;
-    Ok((queue_depth, global_active))
+    Ok(counts)
 }
 
 impl Store {
@@ -234,21 +248,34 @@ impl Store {
         }
         let mut launches = Vec::new();
         if !ordered_ids.is_empty() {
+            let next_states: Vec<&'static str> = ordered_ids
+                .iter()
+                .map(|id| {
+                    previous_states
+                        .get(id)
+                        .copied()
+                        .map(claim_state)
+                        .map(WorkerLaunchState::as_str)
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| StoreError::Invalid(PREVIOUS_STATE_INVALID.to_owned()))?;
             let lease_expires_at = now_plus_seconds(now, request.lease_ttl_seconds);
             let sql = "UPDATE environment_worker_launches l \
-                 SET lease_owner = $3, \
+                 SET lease_owner = $4, \
                      lease_token_hash = t.lease_hash, \
-                     lease_expires_at = $4, \
+                     lease_expires_at = $5, \
                      lease_generation = l.lease_generation + 1, \
-                     state = CASE WHEN l.state = 'requested' THEN 'provisioning' ELSE l.state END, \
-                     claimed_at = COALESCE(l.claimed_at, $5), \
-                     updated_at = $5 \
-                 FROM unnest($1::text[], $2::bytea[]) AS t(id, lease_hash) \
+                     state = t.next_state, \
+                     claimed_at = COALESCE(l.claimed_at, $6), \
+                     updated_at = $6 \
+                 FROM unnest($1::text[], $2::bytea[], $3::text[]) \
+                     AS t(id, lease_hash, next_state) \
                  WHERE l.id = t.id \
                  RETURNING l.*";
             let rows = sqlx::query_as::<_, RawWorkerLaunchRow>(sql)
                 .bind(&ordered_ids)
                 .bind(&hashes)
+                .bind(&next_states)
                 .bind(request.lease_owner)
                 .bind(lease_expires_at)
                 .bind(now)
@@ -268,10 +295,8 @@ impl Store {
                 let launch_active = credential_active.get(id).copied().unwrap_or(false);
                 let previous_state = previous_states
                     .get(id)
-                    .and_then(|state| WorkerLaunchState::parse(state))
-                    .ok_or_else(|| {
-                        StoreError::Invalid("missing or invalid previous launch state".to_owned())
-                    })?;
+                    .copied()
+                    .ok_or_else(|| StoreError::Invalid(PREVIOUS_STATE_INVALID.to_owned()))?;
                 let launch = raw.into_public()?;
                 let details = json!({
                     "cleanup_only": cleanup_only,
@@ -300,18 +325,7 @@ impl Store {
                 });
             }
         }
-        let queue_depth: i64 = sqlx::query_scalar(
-            "SELECT count(*)::bigint FROM environment_worker_launches \
-             WHERE is_current AND state = 'requested'",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        let global_active: i64 = sqlx::query_scalar(
-            "SELECT count(*)::bigint FROM environment_worker_launches \
-             WHERE is_current AND state IN ('provisioning','online')",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
+        let (queue_depth, global_active) = launch_counts(&mut tx).await?;
         tx.commit().await?;
         Ok(WorkerLaunchClaimBatch {
             launches,

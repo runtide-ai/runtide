@@ -253,53 +253,134 @@ fn execution_objects_reject_unknown_fields() {
         .is_err()
     );
     assert!(
-        validate_multiagent(Some(&serde_json::json!({
-            "type": "coordinator", "agents": [{"type": "self", "extra": 1}]
+        validate_multiagent_create(Some(&serde_json::json!({
+            "type": "multiagent_20261001",
+            "workflows": {"type": "disabled"},
+            "subagents": {"type": "enabled", "predefined_agents": [{"type": "self", "extra": 1}]}
         })))
         .is_err()
     );
 }
 
 #[test]
-fn multiagent_roster_structure_is_strict_and_distinct() {
-    assert!(validate_multiagent(None).is_ok());
-    for valid in [
-        serde_json::json!({"type": "coordinator", "agents": ["agent_a"]}),
+fn multiagent_20261001_create_and_update_validation_are_strict() {
+    assert!(validate_multiagent_create(None).is_ok());
+    assert!(validate_multiagent_create(Some(&Value::Null)).is_ok());
+    assert!(validate_multiagent_update(None).is_ok());
+    assert!(validate_multiagent_update(Some(&Value::Null)).is_ok());
+
+    for valid_create in [
         serde_json::json!({
-            "type": "coordinator",
-            "agents": [{"type": "agent", "id": "agent_a", "version": 2}, {"type": "self"}]
+            "type": "multiagent_20261001",
+            "workflows": {"type": "disabled"}
+        }),
+        serde_json::json!({
+            "type": "multiagent_20261001",
+            "subagents": {"type": "disabled"},
+            "workflows": {"type": "disabled"},
+            "advisor": {"type": "disabled"}
+        }),
+        serde_json::json!({
+            "type": "multiagent_20261001",
+            "subagents": {
+                "type": "enabled",
+                "inline_agents": {"type": "disabled"},
+                "predefined_agents": [
+                    "agent_a",
+                    {"type": "agent", "id": "agent_b", "version": 2},
+                    {"type": "self"}
+                ]
+            },
+            "workflows": {"type": "disabled"}
         }),
     ] {
-        assert!(validate_multiagent(Some(&valid)).is_ok(), "{valid}");
+        assert!(
+            validate_multiagent_create(Some(&valid_create)).is_ok(),
+            "{valid_create}"
+        );
     }
-    for invalid in [
-        serde_json::json!({"type": "coordinator"}),
-        serde_json::json!({"type": "coordinator", "agents": []}),
-        serde_json::json!({"type": "coordinator", "agents": ["a", "a"]}),
+
+    // Update allows omitted workflows and omitted predefined_agents when disabling inline_agents
+    // (merged against stored config in ma-store).
+    for valid_update in [
         serde_json::json!({
-            "type": "coordinator",
-            "agents": ["a", {"type": "agent", "id": "a", "version": 1}]
+            "type": "multiagent_20261001",
+            "subagents": {"type": "enabled", "inline_agents": {"type": "disabled"}}
         }),
         serde_json::json!({
-            "type": "coordinator",
-            "agents": [{"type": "self"}, {"type": "self"}]
+            "type": "multiagent_20261001",
+            "subagents": null
         }),
-        serde_json::json!({
-            "type": "coordinator",
-            "agents": [{"type": "agent", "id": "a", "version": 0}]
-        }),
-        serde_json::json!({
-            "type": "coordinator",
-            "agents": [{"type": "agent", "id": "a", "version": 1, "extra": true}]
-        }),
-        serde_json::json!({
-            "type": "coordinator",
-            "agents": [{"type": "swarm"}]
-        }),
-        serde_json::json!({"type": "coordinator", "agents": [""]}),
-        serde_json::json!({"type": "swarm", "agents": ["a"]}),
     ] {
-        assert!(validate_multiagent(Some(&invalid)).is_err(), "{invalid}");
+        assert!(
+            validate_multiagent_update(Some(&valid_update)).is_ok(),
+            "{valid_update}"
+        );
+    }
+
+    // Present<Value> deserializes omitted vs explicit null cleanly on UpdateAgentRequest.
+    let clear_req: UpdateAgentRequest =
+        serde_json::from_value(serde_json::json!({"multiagent": null})).expect("deserialize");
+    assert!(clear_req.multiagent.present);
+    assert!(clear_req.multiagent.value.is_none());
+    assert!(clear_req.validate().is_ok());
+
+    for invalid_create in [
+        serde_json::json!({"type": "coordinator", "agents": ["agent_a"]}),
+        serde_json::json!({"type": "multiagent_20261001"}),
+        serde_json::json!({"type": "multiagent_20261001", "workflows": null}),
+        serde_json::json!({"type": "multiagent_20261001", "workflows": {"type": "enabled"}}),
+        serde_json::json!({
+            "type": "multiagent_20261001",
+            "workflows": {"type": "disabled"},
+            "advisor": {"type": "enabled", "model": "claude-opus-4-6"}
+        }),
+        serde_json::json!({
+            "type": "multiagent_20261001",
+            "workflows": {"type": "disabled"},
+            "subagents": {
+                "type": "enabled",
+                "inline_agents": {"type": "disabled"},
+                "predefined_agents": []
+            }
+        }),
+        serde_json::json!({
+            "type": "multiagent_20261001",
+            "workflows": {"type": "disabled"},
+            "subagents": {"type": "enabled", "predefined_agents": ["a", "a"]}
+        }),
+        serde_json::json!({
+            "type": "multiagent_20261001",
+            "workflows": {"type": "disabled"},
+            "subagents": {"type": "enabled", "predefined_agents": [{"type": "self"}, {"type": "self"}]}
+        }),
+        serde_json::json!({
+            "type": "multiagent_20261001",
+            "workflows": {"type": "disabled"},
+            "subagents": {"type": "enabled", "predefined_agents": [{"type": "agent", "id": "a", "version": 0}]}
+        }),
+        serde_json::json!({"type": "swarm"}),
+    ] {
+        assert!(
+            validate_multiagent_create(Some(&invalid_create)).is_err(),
+            "{invalid_create}"
+        );
+    }
+
+    // Update still rejects coordinator, workflows: null, workflows: enabled, advisor: enabled.
+    for invalid_update in [
+        serde_json::json!({"type": "coordinator", "agents": ["agent_a"]}),
+        serde_json::json!({"type": "multiagent_20261001", "workflows": null}),
+        serde_json::json!({"type": "multiagent_20261001", "workflows": {"type": "enabled"}}),
+        serde_json::json!({
+            "type": "multiagent_20261001",
+            "advisor": {"type": "enabled", "model": "claude-opus-4-6"}
+        }),
+    ] {
+        assert!(
+            validate_multiagent_update(Some(&invalid_update)).is_err(),
+            "{invalid_update}"
+        );
     }
 }
 

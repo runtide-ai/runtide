@@ -18,57 +18,8 @@ use thiserror::Error;
 use tokio::io::AsyncWrite;
 
 use crate::sandbox::runtime::ContainerRuntimeAvailability;
+use crate::sandbox::runtime_shell::{kill_argv, shell_argv};
 use crate::sandbox::session::{ObservedContainer, ObservedNetwork};
-
-/// Launcher that records the persistent shell pid and execs `/bin/bash --noprofile --norc`.
-pub(super) const SHELL_LAUNCHER: &str =
-    r#"printf '%s\n' "$$" > "$1"; shift; exec /bin/bash --noprofile --norc"#;
-
-/// Kills the process tree rooted at the pid recorded in `$1` (TERM then KILL).
-///
-/// Uses `ps` when present (Linux images with procps and the host fake runtime) and falls back to
-/// `/proc/<pid>/status` so minimal Linux images need no extra tools.
-pub(super) const KILL_TREE_SCRIPT: &str = r#"
-pidfile="$1"
-root=$(cat "$pidfile" 2>/dev/null)
-rm -f "$pidfile"
-case "$root" in ''|*[!0-9]*) exit 0 ;; esac
-list=""
-if [ -d /proc ]; then
-  for status in /proc/[0-9]*/status; do
-    [ -r "$status" ] || continue
-    p=${status#/proc/}
-    p=${p%/status}
-    parent=""
-    while IFS=$' \t' read -r key value _; do
-      if [ "$key" = "PPid:" ]; then parent="$value"; break; fi
-    done < "$status" 2>/dev/null
-    if [ -n "$parent" ]; then
-      list="$list$p $parent
-"
-    fi
-  done
-fi
-if [ -z "$list" ] && command -v ps >/dev/null 2>&1; then
-  list=$(ps -ax -o pid=,ppid= 2>/dev/null || true)
-fi
-collect() {
-  local parent="$1" pid ppid
-  while read -r pid ppid; do
-    case "$pid$ppid" in ''|*[!0-9]*) continue ;; esac
-    if [ "$ppid" = "$parent" ]; then
-      collect "$pid"
-      printf '%s\n' "$pid"
-    fi
-  done <<EOF
-$list
-EOF
-}
-victims=$(collect "$root"; printf '%s\n' "$root")
-for victim in $victims; do kill -TERM "$victim" 2>/dev/null || true; done
-for victim in $victims; do kill -KILL "$victim" 2>/dev/null || true; done
-exit 0
-"#;
 
 /// Runtime backend error.
 #[derive(Debug, Error)]
@@ -143,13 +94,7 @@ impl ExecSpec {
     ) -> Self {
         Self {
             container: container.into(),
-            command: vec![
-                "/bin/bash".to_owned(),
-                "-c".to_owned(),
-                SHELL_LAUNCHER.to_owned(),
-                "runtide-shell".to_owned(),
-                pid_file.to_owned(),
-            ],
+            command: shell_argv(pid_file),
             user: Some(user.into()),
             working_dir: Some(working_dir.into()),
             env: Some(env),
@@ -158,16 +103,10 @@ impl ExecSpec {
     }
 
     /// Kill spec terminating the process tree recorded in `pid_file`.
-    fn kill(container: &str, pid_file: &str) -> Self {
+    pub(super) fn kill(container: &str, pid_file: &str) -> Self {
         Self {
             container: container.to_owned(),
-            command: vec![
-                "/bin/bash".to_owned(),
-                "-lc".to_owned(),
-                KILL_TREE_SCRIPT.to_owned(),
-                "runtide-kill".to_owned(),
-                pid_file.to_owned(),
-            ],
+            command: kill_argv(pid_file),
             user: None,
             working_dir: None,
             env: None,

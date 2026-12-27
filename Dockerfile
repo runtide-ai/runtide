@@ -65,7 +65,7 @@ LABEL org.opencontainers.image.title="runtide" \
 # absolute-path runtimes require a host runtime CLI supplied by the deployment
 # (see docs/helm.md).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git \
+    && apt-get install -y --no-install-recommends ca-certificates git procps \
     && rm -rf /var/lib/apt/lists/* \
     && git --version \
     && groupadd --system --gid 10001 runtide \
@@ -78,7 +78,8 @@ COPY --chown=10001:10001 scripts/docker-entrypoint.sh /usr/local/bin/runtide-ent
 RUN chmod 0755 /usr/local/bin/runtide-entrypoint \
     && mkdir -p /app/data/blobs \
     && mkdir -p /var/lib/runtide/launcher \
-    && chown -R 10001:10001 /app /var/lib/runtide
+    && mkdir -p /etc/runtide/launcher-secret \
+    && chown -R 10001:10001 /app /var/lib/runtide /etc/runtide
 # The worker launcher's default work root is /var/lib/runtide/launcher. Its
 # per-launch credential/provider/state files must be writable by UID 10001;
 # mount an emptyDir/PVC at the configured work root when readOnlyRootFilesystem

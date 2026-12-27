@@ -248,7 +248,7 @@ async fn handle_scripted_connection(mut stream: TcpStream, state: Arc<ScriptedMc
 
 /// Agent with one MCP server plus an always-allow toolset for it.
 async fn create_single_server_agent(server: &TestServer, name: &str, url: &str) -> String {
-    let (status, agent) = send(
+    let (status, agent) = key_send(
         &server.router,
         "POST",
         "/v1/agents",
@@ -540,7 +540,7 @@ async fn child_mcp_ask_routes_from_primary_stream_without_session_thread_id() {
         auto_ask_toolset("always_ask"),
     )
     .await;
-    let (status, coordinator) = send(
+    let (status, coordinator) = key_send(
         &server.router,
         "POST",
         "/v1/agents",
@@ -548,7 +548,11 @@ async fn child_mcp_ask_routes_from_primary_stream_without_session_thread_id() {
         Some(json!({
             "name": "p5-multiagent-coord",
             "model": "claude-sonnet-4-6",
-            "multiagent": {"type": "coordinator", "agents": [child_id]}
+            "multiagent": {
+                "type": "multiagent_20261001",
+                "subagents": {"type": "enabled", "predefined_agents": [child_id]},
+                "workflows": {"type": "disabled"}
+            }
         })),
     )
     .await;
@@ -561,7 +565,7 @@ async fn child_mcp_ask_routes_from_primary_stream_without_session_thread_id() {
     let session_id = create_session(&server, &coordinator_id, &env_id, Vec::new()).await;
     let route = MockRoute::new(vec![
         MockReply::Tool {
-            name: "delegate_to_agent".to_owned(),
+            name: "send_to_agent".to_owned(),
             input: json!({"agent_id": child_id, "message": "use mcp"}),
         },
         MockReply::Tool {
@@ -601,7 +605,7 @@ async fn child_mcp_ask_routes_from_primary_stream_without_session_thread_id() {
         .expect("child projection")
         .to_owned();
     let tool_id = tool_use["id"].as_str().expect("tool id").to_owned();
-    let (status, threads) = send(
+    let (status, threads) = key_send(
         &server.router,
         "GET",
         &format!("/v1/sessions/{session_id}/threads"),
@@ -615,7 +619,7 @@ async fn child_mcp_ask_routes_from_primary_stream_without_session_thread_id() {
         .expect("primary thread")
         .to_owned();
     assert_eq!(threads["data"][1]["id"], child_thread_id);
-    let (status, child_events) = send(
+    let (status, child_events) = key_send(
         &server.router,
         "GET",
         &format!("/v1/sessions/{session_id}/threads/{child_thread_id}/events"),
@@ -652,7 +656,7 @@ async fn child_mcp_ask_routes_from_primary_stream_without_session_thread_id() {
             StatusCode::NOT_FOUND,
         ),
     ] {
-        let (status, rejected) = send(
+        let (status, rejected) = key_send(
             &server.router,
             "POST",
             &format!("/v1/sessions/{session_id}/events"),
@@ -662,7 +666,7 @@ async fn child_mcp_ask_routes_from_primary_stream_without_session_thread_id() {
         .await;
         assert_eq!(status, expected, "{rejected}");
     }
-    let (status, confirmed) = send(
+    let (status, confirmed) = key_send(
         &server.router,
         "POST",
         &format!("/v1/sessions/{session_id}/events"),
@@ -680,7 +684,7 @@ async fn child_mcp_ask_routes_from_primary_stream_without_session_thread_id() {
         .as_str()
         .expect("confirmation id")
         .to_owned();
-    let (status, child_after) = send(
+    let (status, child_after) = key_send(
         &server.router,
         "GET",
         &format!("/v1/sessions/{session_id}/threads/{child_thread_id}/events"),
@@ -727,7 +731,7 @@ async fn child_mcp_ask_routes_from_primary_stream_without_session_thread_id() {
             .any(|event| event["type"] == "agent.mcp_tool_result"),
         "child MCP results stay on the child stream"
     );
-    let (status, child_final) = send(
+    let (status, child_final) = key_send(
         &server.router,
         "GET",
         &format!("/v1/sessions/{session_id}/threads/{child_thread_id}/events"),

@@ -24,3 +24,45 @@ pub(crate) fn push_composite_cursor<'q>(
     builder.push_bind(id);
     builder.push(")");
 }
+
+/// Appends the optional `created_at` range predicates for `column`.
+///
+/// Bounds are pushed in the fixed shared order `>=`, `>`, `<=`, `<` so callers
+/// bind one parameter per present bound and keep the parameter order stable.
+pub(crate) fn push_created_at_bounds(
+    builder: &mut QueryBuilder<'_, Postgres>,
+    column: &str,
+    gte: Option<OffsetDateTime>,
+    gt: Option<OffsetDateTime>,
+    lte: Option<OffsetDateTime>,
+    lt: Option<OffsetDateTime>,
+) {
+    if let Some(value) = gte {
+        builder
+            .push(" AND ")
+            .push(column)
+            .push(" >= ")
+            .push_bind(value);
+    }
+    if let Some(value) = gt {
+        builder
+            .push(" AND ")
+            .push(column)
+            .push(" > ")
+            .push_bind(value);
+    }
+    if let Some(value) = lte {
+        builder
+            .push(" AND ")
+            .push(column)
+            .push(" <= ")
+            .push_bind(value);
+    }
+    if let Some(value) = lt {
+        builder
+            .push(" AND ")
+            .push(column)
+            .push(" < ")
+            .push_bind(value);
+    }
+}

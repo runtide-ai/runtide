@@ -120,26 +120,11 @@ pub(super) fn effective_role(access: &WorkspaceAccess) -> Result<Role, ApiError>
 
 /// Rejects data/admin access to an archived Workspace after credential and
 /// membership validation. Context/list read-only exceptions handle archive
-/// state explicitly and do not call this helper.
+/// state explicitly.
 ///
-/// API-key requests resolve the Workspace archive state with this one read;
-/// membership-based callers already carry `WorkspaceAccess.workspace.archived_at`
-/// and reuse it instead of issuing a second Workspace query.
-pub(super) async fn ensure_workspace_not_archived(
-    state: &AppState,
-    workspace_id: &str,
-) -> Result<(), ApiError> {
-    let workspace = state
-        .store
-        .get_workspace(workspace_id)
-        .await
-        .map_err(store_error)?;
-    if workspace.archived_at.is_some() {
-        return Err(archived());
-    }
-    Ok(())
-}
-
+/// API-key callers reuse the archive flag returned by the credential lookup
+/// instead of issuing a second Workspace query; membership-based callers
+/// already carry `WorkspaceAccess.workspace.archived_at`.
 fn authorize_membership_archive(access: &WorkspaceAccess) -> Result<(), ApiError> {
     if access.workspace.archived_at.is_some() {
         return Err(archived());

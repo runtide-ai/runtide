@@ -5,12 +5,12 @@
 use std::time::Duration;
 
 use ma_harness::mcp::McpDiscoveryLimits;
-use ma_store::sessions::SessionRow;
 
 use crate::config::McpExposureConfig;
 use crate::runtime_settings::RuntimeSettingsOverrides;
 
 use super::super::mcp_cache::DiscoveryCacheKey;
+use super::super::subagent::EffectiveSession;
 use super::McpRuntime;
 use super::support::McpAuth;
 
@@ -80,13 +80,13 @@ impl McpRuntime {
     }
 
     pub(super) fn cache_key(
-        session: &SessionRow,
+        session: &EffectiveSession<'_>,
         auth: &McpAuth,
         canonical_url: &str,
         limits: &McpDiscoveryLimits,
     ) -> DiscoveryCacheKey {
         DiscoveryCacheKey::new(
-            session.workspace_id.as_str(),
+            session.workspace_id(),
             canonical_url,
             auth.vault_id.as_deref(),
             auth.credential_id.as_deref(),

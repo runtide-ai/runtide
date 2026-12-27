@@ -24,6 +24,30 @@ fn new_event_id() -> String {
     format!("sevt_{}", uuid::Uuid::now_v7().simple())
 }
 
+/// Marks every non-terminal tool call on the given threads as cancelled.
+pub(crate) async fn cancel_thread_tool_calls_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: &str,
+    session_id: &str,
+    thread_ids: &[&str],
+) -> Result<(), StoreError> {
+    if thread_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE harness_tool_calls \
+         SET state = 'cancelled', updated_at = now() \
+         WHERE workspace_id = $1 AND session_id = $2 AND thread_id = ANY($3) \
+           AND state IN ('pending_confirmation', 'dispatched', 'waiting_custom_result', 'waiting_thread')",
+    )
+    .bind(workspace_id)
+    .bind(session_id)
+    .bind(thread_ids)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 #[derive(sqlx::FromRow)]
 struct ThreadAggregateRow {
     id: String,
@@ -108,49 +132,36 @@ pub(crate) async fn cancel_active_children_tx(
         return Ok(Vec::new());
     }
     let ts = format_rfc3339(now);
+    let thread_ids: Vec<&str> = children.iter().map(|child| child.id.as_str()).collect();
+    sqlx::query(
+        "UPDATE harness_runs \
+         SET state = 'cancelled', runnable = false, lease_owner = NULL, \
+             lease_expires_at = NULL, completed_at = now(), updated_at = now() \
+         WHERE workspace_id = $1 AND session_id = $2 AND thread_id = ANY($3) \
+           AND state NOT IN ('completed', 'cancelled', 'failed')",
+    )
+    .bind(workspace_id)
+    .bind(session_id)
+    .bind(&thread_ids)
+    .execute(&mut **tx)
+    .await?;
+    cancel_thread_tool_calls_tx(tx, workspace_id, session_id, &thread_ids).await?;
+    let mut active_seconds = Vec::with_capacity(children.len());
+    let mut stats = Vec::with_capacity(children.len());
     let mut events = Vec::with_capacity(children.len());
     for child in &children {
-        sqlx::query(
-            "UPDATE harness_runs \
-             SET state = 'cancelled', runnable = false, lease_owner = NULL, \
-                 lease_expires_at = NULL, completed_at = now(), updated_at = now() \
-             WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 \
-               AND state NOT IN ('completed', 'cancelled', 'failed')",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(&child.id)
-        .execute(&mut **tx)
-        .await?;
-        sqlx::query(
-            "UPDATE harness_tool_calls SET state = 'cancelled', updated_at = now() \
-             WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 \
-               AND state IN ('pending_confirmation', 'dispatched', 'waiting_custom_result', 'waiting_thread')",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(&child.id)
-        .execute(&mut **tx)
-        .await?;
-        let active_seconds = child.active_seconds
+        let child_active_seconds = child.active_seconds
             + child
                 .active_since
                 .map(|started| (now - started).as_seconds_f64().max(0.0))
                 .unwrap_or(0.0);
-        let stats = build_thread_stats(child.created_at, now, active_seconds, 0.0);
-        sqlx::query(
-            "UPDATE session_threads \
-             SET status = 'terminated', stop_reason = NULL, stats = $4, \
-                 active_since = NULL, active_seconds = $5, updated_at = now() \
-             WHERE workspace_id = $1 AND session_id = $2 AND id = $3",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(&child.id)
-        .bind(&stats)
-        .bind(active_seconds)
-        .execute(&mut **tx)
-        .await?;
+        active_seconds.push(child_active_seconds);
+        stats.push(build_thread_stats(
+            child.created_at,
+            now,
+            child_active_seconds,
+            0.0,
+        ));
         let id = new_event_id();
         let agent_name = thread_agent_name(&child.agent_snapshot);
         events.push(NewSessionEvent {
@@ -167,6 +178,15 @@ pub(crate) async fn cancel_active_children_tx(
             outcome: None,
         });
     }
+    crate::sessions::terminate_thread_tx(
+        tx,
+        workspace_id,
+        session_id,
+        &thread_ids,
+        &active_seconds,
+        &stats,
+    )
+    .await?;
     let existing = HashMap::new();
     let (rows, _, _) = Store::append_event_rows(
         tx,

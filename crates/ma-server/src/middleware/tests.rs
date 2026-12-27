@@ -12,15 +12,23 @@ use time::OffsetDateTime;
 
 use crate::config::OidcConfig;
 
+use super::auth::validate_headers as validate_api_headers;
 use super::auth::{
-    extract_api_key, is_secret_issuance_path, parse_idempotency_key, validate_headers,
-    well_formed_credential, worker_git_credential_resource,
+    extract_api_key, is_secret_issuance_path, parse_idempotency_key, well_formed_credential,
+    worker_git_credential_resource,
 };
 use super::oidc::{rsa_modulus_supported, validate_claims};
 
+mod api_path;
+mod authz;
 mod human_auth;
 mod rbac;
 mod route_contract;
+
+/// Mirrors the pipeline entry point: route helpers see one shared `ApiPath`.
+fn validate_headers(headers: &HeaderMap, path: &str) -> Result<(), ApiError> {
+    validate_api_headers(headers, &ApiPath::new(path))
+}
 
 fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
     let mut map = HeaderMap::new();
@@ -173,27 +181,29 @@ fn idempotent_replay_requires_route_authorization() {
             role: Role::Admin,
         },
     );
-    assert!(authorize_idempotent_write(&read_only, "/v1/agents").is_err());
-    assert!(authorize_idempotent_write(&writer, "/v1/agents").is_ok());
-    assert!(authorize_idempotent_write(&writer, "/v1/runtide/admin/workspaces").is_err());
-    assert!(authorize_idempotent_write(&admin, "/v1/runtide/admin/workspaces").is_ok());
-    assert!(authorize_idempotent_write(&admin, "/v1/agents").is_err());
-    assert!(authorize_rbac(&read_only, "GET", "/v1/agents").is_ok());
-    assert!(authorize_rbac(&read_only, "POST", "/v1/agents").is_err());
-    assert!(authorize_rbac(&writer, "POST", "/v1/agents").is_ok());
-    assert!(authorize_rbac(&writer, "GET", "/v1/runtide/admin/audit_log").is_err());
-    assert!(authorize_rbac(&admin, "GET", "/v1/runtide/admin/audit_log").is_ok());
+    let workspaces_admin_path = ApiPath::new("/v1/runtide/admin/workspaces");
+    let audit_log_path = ApiPath::new("/v1/runtide/admin/audit_log");
+    assert!(authorize_idempotent_write(&read_only, &ApiPath::new("/v1/agents")).is_err());
+    assert!(authorize_idempotent_write(&writer, &ApiPath::new("/v1/agents")).is_ok());
+    assert!(authorize_idempotent_write(&writer, &workspaces_admin_path).is_err());
+    assert!(authorize_idempotent_write(&admin, &workspaces_admin_path).is_ok());
+    assert!(authorize_idempotent_write(&admin, &ApiPath::new("/v1/agents")).is_err());
+    assert!(authorize_rbac(&read_only, "GET", &ApiPath::new("/v1/agents")).is_ok());
+    assert!(authorize_rbac(&read_only, "POST", &ApiPath::new("/v1/agents")).is_err());
+    assert!(authorize_rbac(&writer, "POST", &ApiPath::new("/v1/agents")).is_ok());
+    assert!(authorize_rbac(&writer, "GET", &audit_log_path).is_err());
+    assert!(authorize_rbac(&admin, "GET", &audit_log_path).is_ok());
 }
 
 #[test]
 fn worker_git_credential_route_is_secret_and_skips_client_headers() {
-    let path = "/v1/runtide/session-resources/sesrsc_1/git-credential";
-    assert_eq!(worker_git_credential_resource(path), Some("sesrsc_1"));
-    assert!(validate_headers(&headers(&[]), path).is_ok());
-    assert!(is_secret_issuance_path(path, "POST"));
-    assert!(!is_secret_issuance_path(path, "GET"));
+    let api = ApiPath::new("/v1/runtide/session-resources/sesrsc_1/git-credential");
+    assert_eq!(worker_git_credential_resource(&api), Some("sesrsc_1"));
+    assert!(validate_headers(&headers(&[]), api.path()).is_ok());
+    assert!(is_secret_issuance_path(&api, "POST"));
+    assert!(!is_secret_issuance_path(&api, "GET"));
     assert_eq!(
-        worker_git_credential_resource("/v1/runtide/admin/api_keys"),
+        worker_git_credential_resource(&ApiPath::new("/v1/runtide/admin/api_keys")),
         None
     );
 }
@@ -553,14 +563,18 @@ fn tunnel_tokens_and_enrollment_urls_are_secret_issuance_paths() {
         "/v1/runtide/admin/environments/env_1/keys",
         "/v1/runtide/admin/principals/prin_1/api_keys",
     ] {
-        assert!(is_secret_issuance_path(path, "POST"), "{path}");
-        assert!(!is_secret_issuance_path(path, "GET"), "{path}");
+        let api = ApiPath::new(path);
+        assert!(is_secret_issuance_path(&api, "POST"), "{path}");
+        assert!(!is_secret_issuance_path(&api, "GET"), "{path}");
     }
-    assert!(!is_secret_issuance_path("/v1/tunnels", "POST"));
     assert!(!is_secret_issuance_path(
-        "/v1/tunnels/tnl_1/archive",
+        &ApiPath::new("/v1/tunnels"),
         "POST"
     ));
+    assert!(
+        !is_secret_issuance_path(&ApiPath::new("/v1/tunnels/tnl_1/archive"), "POST"),
+        "archive is not a credential issuance route"
+    );
 }
 
 #[test]

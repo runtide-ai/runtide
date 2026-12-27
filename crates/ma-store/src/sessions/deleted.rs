@@ -10,6 +10,7 @@ use time::macros::format_description;
 use time::{OffsetDateTime, UtcOffset};
 
 use super::projection::project_event_payload;
+use super::threads::load_primary_thread_id;
 use super::{EVENT_COLUMNS, NewSessionEvent, SessionEventRow, StoreError};
 use crate::Store;
 
@@ -201,15 +202,7 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<SessionEventRow>, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        let primary: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM session_threads \
-             WHERE workspace_id = $1 AND session_id = $2 AND parent_thread_id IS NULL \
-             ORDER BY created_at ASC, id ASC LIMIT 1",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .fetch_optional(&mut *conn)
-        .await?;
+        let primary = load_primary_thread_id(&mut conn, workspace_id, session_id).await?;
         let primary_view = match (thread_id, primary.as_deref()) {
             (None, _) => true,
             (Some(tid), Some(primary_id)) => tid == primary_id,

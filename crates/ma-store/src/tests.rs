@@ -4,7 +4,11 @@
 
 use std::time::Duration;
 
+use sqlx::{Postgres, QueryBuilder};
+use time::OffsetDateTime;
+
 use crate::identity::validate_workspace_name;
+use crate::pagination::push_created_at_bounds;
 use crate::{
     DEFAULT_ACQUIRE_TIMEOUT_MS, DEFAULT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
     DEFAULT_LOCK_CONNECTIONS, DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_LIFETIME_MS,
@@ -557,4 +561,146 @@ fn refresh_lease_helpers_cover_null_token_and_duration_edges() {
         crate::vaults::duration_millis(Duration::from_millis(25)),
         25
     );
+}
+
+#[test]
+fn harness_batch_dedupes_attempts_and_tool_calls_like_sequential_upserts() {
+    use crate::harness::commit_batch::{batch_attempts, batch_tool_calls};
+    use crate::harness::{HarnessAttemptWrite, HarnessToolCallWrite};
+    use serde_json::json;
+
+    let attempt_row = |id: &str, state: &str, provider: &str, manifest: bool| HarnessAttemptWrite {
+        id: id.to_owned(),
+        start_event_id: format!("sevt_start_{id}"),
+        provider_id: provider.to_owned(),
+        wire_model: "-".to_owned(),
+        request_manifest: json!({"first": manifest}),
+        state: state.to_owned(),
+        provider_state: json!({}),
+        usage: json!({"input_tokens": if manifest { 1 } else { 2 }}),
+        error: None,
+    };
+    let attempts = vec![
+        attempt_row("dup", "started", "mock", true),
+        attempt_row("other", "started", "mock", true),
+        attempt_row("dup", "completed", "alt", false),
+    ];
+    let rows = batch_attempts(&attempts);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].first.provider_id, "mock");
+    assert_eq!(rows[0].first.request_manifest, json!({"first": true}));
+    assert_eq!(rows[0].last.provider_id, "alt");
+    assert_eq!(rows[0].last.state, "completed");
+    assert_eq!(rows[0].last.usage, json!({"input_tokens": 2}));
+    assert!(rows[0].terminal);
+    assert_eq!(rows[1].first.id, "other");
+    assert!(!rows[1].terminal);
+
+    let call_row = |id: &str,
+                    family: &str,
+                    name: &str,
+                    state: &str,
+                    work_id: Option<&str>,
+                    claim_generation: Option<i64>| HarnessToolCallWrite {
+        tool_use_id: id.to_owned(),
+        family: family.to_owned(),
+        name: name.to_owned(),
+        state: state.to_owned(),
+        work_id: work_id.map(str::to_owned),
+        claim_generation,
+        result_event_id: None,
+        mcp_snapshot_sha256: Some("snap".to_owned()),
+        child_thread_id: None,
+    };
+    let mut duplicate = call_row("t1", "mcp", "renamed", "dispatched", None, Some(7));
+    duplicate.result_event_id = Some("evt_result".to_owned());
+    duplicate.mcp_snapshot_sha256 = None;
+    duplicate.child_thread_id = Some("thr_child".to_owned());
+    let calls = vec![
+        call_row(
+            "t1",
+            "builtin",
+            "first_name",
+            "pending_confirmation",
+            Some("work_initial"),
+            None,
+        ),
+        call_row(
+            "t2",
+            "builtin",
+            "second_name",
+            "dispatched",
+            Some("work_second"),
+            Some(1),
+        ),
+        duplicate,
+    ];
+    let rows = batch_tool_calls(&calls);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].first.family, "builtin");
+    assert_eq!(rows[0].first.name, "first_name");
+    assert_eq!(rows[0].last.state, "dispatched");
+    assert_eq!(rows[0].work_id, Some("work_initial"));
+    assert_eq!(rows[0].claim_generation, Some(7));
+    assert_eq!(rows[0].result_event_id, Some("evt_result"));
+    assert_eq!(rows[0].mcp_snapshot_sha256, Some("snap"));
+    assert_eq!(rows[0].child_thread_id, Some("thr_child"));
+    assert_eq!(rows[1].first.name, "second_name");
+    assert_eq!(rows[1].work_id, Some("work_second"));
+    assert_eq!(rows[1].claim_generation, Some(1));
+}
+
+#[test]
+fn created_at_bounds_preserve_predicate_order_and_operators() {
+    let base = OffsetDateTime::UNIX_EPOCH + Duration::from_secs(1_000);
+    let mut builder = QueryBuilder::<Postgres>::new("WHERE TRUE");
+    push_created_at_bounds(
+        &mut builder,
+        "s.created_at",
+        Some(base),
+        Some(base + Duration::from_secs(1)),
+        Some(base + Duration::from_secs(2)),
+        Some(base + Duration::from_secs(3)),
+    );
+    assert_eq!(
+        builder.sql(),
+        "WHERE TRUE AND s.created_at >= $1 AND s.created_at > $2 \
+         AND s.created_at <= $3 AND s.created_at < $4"
+    );
+}
+
+#[test]
+fn created_at_bounds_skip_absent_filters_without_reordering_binds() {
+    let base = OffsetDateTime::UNIX_EPOCH + Duration::from_secs(1_000);
+    let mut builder = QueryBuilder::<Postgres>::new("WHERE TRUE");
+    push_created_at_bounds(
+        &mut builder,
+        "m.created_at",
+        Some(base),
+        None,
+        Some(base + Duration::from_secs(2)),
+        None,
+    );
+    assert_eq!(
+        builder.sql(),
+        "WHERE TRUE AND m.created_at >= $1 AND m.created_at <= $2"
+    );
+
+    let mut builder = QueryBuilder::<Postgres>::new("WHERE TRUE");
+    push_created_at_bounds(
+        &mut builder,
+        "d.created_at",
+        None,
+        Some(base),
+        None,
+        Some(base + Duration::from_secs(3)),
+    );
+    assert_eq!(
+        builder.sql(),
+        "WHERE TRUE AND d.created_at > $1 AND d.created_at < $2"
+    );
+
+    let mut builder = QueryBuilder::<Postgres>::new("WHERE TRUE");
+    push_created_at_bounds(&mut builder, "created_at", None, None, None, None);
+    assert_eq!(builder.sql(), "WHERE TRUE");
 }

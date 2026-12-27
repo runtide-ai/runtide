@@ -35,7 +35,72 @@ pub fn truncate_delegation_text(text: &str) -> String {
     out
 }
 
-/// Builds `session.thread_created` (strict official shape: `agent_name`, `session_thread_id`).
+/// Formats a successful `send_to_agent` / `spawn_inline_agent` tool result as valid JSON
+/// strictly bounded to at most [`MAX_DELEGATION_TEXT_BYTES`] serialized UTF-8 bytes.
+#[must_use]
+pub fn format_delegation_result_json(
+    session_thread_id: &str,
+    agent_name: &str,
+    result_text: &str,
+) -> String {
+    let full = json!({
+        "session_thread_id": session_thread_id,
+        "agent_name": agent_name,
+        "result": result_text,
+    })
+    .to_string();
+    if full.len() <= MAX_DELEGATION_TEXT_BYTES {
+        return full;
+    }
+    let marker_overhead = json!({
+        "session_thread_id": session_thread_id,
+        "agent_name": agent_name,
+        "result": DELEGATION_TRUNCATION_MARKER,
+    })
+    .to_string()
+    .len();
+    let mut low = 0usize;
+    let mut high = result_text
+        .len()
+        .min(MAX_DELEGATION_TEXT_BYTES.saturating_sub(marker_overhead));
+    let mut best = json!({
+        "session_thread_id": session_thread_id,
+        "agent_name": agent_name,
+        "result": DELEGATION_TRUNCATION_MARKER,
+    })
+    .to_string();
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        let mut end = mid;
+        while end > 0 && !result_text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut candidate_text = String::with_capacity(end + DELEGATION_TRUNCATION_MARKER.len());
+        candidate_text.push_str(&result_text[..end]);
+        candidate_text.push_str(DELEGATION_TRUNCATION_MARKER);
+        let serialized = json!({
+            "session_thread_id": session_thread_id,
+            "agent_name": agent_name,
+            "result": candidate_text,
+        })
+        .to_string();
+        if serialized.len() <= MAX_DELEGATION_TEXT_BYTES {
+            best = serialized;
+            if mid == high {
+                break;
+            }
+            low = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            high = mid - 1;
+        }
+    }
+    best
+}
+
+/// Builds `session.thread_created` (`agent_name`, `session_thread_id`, `workflow_run_id: null`).
 #[must_use]
 pub fn thread_created(session_thread_id: &str, agent_name: &str, timestamp: &str) -> EventDraft {
     let id = new_id(IdPrefix::Event);
@@ -48,6 +113,7 @@ pub fn thread_created(session_thread_id: &str, agent_name: &str, timestamp: &str
         "agent_name".to_owned(),
         Value::String(agent_name.to_owned()),
     );
+    map.insert("workflow_run_id".to_owned(), Value::Null);
     draft("session.thread_created", map)
 }
 

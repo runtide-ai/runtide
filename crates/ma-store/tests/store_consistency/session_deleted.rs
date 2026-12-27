@@ -11,6 +11,78 @@ use serde_json::json;
 use time::OffsetDateTime;
 
 #[tokio::test]
+async fn session_stream_state_combines_primary_status_and_max_seq() {
+    let store = setup().await;
+    let (workspace_id, session_id, _env_id) = claimable_session(&store).await;
+    let primary = store
+        .session_primary_thread_id(&workspace_id, &session_id)
+        .await
+        .expect("primary thread");
+    let state = store
+        .session_stream_state(&workspace_id, &session_id)
+        .await
+        .expect("initial stream state");
+    assert_eq!(state.primary_thread_id, primary);
+    assert!(!state.terminated);
+
+    let event_id = unique("sevt");
+    store
+        .append_events(
+            &workspace_id,
+            &session_id,
+            &[NewSessionEvent {
+                id: event_id.clone(),
+                event_type: "user.message".to_owned(),
+                payload: json!({
+                    "type": "user.message",
+                    "id": event_id,
+                    "content": [{"type": "text", "text": "hi"}]
+                }),
+                thread_id: None,
+                outcome: None,
+            }],
+            None,
+            None,
+            "test",
+        )
+        .await
+        .expect("append event");
+    let max_seq: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(seq), 0) FROM session_events \
+         WHERE workspace_id = $1 AND session_id = $2",
+    )
+    .bind(&workspace_id)
+    .bind(&session_id)
+    .fetch_one(store.pool())
+    .await
+    .expect("max seq");
+    let state = store
+        .session_stream_state(&workspace_id, &session_id)
+        .await
+        .expect("updated stream state");
+    assert_eq!(state.max_seq, max_seq);
+    assert!(!state.terminated);
+
+    store
+        .set_session_status(&workspace_id, &session_id, "terminated", None, "test")
+        .await
+        .expect("terminate");
+    let state = store
+        .session_stream_state(&workspace_id, &session_id)
+        .await
+        .expect("terminated stream state");
+    assert!(state.terminated);
+    assert_eq!(state.primary_thread_id, primary);
+    assert!(state.max_seq > max_seq);
+    assert!(matches!(
+        store
+            .session_stream_state(&workspace_id, &unique("sesn_missing"))
+            .await,
+        Err(StoreError::NotFound)
+    ));
+}
+
+#[tokio::test]
 async fn delete_session_emits_canonical_sentinel_and_rejects_later_writes() {
     let store = setup().await;
     let (workspace_id, session_id, _env_id) = claimable_session(&store).await;

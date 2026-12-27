@@ -2,14 +2,18 @@
 
 //! Incremental cache of session history and model attempts for one harness run.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ma_harness::StoredEvent;
+use ma_harness::context::AttemptState;
 use ma_store::Store;
 use ma_store::StoreError;
 use ma_store::harness::{HarnessLease, HarnessModelAttemptRow};
 use ma_store::sessions::SessionEventRow;
 use time::OffsetDateTime;
+
+use super::support::{attempt_map, attempt_state};
 
 /// Per-run snapshot of a session's canonical events and model attempts.
 ///
@@ -22,6 +26,11 @@ use time::OffsetDateTime;
 /// sharing the newest timestamp are re-fetched and merged by key, replacing an
 /// existing row in place. Local mutations (marking stale attempts aborted after
 /// commit) update the cached row directly.
+///
+/// Per-thread replay state is derived incrementally as rows arrive and checked
+/// out for one driver step by [`Self::take_attempt_states`]; restoring the map
+/// after the step keeps it ready for the next incremental refresh instead of
+/// rebuilding every attempt from JSON on every step.
 pub(super) struct HarnessHistory {
     stored_events: Vec<StoredEvent>,
     thread_events_cache: Option<ThreadEventsCache>,
@@ -30,6 +39,9 @@ pub(super) struct HarnessHistory {
     attempt_rows: Vec<HarnessModelAttemptRow>,
     attempt_watermark: OffsetDateTime,
     attempts_loaded: bool,
+    attempt_states: HashMap<String, HashMap<String, AttemptState>>,
+    taken_attempt_versions: HashMap<String, u64>,
+    attempt_version: u64,
 }
 
 /// Incrementally tracked filtered view for one thread.
@@ -55,6 +67,9 @@ impl HarnessHistory {
             attempt_rows: Vec::new(),
             attempt_watermark: OffsetDateTime::UNIX_EPOCH,
             attempts_loaded: false,
+            attempt_states: HashMap::new(),
+            taken_attempt_versions: HashMap::new(),
+            attempt_version: 0,
         }
     }
 
@@ -143,16 +158,32 @@ impl HarnessHistory {
         Ok(())
     }
 
-    fn apply_attempt_rows(&mut self, fetched: Vec<HarnessModelAttemptRow>) {
+    pub(super) fn apply_attempt_rows(&mut self, fetched: Vec<HarnessModelAttemptRow>) {
         for row in fetched {
             if row.started_at > self.attempt_watermark {
                 self.attempt_watermark = row.started_at;
             }
-            match self.attempt_rows.binary_search_by(|existing| {
+            self.attempt_version = self.attempt_version.wrapping_add(1);
+            let state = attempt_state(&row);
+            let thread_id = row.thread_id.clone();
+            let start_event_id = row.start_event_id.clone();
+            let previous = match self.attempt_rows.binary_search_by(|existing| {
                 (existing.started_at, existing.id.as_str()).cmp(&(row.started_at, row.id.as_str()))
             }) {
-                Ok(index) => self.attempt_rows[index] = row,
-                Err(index) => self.attempt_rows.insert(index, row),
+                Ok(index) => Some(std::mem::replace(&mut self.attempt_rows[index], row)),
+                Err(index) => {
+                    self.attempt_rows.insert(index, row);
+                    None
+                }
+            };
+            if let Some(previous) = &previous
+                && let Some(states) = self.attempt_states.get_mut(&previous.thread_id)
+                && (previous.thread_id != thread_id || previous.start_event_id != start_event_id)
+            {
+                states.remove(&previous.start_event_id);
+            }
+            if let Some(states) = self.attempt_states.get_mut(&thread_id) {
+                states.insert(start_event_id, state);
             }
         }
     }
@@ -194,6 +225,39 @@ impl HarnessHistory {
             .filter(|attempt| attempt.thread_id == thread_id)
             .cloned()
             .collect()
+    }
+
+    /// Takes the cached attempt replay states for `thread_id` for one driver step.
+    ///
+    /// The returned map is built from stored attempt rows only when no cache entry exists;
+    /// otherwise it is moved out without cloning and must be returned with
+    /// [`Self::restore_attempt_states`] after the step.
+    pub(super) fn take_attempt_states(&mut self, thread_id: &str) -> HashMap<String, AttemptState> {
+        let states = match self.attempt_states.remove(thread_id) {
+            Some(states) => states,
+            None => {
+                let rows = self.attempts_for_thread(thread_id);
+                attempt_map(&rows)
+            }
+        };
+        self.taken_attempt_versions
+            .insert(thread_id.to_owned(), self.attempt_version);
+        states
+    }
+
+    /// Returns states taken by [`Self::take_attempt_states`] to the cache.
+    ///
+    /// When attempt rows changed while the map was checked out the map is discarded and the
+    /// next take rebuilds it from rows, so callers never observe stale replay state.
+    pub(super) fn restore_attempt_states(
+        &mut self,
+        thread_id: &str,
+        states: HashMap<String, AttemptState>,
+    ) {
+        let version = self.taken_attempt_versions.remove(thread_id);
+        if version == Some(self.attempt_version) {
+            self.attempt_states.insert(thread_id.to_owned(), states);
+        }
     }
 
     /// Whether any cached attempt for `thread_id` is still marked `started`.

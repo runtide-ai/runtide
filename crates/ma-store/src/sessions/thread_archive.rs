@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use super::threads::{compute_frozen_thread_stats, thread_agent_name, thread_terminated_event};
 use super::{
     SessionStatusWrite, SessionThreadRow, StoreError, THREAD_COLUMNS, format_rfc3339,
-    transition_session_status_tx,
+    load_max_event_seq_unscoped, transition_session_status_tx,
 };
 use crate::Store;
 use crate::resource_access::ResourceAccess;
@@ -36,17 +36,7 @@ async fn cancel_thread_execution_tx(
     .bind(thread_id)
     .execute(&mut **tx)
     .await?;
-    sqlx::query(
-        "UPDATE harness_tool_calls \
-         SET state = 'cancelled', updated_at = now() \
-         WHERE workspace_id = $1 AND session_id = $2 AND thread_id = $3 \
-           AND state IN ('pending_confirmation', 'dispatched', 'waiting_custom_result', 'waiting_thread')",
-    )
-    .bind(workspace_id)
-    .bind(session_id)
-    .bind(thread_id)
-    .execute(&mut **tx)
-    .await?;
+    crate::harness::cancel_thread_tool_calls_tx(tx, workspace_id, session_id, &[thread_id]).await?;
     Ok(())
 }
 
@@ -144,12 +134,7 @@ impl Store {
         .await?;
 
         let primary = Self::primary_thread_id(tx, session_id).await?;
-        let mut next_seq: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE session_id = $1",
-        )
-        .bind(session_id)
-        .fetch_one(&mut **tx)
-        .await?;
+        let mut next_seq = load_max_event_seq_unscoped(tx, session_id).await?;
         let ts = format_rfc3339(now);
         let agent_name = thread_agent_name(&thread.agent_snapshot);
         let terminated_ev = thread_terminated_event(thread_id, &agent_name, &ts);

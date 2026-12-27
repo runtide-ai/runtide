@@ -201,51 +201,6 @@ fn render_system(
     system
 }
 
-/// Derives a provider-neutral message history from committed canonical events.
-///
-/// Tool calls without a canonical `agent.tool_result` are an error; recovery must
-/// materialize or close them before a new model request is assembled.
-pub fn derive_model_context(
-    events: &[StoredEvent],
-    snapshot: &Value,
-    thread_id: &str,
-    attempts: &HashMap<String, AttemptState>,
-    route_provider: &str,
-    route_model: &str,
-) -> Result<ModelContext, HarnessError> {
-    derive_model_context_with_mcp(
-        events,
-        snapshot,
-        thread_id,
-        attempts,
-        route_provider,
-        route_model,
-        &BTreeMap::new(),
-    )
-}
-
-/// Derives the next model request after registering discovered MCP tools.
-pub fn derive_model_context_with_mcp(
-    events: &[StoredEvent],
-    snapshot: &Value,
-    thread_id: &str,
-    attempts: &HashMap<String, AttemptState>,
-    route_provider: &str,
-    route_model: &str,
-    discovered_mcp: &BTreeMap<String, Vec<crate::mcp_types::McpDiscoveredTool>>,
-) -> Result<ModelContext, HarnessError> {
-    derive_model_context_with_resources(
-        events,
-        snapshot,
-        thread_id,
-        attempts,
-        route_provider,
-        route_model,
-        discovered_mcp,
-        &[],
-    )
-}
-
 /// Derives the next model request after registering MCP tools and attached
 /// memory store resources.
 #[allow(clippy::too_many_arguments)]
@@ -259,7 +214,7 @@ pub fn derive_model_context_with_resources(
     discovered_mcp: &BTreeMap<String, Vec<crate::mcp_types::McpDiscoveredTool>>,
     memory_stores: &[MemoryStoreResource],
 ) -> Result<ModelContext, HarnessError> {
-    derive_model_context_with_resources_and_checkpoint(
+    derive_model_context_with_mcp_exposure(
         events,
         snapshot,
         thread_id,
@@ -270,72 +225,7 @@ pub fn derive_model_context_with_resources(
         memory_stores,
         &[],
         None,
-    )
-}
-
-/// Derives the next model request using explicit resources and checkpoint override.
-///
-/// When `checkpoint` is `None`, the newest `agent.thread_context_compacted` event in
-/// `events` defines the projection boundary. Summarized events stay stored and immutable;
-/// projection begins after `checkpoint.boundary_seq` with the summary prepended.
-#[allow(clippy::too_many_arguments)]
-pub fn derive_model_context_with_resources_and_checkpoint(
-    events: &[StoredEvent],
-    snapshot: &Value,
-    thread_id: &str,
-    attempts: &HashMap<String, AttemptState>,
-    route_provider: &str,
-    route_model: &str,
-    discovered_mcp: &BTreeMap<String, Vec<crate::mcp_types::McpDiscoveredTool>>,
-    memory_stores: &[MemoryStoreResource],
-    skills: &[SkillResource],
-    checkpoint: Option<&CompactionCheckpoint>,
-) -> Result<ModelContext, HarnessError> {
-    derive_model_context_with_resources_checkpoint_and_media(
-        events,
-        snapshot,
-        thread_id,
-        attempts,
-        route_provider,
-        route_model,
-        discovered_mcp,
-        memory_stores,
-        skills,
-        checkpoint,
         &HashMap::new(),
-    )
-}
-
-/// Derives the next model request with workspace-scoped resolved file media.
-///
-/// Keeps the eager legacy catalog and no deferred summary by default; use
-/// [`derive_model_context_with_mcp_exposure`] to apply a frozen exposure plan.
-#[allow(clippy::too_many_arguments)]
-pub fn derive_model_context_with_resources_checkpoint_and_media(
-    events: &[StoredEvent],
-    snapshot: &Value,
-    thread_id: &str,
-    attempts: &HashMap<String, AttemptState>,
-    route_provider: &str,
-    route_model: &str,
-    discovered_mcp: &BTreeMap<String, Vec<crate::mcp_types::McpDiscoveredTool>>,
-    memory_stores: &[MemoryStoreResource],
-    skills: &[SkillResource],
-    checkpoint: Option<&CompactionCheckpoint>,
-    resolved_files: &HashMap<String, ResolvedMediaFile>,
-) -> Result<ModelContext, HarnessError> {
-    derive_model_context_with_mcp_exposure(
-        events,
-        snapshot,
-        thread_id,
-        attempts,
-        route_provider,
-        route_model,
-        discovered_mcp,
-        memory_stores,
-        skills,
-        checkpoint,
-        resolved_files,
         &McpExposurePlan::default(),
     )
 }
@@ -437,7 +327,8 @@ pub fn derive_model_context_with_mcp_exposure(
             "agent.thread_message_received" => {
                 // Only child threads receive delegated prompts (from_agent_name is omitted when
                 // the sender is the primary thread); primary-thread received messages are
-                // excluded because the matching delegate_to_agent tool_result carries the output.
+                // excluded because the matching send_to_agent / spawn_inline_agent tool_result
+                // carries the output.
                 if event.data.get("from_agent_name").is_none() {
                     let content = user_content(event.data.get("content"), resolved_files);
                     if !content.is_empty() {

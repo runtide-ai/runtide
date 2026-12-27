@@ -276,10 +276,7 @@ async fn coordinator_delegates_concurrently_with_thread_order_projection_and_usa
         "Coordinator",
         "SYS_COORD",
         json!([]),
-        Some(json!({
-            "type": "coordinator",
-            "agents": [researcher, reviewer]
-        })),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [researcher, reviewer]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let env_id = create_environment(&router, &admin_key).await;
@@ -315,12 +312,12 @@ async fn coordinator_delegates_concurrently_with_thread_order_projection_and_usa
                 MultiReply::Tools(vec![
                     (
                         "call_1".to_owned(),
-                        "delegate_to_agent".to_owned(),
+                        "send_to_agent".to_owned(),
                         json!({"agent_id": researcher, "message": "check facts"}),
                     ),
                     (
                         "call_2".to_owned(),
-                        "delegate_to_agent".to_owned(),
+                        "send_to_agent".to_owned(),
                         json!({"agent_id": reviewer, "message": "check style"}),
                     ),
                 ]),
@@ -411,7 +408,8 @@ async fn coordinator_delegates_concurrently_with_thread_order_projection_and_usa
         .iter()
         .find(|ev| ev["type"] == "session.thread_created" && ev["session_thread_id"] == child1_id)
         .expect("thread_created");
-    assert_eq!(created.as_object().unwrap().len(), 5);
+    assert_eq!(created.as_object().unwrap().len(), 6);
+    assert!(created["workflow_run_id"].is_null());
     assert!(created.get("parent_thread_id").is_none());
 
     // Child agent.message is hidden from primary stream; primary sees thread_message_received
@@ -490,7 +488,7 @@ async fn mixed_call_turn_and_child_always_ask_bash_route_without_session_thread_
             "description": "Ask user",
             "input_schema": {"type": "object"}
         }]),
-        Some(json!({"type": "coordinator", "agents": [worker_sub]})),
+        Some(json!({"type": "multiagent_20261001", "subagents": {"type": "enabled", "predefined_agents": [worker_sub]}, "workflows": {"type": "disabled"}})),
     )
     .await;
     let env_id = create_environment(&router, &admin_key).await;
@@ -518,7 +516,7 @@ async fn mixed_call_turn_and_child_always_ask_bash_route_without_session_thread_
                 MultiReply::Tools(vec![
                     (
                         "del_1".to_owned(),
-                        "delegate_to_agent".to_owned(),
+                        "send_to_agent".to_owned(),
                         json!({"agent_id": worker_sub, "message": "run bash"}),
                     ),
                     ("cust_1".to_owned(), "human_check".to_owned(), json!({})),

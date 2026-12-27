@@ -12,7 +12,8 @@ use tokio::sync::watch;
 
 use super::super::contract::ToolExecution;
 use super::super::shell::{
-    ShellChunk, ShellExitFuture, ShellKiller, ShellOutput, ShellProcess, ShellSpawned, ShellSpawner,
+    RuntimeShellKiller, ShellChunk, ShellExitFuture, ShellKillRuntime, ShellOutput, ShellProcess,
+    ShellSpawned, ShellSpawner, kill_failed_shell_exec,
 };
 use super::KubernetesPodSandbox;
 use super::POD_WORKDIR;
@@ -31,46 +32,11 @@ impl KubernetesPodSandbox {
     }
 }
 
-struct PodShellKiller {
-    runtime: Arc<dyn PodRuntime>,
-    pod: String,
-    pid_file: String,
-    timeout: Duration,
-}
-
 #[async_trait]
-impl ShellKiller for PodShellKiller {
-    async fn kill(&self) {
-        let _ = tokio::time::timeout(
-            self.timeout,
-            self.runtime
-                .kill_exec(&self.pod, &self.pid_file, self.timeout),
-        )
-        .await;
+impl ShellKillRuntime for dyn PodRuntime {
+    async fn kill_exec(&self, target: &str, pid_file: &str, timeout: Duration) {
+        let _ = PodRuntime::kill_exec(self, target, pid_file, timeout).await;
     }
-
-    fn kill_now(&self) {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-        let runtime = Arc::clone(&self.runtime);
-        let pod = self.pod.clone();
-        let pid_file = self.pid_file.clone();
-        let timeout = self.timeout;
-        handle.spawn(async move {
-            let _ =
-                tokio::time::timeout(timeout, runtime.kill_exec(&pod, &pid_file, timeout)).await;
-        });
-    }
-}
-
-async fn kill_failed_pod_exec(
-    runtime: &Arc<dyn PodRuntime>,
-    pod: &str,
-    pid_file: &str,
-    timeout: Duration,
-) {
-    let _ = tokio::time::timeout(timeout, runtime.kill_exec(pod, pid_file, timeout)).await;
 }
 
 #[async_trait]
@@ -91,7 +57,7 @@ impl ShellSpawner for KubernetesPodSandbox {
         let process = match runtime.start_exec(&exec_spec).await {
             Ok(process) => process,
             Err(error) => {
-                kill_failed_pod_exec(&runtime, &name, &pid_file, cleanup_timeout).await;
+                kill_failed_shell_exec(&runtime, &name, &pid_file, cleanup_timeout).await;
                 self.manager.mark_broken(&name).await;
                 self.clear_pod_if(&name);
                 return Err(format!("sandbox exec failed: {error}"));
@@ -103,7 +69,7 @@ impl ShellSpawner for KubernetesPodSandbox {
             stdin,
         } = process;
         let Some(stdin) = stdin else {
-            kill_failed_pod_exec(&runtime, &name, &pid_file, cleanup_timeout).await;
+            kill_failed_shell_exec(&runtime, &name, &pid_file, cleanup_timeout).await;
             self.manager.mark_broken(&name).await;
             self.clear_pod_if(&name);
             return Err("sandbox exec did not attach stdin".to_owned());
@@ -120,12 +86,12 @@ impl ShellSpawner for KubernetesPodSandbox {
                 .map(|code| i32::try_from(code).unwrap_or(-1))
                 .map_err(|error| error.to_string())
         });
-        let killer = Arc::new(PodShellKiller {
+        let killer = Arc::new(RuntimeShellKiller::new(
             runtime,
-            pod: name,
+            name,
             pid_file,
-            timeout: cleanup_timeout,
-        });
+            cleanup_timeout,
+        ));
         Ok(ShellSpawned {
             process: ShellProcess {
                 stdin,

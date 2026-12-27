@@ -218,13 +218,23 @@ pub(super) async fn wait_for_true(receiver: &mut watch::Receiver<bool>) {
     }
 }
 
-pub(super) async fn sleep_or_stop(shutdown: &watch::Receiver<bool>, duration: Duration) {
-    let mut stop_wait = shutdown.clone();
+/// Sleeps for `duration`, returning early once `stop` holds `true`.
+///
+/// The returned flag reports whether the sleep was cut short by the stop signal.
+pub(super) async fn sleep_or_cancel(stop: &watch::Receiver<bool>, duration: Duration) -> bool {
+    if *stop.borrow() {
+        return true;
+    }
+    let mut stop_wait = stop.clone();
     tokio::select! {
         biased;
-        () = wait_for_true(&mut stop_wait) => {}
-        () = tokio::time::sleep(duration) => {}
+        () = wait_for_true(&mut stop_wait) => true,
+        () = tokio::time::sleep(duration) => false,
     }
+}
+
+pub(super) async fn sleep_or_stop(shutdown: &watch::Receiver<bool>, duration: Duration) {
+    let _ = sleep_or_cancel(shutdown, duration).await;
 }
 
 fn spawn_idle_reaper(

@@ -20,7 +20,8 @@ use crate::Store;
 use crate::attribution::ResourceAttribution;
 use crate::authorization::{ResourceTarget, push_access_scope};
 use crate::kms::Kms;
-use crate::resource_access::{PointAuth, ResourceAccess, authorize_point_tx};
+use crate::resource_access::ResourceAccess;
+use crate::resource_access::resource_authorization::{PointAuth, authorize_point_tx};
 use crate::resource_audit::{append_list_audit, append_point_allow_audit};
 use crate::resource_gate::resource_access_exists;
 

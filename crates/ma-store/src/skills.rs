@@ -8,6 +8,11 @@ use time::OffsetDateTime;
 use crate::attribution::ResourceAttribution;
 use crate::{Store, StoreError};
 
+const SKILL_COLUMNS: &str =
+    "id, workspace_id, display_title, source, latest_version, created_at, updated_at";
+const SKILL_VERSION_COLUMNS: &str = "id, workspace_id, skill_id, version, name, description, \
+    directory, bundle_key, size_bytes, content_sha256, created_at";
+
 async fn fetch_skill_version(
     conn: &mut PgConnection,
     workspace_id: &str,
@@ -42,12 +47,11 @@ async fn fetch_skill_version(
     } else {
         version.to_owned()
     };
-    sqlx::query_as::<_, SkillVersionRow>(
-        "SELECT id, workspace_id, skill_id, version, name, description, directory, \
-                bundle_key, size_bytes, content_sha256, created_at \
+    sqlx::query_as::<_, SkillVersionRow>(&format!(
+        "SELECT {SKILL_VERSION_COLUMNS} \
          FROM skill_versions \
-         WHERE workspace_id = $1 AND skill_id = $2 AND (version = $3 OR id = $3)",
-    )
+         WHERE workspace_id = $1 AND skill_id = $2 AND (version = $3 OR id = $3)"
+    ))
     .bind(workspace_id)
     .bind(skill_id)
     .bind(&resolved)
@@ -121,28 +125,26 @@ impl Store {
     ) -> Result<(SkillRow, SkillVersionRow), StoreError> {
         let attribution = actor.into();
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        let skill = sqlx::query_as::<_, SkillRow>(
+        let skill = sqlx::query_as::<_, SkillRow>(&format!(
             "INSERT INTO skills \
              (id, workspace_id, display_title, source, latest_version, next_version, \
               created_by_principal_id) \
              VALUES ($1, $2, $3, 'custom', '1', 1, $4) \
-             RETURNING id, workspace_id, display_title, source, latest_version, \
-                       created_at, updated_at",
-        )
+             RETURNING {SKILL_COLUMNS}"
+        ))
         .bind(id)
         .bind(workspace_id)
         .bind(display_title)
         .bind(attribution.created_by_principal_id())
         .fetch_one(&mut *tx)
         .await?;
-        let version = sqlx::query_as::<_, SkillVersionRow>(
+        let version = sqlx::query_as::<_, SkillVersionRow>(&format!(
             "INSERT INTO skill_versions \
              (id, workspace_id, skill_id, version, name, description, directory, \
               bundle_key, size_bytes, content_sha256) \
              VALUES ($1, $2, $3, '1', $4, $5, $6, $7, $8, $9) \
-             RETURNING id, workspace_id, skill_id, version, name, description, directory, \
-                       bundle_key, size_bytes, content_sha256, created_at",
-        )
+             RETURNING {SKILL_VERSION_COLUMNS}"
+        ))
         .bind(version_id)
         .bind(workspace_id)
         .bind(id)
@@ -172,11 +174,9 @@ impl Store {
     /// Fetches a skill.
     pub async fn get_skill(&self, workspace_id: &str, id: &str) -> Result<SkillRow, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        sqlx::query_as::<_, SkillRow>(
-            "SELECT id, workspace_id, display_title, source, latest_version, \
-                    created_at, updated_at \
-             FROM skills WHERE workspace_id = $1 AND id = $2",
-        )
+        sqlx::query_as::<_, SkillRow>(&format!(
+            "SELECT {SKILL_COLUMNS} FROM skills WHERE workspace_id = $1 AND id = $2"
+        ))
         .bind(workspace_id)
         .bind(id)
         .fetch_optional(&mut *conn)
@@ -192,13 +192,12 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<SkillRow>, StoreError> {
         let mut conn = self.scoped_conn(workspace_id).await?;
-        sqlx::query_as::<_, SkillRow>(
-            "SELECT id, workspace_id, display_title, source, latest_version, \
-                    created_at, updated_at \
+        sqlx::query_as::<_, SkillRow>(&format!(
+            "SELECT {SKILL_COLUMNS} \
              FROM skills \
              WHERE workspace_id = $1 AND ($2::text IS NULL OR id > $2) \
-             ORDER BY id ASC LIMIT $3",
-        )
+             ORDER BY id ASC LIMIT $3"
+        ))
         .bind(workspace_id)
         .bind(after_id)
         .bind(limit)
@@ -277,14 +276,13 @@ impl Store {
         .await?;
         let next = current_next.ok_or(StoreError::NotFound)? + 1;
         let version = next.to_string();
-        let row = sqlx::query_as::<_, SkillVersionRow>(
+        let row = sqlx::query_as::<_, SkillVersionRow>(&format!(
             "INSERT INTO skill_versions \
              (id, workspace_id, skill_id, version, name, description, directory, \
               bundle_key, size_bytes, content_sha256) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-             RETURNING id, workspace_id, skill_id, version, name, description, directory, \
-                       bundle_key, size_bytes, content_sha256, created_at",
-        )
+             RETURNING {SKILL_VERSION_COLUMNS}"
+        ))
         .bind(version_id)
         .bind(workspace_id)
         .bind(skill_id)
@@ -332,14 +330,13 @@ impl Store {
     ) -> Result<Vec<SkillVersionRow>, StoreError> {
         let _ = self.get_skill(workspace_id, skill_id).await?;
         let mut conn = self.scoped_conn(workspace_id).await?;
-        sqlx::query_as::<_, SkillVersionRow>(
-            "SELECT id, workspace_id, skill_id, version, name, description, directory, \
-                    bundle_key, size_bytes, content_sha256, created_at \
+        sqlx::query_as::<_, SkillVersionRow>(&format!(
+            "SELECT {SKILL_VERSION_COLUMNS} \
              FROM skill_versions \
              WHERE workspace_id = $1 AND skill_id = $2 \
                AND ($3::text IS NULL OR id > $3) \
-             ORDER BY id ASC LIMIT $4",
-        )
+             ORDER BY id ASC LIMIT $4"
+        ))
         .bind(workspace_id)
         .bind(skill_id)
         .bind(after_id)

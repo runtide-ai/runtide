@@ -281,3 +281,21 @@ fn build_store_config_uses_scale_safe_defaults() {
         Duration::from_millis(ma_store::DEFAULT_MAX_LIFETIME_MS)
     );
 }
+
+#[test]
+fn build_store_config_applies_independent_background_pool_limit() {
+    let mut config = test_config(16, 4, 5_000);
+    assert_eq!(
+        build_store_config(&config, StoreRole::Background).max_connections,
+        16
+    );
+    config.database.background_max_connections = Some(48);
+    assert_eq!(
+        build_store_config(&config, StoreRole::App).max_connections,
+        16
+    );
+    assert_eq!(
+        build_store_config(&config, StoreRole::Background).max_connections,
+        48
+    );
+}

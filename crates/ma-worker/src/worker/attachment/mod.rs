@@ -65,6 +65,18 @@ pub(crate) enum AttachmentState {
     Cleaned,
 }
 
+impl AttachmentState {
+    /// True once the attachment has left active attachment: stopping, in cleanup (failed or
+    /// retrying), or cleaned. Managers ignore provider reaper reports for these states and
+    /// refuse transitions back into capacity-consuming states.
+    pub(crate) fn is_terminating(self) -> bool {
+        matches!(
+            self,
+            Self::Stopping | Self::CleanupFailed | Self::CleanupRetry | Self::Cleaned
+        )
+    }
+}
+
 /// Why an attachment left active execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StopReason {

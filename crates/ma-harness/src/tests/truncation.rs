@@ -169,7 +169,7 @@ fn projection_truncates_oversized_tool_results_without_mutating_events() {
             json!({"type": "agent.tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": original}], "is_error": false}),
         ),
     ];
-    let context = crate::context::derive_model_context(
+    let context = super::context_helpers::derive_model_context(
         &events,
         &json!({"system": "", "tools": [{"type": "agent_toolset_20260401"}]}),
         "thread",
@@ -247,7 +247,7 @@ fn projection_truncates_oversized_mcp_results() {
             input_schema: json!({"type": "object"}),
         }],
     );
-    let context = crate::context::derive_model_context_with_mcp(
+    let context = super::context_helpers::derive_model_context_with_mcp(
         &events,
         &json!({"system": "", "tools": [{"type": "mcp_toolset", "mcp_server_name": "docs"}]}),
         "thread",

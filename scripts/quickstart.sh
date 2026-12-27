@@ -3,9 +3,9 @@
 #
 # One-command local stack for Runtide:
 #   postgres + local blob storage + migrations + ma-server + workspace bootstrap +
-#   self-hosted environment/key + local ma-worker.
+#   self-hosted environment + ma-worker-launcher (auto-launches a local ma-worker).
 #
-# Requires Docker with Compose v2 and curl. Development profile only.
+# Requires Docker with Compose v2, curl, and python3. Development profile only.
 
 set -euo pipefail
 
@@ -38,6 +38,9 @@ docker compose --profile app up -d --build --wait postgres
 
 echo "quickstart: applying database migrations"
 docker compose --profile app run --rm --no-deps migrate >/dev/null
+
+echo "quickstart: initializing launcher credential"
+docker compose --profile app run --rm --no-deps launcher-credential-init >/dev/null
 
 echo "quickstart: bootstrapping workspace '$workspace_name'"
 bootstrap_output=$(docker compose --profile app run --rm --no-deps server \
@@ -74,14 +77,35 @@ environment_json=$(curl -fsS -X POST "$base_url/v1/environments" \
   -d "{\"name\":\"${workspace_name}-environment\",\"config\":{\"type\":\"self_hosted\"}}")
 environment_id=$(printf '%s' "$environment_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 
-env_key_json=$(curl -fsS -X POST "$base_url/v1/runtide/admin/environments/${environment_id}/keys" \
-  "${common_headers[@]}" -d '{}')
-environment_key=$(printf '%s' "$env_key_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["key"])')
+echo "quickstart: starting ma-worker-launcher and requesting auto worker"
+docker compose --profile app --profile worker up -d --build launcher
+launch_key="quickstart-worker-launch-$(python3 -c 'import uuid; print(uuid.uuid4())')"
+curl -fsS -X PUT "$base_url/v1/runtide/environments/${environment_id}/worker-desired-state" \
+  "${common_headers[@]}" \
+  -H "Idempotency-Key: $launch_key" \
+  -d '{"desired_state":"running"}' >/dev/null
 
-echo "quickstart: starting local ma-worker"
-MA_WORKER_ENVIRONMENT_ID="$environment_id" \
-MA_WORKER_ENVIRONMENT_KEY="$environment_key" \
-  docker compose --profile app --profile worker up -d --build worker
+launch_state=""
+for _ in $(seq 1 120); do
+  status_json=$(curl -fsS "$base_url/v1/runtide/environments/${environment_id}/worker-status" \
+    "${common_headers[@]}")
+  launch_state=$(printf '%s' "$status_json" | python3 -c 'import json,sys; data=json.load(sys.stdin); launch=data.get("launch") or {}; print(launch.get("state") or "")')
+  if [ "$launch_state" = "online" ]; then
+    break
+  fi
+  if [ "$launch_state" = "failed" ]; then
+    echo "quickstart: worker launch failed" >&2
+    printf '%s\n' "$status_json" >&2
+    docker compose --profile app --profile worker logs launcher >&2 || true
+    exit 1
+  fi
+  sleep 0.5
+done
+if [ "$launch_state" != "online" ]; then
+  echo "quickstart: worker did not reach online within 60s (last state: ${launch_state:-none})" >&2
+  docker compose --profile app --profile worker logs launcher >&2 || true
+  exit 1
+fi
 
 cat <<EOF
 
@@ -90,12 +114,13 @@ Runtide quickstart is running.
   Base URL:        $base_url
   Workspace key:   $api_key
   Environment id:  $environment_id
-  Environment key: (issued; passed to the local worker container)
+  Worker launcher: running (auto-launched worker online)
 
 Try it:
 
   export RUNTIDE_BASE_URL=$base_url
   export RUNTIDE_API_KEY=$api_key
+  export RUNTIDE_ENVIRONMENT_ID=$environment_id
   python3 examples/starter-kits/python/hello_session.py
 
   # or inspect the health endpoints
@@ -107,7 +132,11 @@ Stop the stack with:
   docker compose --profile app --profile worker down
 
 Notes:
-  - The local worker uses MA_SANDBOX_PROVIDER=local and is development-only.
+  - Worker auto-launch is enabled by default in this Compose quickstart
+    (MA_WORKER_LAUNCH_ENABLED=true). The launcher starts a local ma-worker with
+    MA_SANDBOX_PROVIDER=local; this is development-only.
+  - For a manually started one-environment worker, use the optional
+    worker-direct profile instead.
   - Model turns require MA_ANTHROPIC_API_KEY (and optionally
     MA_ANTHROPIC_BASE_URL) to be set before running this script; no mock model
     provider is started, so turns fail until a provider is configured.

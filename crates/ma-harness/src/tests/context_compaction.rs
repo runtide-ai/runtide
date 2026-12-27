@@ -10,12 +10,13 @@ use serde_json::{Value, json};
 use super::compaction::{
     checkpoint_event, is_summary_message, project, rendered, snapshot, turn_at, user_event,
 };
+use super::context_helpers::{
+    derive_model_context, derive_model_context_with_resources_and_checkpoint,
+};
 use super::event;
 use crate::StoredEvent;
 use crate::compaction::{is_complete_turn_boundary, latest_safe_boundary, serialize_transcript};
-use crate::context::{
-    CompactionCheckpoint, derive_model_context, derive_model_context_with_resources_and_checkpoint,
-};
+use crate::context::CompactionCheckpoint;
 use crate::outcome::outcome_feedback_text;
 use crate::stored_event;
 

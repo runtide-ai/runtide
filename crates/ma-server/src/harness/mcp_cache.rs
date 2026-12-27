@@ -7,8 +7,8 @@ use std::fmt;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use ma_domain::sha256_hex;
 use ma_harness::mcp::{McpDiscoveredTool, McpDiscoveryLimits};
-use sha2::{Digest, Sha256};
 use url::Url;
 
 /// Default discovery-cache TTL in seconds (`0` disables caching).
@@ -139,7 +139,7 @@ impl fmt::Debug for DiscoveryCacheKey {
 }
 
 fn token_fingerprint(token: &str) -> String {
-    hex::encode(Sha256::digest(token.as_bytes()))
+    sha256_hex(token)
 }
 
 struct CacheEntry {

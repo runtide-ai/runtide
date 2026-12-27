@@ -2,6 +2,7 @@
 
 //! Shared row locking, launch terminalization, and desired-row writes.
 
+use ma_domain::worker_launch::{StopDecision, stop_decision};
 use ma_domain::{ErrorCode, LaunchTerminalReason, WorkerDesiredState, WorkerLaunchState};
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
@@ -41,7 +42,9 @@ pub(crate) async fn stop_or_supersede_launch_tx(
     now: OffsetDateTime,
 ) -> Result<RawWorkerLaunchRow, StoreError> {
     let state = parse_launch_state(row)?;
-    if state.is_terminal() {
+    let StopDecision::Stop { cleanup_required } =
+        stop_decision(state, row.worker_id.as_deref(), row.provider_ref.as_deref())
+    else {
         if keep_current {
             return Ok(row.clone());
         }
@@ -57,11 +60,11 @@ pub(crate) async fn stop_or_supersede_launch_tx(
             .fetch_one(&mut **tx)
             .await
             .map_err(Into::into);
-    }
+    };
     let sql = format!(
         "UPDATE environment_worker_launches \
          SET state = 'stopped', terminal_reason = $3, finished_at = $4, \
-             cleanup_required = (worker_id IS NOT NULL OR provider_ref IS NOT NULL), \
+             cleanup_required = $6, \
              lease_owner = NULL, lease_token_hash = NULL, lease_expires_at = NULL, \
              next_attempt_at = NULL, is_current = $5, updated_at = $4 \
          WHERE id = $1 AND workspace_id = $2 RETURNING {LAUNCH_COLUMNS}"
@@ -72,6 +75,7 @@ pub(crate) async fn stop_or_supersede_launch_tx(
         .bind(reason.as_str())
         .bind(now)
         .bind(keep_current)
+        .bind(cleanup_required)
         .fetch_one(&mut **tx)
         .await
         .map_err(Into::into)

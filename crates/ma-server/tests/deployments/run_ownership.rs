@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::*;
-use common::{TestContext, create_human_member};
+use common::{Auth, TestContext, create_human_member};
 use ma_api::ids::{IdPrefix, new_id};
 use ma_domain::authorization::IsolationProfile;
 use ma_domain::identity::Role;
@@ -54,7 +54,7 @@ async fn run_sessions_inherit_the_deployment_owner() {
     let deployment_id = created["id"].as_str().expect("deployment id").to_owned();
     let deployment_owner = deployment_attribution(&server, &deployment_id).await;
 
-    let (status, run) = send(
+    let (status, run) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/run"),
@@ -70,7 +70,7 @@ async fn run_sessions_inherit_the_deployment_owner() {
         "a manual run session belongs to the deployment owner"
     );
     // The run still carries the deployment snapshot it was configured with.
-    let (status, session) = send(
+    let (status, session) = srv_key_send(
         &server,
         "GET",
         &format!("/v1/sessions/{session_id}"),
@@ -107,7 +107,7 @@ async fn run_sessions_inherit_the_deployment_owner() {
     .expect("scheduler tick");
     assert_eq!(summary.fired, 1, "{summary:?}");
     assert_eq!(summary.failed, 0, "{summary:?}");
-    let runs = send(
+    let runs = srv_key_send(
         &server,
         "GET",
         &format!("/v1/deployment_runs?deployment_id={scheduled_id}&limit=10"),
@@ -151,7 +151,8 @@ async fn issue_member_key(context: &TestContext, label: &str, role: Role) -> (St
         .authenticate_api_key(&context.admin_key)
         .await
         .expect("authenticate admin key")
-        .expect("admin context");
+        .expect("admin context")
+        .context;
     let authority = ActorAuthority::from_context(&auth);
     let key = context
         .store
@@ -309,7 +310,7 @@ async fn owner_null_deployment_runs_stay_owner_null() {
         (None, None, None)
     );
 
-    let (status, run) = send(
+    let (status, run) = srv_key_send(
         &server,
         "POST",
         &format!("/v1/deployments/{deployment_id}/run"),

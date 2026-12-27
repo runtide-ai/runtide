@@ -15,8 +15,11 @@ use ma_store::work::SessionTokenAuth;
 use time::OffsetDateTime;
 
 use crate::error::store_error;
-use crate::state::AppState;
+use crate::{authz::AuthenticatedRequest, state::AppState};
 
+use super::api_path::ApiPath;
+pub(super) use super::workspace_key::authenticate_workspace_key;
+use super::workspace_key::{authenticate_workspace_key_record, verify_workspace_header};
 use super::{human_auth::authenticate_oidc, oidc::OidcVerifier};
 
 const ADMIN_PREFIX: &str = "/v1/runtide/admin";
@@ -27,9 +30,8 @@ pub(super) fn is_admin_path(path: &str) -> bool {
 }
 
 /// Returns the resource id for the worker-only Git credential route.
-pub(super) fn worker_git_credential_resource(path: &str) -> Option<&str> {
-    let segments = api_segments(path);
-    match segments.as_slice() {
+pub(super) fn worker_git_credential_resource<'a>(api: &ApiPath<'a>) -> Option<&'a str> {
+    match api.segments() {
         [
             "runtide",
             "session-resources",
@@ -40,16 +42,17 @@ pub(super) fn worker_git_credential_resource(path: &str) -> Option<&str> {
     }
 }
 
+fn invalid_idempotency_key() -> ApiError {
+    ApiError::InvalidRequest(format!(
+        "Idempotency-Key must be 1-{MAX_IDEMPOTENCY_KEY_BYTES} characters from A-Z, a-z, 0-9, and -._~:"
+    ))
+}
+
 pub(super) fn parse_idempotency_key(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     let Some(value) = headers.get("idempotency-key") else {
         return Ok(None);
     };
-    let message = format!(
-        "Idempotency-Key must be 1-{MAX_IDEMPOTENCY_KEY_BYTES} characters from A-Z, a-z, 0-9, and -._~:"
-    );
-    let text = value
-        .to_str()
-        .map_err(|_| ApiError::InvalidRequest(message.clone()))?;
+    let text = value.to_str().map_err(|_| invalid_idempotency_key())?;
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -59,7 +62,7 @@ pub(super) fn parse_idempotency_key(headers: &HeaderMap) -> Result<Option<String
             byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b':')
         })
     {
-        return Err(ApiError::InvalidRequest(message));
+        return Err(invalid_idempotency_key());
     }
     Ok(Some(trimmed.to_owned()))
 }
@@ -75,10 +78,10 @@ fn admin_route_permission(segments: &[&str]) -> Permission {
 
 pub(super) fn authorize_idempotent_write(
     context: &AuthContext,
-    path: &str,
+    api: &ApiPath<'_>,
 ) -> Result<(), ApiError> {
-    if is_admin_path(path) {
-        let permission = admin_route_permission(&api_segments(path));
+    if is_admin_path(api.path()) {
+        let permission = admin_route_permission(api.segments());
         if context.has_scope(Scope::WorkspaceAdmin) && context.allows(permission) {
             return Ok(());
         }
@@ -89,7 +92,7 @@ pub(super) fn authorize_idempotent_write(
     if context.has_scope(Scope::WorkspaceWrite) && context.allows(Permission::ResourceWrite) {
         return Ok(());
     }
-    if context.has_scope(Scope::EnvironmentWork) && work_access(path).is_some() {
+    if context.has_scope(Scope::EnvironmentWork) && work_access(api).is_some() {
         return Ok(());
     }
     if matches!(context.principal, ma_domain::Principal::SessionClaim { .. })
@@ -103,19 +106,19 @@ pub(super) fn authorize_idempotent_write(
 }
 
 /// Enforces role-based permissions for admin and workspace route families.
-pub(crate) fn authorize_rbac(
+pub(super) fn authorize_rbac(
     context: &AuthContext,
     method: &str,
-    path: &str,
+    api: &ApiPath<'_>,
 ) -> Result<(), ApiError> {
-    let segments = api_segments(path);
+    let segments = api.segments();
     if segments.first() == Some(&"runtide") && segments.get(1) == Some(&"admin") {
         if !context.has_scope(Scope::WorkspaceAdmin) {
             return Err(ApiError::Permission(
                 "credential lacks workspace admin scope".to_owned(),
             ));
         }
-        let permission = admin_route_permission(&segments);
+        let permission = admin_route_permission(segments);
         if !context.allows(permission) {
             return Err(ApiError::Permission(
                 "credential role does not allow this admin operation".to_owned(),
@@ -172,9 +175,8 @@ pub(super) async fn audit_admin_failure(
     }
 }
 
-pub(super) fn validate_headers(headers: &HeaderMap, path: &str) -> Result<(), ApiError> {
-    let is_admin = path.starts_with(ADMIN_PREFIX) || path.starts_with("/runtide/admin");
-    if is_admin || worker_git_credential_resource(path).is_some() {
+pub(super) fn validate_headers(headers: &HeaderMap, api: &ApiPath<'_>) -> Result<(), ApiError> {
+    if is_admin_path(api.path()) || worker_git_credential_resource(api).is_some() {
         return Ok(());
     }
     let beta_values: Vec<&str> = headers
@@ -187,7 +189,7 @@ pub(super) fn validate_headers(headers: &HeaderMap, path: &str) -> Result<(), Ap
             .iter()
             .any(|beta| beta.split(',').any(|part| part.trim() == expected))
     };
-    let route_path = path.strip_prefix("/v1").unwrap_or(path);
+    let route_path = api.path().strip_prefix("/v1").unwrap_or(api.path());
     let tunnel_path = route_path == "/tunnels" || route_path.starts_with("/tunnels/");
     let dream_path = route_path == "/dreams" || route_path.starts_with("/dreams/");
     let profile_path = route_path == "/user_profiles" || route_path.starts_with("/user_profiles/");
@@ -265,34 +267,6 @@ pub(super) fn presented_key(headers: &HeaderMap) -> Option<PresentedKey> {
         })
 }
 
-fn verify_workspace_header(headers: &HeaderMap, workspace_id: &str) -> Result<(), ApiError> {
-    if let Some(header) = headers.get("anthropic-workspace-id") {
-        let requested = header.to_str().unwrap_or("");
-        if requested != workspace_id {
-            return Err(ApiError::NotFound("workspace not found".to_owned()));
-        }
-    }
-    Ok(())
-}
-
-pub(super) async fn authenticate_workspace_key(
-    state: &AppState,
-    headers: &HeaderMap,
-    presented: &str,
-) -> Result<AuthContext, ApiError> {
-    if !presented.starts_with("ma_key_") {
-        return Err(ApiError::Authentication("invalid API key".to_owned()));
-    }
-    let context = state
-        .store
-        .authenticate_api_key(presented)
-        .await
-        .map_err(store_error)?
-        .ok_or_else(|| ApiError::Authentication("invalid API key".to_owned()))?;
-    verify_workspace_header(headers, context.workspace_id.as_str())?;
-    Ok(context)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkAccess {
     WorkspaceItem,
@@ -300,16 +274,8 @@ enum WorkAccess {
     EnvServiceOrSession,
 }
 
-pub(super) fn api_segments(path: &str) -> Vec<&str> {
-    let mut segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-    if segments.first() == Some(&"v1") {
-        segments.remove(0);
-    }
-    segments
-}
-
-fn work_access(path: &str) -> Option<(&str, WorkAccess)> {
-    let segments = api_segments(path);
+fn work_access<'a>(api: &ApiPath<'a>) -> Option<(&'a str, WorkAccess)> {
+    let segments = api.segments();
     if segments.len() < 3 || segments[0] != "environments" || segments[2] != "work" {
         return None;
     }
@@ -323,8 +289,8 @@ fn work_access(path: &str) -> Option<(&str, WorkAccess)> {
     Some((segments[1], access))
 }
 
-fn work_id_from_path(path: &str) -> Option<&str> {
-    let segments = api_segments(path);
+fn work_id_from_path<'a>(api: &ApiPath<'a>) -> Option<&'a str> {
+    let segments = api.segments();
     if segments.len() >= 4 && segments[0] == "environments" && segments[2] == "work" {
         Some(segments[3])
     } else {
@@ -332,17 +298,17 @@ fn work_id_from_path(path: &str) -> Option<&str> {
     }
 }
 
-fn is_heartbeat_path(path: &str) -> bool {
-    api_segments(path).last() == Some(&"heartbeat")
+fn is_heartbeat_path(api: &ApiPath<'_>) -> bool {
+    api.last_segment() == Some("heartbeat")
 }
 
-pub(super) fn is_secret_issuance_path(path: &str, method: &str) -> bool {
+pub(super) fn is_secret_issuance_path(api: &ApiPath<'_>, method: &str) -> bool {
     if method != "POST" {
         return false;
     }
-    let segments = api_segments(path);
+    let segments = api.segments();
     matches!(
-        segments.as_slice(),
+        segments,
         ["runtide", "admin", "api_keys"]
             | ["runtide", "admin", "environments", _, "keys"]
             | ["runtide", "admin", "principals", _, "api_keys"]
@@ -370,16 +336,16 @@ pub(super) async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
     method: &str,
-    path: &str,
+    api: &ApiPath<'_>,
     oidc: Option<&OidcVerifier>,
-) -> Result<AuthContext, ApiError> {
+) -> Result<AuthenticatedRequest, ApiError> {
     let presented = presented_key(headers)
         .ok_or_else(|| ApiError::Authentication("missing API key".to_owned()))?;
     let value = presented.value.as_str();
     if !well_formed_credential(value) {
         return Err(ApiError::Authentication("invalid API key".to_owned()));
     }
-    if worker_git_credential_resource(path).is_some() {
+    if worker_git_credential_resource(api).is_some() {
         if presented.from_bearer && value.starts_with("ma_st_") {
             let token = state
                 .store
@@ -388,22 +354,25 @@ pub(super) async fn authenticate(
                 .map_err(store_error)?
                 .ok_or_else(|| ApiError::Authentication("invalid session token".to_owned()))?;
             verify_workspace_header(headers, &token.workspace_id)?;
-            return authorize_session_token(state, token, method, path).await;
+            return authorize_session_token(state, token, method, api)
+                .await
+                .map(AuthenticatedRequest::credential);
         }
         return Err(ApiError::Permission(
             "session token is required on this route".to_owned(),
         ));
     }
-    let is_admin = path.starts_with(ADMIN_PREFIX) || path.starts_with("/runtide/admin");
-    if is_admin {
+    if is_admin_path(api.path()) {
         if value.starts_with("ma_key_") {
-            return authenticate_workspace_key(state, headers, value).await;
+            return authenticate_workspace_key_record(state, headers, value).await;
         }
         if presented.from_bearer {
             if let Some(verifier) = oidc
                 && is_jwt_candidate(value)
             {
-                return authenticate_oidc(state, verifier, headers, value).await;
+                return authenticate_oidc(state, verifier, headers, value)
+                    .await
+                    .map(AuthenticatedRequest::credential);
             }
             if value.starts_with("ma_env_")
                 && let Some(context) = state
@@ -439,14 +408,14 @@ pub(super) async fn authenticate(
         && is_jwt_candidate(value)
     {
         let context = authenticate_oidc(state, verifier, headers, value).await?;
-        if let Some((_environment_id, access)) = work_access(path)
+        if let Some((_environment_id, access)) = work_access(api)
             && access != WorkAccess::WorkspaceItem
         {
             return Err(ApiError::Permission(
                 "OIDC credentials cannot access environment work routes".to_owned(),
             ));
         }
-        return Ok(context);
+        return Ok(AuthenticatedRequest::credential(context));
     }
     if presented.from_bearer && value.starts_with("ma_st_") {
         let token = state
@@ -456,16 +425,16 @@ pub(super) async fn authenticate(
             .map_err(store_error)?
             .ok_or_else(|| ApiError::Authentication("invalid session token".to_owned()))?;
         verify_workspace_header(headers, &token.workspace_id)?;
-        if let Some((environment_id, access)) = work_access(path)
+        if let Some((environment_id, access)) = work_access(api)
             && access == WorkAccess::EnvServiceOrSession
         {
-            let work_id = work_id_from_path(path).unwrap_or("");
+            let work_id = work_id_from_path(api).unwrap_or("");
             if token.work_id != work_id || token.work_environment_id != environment_id {
                 return Err(ApiError::NotFound("work not found".to_owned()));
             }
             let now = OffsetDateTime::now_utc();
-            let is_heartbeat = is_heartbeat_path(path);
-            let is_stop = api_segments(path).last() == Some(&"stop");
+            let is_heartbeat = is_heartbeat_path(api);
+            let is_stop = api.last_segment() == Some("stop");
             let allowed = if is_heartbeat {
                 token.session_heartbeat_allowed(now)
             } else if is_stop {
@@ -482,9 +451,11 @@ pub(super) async fn authenticate(
                     ApiError::PreconditionFailed("session token is no longer active".to_owned())
                 });
             }
-            return Ok(token.into_auth_context());
+            return Ok(AuthenticatedRequest::credential(token.into_auth_context()));
         }
-        return authorize_session_token(state, token, method, path).await;
+        return authorize_session_token(state, token, method, api)
+            .await
+            .map(AuthenticatedRequest::credential);
     }
     if presented.from_bearer && value.starts_with("ma_env_") {
         let context = state
@@ -494,7 +465,7 @@ pub(super) async fn authenticate(
             .map_err(store_error)?
             .ok_or_else(|| ApiError::Authentication("invalid environment key".to_owned()))?;
         verify_workspace_header(headers, context.workspace_id.as_str())?;
-        let Some((environment_id, access)) = work_access(path) else {
+        let Some((environment_id, access)) = work_access(api) else {
             return Err(ApiError::Permission(
                 "environment key cannot access this route".to_owned(),
             ));
@@ -513,7 +484,7 @@ pub(super) async fn authenticate(
                 "environment key cannot access this environment".to_owned(),
             ));
         }
-        return Ok(context);
+        return Ok(AuthenticatedRequest::credential(context));
     }
     if value.starts_with("ma_env_") || value.starts_with("ma_st_") {
         if !presented.from_bearer {
@@ -541,11 +512,11 @@ pub(super) async fn authenticate(
         }
         return Err(ApiError::Authentication("invalid API key".to_owned()));
     }
-    if let Some((_environment_id, access)) = work_access(path)
+    if let Some((_environment_id, access)) = work_access(api)
         && access != WorkAccess::WorkspaceItem
     {
         if value.starts_with("ma_key_") {
-            let _ = authenticate_workspace_key(state, headers, value).await?;
+            let _ = authenticate_workspace_key_record(state, headers, value).await?;
             return Err(ApiError::Permission(
                 "workspace API key cannot access environment work routes".to_owned(),
             ));
@@ -555,7 +526,7 @@ pub(super) async fn authenticate(
     if !value.starts_with("ma_key_") {
         return Err(ApiError::Authentication("invalid API key".to_owned()));
     }
-    authenticate_workspace_key(state, headers, value).await
+    authenticate_workspace_key_record(state, headers, value).await
 }
 
 pub(super) fn is_jwt_candidate(value: &str) -> bool {
@@ -574,12 +545,12 @@ async fn authorize_session_token(
     state: &AppState,
     token: SessionTokenAuth,
     method: &str,
-    path: &str,
+    api: &ApiPath<'_>,
 ) -> Result<AuthContext, ApiError> {
     let workspace_id = token.workspace_id.clone();
     ma_store::rls::with_workspace_context(
         workspace_id,
-        authorize_session_token_inner(state, token, method, path),
+        authorize_session_token_inner(state, token, method, api),
     )
     .await
 }
@@ -588,15 +559,15 @@ async fn authorize_session_token_inner(
     state: &AppState,
     token: SessionTokenAuth,
     method: &str,
-    path: &str,
+    api: &ApiPath<'_>,
 ) -> Result<AuthContext, ApiError> {
-    let segments = api_segments(path);
+    let segments = api.segments();
     if segments.is_empty() {
         return Err(session_denied_error());
     }
     let now = OffsetDateTime::now_utc();
     match segments[0] {
-        "runtide" if worker_git_credential_resource(path).is_some() => {
+        "runtide" if worker_git_credential_resource(api).is_some() => {
             if method != "POST" {
                 return Err(session_denied_error());
             }
@@ -609,7 +580,7 @@ async fn authorize_session_token_inner(
             if segments[1] != token.session_id {
                 return Err(ApiError::NotFound("session not found".to_owned()));
             }
-            let allowed = match segments.as_slice() {
+            let allowed = match segments {
                 ["sessions", _] => method == "GET",
                 ["sessions", _, "events"] => matches!(method, "GET" | "POST"),
                 ["sessions", _, "events", "stream"] => method == "GET",
@@ -628,7 +599,7 @@ async fn authorize_session_token_inner(
             Ok(token.into_auth_context())
         }
         "files" if segments.len() >= 2 => {
-            let allowed = match segments.as_slice() {
+            let allowed = match segments {
                 ["files", _] => method == "GET",
                 ["files", _, "content"] => method == "GET",
                 _ => false,
@@ -651,7 +622,7 @@ async fn authorize_session_token_inner(
             Ok(token.into_auth_context())
         }
         "skills" if segments.len() >= 2 => {
-            let (version, allowed) = match segments.as_slice() {
+            let (version, allowed) = match segments {
                 ["skills", _] => (None, method == "GET"),
                 ["skills", _, "versions"] => (None, method == "GET"),
                 ["skills", _, "versions", version] => (Some(*version), method == "GET"),
@@ -691,7 +662,7 @@ async fn authorize_session_token_inner(
             Ok(token.into_auth_context())
         }
         "memory_stores" if segments.len() >= 2 => {
-            let (allowed, write) = match segments.as_slice() {
+            let (allowed, write) = match segments {
                 ["memory_stores", _] => (method == "GET", false),
                 ["memory_stores", _, "memories"] => match method {
                     "GET" => (true, false),

@@ -16,6 +16,49 @@ use crate::dek::ActiveDek;
 use crate::kms::Kms;
 use crate::resource_access::ResourceAccess;
 
+async fn lock_session_for_resource_write_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: &str,
+    session_id: &str,
+) -> Result<(), StoreError> {
+    let session: Option<(String, Option<OffsetDateTime>, String)> = sqlx::query_as(
+        "SELECT id, archived_at, status FROM sessions \
+         WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
+    )
+    .bind(workspace_id)
+    .bind(session_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let (_, archived_at, status) = session.ok_or(StoreError::NotFound)?;
+    if archived_at.is_some() {
+        return Err(StoreError::Conflict("session is archived".to_owned()));
+    }
+    ensure_session_work_idle(
+        tx,
+        workspace_id,
+        session_id,
+        &status,
+        "session resources cannot change while session is running or work is active",
+    )
+    .await
+}
+
+async fn bump_session_revision_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: &str,
+    session_id: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE sessions SET revision = revision + 1, updated_at = now() \
+         WHERE workspace_id = $1 AND id = $2",
+    )
+    .bind(workspace_id)
+    .bind(session_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 impl Store {
     /// Adds a session resource under the caller's compiled session `use` scope.
     pub async fn authorized_add_session_resource(
@@ -73,39 +116,13 @@ impl Store {
         actor: &str,
     ) -> Result<SessionResourceRow, StoreError> {
         let resource_id = resource_id_for(input);
-        let session: Option<(String, Option<OffsetDateTime>, String)> = sqlx::query_as(
-            "SELECT id, archived_at, status FROM sessions \
-             WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-        let (_, archived_at, status) = session.ok_or(StoreError::NotFound)?;
-        if archived_at.is_some() {
-            return Err(StoreError::Conflict("session is archived".to_owned()));
-        }
-        ensure_session_work_idle(
-            tx,
-            workspace_id,
-            session_id,
-            &status,
-            "session resources cannot change while session is running or work is active",
-        )
-        .await?;
+        lock_session_for_resource_write_tx(tx, workspace_id, session_id).await?;
         let resolved =
             Self::resolve_resource(tx, workspace_id, session_id, &resource_id, input, dek).await?;
         Self::ensure_resource_not_duplicated(tx, session_id, &resolved).await?;
         let row =
             Self::insert_resource(tx, &resource_id, workspace_id, session_id, &resolved).await?;
-        sqlx::query(
-            "UPDATE sessions SET revision = revision + 1, updated_at = now() \
-             WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .execute(&mut **tx)
-        .await?;
+        bump_session_revision_tx(tx, workspace_id, session_id).await?;
         self.append_audit(
             tx,
             workspace_id,
@@ -160,26 +177,7 @@ impl Store {
         active: &ActiveDek,
         actor: &str,
     ) -> Result<SessionResourceRow, StoreError> {
-        let session: Option<(String, Option<OffsetDateTime>, String)> = sqlx::query_as(
-            "SELECT id, archived_at, status FROM sessions \
-             WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-        let (_, archived_at, status) = session.ok_or(StoreError::NotFound)?;
-        if archived_at.is_some() {
-            return Err(StoreError::Conflict("session is archived".to_owned()));
-        }
-        ensure_session_work_idle(
-            tx,
-            workspace_id,
-            session_id,
-            &status,
-            "session resources cannot change while session is running or work is active",
-        )
-        .await?;
+        lock_session_for_resource_write_tx(tx, workspace_id, session_id).await?;
         let current = sqlx::query_as::<_, SessionResourceRow>(&format!(
             "SELECT {RESOURCE_COLUMNS} FROM session_resources \
              WHERE workspace_id = $1 AND session_id = $2 AND id = $3 FOR UPDATE"
@@ -213,14 +211,7 @@ impl Store {
         .bind(active.version)
         .fetch_one(&mut **tx)
         .await?;
-        sqlx::query(
-            "UPDATE sessions SET revision = revision + 1, updated_at = now() \
-             WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .execute(&mut **tx)
-        .await?;
+        bump_session_revision_tx(tx, workspace_id, session_id).await?;
         self.append_audit(
             tx,
             workspace_id,
@@ -267,26 +258,7 @@ impl Store {
         resource_id: &str,
         actor: &str,
     ) -> Result<String, StoreError> {
-        let session: Option<(String, Option<OffsetDateTime>, String)> = sqlx::query_as(
-            "SELECT id, archived_at, status FROM sessions \
-             WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-        let (_, archived_at, status) = session.ok_or(StoreError::NotFound)?;
-        if archived_at.is_some() {
-            return Err(StoreError::Conflict("session is archived".to_owned()));
-        }
-        ensure_session_work_idle(
-            tx,
-            workspace_id,
-            session_id,
-            &status,
-            "session resources cannot change while session is running or work is active",
-        )
-        .await?;
+        lock_session_for_resource_write_tx(tx, workspace_id, session_id).await?;
         let deleted: Option<String> = sqlx::query_scalar(
             "DELETE FROM session_resources \
              WHERE workspace_id = $1 AND session_id = $2 \
@@ -299,14 +271,7 @@ impl Store {
         .fetch_optional(&mut **tx)
         .await?;
         let id = deleted.ok_or(StoreError::NotFound)?;
-        sqlx::query(
-            "UPDATE sessions SET revision = revision + 1, updated_at = now() \
-             WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .execute(&mut **tx)
-        .await?;
+        bump_session_revision_tx(tx, workspace_id, session_id).await?;
         self.append_audit(
             tx,
             workspace_id,

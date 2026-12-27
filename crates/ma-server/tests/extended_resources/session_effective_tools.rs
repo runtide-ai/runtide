@@ -315,8 +315,13 @@ async fn create_coordinator_session(server: &TestServer, environment_id: &str) -
                 "default_config": {"enabled": false}
             }],
             "multiagent": {
-                "type": "coordinator",
-                "agents": [member_id, {"type": "self"}]
+                "type": "multiagent_20261001",
+                "subagents": {
+                    "type": "enabled",
+                    "inline_agents": {"type": "enabled"},
+                    "predefined_agents": [member_id, {"type": "self"}]
+                },
+                "workflows": {"type": "disabled"}
             }
         })),
         &[],
@@ -581,9 +586,71 @@ async fn effective_tools_include_coordinator_delegation_as_builtin() {
     let environment_id = create_environment(&server).await;
     let session = create_coordinator_session(&server, &environment_id).await;
     let body = get_effective_ok(&server, &session).await;
-    assert_eq!(body["tools"], json!([builtin_tool("delegate_to_agent")]));
+    assert_eq!(
+        body["tools"],
+        json!([
+            builtin_tool("list_agents"),
+            builtin_tool("send_to_agent"),
+            builtin_tool("spawn_inline_agent")
+        ])
+    );
     assert_eq!(body["mcp_servers"], json!([]));
     assert!(body["latest_manifest"].is_null(), "{body}");
+
+    // inline_agents: disabled omits spawn_inline_agent while keeping list_agents and send_to_agent.
+    for (name, multiagent, expected) in [
+        (
+            "effective-no-inline",
+            json!({
+                "type": "multiagent_20261001",
+                "subagents": {
+                    "type": "enabled",
+                    "inline_agents": {"type": "disabled"},
+                    "predefined_agents": [{"type": "self"}]
+                },
+                "workflows": {"type": "disabled"}
+            }),
+            json!([builtin_tool("list_agents"), builtin_tool("send_to_agent")]),
+        ),
+        (
+            "effective-sub-disabled",
+            json!({
+                "type": "multiagent_20261001",
+                "subagents": {"type": "disabled"},
+                "workflows": {"type": "disabled"}
+            }),
+            json!([]),
+        ),
+    ] {
+        let (status, agent) = send(
+            &server.router,
+            "POST",
+            "/v1/agents",
+            Auth::ApiKey(&server.admin_key),
+            Some(json!({
+                "name": name,
+                "model": "claude-sonnet-4-6",
+                "tools": [{"type": "agent_toolset_20260401", "default_config": {"enabled": false}}],
+                "multiagent": multiagent
+            })),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{agent}");
+        let (status, sess) = send(
+            &server.router,
+            "POST",
+            "/v1/sessions",
+            Auth::ApiKey(&server.admin_key),
+            Some(json!({"agent": agent["id"], "environment_id": environment_id})),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{sess}");
+        let sess_id = sess["id"].as_str().expect("session id");
+        let resp = get_effective_ok(&server, sess_id).await;
+        assert_eq!(resp["tools"], expected, "{name}: {resp}");
+    }
 }
 
 #[tokio::test]

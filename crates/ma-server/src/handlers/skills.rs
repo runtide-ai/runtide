@@ -13,11 +13,10 @@ use axum::http::{HeaderValue, Response};
 use bytes::Bytes;
 use ma_api::ApiError;
 use ma_api::ids::{IdPrefix, new_id};
-use ma_domain::AuthContext;
+use ma_domain::{AuthContext, sha256_hex};
 use ma_store::attribution::ResourceAttribution;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use zip::CompressionMethod;
 use zip::write::SimpleFileOptions;
 
@@ -198,7 +197,7 @@ const BLOCKING_BUNDLE_THRESHOLD: usize = 256 * 1024;
 
 fn build_and_digest(files: &[(String, Bytes)]) -> ApiResult<(Bytes, String)> {
     let zip = build_zip(files)?;
-    let sha256 = hex::encode(Sha256::digest(&zip));
+    let sha256 = sha256_hex(&zip);
     Ok((Bytes::from(zip), sha256))
 }
 

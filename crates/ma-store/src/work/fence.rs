@@ -2,6 +2,7 @@
 
 //! Session claim fence checks, shared fence predicates, and work row locking.
 
+use ma_domain::{SessionStatus, WorkState};
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 
@@ -84,7 +85,7 @@ async fn check_session_fence_inner(
         allow_stopping,
         now,
     ) || row.archived_at.is_some()
-        || row.status == "terminated"
+        || row.status == SessionStatus::Terminated.as_str()
     {
         return Err(StoreError::SessionTokenStale);
     }
@@ -110,7 +111,11 @@ struct SessionFenceCheckRow {
 /// write-back during a graceful stop).
 #[must_use]
 pub fn session_fence_state_allowed(state: &str, allow_stopping: bool) -> bool {
-    matches!(state, "starting" | "active") || (allow_stopping && state == "stopping")
+    match WorkState::parse(state) {
+        Some(WorkState::Starting | WorkState::Active) => true,
+        Some(WorkState::Stopping) => allow_stopping,
+        _ => false,
+    }
 }
 
 /// Whether a heartbeat lease is live at `now`: the latest heartbeat, falling
@@ -238,6 +243,10 @@ pub(super) async fn lock_environment_work_row(
                 ) AS fence_token_active \
          FROM environment_work \
          WHERE workspace_id = $1 AND environment_id = $2 AND id = $3 \
+           AND EXISTS ( \
+               SELECT 1 FROM environments e \
+               WHERE e.workspace_id = $1 AND e.id = $2 AND e.archived_at IS NULL \
+           ) \
          FOR UPDATE"
     );
     let row = sqlx::query_as::<_, LockedWorkRow>(&sql)

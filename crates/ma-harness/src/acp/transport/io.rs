@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared bounded stdio helpers for one-shot and pooled ACP subprocess transports.
+//! Shared bounded stdio helpers, child spawn, and open wrapper for ACP transports.
 
 use std::collections::BTreeMap;
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
-use super::{AbortOnDrop, AcpTransportError, trim_line};
+use super::{
+    AbortOnDrop, AcpOpenRequest, AcpStepStream, AcpTransport, AcpTransportError, StdioAcpConfig,
+    trim_line,
+};
 use crate::acp::protocol::{
     JsonRpcFrame, MAX_STEP_FRAME_BYTES, RequestId, decode_frame, encode_line,
 };
@@ -24,6 +28,79 @@ pub(super) fn env_values(env: &BTreeMap<String, String>) -> Vec<String> {
         .filter(|value| !value.is_empty())
         .cloned()
         .collect()
+}
+
+/// Spawned ACP child process with its pipes, bounded stderr capture, and stderr task.
+pub(super) struct SpawnedAcpChild {
+    pub(super) child: Child,
+    pub(super) stdin: ChildStdin,
+    pub(super) stdout: ChildStdout,
+    pub(super) stderr: Arc<Mutex<String>>,
+    pub(super) stderr_task: AbortOnDrop,
+    pub(super) env_values: Vec<String>,
+}
+
+/// Spawns one ACP child process with an explicit environment and piped stdio.
+pub(super) fn spawn_acp_child(
+    config: &StdioAcpConfig,
+) -> Result<SpawnedAcpChild, AcpTransportError> {
+    let mut command = Command::new(&config.command);
+    command
+        .args(&config.args)
+        .current_dir(&config.cwd)
+        .env_clear()
+        .envs(&config.env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().map_err(|error| {
+        AcpTransportError::retryable(format!("failed to spawn ACP subprocess: {error}"))
+    })?;
+    let Some(stdin) = child.stdin.take() else {
+        return Err(AcpTransportError::terminal(
+            "ACP subprocess did not expose stdin",
+        ));
+    };
+    let Some(stdout) = child.stdout.take() else {
+        return Err(AcpTransportError::terminal(
+            "ACP subprocess did not expose stdout",
+        ));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        return Err(AcpTransportError::terminal(
+            "ACP subprocess did not expose stderr",
+        ));
+    };
+    let stderr_text = Arc::new(Mutex::new(String::new()));
+    let stderr_capture = Arc::clone(&stderr_text);
+    let stderr_task = AbortOnDrop(tokio::spawn(async move {
+        collect_stderr(stderr, stderr_capture).await;
+    }));
+    Ok(SpawnedAcpChild {
+        child,
+        stdin,
+        stdout,
+        stderr: stderr_text,
+        stderr_task,
+        env_values: env_values(&config.env),
+    })
+}
+
+/// Opens a session and starts its prompt turn under one shared timeout.
+pub(super) async fn open_via_session<T: AcpTransport + ?Sized>(
+    transport: &T,
+    request: AcpOpenRequest,
+    timeout: Duration,
+) -> Result<Box<dyn AcpStepStream>, AcpTransportError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut stream = transport.open_session(request, timeout).await?;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if let Err(error) = stream.start_prompt(remaining).await {
+        let _ = stream.close().await;
+        return Err(error);
+    }
+    Ok(stream)
 }
 
 /// Renders a bounded, secret-redacted stderr suffix for transport diagnostics.

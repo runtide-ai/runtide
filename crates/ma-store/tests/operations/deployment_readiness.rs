@@ -410,3 +410,189 @@ async fn deployment_readiness_reports_dependency_and_resource_failures() {
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("deployment readiness scenarios");
 }
+
+#[tokio::test]
+async fn deployment_readiness_preserves_dependency_and_resource_order() {
+    let base_admin = Store::connect(&database_url()).await.expect("base admin");
+    let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_depl_order").await;
+    let outcome: Result<(), String> = async {
+        let store = connect_migrated(&fresh_url).await?;
+        let workspace = unique("ws_depl_order");
+        seed_workspace(&store, &workspace).await?;
+        seed_principal(&store, &workspace, "prin_alice").await?;
+        let kms = LocalKms::new("depl-order-test");
+        let skill_id = unique("skl_order");
+        seed_skill(&store, &workspace, &skill_id, "1").await?;
+        let agent = unique("agt_order");
+        seed_agent(
+            &store,
+            &workspace,
+            &agent,
+            json!({"skills": [
+                {"type": "custom", "skill_id": skill_id, "version": "1"}
+            ]}),
+        )
+        .await?;
+        let env = unique("env_order");
+        seed_environment(&store, &workspace, &env, false).await?;
+        let file = unique("file_order");
+        seed_file(&store, &workspace, &file).await?;
+        let memory_store = unique("mem_order");
+        seed_memory_store(&store, &workspace, &memory_store).await?;
+        let vault = unique("vlt_order");
+        seed_vault(&store, &workspace, &vault, false).await?;
+        let archived_vault = unique("vlt_order_archived");
+        seed_vault(&store, &workspace, &archived_vault, true).await?;
+
+        let first_resource_failure = create_for_readiness(
+            &store,
+            &workspace,
+            &kms,
+            new_deployment(
+                &agent,
+                &env,
+                Vec::new(),
+                json!([
+                    {"type": "memory_store", "memory_store_id": "mem_missing"},
+                    {"type": "unknown_resource"},
+                    {"type": "file", "file_id": "file_missing"}
+                ]),
+                Vec::new(),
+            ),
+        )
+        .await?;
+        assert_eq!(
+            store
+                .deployment_readiness_error(&workspace, &first_resource_failure)
+                .await
+                .map_err(|error| format!("first resource readiness: {error}"))?,
+            Some(DeploymentErrorType::MemoryStoreArchived)
+        );
+
+        let schema_first_failure = create_for_readiness(
+            &store,
+            &workspace,
+            &kms,
+            new_deployment(
+                &agent,
+                &env,
+                Vec::new(),
+                json!([
+                    {"type": "github_repository", "url": "https://github.com/example/repo.git"},
+                    {"type": "file"}
+                ]),
+                Vec::new(),
+            ),
+        )
+        .await?;
+        assert_eq!(
+            store
+                .deployment_readiness_error(&workspace, &schema_first_failure)
+                .await
+                .map_err(|error| format!("schema-first readiness: {error}"))?,
+            Some(DeploymentErrorType::SessionResourceNotFound)
+        );
+
+        let mixed_ready = create_for_readiness(
+            &store,
+            &workspace,
+            &kms,
+            new_deployment(
+                &agent,
+                &env,
+                vec![vault],
+                json!([
+                    {"type": "file", "file_id": file},
+                    {"type": "memory_store", "memory_store_id": memory_store}
+                ]),
+                Vec::new(),
+            ),
+        )
+        .await?;
+        assert_eq!(
+            store
+                .deployment_readiness_error(&workspace, &mixed_ready)
+                .await
+                .map_err(|error| format!("mixed ready readiness: {error}"))?,
+            None
+        );
+
+        let missing_vault_first = create_for_readiness(
+            &store,
+            &workspace,
+            &kms,
+            new_deployment(
+                &agent,
+                &env,
+                vec!["vault_missing".to_owned(), archived_vault.clone()],
+                json!([]),
+                Vec::new(),
+            ),
+        )
+        .await?;
+        assert_eq!(
+            store
+                .deployment_readiness_error(&workspace, &missing_vault_first)
+                .await
+                .map_err(|error| format!("missing-vault-first readiness: {error}"))?,
+            Some(DeploymentErrorType::VaultNotFound)
+        );
+
+        let archived_vault_first = create_for_readiness(
+            &store,
+            &workspace,
+            &kms,
+            new_deployment(
+                &agent,
+                &env,
+                vec![archived_vault, "vault_missing".to_owned()],
+                json!([]),
+                Vec::new(),
+            ),
+        )
+        .await?;
+        assert_eq!(
+            store
+                .deployment_readiness_error(&workspace, &archived_vault_first)
+                .await
+                .map_err(|error| format!("archived-vault-first readiness: {error}"))?,
+            Some(DeploymentErrorType::VaultArchived)
+        );
+
+        let version_mismatch_agent = unique("agt_order_version");
+        seed_agent(
+            &store,
+            &workspace,
+            &version_mismatch_agent,
+            json!({"skills": [
+                {"type": "custom", "skill_id": skill_id, "version": "1"},
+                {"type": "custom", "skill_id": skill_id, "version": "2"}
+            ]}),
+        )
+        .await?;
+        let version_mismatch = create_for_readiness(
+            &store,
+            &workspace,
+            &kms,
+            new_deployment(
+                &version_mismatch_agent,
+                &env,
+                Vec::new(),
+                json!([]),
+                Vec::new(),
+            ),
+        )
+        .await?;
+        assert_eq!(
+            store
+                .deployment_readiness_error(&workspace, &version_mismatch)
+                .await
+                .map_err(|error| format!("skill version readiness: {error}"))?,
+            Some(DeploymentErrorType::SkillNotFound)
+        );
+        Ok(())
+    }
+    .await;
+    drop_temp_database(&base_admin, &db_name).await;
+    outcome.expect("deployment readiness ordering");
+}

@@ -5,6 +5,7 @@ members = [
     "crates/ma-tls",
     "crates/ma-api",
     "crates/ma-domain",
+    "crates/ma-probe",
     "crates/ma-harness",
     "crates/ma-provider",
     "crates/ma-store",

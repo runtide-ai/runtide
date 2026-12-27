@@ -15,6 +15,8 @@ use crate::mutation_guard::lock_workspace_for_mutation;
 use crate::work::SessionTokenAuth;
 use crate::{Store, StoreError, map_unique_conflict};
 
+mod api_key;
+
 /// Stored workspace row.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct WorkspaceRow {
@@ -95,15 +97,6 @@ struct ApiKeyRevokeTarget {
     revoked_at: Option<OffsetDateTime>,
     role: Option<String>,
     disabled_at: Option<OffsetDateTime>,
-}
-
-#[derive(Debug, Clone, sqlx::FromRow)]
-struct ApiKeyAuthRow {
-    id: String,
-    workspace_id: String,
-    scopes: Vec<String>,
-    principal_id: Option<String>,
-    role: Option<String>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -279,45 +272,6 @@ impl Store {
                 scopes,
             },
         ))
-    }
-
-    /// Authenticates a workspace API key and returns its auth context.
-    pub async fn authenticate_api_key(
-        &self,
-        presented: &str,
-    ) -> Result<Option<AuthContext>, StoreError> {
-        if !presented.starts_with("ma_key_") {
-            return Ok(None);
-        }
-        let hash = hash_secret(presented);
-        let row: Option<ApiKeyAuthRow> = sqlx::query_as(
-            "SELECT id, workspace_id, scopes, principal_id, role \
-             FROM runtide_authenticate_api_key($1)",
-        )
-        .bind(hash)
-        .fetch_optional(self.pool())
-        .await?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        let Some(role) = row.role.as_deref().and_then(Role::parse) else {
-            return Ok(None);
-        };
-        let scopes = row
-            .scopes
-            .iter()
-            .filter_map(|scope| Scope::parse(scope))
-            .collect();
-        Ok(Some(AuthContext {
-            workspace_id: WorkspaceId::new(row.workspace_id),
-            principal: Principal::ApiKey {
-                id: row.id,
-                principal_id: row.principal_id,
-                role,
-            },
-            scopes,
-            binding: Binding::Workspace,
-        }))
     }
 
     /// Authenticates a session token (`ma_st_...`) through the pre-context
