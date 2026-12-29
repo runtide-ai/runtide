@@ -11,7 +11,7 @@
 # server), bash, python3, tar, gzip, openssl, findutils, and coreutils needed
 # by scripts/*backup* and scripts/*pitr*.
 
-FROM postgres:17-bookworm
+FROM postgres:19-bookworm
 
 # Repository commit whose scripts are copied below. Omitted builds leave it
 # empty, and the backup CronJobs then fail fast instead of recording a set
