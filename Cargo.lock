@@ -1863,7 +1863,7 @@ dependencies = [
 name = "ma-api"
 version = "0.3.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "hex",
  "jiff 1.1.1",
  "serde",
@@ -1893,7 +1893,7 @@ version = "0.3.0"
 dependencies = [
  "agent-client-protocol-schema",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "futures-util",
  "hex",
  "ma-api",
@@ -1917,7 +1917,7 @@ name = "ma-http"
 version = "0.3.0"
 dependencies = [
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "jsonwebtoken",
  "ma-api",
@@ -1977,7 +1977,7 @@ version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "hex",
  "jsonwebtoken",
@@ -2010,7 +2010,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "clap",
  "hex",
@@ -2047,7 +2047,7 @@ version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "getrandom 0.2.17",
  "hex",
@@ -2081,7 +2081,7 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bollard",
  "clap",
  "futures-util",
