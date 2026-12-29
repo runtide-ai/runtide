@@ -36,7 +36,7 @@ bollard = { version = "0.22", default-features = false, features = ["pipe"] }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
-getrandom = "0.2"
+getrandom = "0.4"
 hex = "0.4"
 hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
