@@ -202,8 +202,14 @@ automation:
   `ma-server` and `ma-worker` release archives for `linux-x86_64`, `linux-aarch64`, `darwin-arm64`,
   and `darwin-x86_64` (`runtide-<tag>-<target>.tar.gz`), plus `ma-server.exe` for `windows-x86_64`
   (`runtide-<tag>-windows-x86_64.zip`; `ma-worker` requires Unix sandbox primitives and runs on
-  Linux/macOS or inside containers).
-- `release-publish` runs only after `release-gate` and `release-binaries` succeed on a `v*` tag:
+  Linux/macOS or inside containers). Manual `attach` runs share the repository-wide
+  `release-assets-<tag>` concurrency group with `release-publish`, reconcile every existing
+  non-signature release asset into `dist/` before regenerating `SHA256SUMS`, and verify the
+  uploaded manifest matches the assembled manifest and lists every release asset; run a manual
+  attach after the tag release has been published for a complete asset set.
+- `release-publish` runs only after `release-gate` and `release-binaries` succeed on a `v*` tag,
+  serialized with manual binary-attachment runs through the `release-assets-<tag>` concurrency
+  group:
   1. validates the tag again and generates `dist/sbom.cdx.json` with
      `scripts/generate-sbom.py` (CycloneDX 1.5 from `Cargo.lock`, no network) and `dist/NOTICE`
      with `scripts/generate-notice.py` (deterministic third-party license summary from locked
@@ -211,14 +217,18 @@ automation:
   2. copies `CHANGELOG.md` and `spec/pins.md` into the release assets; `0.x` versions get release
      notes prefixed with the pre-1.0 compatibility notice, while stable (`1.0`+) versions use the
      changelog without the pre-1.0 label;
-  3. builds the multi-stage image with OCI labels and pushes
-     `ghcr.io/<repository>:<tag>` and `ghcr.io/<repository>:sha-<commit>`, recording the digest in
-     `dist/image-digest.txt`;
+  3. builds the multi-stage image with OCI labels, scans that exact image with Trivy `v0.77.0`
+     (same `HIGH`/`CRITICAL`, `ignore-unfixed: true` gate as `docker-build`) before any push, and
+     only then pushes `ghcr.io/<repository>:<tag>` and `ghcr.io/<repository>:sha-<commit>`,
+     recording the digest in `dist/image-digest.txt`; a failing scan blocks both the push and the
+     GitHub release;
   4. downloads the multi-platform `runtide-<tag>-<target>.tar.gz` and `.zip` archives into `dist/`,
      generates `dist/SHA256SUMS`, and conditionally signs artifacts/image with repository secrets
-     (see "Release signing" below);
+     (see "Release signing" below); when image signing is configured it also attaches
+     `dist/sbom.cdx.json` to the pushed image digest with `cosign attest --type cyclonedx`;
   5. creates or updates a GitHub release and uploads `dist/*`; `0.x` and prerelease versions pass
-     `--prerelease`, while stable releases are published as normal releases.
+     `--prerelease`, while stable releases are published as normal releases, and the uploaded
+     `SHA256SUMS` is verified against the local manifest and the release asset list.
 
 ## Release signing
 
@@ -226,8 +236,8 @@ Signing is conditional on repository secrets and never silently pretends to have
 
 | Secret | Effect |
 | --- | --- |
-| `COSIGN_PRIVATE_KEY` (+ optional `COSIGN_PASSWORD`) | Installs pinned cosign in CI, signs each file with `cosign sign-blob`, and signs the pushed image digest with `cosign sign --key`. |
-| `SIGN_KEYLESS=true` | Uses cosign keyless OIDC signing (`id-token: write`); files get `.sig` + `.pem`, image is signed by digest. |
+| `COSIGN_PRIVATE_KEY` (+ optional `COSIGN_PASSWORD`) | Installs pinned cosign in CI, signs each file with `cosign sign-blob`, and signs the pushed image digest with `cosign sign --key` plus a CycloneDX SBOM attestation from `dist/sbom.cdx.json`. |
+| `SIGN_KEYLESS=true` | Uses cosign keyless OIDC signing (`id-token: write`); files get `.sig` + `.pem`, image is signed and SBOM-attested by digest. |
 | `GPG_PRIVATE_KEY` (+ optional `GPG_KEY_ID`) | Imports the key and creates armored detached `.asc` signatures for release artifacts. If `GPG_KEY_ID` is empty the CI step derives it from the imported secret key. |
 
 `scripts/release-sign.sh` always writes `SHA256SUMS`. If no signer env var is configured it prints

@@ -428,6 +428,36 @@ async fn kubernetes_startup_reconciliation_removes_only_own_stale_and_fails_clos
         true,
         "root",
     );
+    let own_policy = "ma-worker-own-orphan-policy";
+    let foreign_policy = "ma-worker-other-orphan-policy";
+    let malformed_policy = "ma-worker-malformed-policy";
+    runtime.seed_policy(
+        own_policy,
+        &[
+            ("runtide.managed", "true"),
+            ("runtide.worker_id", "worker-1"),
+            ("runtide.work_id", "work_old"),
+            ("runtide.claim_generation", "1"),
+        ],
+    );
+    runtime.seed_policy(
+        foreign_policy,
+        &[
+            ("runtide.managed", "true"),
+            ("runtide.worker_id", "worker-2"),
+            ("runtide.work_id", "work_other"),
+            ("runtide.claim_generation", "2"),
+        ],
+    );
+    runtime.seed_policy(
+        malformed_policy,
+        &[
+            ("runtide.managed", "true"),
+            ("runtide.worker_id", "worker-1"),
+        ],
+    );
+    runtime.seed_policy(foreign, &[("runtide.managed", "true")]);
+    runtime.seed_policy(malformed, &[("runtide.managed", "true")]);
     let factory =
         KubernetesPodSandboxFactory::new(sandbox_options(&base, &runtime)).expect("factory");
     factory
@@ -437,6 +467,17 @@ async fn kubernetes_startup_reconciliation_removes_only_own_stale_and_fails_clos
     assert!(!runtime.pod_names().contains(&own.to_owned()));
     assert!(runtime.pod_names().contains(&foreign.to_owned()));
     assert!(runtime.pod_names().contains(&malformed.to_owned()));
+    assert!(!runtime.policy_names().contains(&own_policy.to_owned()));
+    assert!(runtime.policy_names().contains(&foreign_policy.to_owned()));
+    assert!(
+        runtime
+            .policy_names()
+            .contains(&malformed_policy.to_owned())
+    );
+    assert!(
+        runtime.policy_names().contains(&foreign.to_owned()),
+        "policy for surviving foreign Pod must stay"
+    );
 
     runtime.set_available(false);
     let error = factory
@@ -614,6 +655,73 @@ async fn kubernetes_pvc_work_volume_allows_unpinned_node() {
     );
     assert!(specs[0].node_name.is_none());
     sandbox.cleanup().await.expect("cleanup");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn kubernetes_active_execution_survives_idle_reap_while_idle_pod_is_reaped() {
+    let base = fresh_base("active-reap");
+    let runtime = FakePodRuntime::new(base.clone());
+    let lifecycle = SessionLifecyclePolicy {
+        idle_timeout: Duration::from_nanos(1),
+        ..SessionLifecyclePolicy::default()
+    };
+    let factory = Arc::new(
+        KubernetesPodSandboxFactory::with_lifecycle(sandbox_options(&base, &runtime), lifecycle)
+            .expect("factory"),
+    );
+    let active = factory
+        .create_for_claim(base.join("active"), &claim("work-active", 1))
+        .await
+        .expect("active sandbox");
+    let idle = factory
+        .create_for_claim(base.join("idle"), &claim("work-idle", 1))
+        .await
+        .expect("idle sandbox");
+    let (_idle_stop_tx, mut idle_stop) = watch::channel(false);
+    let idle_result = idle
+        .execute("bash", &json!({"command": "printf idle"}), &mut idle_stop)
+        .await;
+    assert!(!idle_result.is_error, "{}", idle_result.content);
+
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let task = tokio::spawn({
+        let active = Arc::clone(&active);
+        async move {
+            active
+                .execute(
+                    "bash",
+                    &json!({"command": "sleep 30 & echo $! > active-child.pid; sleep 30"}),
+                    &mut stop_rx,
+                )
+                .await
+        }
+    });
+    let started = wait::wait_until(Duration::from_secs(5), || async {
+        active.workdir().join("active-child.pid").exists()
+    })
+    .await;
+    assert!(started, "active command did not start");
+    assert_eq!(runtime.pod_names().len(), 2);
+
+    let reports = factory.reap_idle().await.expect("reap idle");
+    assert_eq!(reports.len(), 1, "only the idle Pod is reaped");
+    assert_eq!(reports[0].work_id, "work-idle");
+    assert_eq!(runtime.pod_names().len(), 1, "active Pod kept");
+
+    stop_tx.send(true).expect("stop active");
+    let cancelled = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("cancel timeout")
+        .expect("join");
+    assert!(cancelled.is_error);
+    let reports = factory.reap_idle().await.expect("reap after release");
+    assert_eq!(reports.len(), 1, "released execution no longer guards Pod");
+    assert_eq!(reports[0].work_id, "work-active");
+    assert!(runtime.pod_names().is_empty());
+    active.cleanup().await.expect("active cleanup");
+    idle.cleanup().await.expect("idle cleanup");
     let _ = std::fs::remove_dir_all(base);
 }
 

@@ -21,12 +21,11 @@ use crate::driver::{
     DriverError, DriverStepFailure, DriverStepInput, DriverStepOutcome, DriverStepOutput,
     HarnessCapabilities, HarnessDescriptor, HarnessDriver, HarnessHost, HarnessLane,
 };
-use crate::retry::retry_delay;
+use crate::retry::{retry_delay, wait_for_retry};
 
 use self::phase::AttemptOutcome;
 
 const INTERRUPT_POLL_INTERVAL: Duration = Duration::from_millis(250);
-const RETRY_SLEEP_STEP: Duration = Duration::from_millis(100);
 /// Default hard deadline for each ACP setup and prompt phase.
 pub const DEFAULT_ACP_TURN_TIMEOUT_SECONDS: u64 = 300;
 /// Maximum accepted ACP turn timeout in seconds (ten years) to keep deadlines in range.
@@ -152,38 +151,6 @@ impl AcpBridgeDriver {
     pub async fn shutdown(&self) -> Result<(), AcpTransportError> {
         self.transport.shutdown().await
     }
-
-    async fn wait_for_retry(
-        &self,
-        host: &dyn HarnessHost,
-        delay: Duration,
-    ) -> Result<bool, DriverError> {
-        let deadline = tokio::time::Instant::now() + delay;
-        let mut lease_renew = tokio::time::interval(host.lease_renew_interval());
-        lease_renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        lease_renew.tick().await;
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Ok(false);
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(remaining.min(RETRY_SLEEP_STEP)) => {}
-                _ = lease_renew.tick() => {
-                    if !host.renew_lease().await? {
-                        return Err(DriverError::LeaseLost {
-                            stage: "while waiting to retry ACP transport",
-                            usage: None,
-                        });
-                    }
-                    continue;
-                }
-            }
-            if host.check_interrupt().await? {
-                return Ok(true);
-            }
-        }
-    }
 }
 
 #[async_trait]
@@ -222,15 +189,14 @@ impl HarnessDriver for AcpBridgeDriver {
                 })));
             }
         };
-        let incremental_prompt = render_acp_incremental_prompt(input);
+        let message_count = replay_prompt.len();
         let request = AcpOpenRequest {
             workspace_id: input.workspace_id.clone(),
             session_id: input.session_id.clone(),
             model: snapshot_model(&input.agent_snapshot),
-            replay_prompt: replay_prompt.clone(),
-            incremental_prompt,
+            replay_prompt: Arc::new(replay_prompt),
+            incremental_prompt: render_acp_incremental_prompt(input).map(Arc::new),
         };
-        let message_count = replay_prompt.len();
         let mut attempt_index = 1u32;
         let mut active_status = input.session_status.clone();
         loop {
@@ -243,7 +209,7 @@ impl HarnessDriver for AcpBridgeDriver {
                 .begin_attempt(DriverAttemptStart {
                     provider_id: self.config.id.clone(),
                     wire_model: self.config.wire_model.clone(),
-                    system_prompt: String::new(),
+                    system_prompt: Arc::from(""),
                     message_count,
                     tool_count: 0,
                     tools_sha256: crate::manifest::tools_sha256(&[]),
@@ -299,7 +265,9 @@ impl HarnessDriver for AcpBridgeDriver {
                         })
                         .await?;
                         active_status = "rescheduling".to_owned();
-                        if self.wait_for_retry(host, delay).await? {
+                        if wait_for_retry(host, delay, "while waiting to retry ACP transport")
+                            .await?
+                        {
                             return Ok(DriverStepOutcome::InterruptedBeforeAttempt);
                         }
                         attempt_index += 1;

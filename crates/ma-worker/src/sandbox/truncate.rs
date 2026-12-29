@@ -4,6 +4,8 @@
 
 use std::path::Path;
 
+use tokio::io::AsyncWriteExt;
+
 /// Maximum `read`/`bash` retained lines.
 pub(super) const MAX_TAIL_LINES: usize = 2_000;
 /// Maximum bash tail output bytes retained for the model.
@@ -17,6 +19,8 @@ const MAX_BASH_SPILL_FILES: usize = 8;
 /// Maximum retained spill bytes per sandbox.
 const MAX_BASH_SPILL_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 const BASH_SPILL_PREFIX: &str = "bash-output-";
+/// Explicit boundary inserted between raw stdout and stderr bytes in a spill file.
+const BASH_SPILL_STDERR_BOUNDARY: &[u8] = b"\n----- stderr -----\n";
 
 /// Returns the per-stream capture cap for bash output (bounded so spill is bounded).
 pub(super) fn bash_capture_limit(max_output_bytes: usize) -> usize {
@@ -76,8 +80,12 @@ pub(super) fn truncate_tail(
     } else {
         text.to_owned()
     };
-    if tail.len() > max_bytes {
-        tail = utf8_suffix(&tail, max_bytes).to_owned();
+    if max_bytes <= marker.len() {
+        return utf8_prefix(marker, max_bytes).to_owned();
+    }
+    let keep = max_bytes - marker.len();
+    if tail.len() > keep {
+        tail = utf8_suffix(&tail, keep).to_owned();
     }
     format!("{marker}{tail}")
 }
@@ -145,11 +153,15 @@ pub(super) fn assemble_grep_output(
     output
 }
 
-/// Truncates bash output to its tail and spills the captured output to `.tmp`.
+/// Truncates bash output to its tail and spills the captured raw stdout/stderr bytes to `.tmp`.
+/// The display text is the lossy UTF-8 merge; the spill file preserves the exact captured bytes
+/// and separates the two streams with an explicit ASCII boundary line.
 pub(super) async fn bash_output(
     workdir: &Path,
     max_output_bytes: usize,
     text: String,
+    stdout: &[u8],
+    stderr: &[u8],
     total_bytes: u64,
     capture_truncated: bool,
 ) -> String {
@@ -158,8 +170,8 @@ pub(super) async fn bash_output(
     if !capture_truncated && text.len() <= limit && line_count <= MAX_TAIL_LINES {
         return text;
     }
-    let spill_truncated = text.len() > MAX_BASH_SPILL_FILE_BYTES;
-    let marker = match write_spill(workdir, &text).await {
+    let spill_truncated = raw_spill_len(stdout, stderr) > MAX_BASH_SPILL_FILE_BYTES;
+    let marker = match write_spill(workdir, stdout, stderr).await {
         Ok((relative, saved)) if capture_truncated && spill_truncated => format!(
             "[output truncated: output exceeded the {MAX_BASH_STREAM_CAPTURE_BYTES} bytes/stream capture limit ({total_bytes} bytes produced); showing last {MAX_TAIL_LINES} lines / {limit} bytes of the captured prefix; first {saved} bytes of the captured prefix saved to {relative}; trailing output was not captured]\n"
         ),
@@ -182,18 +194,53 @@ pub(super) async fn bash_output(
     truncate_tail(&text, MAX_TAIL_LINES, limit, &marker)
 }
 
-async fn write_spill(workdir: &Path, text: &str) -> Result<(String, usize), String> {
+fn spill_parts<'a>(stdout: &'a [u8], stderr: &'a [u8]) -> [&'a [u8]; 3] {
+    let boundary = if stdout.is_empty() || stderr.is_empty() {
+        &[][..]
+    } else {
+        BASH_SPILL_STDERR_BOUNDARY
+    };
+    [stdout, boundary, stderr]
+}
+
+fn raw_spill_len(stdout: &[u8], stderr: &[u8]) -> usize {
+    spill_parts(stdout, stderr)
+        .iter()
+        .map(|part| part.len())
+        .sum()
+}
+
+async fn write_spill(
+    workdir: &Path,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> Result<(String, usize), String> {
     let tmp = workdir.join(".tmp");
     tokio::fs::create_dir_all(&tmp)
         .await
         .map_err(|error| error.to_string())?;
     cleanup_spills(&tmp).await;
     let name = format!("{BASH_SPILL_PREFIX}{}.log", uuid::Uuid::now_v7().simple());
-    let end = utf8_prefix(text, text.len().min(MAX_BASH_SPILL_FILE_BYTES)).len();
-    tokio::fs::write(tmp.join(&name), &text.as_bytes()[..end])
+    let mut file = tokio::fs::File::create(tmp.join(&name))
         .await
         .map_err(|error| error.to_string())?;
-    Ok((format!(".tmp/{name}"), end))
+    let mut saved = 0usize;
+    for part in spill_parts(stdout, stderr) {
+        let remaining = MAX_BASH_SPILL_FILE_BYTES.saturating_sub(saved);
+        if remaining == 0 {
+            break;
+        }
+        let chunk = &part[..part.len().min(remaining)];
+        if chunk.is_empty() {
+            continue;
+        }
+        file.write_all(chunk)
+            .await
+            .map_err(|error| error.to_string())?;
+        saved += chunk.len();
+    }
+    file.flush().await.map_err(|error| error.to_string())?;
+    Ok((format!(".tmp/{name}"), saved))
 }
 
 async fn cleanup_spills(tmp: &Path) {

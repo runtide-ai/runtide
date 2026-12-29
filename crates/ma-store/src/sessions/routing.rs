@@ -393,6 +393,11 @@ pub(crate) async fn wake_threads_on_events_tx(
     }
     let mut woken_threads: HashSet<&str> = HashSet::new();
     let mut broadcast_interrupt = false;
+    let mut thread_rows: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        let tid = row.thread_id.as_deref().unwrap_or(primary_thread);
+        thread_rows.entry(tid).or_default().push(index);
+    }
 
     for row in rows {
         let tid = row.thread_id.as_deref().unwrap_or(primary_thread);
@@ -413,12 +418,10 @@ pub(crate) async fn wake_threads_on_events_tx(
                 | "user.interrupt"
         ) && woken_threads.insert(tid)
         {
-            let slice: Vec<SessionEventRow> = rows
-                .iter()
-                .filter(|candidate| candidate.thread_id.as_deref().unwrap_or(primary_thread) == tid)
-                .cloned()
-                .collect();
+            let indices = thread_rows.get(tid).map(Vec::as_slice).unwrap_or(&[]);
             if tid == primary_thread {
+                let slice: Vec<SessionEventRow> =
+                    indices.iter().map(|&index| rows[index].clone()).collect();
                 crate::Store::wake_harness_on_events_tx(
                     tx,
                     workspace_id,
@@ -430,13 +433,12 @@ pub(crate) async fn wake_threads_on_events_tx(
                 )
                 .await?;
             } else {
-                let reason = slice
+                let reason = indices
                     .first()
-                    .map(|event| event.event_type.as_str())
-                    .unwrap_or("user.tool_result");
-                let only_interrupt = slice
+                    .map_or("user.tool_result", |&index| rows[index].event_type.as_str());
+                let only_interrupt = indices
                     .iter()
-                    .all(|event| event.event_type == "user.interrupt");
+                    .all(|&index| rows[index].event_type == "user.interrupt");
                 if only_interrupt {
                     sqlx::query(
                         "UPDATE harness_runs hr \

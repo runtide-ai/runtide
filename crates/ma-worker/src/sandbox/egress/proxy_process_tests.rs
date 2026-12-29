@@ -132,6 +132,27 @@ async fn child_control_protocol_handles_init_register_start_shutdown_and_errors(
     assert!(stop);
 }
 
+#[cfg(unix)]
+#[test]
+fn accept_error_classification_keeps_transient_failures_listening() {
+    use crate::sandbox::egress::proxy::accept_error_is_fatal;
+    use nix::errno::Errno;
+    assert!(accept_error_is_fatal(&std::io::Error::from_raw_os_error(
+        Errno::EBADF as i32
+    )));
+    for errno in [
+        Errno::EMFILE,
+        Errno::ENFILE,
+        Errno::ENOBUFS,
+        Errno::ECONNABORTED,
+    ] {
+        assert!(
+            !accept_error_is_fatal(&std::io::Error::from_raw_os_error(errno as i32)),
+            "{errno:?} must be retried"
+        );
+    }
+}
+
 #[tokio::test]
 async fn in_process_session_proxy_handle_and_spawn_error_work() {
     let session = EgressProxySession::new(sample_identity(), sample_config()).expect("session");
@@ -166,4 +187,14 @@ async fn in_process_session_proxy_handle_and_spawn_error_work() {
         .await
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn read_chunked_bounded_accepts_crlf_split_across_buffers() {
+    let raw = b"5\r\nhello\r\n0\r\n\r\n";
+    let mut reader = tokio::io::BufReader::with_capacity(1, &raw[..]);
+    let body = crate::sandbox::egress::proxy::io::read_chunked_bounded(&mut reader, 1024, 64)
+        .await
+        .expect("chunked body");
+    assert_eq!(body, b"hello");
 }

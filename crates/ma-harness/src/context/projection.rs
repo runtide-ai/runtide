@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use crate::content::project_tool_result;
-use crate::events::{data_str, user_message_texts};
+use crate::events::{content_text, data_str, user_message_texts};
 use crate::media::ResolvedMediaFile;
 use crate::model::{
     AssistantContentPart, AssistantMessage, Message, ReasoningPart, TextPart, ToolCallPart,
@@ -74,6 +74,40 @@ pub(super) fn user_content(
     crate::content::project_user_content(content, resolved_files)
 }
 
+/// Projects an input event that reaches model context.
+///
+/// Returns `None` for non-input events, primary-thread received messages, or inputs with no
+/// model-visible content.
+pub(super) fn input_event_message(
+    event: &StoredEvent,
+    resolved_files: &HashMap<String, ResolvedMediaFile>,
+) -> Option<Message> {
+    match event.event_type.as_str() {
+        "user.message" => {
+            let content = user_content(event.data.get("content"), resolved_files);
+            (!content.is_empty()).then_some(Message::user_parts(content))
+        }
+        "user.define_outcome" => {
+            crate::outcome::render_outcome_message(&event.data).map(Message::user)
+        }
+        // Only child threads receive delegated prompts (from_agent_name is omitted when the
+        // sender is the primary thread); primary-thread received messages are excluded because
+        // the matching send_to_agent / spawn_inline_agent tool_result carries the output.
+        "agent.thread_message_received" => {
+            if event.data.get("from_agent_name").is_some() {
+                return None;
+            }
+            let content = user_content(event.data.get("content"), resolved_files);
+            (!content.is_empty()).then_some(Message::user_parts(content))
+        }
+        "system.message" => {
+            let text = content_text(event.data.get("content"));
+            (!text.is_empty()).then_some(Message::system(text))
+        }
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn project_span(
     events: &[StoredEvent],
@@ -84,6 +118,7 @@ pub(super) fn project_span(
     route_provider: &str,
     route_model: &str,
     results: &HashMap<String, ToolResultValue>,
+    resolved_files: &HashMap<String, ResolvedMediaFile>,
 ) -> Result<(Vec<Message>, usize, bool), HarnessError> {
     let mut end_index = index + 1;
     while end_index < events.len() {
@@ -117,6 +152,7 @@ pub(super) fn project_span(
         }
     }
     let mut calls: Vec<(String, String)> = Vec::new();
+    let mut deferred_inputs: Vec<&StoredEvent> = Vec::new();
     for inner in &events[index + 1..end_index.min(events.len())] {
         if let Some(thread) = &inner.thread_id
             && thread != thread_id
@@ -168,6 +204,10 @@ pub(super) fn project_span(
                 )));
                 calls.push((inner.id.clone(), composed));
             }
+            "user.message"
+            | "user.define_outcome"
+            | "agent.thread_message_received"
+            | "system.message" => deferred_inputs.push(inner),
             _ => {}
         }
     }
@@ -187,6 +227,11 @@ pub(super) fn project_span(
         messages.push(Message::Tool(ToolMessage {
             content: tool_parts,
         }));
+    }
+    for input in deferred_inputs {
+        if let Some(message) = input_event_message(input, resolved_files) {
+            messages.push(message);
+        }
     }
     let next_index = if end_index < events.len() {
         end_index + 1

@@ -30,6 +30,13 @@ fn workspace_rewrite_respects_token_boundaries_and_preserves_suffixes() {
         ("echo `/workspace/bin`", "echo `/sandbox/root/bin`"),
         ("true&&(/workspace/tool)", "true&&(/sandbox/root/tool)"),
         ("echo hi>/workspace/out", "echo hi>/sandbox/root/out"),
+        ("cd \"${W:-/workspace}\"", "cd \"${W:-/sandbox/root}\""),
+        ("echo ${W#/workspace}/bin", "echo ${W#/sandbox/root}/bin"),
+        ("echo ${W%%/workspace}", "echo ${W%%/sandbox/root}"),
+        (
+            "declare -A arr=([/workspace]=1); echo ${arr[/workspace]}",
+            "declare -A arr=([/sandbox/root]=1); echo ${arr[/sandbox/root]}",
+        ),
     ] {
         assert_eq!(
             rewrite_workspace_paths(input, root)
@@ -46,6 +53,8 @@ fn workspace_rewrite_respects_token_boundaries_and_preserves_suffixes() {
         "//workspace/x",
         "http://x/workspace/x",
         "X/workspace",
+        "https://host/#/workspace",
+        "echo ${W}/workspace",
     ] {
         assert_eq!(
             rewrite_workspace_paths(untouched, root).expect("no rewrite"),
@@ -59,6 +68,218 @@ fn workspace_rewrite_respects_token_boundaries_and_preserves_suffixes() {
         rewrite_workspace_paths("printf ok", unsafe_root).expect("no rewrite"),
         None
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn abandoned_temp_write_leaves_target_intact_and_removes_temp() {
+    use std::io::Write;
+    use std::os::fd::AsFd;
+    let root = std::env::temp_dir().join(format!("ma-worker-atomic-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir(&root).expect("create temp dir");
+    let target = root.join("target.txt");
+    std::fs::write(&target, b"original").expect("seed target");
+    let dir = std::fs::File::open(&root).expect("open dir");
+    let (mut temp, guard) =
+        crate::sandbox::fd::write_helpers::create_temp(dir.as_fd(), "target.txt")
+            .expect("create temp");
+    temp.write_all(b"partial replacement")
+        .expect("write partial");
+    let temp_path = root.join(guard.name.to_str().expect("temp name utf8"));
+    assert!(temp_path.exists(), "temp file should exist before rename");
+    drop(temp);
+    drop(guard);
+    assert!(!temp_path.exists(), "guard must unlink abandoned temp file");
+    assert_eq!(std::fs::read(&target).expect("read target"), b"original");
+    let entries: Vec<_> = std::fs::read_dir(&root)
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("target.txt")]);
+    std::fs::remove_dir_all(&root).expect("cleanup temp dir");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_tools_preserve_existing_modes_and_default_new_files_to_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let (sandbox, _root) = sandbox().await;
+    let root = sandbox.workdir().to_path_buf();
+    let (_stop_tx, mut rx) = watch::channel(false);
+    let write = sandbox
+        .execute(
+            "write",
+            &json!({"file_path": "run.sh", "content": "#!/bin/sh\necho one\n"}),
+            &mut rx,
+        )
+        .await;
+    assert!(!write.is_error, "{}", write.content);
+    let target = root.join("run.sh");
+    let created_mode = std::fs::metadata(&target)
+        .expect("new file metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(created_mode, 0o600);
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod executable");
+    let edit = sandbox
+        .execute(
+            "edit",
+            &json!({"file_path": "run.sh", "old_string": "one", "new_string": "two"}),
+            &mut rx,
+        )
+        .await;
+    assert!(!edit.is_error, "{}", edit.content);
+    let edited_mode = std::fs::metadata(&target)
+        .expect("edited metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(edited_mode, 0o755);
+    let rewrite = sandbox
+        .execute(
+            "write",
+            &json!({"file_path": "run.sh", "content": "#!/bin/sh\necho three\n"}),
+            &mut rx,
+        )
+        .await;
+    assert!(!rewrite.is_error, "{}", rewrite.content);
+    let rewritten_mode = std::fs::metadata(&target)
+        .expect("rewritten metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(rewritten_mode, 0o755);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn file_tools_replace_atomically_without_truncating_or_leaving_temp_files() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (sandbox, _root) = sandbox().await;
+    let (_stop_tx, mut rx) = watch::channel(false);
+    let dir = sandbox.workdir().join("atomic");
+    std::fs::create_dir(&dir).expect("create dir");
+    let target = dir.join("target.txt");
+    std::fs::write(&target, b"original\n").expect("seed target");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640))
+        .expect("chmod target");
+    let before = std::fs::metadata(&target).expect("metadata before").ino();
+
+    let write = sandbox
+        .execute(
+            "write",
+            &json!({"file_path": "atomic/target.txt", "content": "rewritten\n"}),
+            &mut rx,
+        )
+        .await;
+    assert!(!write.is_error, "{}", write.content);
+    let after_write = std::fs::metadata(&target).expect("metadata after write");
+    assert_ne!(
+        after_write.ino(),
+        before,
+        "write must replace through rename, not truncate in place"
+    );
+    assert_eq!(after_write.permissions().mode() & 0o777, 0o640);
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read rewritten"),
+        "rewritten\n"
+    );
+
+    let edit = sandbox
+        .execute(
+            "edit",
+            &json!({
+                "file_path": "atomic/target.txt",
+                "old_string": "rewritten",
+                "new_string": "edited"
+            }),
+            &mut rx,
+        )
+        .await;
+    assert!(!edit.is_error, "{}", edit.content);
+    let after_edit = std::fs::metadata(&target).expect("metadata after edit");
+    assert_ne!(
+        after_edit.ino(),
+        after_write.ino(),
+        "edit must replace through rename, not truncate in place"
+    );
+    assert_eq!(after_edit.permissions().mode() & 0o777, 0o640);
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read edited"),
+        "edited\n"
+    );
+
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read atomic dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("target.txt")]);
+    sandbox.cleanup().await.expect("cleanup");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_replacement_leaves_original_content_and_mode_intact() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let (sandbox, _root) = sandbox().await;
+    let (_stop_tx, mut rx) = watch::channel(false);
+    let dir = sandbox.workdir().join("locked");
+    std::fs::create_dir(&dir).expect("create dir");
+    let target = dir.join("keep.txt");
+    std::fs::write(&target, b"original content\n").expect("seed target");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640))
+        .expect("chmod target");
+    let before = std::fs::metadata(&target).expect("metadata before");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).expect("lock dir");
+
+    let write = sandbox
+        .execute(
+            "write",
+            &json!({"file_path": "locked/keep.txt", "content": "corrupted"}),
+            &mut rx,
+        )
+        .await;
+    assert!(
+        write.is_error,
+        "write must fail on locked dir: {}",
+        write.content
+    );
+    let edit = sandbox
+        .execute(
+            "edit",
+            &json!({
+                "file_path": "locked/keep.txt",
+                "old_string": "original",
+                "new_string": "edited"
+            }),
+            &mut rx,
+        )
+        .await;
+    assert!(
+        edit.is_error,
+        "edit must fail on locked dir: {}",
+        edit.content
+    );
+
+    let after = std::fs::metadata(&target).expect("metadata after");
+    assert_eq!(after.ino(), before.ino());
+    assert_eq!(after.permissions().mode() & 0o777, 0o640);
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read preserved"),
+        "original content\n"
+    );
+    let entries: Vec<_> = std::fs::read_dir(&dir)
+        .expect("read locked dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("keep.txt")]);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("unlock dir");
+    sandbox.cleanup().await.expect("cleanup");
 }
 
 #[tokio::test]

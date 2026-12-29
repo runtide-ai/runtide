@@ -26,7 +26,7 @@ environment before claiming the RPO/RTO targets.
 | `scripts/pitr-basebackup.sh` | `pg_basebackup` base backup verified with `pg_verifybackup`, plus `basebackup.json` metadata. |
 | `scripts/pitr-restore.sh` | Stages a PITR data directory from a verified base backup and WAL archive (`postgresql.auto.conf` restore settings + `recovery.signal`); never starts PostgreSQL. |
 | `scripts/pitr-restore-drill.sh` | Stages a PITR data directory with `pitr-restore.sh`, starts an isolated temporary PostgreSQL server to replay archived WAL until promotion, verifies core tables/migrations/tombstones, cleans up, and optionally writes a `runtide.restore-drill.v1` JSON report with PITR details. |
-| `scripts/backup-prune.sh` | Safely prunes expired backup sets/base backups/evidence under a backup root with keep-count/keep-days retention, dry-run, symlink/outside-root refusal, and removed-byte reporting. |
+| `scripts/backup-prune.sh` | Safely prunes expired backup sets/base backups/evidence and archived WAL under a backup root with keep-count/keep-days retention, a WAL retention floor tied to retained base backups, dry-run, symlink/outside-root refusal, and removed-byte reporting. |
 
 ## Recovery targets
 
@@ -100,15 +100,22 @@ that full RTO evidence also covers blob restore, KMS recovery, and service valid
 - `manifest.json` — `format: "runtide.backup-set.v1"` with `created_at`, git `commit`,
   `schema` (`migrations_applied`, `failed_migrations`, `latest_migration_version`,
   `migration_checksum_sha256` computed from `_sqlx_migrations`), `database` file/size/sha256,
-  `blobs` mode/file/size/sha256/reference, and `kms.reference` with
-  `material_included: false`.
+  `blobs` mode/file/size/sha256/reference (plus `exported_at_epoch` for archive mode), `kms.reference`
+  with `material_included: false`, and `encryption` metadata (`aes-256-cbc`, PBKDF2-HMAC-SHA256,
+  explicit iteration count) when offsite encryption is enabled.
 
 Blob sources are mutually exclusive:
 
 - `--blob-dir DIR` (or `MA_BLOB_DIR`) copies the local blob tree into `blobs.tar` and records file
   count/content bytes; the verifier checks the archive hash.
 - `--blobs-archive FILE` copies an operator-produced blob snapshot archive (for example an export
-  of a versioned S3 snapshot or local blob tree) into `blobs.tar`; content is checksum-verified.
+  of a versioned S3 snapshot or local blob tree) into `blobs.tar`; content is checksum-verified
+  and the source file's modification time is recorded as `blobs.exported_at_epoch`. Pass
+  `--blobs-archive-max-age-minutes N` (or set `MA_BACKUP_BLOB_EXPORT_MAX_AGE_MINUTES`) to fail
+  closed with an explicit stale-export error when the source file is older than `N` minutes (or
+  has a modification time more than 300 seconds in the future). The Kubernetes backup-set
+  CronJob sets this limit from `runtide-backup-config` (`MA_BACKUP_BLOB_EXPORT_MAX_AGE_MINUTES`,
+  default 480).
 - `--blobs-reference REF` records an external snapshot reference only (for example an S3 version
   or snapshot identifier). No blob content is included; `content_included` is `false` and
   `verify-backup-set.sh` reports `blobs_content_verified=false`. Pair this reference with the
@@ -125,6 +132,11 @@ Optional `--offsite-dir DIR` (or `MA_BACKUP_OFFSITE_DIR`) stages the completed s
 `--encryption-key-file FILE` (or `MA_BACKUP_ENCRYPTION_KEY_FILE`; mode `0600`, requires
 `openssl`) encrypts the offsite copy as `<name>.tar.gz.enc` with a sibling `.sha256` checksum
 instead of copying plaintext; requesting encryption without an offsite directory fails closed.
+Every encrypted copy is decrypted back to a temporary file and checked against the plaintext
+SHA-256 before it is published, and the published archive is reconciled against its sibling
+`.sha256` afterwards. Encryption and decryption pass an explicit PBKDF2 iteration count
+(`-iter 600000`) so ciphertext is independent of the OpenSSL version default; decrypt manually
+with `openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -pass file:KEY -in NAME.tar.gz.enc -out NAME.tar.gz`.
 `--metrics-dir DIR` (or `MA_BACKUP_METRICS_DIR`) writes Prometheus textfile metrics for the job
 (status, last run/success, duration, artifact path/size). The local set stays plaintext for
 verification and restore.
@@ -139,7 +151,9 @@ scripts/backup-set.sh \
 
 `scripts/verify-backup-set.sh` verifies the manifest schema and every file size/hash/checksum
 file, ensures file names stay inside the set directory, enforces `kms.material_included: false`,
-and validates external blob references:
+requires `blobs.exported_at_epoch` for archive-mode sets and rejects an export timestamp after
+`created_at`, validates `encryption` metadata when present, and validates external blob
+references:
 
 ```sh
 scripts/verify-backup-set.sh --backup-set backups/sets/runtide-YYYYMMDDTHHMMSSZ
@@ -212,7 +226,15 @@ Monitor `pg_stat_archiver.failed_count` and archive lag; `archive_timeout = 60s`
 idle-cluster segment switch interval, but actual RPO is archive interval plus transfer time
 and must be measured on the target topology. Archive at least from before the oldest retained
 base backup through the newest recovery point, and copy archived WAL offsite with retention
-aligned to backup-set expiry.
+aligned to backup-set expiry. Prune archived WAL with `scripts/backup-prune.sh` pointing
+`--wal-dir` (or `MA_BACKUP_WAL_DIR`) at the archive directory; the default is
+`ROOT/wal-archive`, which matches the Kubernetes `/backups/wal-archive` mirror pruned by
+`cronjob-backup-prune.yaml`. When the `archive_command` destination lives on a separate
+PostgreSQL volume, schedule the same prune against that archive directory. WAL retention keeps
+segments newer than `--keep-wal-days` (default `--keep-days`) and never removes WAL required by
+a retained base backup (from the base backup manifest start LSN, falling back to retained
+base-backup timestamps). Alert on WAL archive directory size and free bytes on both volumes so
+archive growth cannot fill the backup or primary storage before pruning.
 
 ### Base backups
 
@@ -457,12 +479,25 @@ the same values can come from
 `MA_BACKUP_KEEP_SETS`, `MA_BACKUP_KEEP_BASEBACKUPS`, `MA_BACKUP_KEEP_EVIDENCE`, and
 `MA_BACKUP_KEEP_DAYS`. It also removes stale local and dot-prefixed offsite staging entries
 (`runtide-*.tmp.*`, `.*.tmp.*`, `.*.verify.*`) older than 24 hours left behind by interrupted
-writers. It refuses an all-zero retention policy, symlinked entries/directories, and paths outside
-the root; unrecognized names are left untouched. `--dry-run` prints
-`would_remove` entries and would-remove bytes without deleting; normal runs print removed
-entries and `removed_bytes`. With `--metrics-dir`/`MA_BACKUP_METRICS_DIR`, it writes
-`runtide-backup-prune.prom` including removed bytes. Prune an offsite mount by running the
-script with `--root <offsite-root>` under the same retention policy.
+writers.
+
+Archived WAL segments (`000000010000000000000001` and `.partial`, `.history`, `.backup`, and
+offsite `.enc` forms) are pruned from `--wal-dir`/`MA_BACKUP_WAL_DIR`, defaulting to
+`ROOT/wal-archive` when that directory exists; root-level WAL files are also recognized for offsite
+layouts. WAL keeps segments newer than `--keep-wal-days`/`MA_BACKUP_KEEP_WAL_DAYS` (default
+`--keep-days`) and never removes segments needed by a retained base backup: the floor is the oldest
+retained base backup's `backup_manifest` `WAL-Ranges` start LSN (segment-aligned), with retained
+base-backup timestamps as the fallback when no manifest start LSN is available. The script refuses
+a finite `--keep-wal-days` smaller than `--keep-days` while retaining base backups (and rejects a
+finite window when `--keep-days=0` retains base backups; `0` disables WAL age pruning), refuses an
+all-zero retention policy, symlinked entries/directories, and
+paths outside the root; unrecognized names are left untouched. When no WAL directory or root-level
+WAL is present it prints `kind=wal status=no_wal_at_root` with a `--wal-dir` hint instead of a
+retained count that could read as healthy. `--dry-run` prints `would_remove` entries and
+would-remove bytes without deleting; normal runs print removed entries and `removed_bytes`. With
+`--metrics-dir`/`MA_BACKUP_METRICS_DIR`, it writes `runtide-backup-prune.prom` including removed
+bytes. Prune an offsite mount by running the script with `--root <offsite-root>` under the same
+retention policy.
 
 ### Prometheus textfile metrics
 
@@ -531,8 +566,10 @@ The repository scripts and deployment templates are operator automation for logi
 backup sets, WAL archiving/PITR staging, restores, and drills; they do not by themselves satisfy
 the production RPO/RTO targets. The target deployment must still provision and verify:
 
-- a durable WAL archive destination with offsite copy, retention aligned to backup expiry, and
-  monitoring/alerting on `pg_stat_archiver.failed_count` and archive lag (target RPO 15 minutes);
+- a durable WAL archive destination with offsite copy, scheduled WAL pruning (for example
+  `backup-prune.sh --wal-dir <archive-dir>` or the shipped `/backups/wal-archive` CronJob),
+  retention aligned to backup expiry, and monitoring/alerting on `pg_stat_archiver.failed_count`,
+  archive lag, and WAL archive size/free bytes (target RPO 15 minutes);
 - scheduled execution of `backup-set.sh` and `pitr-basebackup.sh` (for example the CronJobs in
   `deploy/backup/`) with backup sets copied offsite, and confirmed successful verification;
 - blob-store versioning or an independent blob snapshot/export pipeline paired with database

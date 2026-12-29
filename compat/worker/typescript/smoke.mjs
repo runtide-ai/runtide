@@ -19,6 +19,7 @@ const timeoutMs = Number(process.env.RUNTIDE_WORKER_TIMEOUT_MS ?? 30000);
 const stamp = `${Date.now()}-${randomUUID().slice(0, 8)}`;
 const markerText = "official-worker-ok";
 const finalText = "official-worker-done";
+const probeTools = ["send_to_agent", "web_search"];
 
 const admin = new Anthropic({
   apiKey,
@@ -88,17 +89,48 @@ function messageText(event) {
 }
 
 async function sessionProgress(sessionId) {
-  const page = await admin.beta.sessions.events.list(sessionId, {
+  let sawToolResult = false;
+  let sawFinal = false;
+  let sawIdle = false;
+  const probeUses = new Map();
+  const probeResults = new Map();
+  for await (const event of admin.beta.sessions.events.list(sessionId, {
     limit: 100,
     order: "asc",
-  });
-  const events = page.data;
-  const sawToolResult = events.some((event) => event.type === "user.tool_result");
-  const agentMessages = events.filter((event) => event.type === "agent.message");
-  const lastText = agentMessages.length
-    ? messageText(agentMessages[agentMessages.length - 1])
-    : "";
-  return { sawToolResult, sawFinal: lastText === finalText };
+  })) {
+    if (event.type === "user.tool_result") sawToolResult = true;
+    if (event.type === "session.status_idle") sawIdle = true;
+    if (event.type === "agent.message" && messageText(event).includes(finalText)) {
+      sawFinal = true;
+    }
+    if (event.type === "agent.tool_use" && probeTools.includes(event.name)) {
+      probeUses.set(event.id, event.name);
+    }
+    if (event.type === "agent.tool_result" || event.type === "user.tool_result") {
+      const id = event.tool_use_id;
+      if (id) {
+        const results = probeResults.get(id) ?? [];
+        results.push(event.is_error === true);
+        probeResults.set(id, results);
+      }
+    }
+  }
+  return { sawToolResult, sawFinal, sawIdle, probeUses, probeResults };
+}
+
+function assertProbeResults(progress) {
+  const seenNames = new Set(progress.probeUses.values());
+  for (const name of probeTools) {
+    assert(seenNames.has(name), `session events missing probe tool_use ${name}`);
+  }
+  for (const [toolUseId, name] of progress.probeUses) {
+    const results = progress.probeResults.get(toolUseId) ?? [];
+    assert(results.length > 0, `probe tool_use ${name} missing tool result`);
+    assert(
+      results.every(Boolean),
+      `probe tool_use ${name} was reported as a successful tool result`,
+    );
+  }
 }
 
 async function fileHasMarker(path) {
@@ -170,28 +202,30 @@ try {
 
   const deadline = Date.now() + timeoutMs;
   let markerSeen = false;
-  let sawToolResult = false;
-  let sawFinal = false;
+  let progress = null;
   while (Date.now() < deadline) {
     if (workerError) {
       throw new Error(`EnvironmentWorker stopped unexpectedly: ${workerError}`);
     }
     markerSeen = await fileHasMarker(markerPath);
     if (markerSeen) {
-      ({ sawToolResult, sawFinal } = await sessionProgress(session.id));
-      if (sawToolResult && sawFinal) break;
+      progress = await sessionProgress(session.id);
+      if (progress.sawToolResult && progress.sawFinal && progress.sawIdle) break;
     }
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
 
   markerSeen = markerSeen || (await fileHasMarker(markerPath));
-  if (markerSeen && !(sawToolResult && sawFinal)) {
-    ({ sawToolResult, sawFinal } = await sessionProgress(session.id));
+  if (markerSeen && !(progress?.sawToolResult && progress?.sawFinal && progress?.sawIdle)) {
+    progress = await sessionProgress(session.id);
   }
 
   assert(markerSeen, "official worker did not execute the bash tool marker");
-  assert(sawToolResult, "session events missing user.tool_result");
-  assert(sawFinal, "session events missing final agent.message");
+  assert(progress, "session events were not inspected");
+  assert(progress.sawToolResult, "session events missing user.tool_result");
+  assert(progress.sawFinal, "session events missing final agent.message");
+  assert(progress.sawIdle, "session events missing session.status_idle");
+  assertProbeResults(progress);
 
   console.log("TypeScript EnvironmentWorker smoke passed");
 } catch (error) {

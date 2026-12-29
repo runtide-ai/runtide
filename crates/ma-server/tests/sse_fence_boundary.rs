@@ -193,12 +193,12 @@ struct SseFrame {
 
 async fn read_sse_frame(
     stream: &mut (impl tokio_stream::Stream<Item = Result<Bytes, axum::Error>> + Unpin),
-    buffer: &mut String,
+    buffer: &mut Vec<u8>,
 ) -> SseFrame {
     let deadline = tokio::time::Instant::now() + FRAME_TIMEOUT;
     loop {
-        if let Some(position) = buffer.find("\n\n") {
-            let raw = buffer[..position].to_owned();
+        if let Some(position) = buffer.windows(2).position(|window| window == b"\n\n") {
+            let raw = String::from_utf8(buffer[..position].to_vec()).expect("utf8 frame");
             buffer.drain(..position + 2);
             let mut event = None;
             let mut id = None;
@@ -227,22 +227,20 @@ async fn read_sse_frame(
             .expect("sse chunk timeout")
             .expect("sse stream ended")
             .expect("sse chunk");
-        buffer.push_str(std::str::from_utf8(&chunk).expect("utf8"));
+        buffer.extend_from_slice(&chunk);
     }
 }
 
 async fn drain_stream(
     stream: &mut (impl tokio_stream::Stream<Item = Result<Bytes, axum::Error>> + Unpin),
-    buffer: String,
+    buffer: Vec<u8>,
 ) -> String {
     let mut tail = buffer;
     loop {
         match tokio::time::timeout(REVOCATION_TIMEOUT, stream.next()).await {
-            Ok(Some(Ok(chunk))) => {
-                tail.push_str(std::str::from_utf8(&chunk).expect("utf8"));
-            }
+            Ok(Some(Ok(chunk))) => tail.extend_from_slice(&chunk),
             Ok(Some(Err(error))) => panic!("stream error after revocation: {error}"),
-            Ok(None) => return tail,
+            Ok(None) => return String::from_utf8_lossy(&tail).into_owned(),
             Err(_) => panic!("stream did not close promptly after revocation"),
         }
     }
@@ -324,7 +322,7 @@ async fn fence_revoked_during_multi_page_replay_stops_delivery_promptly() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
     // The first 200 rows exhaust page one; frame 201 enters the second page.
     for _ in 0..201 {
         let frame = read_sse_frame(&mut stream, &mut buffer).await;
@@ -454,7 +452,7 @@ async fn canonical_delivery_and_reconnect_remain_intact() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
 
     let (status, first) = send(
         &harness.router,
@@ -486,7 +484,7 @@ async fn canonical_delivery_and_reconnect_remain_intact() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut resumed = response.into_body().into_data_stream();
-    let mut resumed_buffer = String::new();
+    let mut resumed_buffer = Vec::new();
 
     let (status, second) = send(
         &harness.router,

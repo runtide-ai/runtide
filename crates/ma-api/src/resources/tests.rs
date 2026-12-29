@@ -5,23 +5,6 @@ use serde_json::{Map, Value};
 use time::OffsetDateTime;
 
 #[test]
-fn skill_directories_are_sanitized_consistently() {
-    assert_eq!(sanitize_skill_directory("my-skill"), "my-skill");
-    assert_eq!(sanitize_skill_directory("A.b_c-1"), "A.b_c-1");
-    assert_eq!(sanitize_skill_directory(""), "skill");
-    assert_eq!(sanitize_skill_directory("."), "skill");
-    assert_eq!(sanitize_skill_directory(".."), "skill");
-    let sanitized = sanitize_skill_directory("My Skill!");
-    assert!(sanitized.starts_with("My_Skill_-"), "{sanitized}");
-    assert!(!sanitized.contains(' '), "{sanitized}");
-    assert_ne!(
-        sanitize_skill_directory("a b"),
-        sanitize_skill_directory("a?b"),
-        "distinct raw directories must not collide after sanitization"
-    );
-}
-
-#[test]
 fn model_accepts_string_and_object() {
     assert!(validate_model(&serde_json::json!("claude-sonnet-4-6")).is_ok());
     assert!(
@@ -427,6 +410,27 @@ fn credential_updates_are_strict() {
             false
         )
         .is_ok()
+    );
+    for invalid_url in ["internal", "ws://mcp.example.com"] {
+        assert!(
+            validate_credential_auth(
+                &serde_json::json!({
+                    "type": "static_bearer",
+                    "token": "ok",
+                    "mcp_server_url": invalid_url
+                }),
+                true
+            )
+            .is_err(),
+            "{invalid_url}"
+        );
+    }
+    assert!(
+        validate_credential_auth(
+            &serde_json::json!({"type": "mcp_oauth", "mcp_server_url": "internal"}),
+            false
+        )
+        .is_err()
     );
 }
 

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Bounded orphan reaper: compares provider-owned resources against the live
-//! launch set from a bounded snapshot page and stops resources that are no
-//! longer live.
+//! launch set from a complete paginated snapshot and stops resources that are
+//! no longer live.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -20,15 +20,7 @@ use crate::work_root::{ProviderFile, read_provider_file};
 
 impl ReconcileEngine {
     pub(super) async fn run_reaper(&mut self, _now: OffsetDateTime) -> Result<(), ClientError> {
-        let fetched = self.fetch_snapshot_rows(self.snapshot_max_rows()).await?;
-        if !fetched.complete {
-            tracing::warn!(
-                rows = fetched.rows.len(),
-                "launcher snapshot incomplete; skipping reaper stops"
-            );
-            return Ok(());
-        }
-        let rows = fetched.rows;
+        let rows = self.fetch_snapshot_rows().await?;
         let live: BTreeSet<String> = rows
             .iter()
             .filter(|row| is_live_row(row))

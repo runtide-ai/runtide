@@ -259,14 +259,23 @@ async fn handle_connection(
     write_response(&mut stream, &response, settings.response_timeout, label).await
 }
 
+#[derive(Debug)]
+struct EncodedResponse {
+    head: String,
+    body: String,
+}
+
 async fn write_response(
     stream: &mut TcpStream,
-    response: &str,
+    response: &EncodedResponse,
     timeout: Duration,
     label: &'static str,
 ) -> std::io::Result<()> {
     tokio::time::timeout(timeout, async {
-        stream.write_all(response.as_bytes()).await?;
+        stream.write_all(response.head.as_bytes()).await?;
+        if !response.body.is_empty() {
+            stream.write_all(response.body.as_bytes()).await?;
+        }
         stream.shutdown().await
     })
     .await
@@ -283,6 +292,7 @@ async fn read_request(
     max_request_bytes: usize,
 ) -> std::io::Result<Option<String>> {
     let mut buffer = Vec::with_capacity(1024);
+    let mut scanned: usize = 0;
     loop {
         if buffer.len() >= max_request_bytes {
             return Err(std::io::Error::new(
@@ -296,7 +306,12 @@ async fn read_request(
             return Ok(None);
         }
         buffer.extend_from_slice(&chunk[..read]);
-        if let Some(index) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+        let search_start = scanned.saturating_sub(3);
+        if let Some(relative) = buffer[search_start..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            let index = search_start + relative;
             buffer.truncate(index);
             let request = String::from_utf8(buffer).map_err(|_| {
                 std::io::Error::new(
@@ -306,10 +321,11 @@ async fn read_request(
             })?;
             return Ok(Some(request));
         }
+        scanned = buffer.len();
     }
 }
 
-fn response_for(request: &str, handler: &dyn ProbeHandler) -> String {
+fn response_for(request: &str, handler: &dyn ProbeHandler) -> EncodedResponse {
     let request_line = request.lines().next().unwrap_or_default();
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
@@ -340,7 +356,7 @@ fn response_for(request: &str, handler: &dyn ProbeHandler) -> String {
     )
 }
 
-fn error_response(status: u16, reason: &str, body: &str) -> String {
+fn error_response(status: u16, reason: &str, body: &str) -> EncodedResponse {
     build_response(status, reason, TEXT_CONTENT_TYPE, body, false, "")
 }
 
@@ -351,12 +367,14 @@ fn build_response(
     body: &str,
     head: bool,
     extra_headers: &str,
-) -> String {
-    let payload = if head { "" } else { body };
-    format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{payload}",
-        body.len()
-    )
+) -> EncodedResponse {
+    EncodedResponse {
+        head: format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n",
+            body.len()
+        ),
+        body: if head { String::new() } else { body.to_owned() },
+    }
 }
 
 mod tests;

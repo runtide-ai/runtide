@@ -94,14 +94,12 @@ async fn launcher_client_real_contract_flow_marks_launch_online() {
         assert!(second.launches.is_empty());
         assert_eq!(second.global_active, 1);
 
-        let worker_id = format!("ma-worker-launcher-{}", &launch_request_id[7..19]);
+        let worker_id = ma_domain::worker_launch::derived_worker_id(&launch_request_id);
         let issued = client
             .issue_credential(
                 &launch_request_id,
                 CredentialRequest {
                     lease_token: launch.lease_token.clone(),
-                    worker_id: Some(worker_id.clone()),
-                    rotate: true,
                 },
             )
             .await

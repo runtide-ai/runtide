@@ -62,6 +62,7 @@ import json
 import os
 import re
 import sys
+from datetime import datetime, timezone
 
 
 def fail(message):
@@ -143,6 +144,14 @@ manifest = load_json(manifest_path, "manifest")
 if manifest.get("format") != "runtide.backup-set.v1":
     fail("manifest.format must be runtide.backup-set.v1")
 require_str(manifest, "created_at", "manifest", r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+try:
+    created_epoch = (
+        datetime.strptime(manifest["created_at"], "%Y-%m-%dT%H:%M:%SZ")
+        .replace(tzinfo=timezone.utc)
+        .timestamp()
+    )
+except ValueError:
+    fail("manifest.created_at is not a valid UTC timestamp")
 commit = require_str(manifest, "commit", "manifest", r"[0-9a-fA-F]{7,64}")
 
 schema = manifest.get("schema")
@@ -181,6 +190,12 @@ elif mode in ("archive", "local_directory"):
     blob_size = require_int(blobs, "size_bytes", "manifest.blobs", minimum=1)
     blob_checksum_file = safe_member(blobs.get("checksum_file"), "manifest.blobs.checksum_file")
     check_artifact(backup_set, blob_file, blob_sha, blob_size, blob_checksum_file, "blobs")
+    if mode == "archive":
+        exported_at_epoch = require_int(blobs, "exported_at_epoch", "manifest.blobs", minimum=0)
+        if exported_at_epoch > created_epoch + 300:
+            fail("manifest.blobs.exported_at_epoch is later than manifest.created_at")
+    elif blobs.get("exported_at_epoch") is not None:
+        fail("manifest.blobs.exported_at_epoch is only valid for archive mode")
     blob_content_verified = True
 else:
     fail("manifest.blobs.mode must be archive, local_directory, or external_reference")
@@ -191,6 +206,18 @@ if not isinstance(kms, dict):
 require_str(kms, "reference", "manifest.kms", r"[A-Za-z0-9._:/@-]{1,256}")
 if kms.get("material_included") is not False:
     fail("manifest.kms.material_included must be false (never store key material in a backup set)")
+
+encryption = manifest.get("encryption")
+if encryption is not None:
+    if not isinstance(encryption, dict):
+        fail("manifest.encryption must be an object or null")
+    if encryption.get("offsite_archive") is not True:
+        fail("manifest.encryption.offsite_archive must be true")
+    if encryption.get("cipher") != "aes-256-cbc":
+        fail("manifest.encryption.cipher must be aes-256-cbc")
+    if encryption.get("kdf") != "pbkdf2-hmac-sha256":
+        fail("manifest.encryption.kdf must be pbkdf2-hmac-sha256")
+    require_int(encryption, "iterations", "manifest.encryption", minimum=100000)
 
 if drill_report:
     report = load_json(drill_report, "drill report")

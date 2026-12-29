@@ -9,8 +9,8 @@ use crate::error::ApiError;
 
 use super::content::{ContentKind, require_content_blocks, validate_content_blocks_value};
 use super::{
-    MAX_INITIAL_EVENTS, invalid, reject_unknown_keys, require_non_empty, require_object,
-    require_string,
+    MAX_INITIAL_EVENTS, MAX_SEND_EVENTS, invalid, reject_unknown_keys, require_non_empty,
+    require_object, require_string,
 };
 
 /// Request body for sending events to a session.
@@ -96,6 +96,11 @@ pub fn parse_deployment_initial_events(events: &[Value]) -> Result<Vec<ParsedEve
 pub fn parse_send_events(request: &SendEventsRequest) -> Result<Vec<ParsedEvent>, ApiError> {
     if request.events.is_empty() {
         return Err(invalid("events must contain at least one event"));
+    }
+    if request.events.len() > MAX_SEND_EVENTS {
+        return Err(invalid(format!(
+            "events must contain at most {MAX_SEND_EVENTS} events"
+        )));
     }
     let mut parsed = Vec::with_capacity(request.events.len());
     for (index, event) in request.events.iter().enumerate() {

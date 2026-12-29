@@ -95,7 +95,7 @@ async fn dream_executor_completes_with_memory_output_usage_and_audit() {
     let (status, memories) = srv_send(
         &server,
         "GET",
-        &format!("/v1/memory_stores/{output_store_id}/memories"),
+        &format!("/v1/memory_stores/{output_store_id}/memories?view=full"),
         None,
     )
     .await;
@@ -108,7 +108,7 @@ async fn dream_executor_completes_with_memory_output_usage_and_audit() {
     let (status, versions) = srv_send(
         &server,
         "GET",
-        &format!("/v1/memory_stores/{output_store_id}/memory_versions"),
+        &format!("/v1/memory_stores/{output_store_id}/memory_versions?view=full"),
         None,
     )
     .await;
@@ -434,6 +434,30 @@ async fn dream_executor_fails_empty_and_oversized_outputs() {
         .await,
         Some("system:dream_executor".to_owned())
     );
+}
+
+#[tokio::test]
+async fn dream_executor_fails_output_truncated_by_output_limit() {
+    let server = setup().await;
+    let dream_id = create_dream(&server, json!([]), json!("dream-model"), None).await;
+    let provider = MockProvider::scripted(events_with_finish(
+        "partial consolidated document",
+        ma_harness::model::FinishReason::Length,
+    ));
+    let executor = dream_executor(&server, &provider, dream_settings(2));
+    let summary = executor
+        .run_workspace_tick(&server.workspace_id, OffsetDateTime::now_utc())
+        .await
+        .expect("truncated output tick");
+    assert_eq!(summary.failed, 1, "{summary:?}");
+    assert_eq!(provider.calls(), 1, "truncated output must not be retried");
+    let dream = fetch_dream(&server, &dream_id).await;
+    assert_eq!(dream["status"], "failed", "{dream}");
+    assert_eq!(dream["error"]["type"], "dream_output_incomplete", "{dream}");
+    assert_eq!(dream["outputs"], json!([]));
+    assert_eq!(dream["usage"]["input_tokens"], 12, "{dream}");
+    assert_eq!(memory_store_count(&server, &server.workspace_id).await, 0);
+    assert_eq!(ledger_count(&server, &server.workspace_id).await, 1);
 }
 
 #[tokio::test]

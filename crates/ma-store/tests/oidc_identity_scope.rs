@@ -25,7 +25,7 @@ async fn migration_0021_preserves_existing_mappings_and_scopes_lookup_by_workspa
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_oidc_scope").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = Store::connect(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -136,7 +136,7 @@ async fn migration_0021_preserves_existing_mappings_and_scopes_lookup_by_workspa
             }
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("OIDC identity scope migration");

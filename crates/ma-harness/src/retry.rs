@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use crate::provider::ProviderFailure;
+use crate::driver::{DriverError, HarnessHost};
 
 /// Default maximum model attempts per step.
 pub const DEFAULT_MAX_MODEL_ATTEMPTS: u32 = 3;
@@ -16,6 +16,8 @@ pub const MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
 pub const MAX_RETRY_AFTER_DELAY: Duration = Duration::from_secs(30);
 /// Divisor for the maximum additive retry jitter: one quarter, or 25% of the base delay.
 const RETRY_JITTER_DIVISOR: u32 = 4;
+/// Poll interval while waiting out a retry delay so lease renewals and interrupts stay responsive.
+const RETRY_SLEEP_STEP: Duration = Duration::from_millis(100);
 
 /// Provider-neutral error category mapped by adapter implementations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,20 +42,6 @@ pub enum ProviderErrorKind {
     Other,
 }
 
-/// Retry classification for a provider error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorClass {
-    /// Retry the same step after a delay.
-    Retryable {
-        /// Server-requested delay, if any.
-        retry_after: Option<Duration>,
-    },
-    /// Context overflow: no retry without compaction.
-    ContextOverflow,
-    /// Terminal/non-retryable failure.
-    Terminal,
-}
-
 /// Official error type string for `session.error`.
 #[must_use]
 pub const fn official_error_type(kind: ProviderErrorKind) -> &'static str {
@@ -67,21 +55,6 @@ pub const fn official_error_type(kind: ProviderErrorKind) -> &'static str {
         | ProviderErrorKind::InvalidRequest
         | ProviderErrorKind::InvalidOutput
         | ProviderErrorKind::Other => "model_request_failed_error",
-    }
-}
-
-/// Classifies a [`ProviderFailure`] into retryable, context overflow, or terminal.
-#[must_use]
-pub const fn classify_failure(failure: &ProviderFailure) -> ErrorClass {
-    if failure.context_overflow {
-        return ErrorClass::ContextOverflow;
-    }
-    if failure.retryable {
-        ErrorClass::Retryable {
-            retry_after: failure.retry_after,
-        }
-    } else {
-        ErrorClass::Terminal
     }
 }
 
@@ -135,4 +108,40 @@ pub(crate) fn retry_delay_with_entropy(
 #[must_use]
 pub fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
     retry_delay_with_entropy(attempt, retry_after, retry_jitter_entropy())
+}
+
+/// Waits out a retry delay while renewing the run lease and polling for interrupts.
+///
+/// Returns `Ok(true)` when an interrupt was observed, or `Err(DriverError::LeaseLost)` when the
+/// lease could not be renewed. `stage` names the phase reported on lease loss.
+pub(crate) async fn wait_for_retry(
+    host: &dyn HarnessHost,
+    delay: Duration,
+    stage: &'static str,
+) -> Result<bool, DriverError> {
+    let deadline = tokio::time::Instant::now() + delay;
+    let mut lease_renew = tokio::time::interval(host.lease_renew_interval());
+    lease_renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    lease_renew.tick().await;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(remaining.min(RETRY_SLEEP_STEP)) => {}
+            _ = lease_renew.tick() => {
+                if !host.renew_lease().await? {
+                    return Err(DriverError::LeaseLost {
+                        stage,
+                        usage: None,
+                    });
+                }
+                continue;
+            }
+        }
+        if host.check_interrupt().await? {
+            return Ok(true);
+        }
+    }
 }

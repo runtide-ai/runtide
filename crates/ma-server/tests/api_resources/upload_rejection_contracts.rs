@@ -4,6 +4,9 @@
 //! malformed layout before anything is stored, and file uploads must reject
 //! bodies that do not carry the required part.
 
+use ma_api::media::normalize_file_upload_metadata;
+use ma_api::resources::{MAX_SKILL_BUNDLE_ENTRIES, MAX_SKILL_ENTRY_BYTES, validate_skill_bundle};
+
 use super::*;
 
 /// One `multipart/form-data` part: field name, optional filename, content type,
@@ -322,4 +325,258 @@ async fn file_upload_requires_a_file_part_and_a_multipart_body() {
         1,
         "{listed}"
     );
+}
+
+#[tokio::test]
+async fn skill_bundles_enforce_entry_limits_duplicates_and_title_bounds() {
+    let (router, _workspace, key) = setup().await;
+
+    let oversized_names: Vec<String> = std::iter::once("oversized-skill/SKILL.md".to_owned())
+        .chain((0..MAX_SKILL_BUNDLE_ENTRIES).map(|index| format!("oversized-skill/f{index}.txt")))
+        .collect();
+    let oversized_parts: Vec<Part<'_>> = oversized_names
+        .iter()
+        .map(|name| ("files", Some(name.as_str()), "text/plain", b"x" as &[u8]))
+        .collect();
+    let (status, body) = post_multipart(
+        &router,
+        &key,
+        "/v1/skills",
+        "skilltoomany",
+        &oversized_parts,
+    )
+    .await;
+    common::assert_error(
+        status,
+        StatusCode::BAD_REQUEST,
+        &body,
+        "invalid_request_error",
+        "too many entries",
+    );
+
+    for (label, boundary, parts) in [
+        (
+            "case-insensitive duplicate",
+            "skilldupcases",
+            vec![
+                (
+                    "files",
+                    Some("dup-skill/SKILL.md"),
+                    "text/markdown",
+                    SKILL_FILE,
+                ),
+                (
+                    "files",
+                    Some("dup-skill/readme.md"),
+                    "text/plain",
+                    b"one" as &[u8],
+                ),
+                ("files", Some("dup-skill/README.md"), "text/plain", b"two"),
+            ],
+        ),
+        (
+            "empty-segment duplicate",
+            "skilldupsegments",
+            vec![
+                (
+                    "files",
+                    Some("segment-skill/SKILL.md"),
+                    "text/markdown",
+                    SKILL_FILE,
+                ),
+                (
+                    "files",
+                    Some("segment-skill//notes.md"),
+                    "text/plain",
+                    b"one",
+                ),
+                (
+                    "files",
+                    Some("segment-skill/notes.md"),
+                    "text/plain",
+                    b"two",
+                ),
+            ],
+        ),
+    ] {
+        let (status, body) = post_multipart(&router, &key, "/v1/skills", boundary, &parts).await;
+        common::assert_error(
+            status,
+            StatusCode::BAD_REQUEST,
+            &body,
+            "invalid_request_error",
+            "duplicate paths",
+        );
+        let (status, listed) = key_send(&router, "GET", "/v1/skills", &key, None).await;
+        assert_eq!(status, StatusCode::OK, "{label}: {listed}");
+        assert!(
+            listed["data"].as_array().expect("data").is_empty(),
+            "{label} must not create a skill: {listed}"
+        );
+    }
+
+    let long_title = "t".repeat(256);
+    let (status, body) = post_multipart(
+        &router,
+        &key,
+        "/v1/skills",
+        "skilllongtitle",
+        &[
+            (
+                "files",
+                Some("titled-skill/SKILL.md"),
+                "text/markdown",
+                SKILL_FILE,
+            ),
+            ("display_title", None, "text/plain", long_title.as_bytes()),
+        ],
+    )
+    .await;
+    common::assert_error(
+        status,
+        StatusCode::BAD_REQUEST,
+        &body,
+        "invalid_request_error",
+        "display_title must be at most",
+    );
+
+    assert!(matches!(
+        validate_skill_bundle(&[(
+            "too-big-skill/SKILL.md",
+            MAX_SKILL_ENTRY_BYTES.saturating_add(1)
+        )]),
+        Err(ma_api::resources::SkillBundleError::EntryTooLarge(_))
+    ));
+    assert!(matches!(
+        validate_skill_bundle(&[
+            ("too-big-skill/SKILL.md", MAX_SKILL_ENTRY_BYTES),
+            ("too-big-skill/a.md", MAX_SKILL_ENTRY_BYTES),
+            ("too-big-skill/b.md", MAX_SKILL_ENTRY_BYTES),
+            ("too-big-skill/c.md", MAX_SKILL_ENTRY_BYTES),
+            ("too-big-skill/d.md", 1),
+        ]),
+        Err(ma_api::resources::SkillBundleError::BundleTooLarge(_))
+    ));
+}
+
+#[tokio::test]
+async fn skill_uploads_reject_colliding_sanitized_directories() {
+    let (router, _workspace, key) = setup().await;
+    let (status, first) = post_multipart(
+        &router,
+        &key,
+        "/v1/skills",
+        "skillcollision1",
+        &[(
+            "files",
+            Some("collision-dir/SKILL.md"),
+            "text/markdown",
+            SKILL_FILE,
+        )],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let skill_id = first["id"].as_str().expect("skill id").to_owned();
+
+    for boundary in ["skillcollision2", "skillcollision3"] {
+        let (status, body) = post_multipart(
+            &router,
+            &key,
+            "/v1/skills",
+            boundary,
+            &[(
+                "files",
+                Some("Collision-Dir/SKILL.md"),
+                "text/markdown",
+                SKILL_FILE,
+            )],
+        )
+        .await;
+        common::assert_error(
+            status,
+            StatusCode::CONFLICT,
+            &body,
+            "conflict_error",
+            "already used by another skill",
+        );
+    }
+
+    // Versions of the same skill may keep the same directory.
+    let (status, version) = post_multipart(
+        &router,
+        &key,
+        &format!("/v1/skills/{skill_id}/versions"),
+        "skillcollisionversion",
+        &[(
+            "files",
+            Some("collision-dir/SKILL.md"),
+            "text/markdown",
+            SKILL_FILE,
+        )],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{version}");
+}
+
+#[tokio::test]
+async fn file_upload_metadata_is_bounded_and_normalized() {
+    let (router, _workspace, key) = setup().await;
+
+    for (label, filename, content_type, message) in [
+        (
+            "long filename",
+            "a".repeat(256),
+            "text/plain".to_owned(),
+            "filename must be at most",
+        ),
+        (
+            "long mime type",
+            "ok.txt".to_owned(),
+            format!("text/{}", "a".repeat(251)),
+            "mime_type must be at most",
+        ),
+    ] {
+        let parts = [(
+            "file",
+            Some(filename.as_str()),
+            content_type.as_str(),
+            b"x" as &[u8],
+        )];
+        let (status, body) =
+            post_multipart(&router, &key, "/v1/files", "filemetareject", &parts).await;
+        common::assert_error(
+            status,
+            StatusCode::BAD_REQUEST,
+            &body,
+            "invalid_request_error",
+            message,
+        );
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}");
+    }
+
+    let (status, created) = post_multipart(
+        &router,
+        &key,
+        "/v1/files",
+        "filemetanormalize",
+        &[(
+            "file",
+            Some("dir/evil\\name.txt"),
+            "Text/Plain; Charset=UTF-8",
+            b"content" as &[u8],
+        )],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["filename"], "dir_evil_name.txt", "{created}");
+    assert_eq!(created["mime_type"], "text/plain", "{created}");
+
+    assert_eq!(
+        normalize_file_upload_metadata("dir/evil\\name.txt", "Text/Plain; Charset=UTF-8")
+            .expect("normalized metadata"),
+        ("dir_evil_name.txt".to_owned(), "text/plain".to_owned())
+    );
+    assert!(normalize_file_upload_metadata("bad\tname.txt", "text/plain").is_err());
+    assert!(normalize_file_upload_metadata("ok.txt", "text/plain\n").is_err());
+    assert!(normalize_file_upload_metadata("ok.txt", "").is_ok());
 }

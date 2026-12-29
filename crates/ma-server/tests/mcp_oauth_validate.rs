@@ -1405,7 +1405,7 @@ async fn refresh_heartbeat_extends_lease_under_workspace_rls_context() {
         support::db::create_temp_database(&base_admin, "runtide_hb_rls").await;
     let role_name = format!("runtide_app_{}", uuid::Uuid::now_v7().simple());
     let role_password = format!("pw_{}", uuid::Uuid::now_v7().simple());
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let temp_admin = ma_store::Store::connect(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -1582,7 +1582,7 @@ async fn refresh_heartbeat_extends_lease_under_workspace_rls_context() {
         }
         oauth_task.abort();
         Ok(())
-    }
+    })
     .await;
     support::db::drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("refresh heartbeat RLS context");

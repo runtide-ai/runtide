@@ -144,7 +144,7 @@ impl Store {
                 fences.push(fence);
             }
         }
-        let mut conn = self.pool().acquire().await?;
+        let mut conn = self.acquire_primary_conn().await?;
         let rows = sqlx::query_as::<_, MultiWorkspaceFenceRow>(MULTI_WORKSPACE_FENCE_SQL)
             .bind(&workspace_ids)
             .bind(&work_ids)

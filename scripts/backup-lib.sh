@@ -4,6 +4,11 @@
 # Shared helpers for the PostgreSQL backup, restore, PITR, and drill scripts.
 # Source this file; it defines functions only and does not change shell options.
 
+# PBKDF2 iteration count for every encrypted backup copy. It is passed
+# explicitly to openssl so ciphertext does not depend on the OpenSSL version's
+# implicit default (OpenSSL 1.1.x uses 10000, 3.x uses 100000).
+BACKUP_KDF_ITERATIONS=600000
+
 # pg_sha256_file FILE
 pg_sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -90,6 +95,18 @@ backup_now_epoch() {
   python3 -c 'import time; print(f"{time.time():.3f}")'
 }
 
+# backup_file_mtime_epoch FILE
+# Prints the file modification time as integer epoch seconds, following
+# symlinks.
+backup_file_mtime_epoch() {
+  python3 - "$1" <<'PY'
+import os
+import sys
+
+print(int(os.stat(sys.argv[1]).st_mtime))
+PY
+}
+
 # backup_path_size_bytes PATH
 # Prints the recursive byte size of a regular file or directory without
 # following symlinks.
@@ -172,7 +189,8 @@ PY
 }
 
 # backup_encrypt_file SRC DST KEY_FILE
-# Encrypts SRC to DST with AES-256-CBC and PBKDF2 using the key file's bytes.
+# Encrypts SRC to DST with AES-256-CBC and PBKDF2-HMAC-SHA256 using the key
+# file's bytes and an explicit PBKDF2 iteration count.
 backup_encrypt_file() {
   local src="$1"
   local dst="$2"
@@ -181,7 +199,7 @@ backup_encrypt_file() {
     echo "openssl not found; install openssl to use static backup encryption" >&2
     return 1
   fi
-  openssl enc -aes-256-cbc -salt -pbkdf2 -md sha256 \
+  openssl enc -aes-256-cbc -salt -pbkdf2 -iter "$BACKUP_KDF_ITERATIONS" -md sha256 \
     -pass "file:$key_file" -in "$src" -out "$dst"
 }
 
@@ -194,8 +212,35 @@ backup_decrypt_file() {
     echo "openssl not found; install openssl to decrypt backups" >&2
     return 1
   fi
-  openssl enc -d -aes-256-cbc -pbkdf2 -md sha256 \
+  openssl enc -d -aes-256-cbc -pbkdf2 -iter "$BACKUP_KDF_ITERATIONS" -md sha256 \
     -pass "file:$key_file" -in "$src" -out "$dst"
+}
+
+# backup_decrypt_verify_sha256 ENCRYPTED KEY_FILE EXPECTED_SHA256
+# Decrypts ENCRYPTED to a temporary file with KEY_FILE and compares the
+# plaintext SHA-256 with EXPECTED_SHA256. Exit 0 on match, 10 when decryption
+# with the configured key/KDF fails, 11 when the plaintext SHA-256 differs,
+# and 1 on other failures.
+backup_decrypt_verify_sha256() {
+  local encrypted="$1"
+  local key_file="$2"
+  local expected_sha="$3"
+  local plain
+  plain="$(mktemp "${TMPDIR:-/tmp}/runtide-decrypt-verify.XXXXXX")" || return 1
+  if ! backup_decrypt_file "$encrypted" "$plain" "$key_file"; then
+    rm -f "$plain"
+    return 10
+  fi
+  local actual status=0
+  actual="$(pg_sha256_file "$plain")" || status=$?
+  rm -f "$plain"
+  if [ "$status" -ne 0 ]; then
+    return 1
+  fi
+  if [ "$actual" != "$expected_sha" ]; then
+    return 11
+  fi
+  return 0
 }
 
 # backup_fsync_file FILE
@@ -209,6 +254,29 @@ try:
     os.fsync(fd)
 finally:
     os.close(fd)
+PY
+}
+
+# backup_publish_dir_no_replace SRC DST
+# Publishes a staged directory SRC at DST without nesting SRC inside an
+# existing directory at DST and without replacing an existing path. Exit 0 on
+# success, 10 if DST already exists, 1 on other failures.
+backup_publish_dir_no_replace() {
+  python3 - "$1" "$2" <<'PY'
+import errno
+import os
+import sys
+
+src, dst = sys.argv[1], sys.argv[2]
+if os.path.lexists(dst):
+    sys.exit(10)
+try:
+    os.rename(src, dst)
+except OSError as exc:
+    if exc.errno in (errno.EEXIST, errno.ENOTEMPTY, errno.ENOTDIR, errno.EISDIR):
+        sys.exit(10)
+    print(f"failed to publish directory {src} -> {dst}: {exc.strerror}", file=sys.stderr)
+    sys.exit(1)
 PY
 }
 
@@ -247,9 +315,15 @@ backup_publish_offsite_dir() {
     echo "refusing to overwrite existing offsite copy: $dest" >&2
     return 1
   fi
-  if ! mv "$tmp" "$dest"; then
+  local publish_status=0
+  backup_publish_dir_no_replace "$tmp" "$dest" || publish_status=$?
+  if [ "$publish_status" -ne 0 ]; then
     rm -rf "$tmp"
-    echo "failed to publish offsite copy: $dest" >&2
+    if [ "$publish_status" -eq 10 ]; then
+      echo "refusing to overwrite existing offsite copy: $dest" >&2
+    else
+      echo "failed to publish offsite copy: $dest" >&2
+    fi
     return 1
   fi
   printf '%s\n' "$dest"
@@ -288,6 +362,8 @@ backup_publish_offsite_archive() {
     echo "failed to archive backup directory for offsite staging: $src" >&2
     return 1
   fi
+  local plain_sha
+  plain_sha="$(pg_sha256_file "$tmpdir/archive.tar.gz")" || { cleanup_tmp; return 1; }
   if ! backup_encrypt_file "$tmpdir/archive.tar.gz" "$tmpdir/archive.enc" "$key_file"; then
     cleanup_tmp
     echo "failed to encrypt offsite archive for: $src" >&2
@@ -298,24 +374,49 @@ backup_publish_offsite_archive() {
     echo "encrypted offsite archive is empty for: $src" >&2
     return 1
   fi
+  local verify_status=0
+  backup_decrypt_verify_sha256 "$tmpdir/archive.enc" "$key_file" "$plain_sha" || verify_status=$?
+  if [ "$verify_status" -eq 10 ]; then
+    cleanup_tmp
+    echo "failed to decrypt encrypted offsite archive with the configured key: $src" >&2
+    return 1
+  fi
+  if [ "$verify_status" -eq 11 ]; then
+    cleanup_tmp
+    echo "decrypted offsite archive failed sha256 verification: $src" >&2
+    return 1
+  fi
+  if [ "$verify_status" -ne 0 ]; then
+    cleanup_tmp
+    echo "failed to verify encrypted offsite archive: $src" >&2
+    return 1
+  fi
   local sha
   sha="$(pg_sha256_file "$tmpdir/archive.enc")" || { cleanup_tmp; return 1; }
   printf '%s  %s\n' "$sha" "$archive_name" >"$tmpdir/archive.sha256"
   backup_fsync_file "$tmpdir/archive.enc" || { cleanup_tmp; return 1; }
-  if [ -e "$dest" ] || [ -e "${dest}.sha256" ]; then
+  backup_fsync_file "$tmpdir/archive.sha256" || { cleanup_tmp; return 1; }
+  local publish_status=0
+  backup_publish_file_no_replace "$tmpdir/archive.enc" "$dest" || publish_status=$?
+  if [ "$publish_status" -ne 0 ]; then
     cleanup_tmp
-    echo "refusing to overwrite existing offsite archive: $dest" >&2
+    if [ "$publish_status" -eq 10 ]; then
+      echo "refusing to overwrite existing offsite archive: $dest" >&2
+    else
+      echo "failed to publish offsite archive: $dest" >&2
+    fi
     return 1
   fi
-  if ! mv "$tmpdir/archive.enc" "$dest"; then
-    cleanup_tmp
-    echo "failed to publish offsite archive: $dest" >&2
-    return 1
-  fi
-  if ! mv "$tmpdir/archive.sha256" "${dest}.sha256"; then
+  publish_status=0
+  backup_publish_file_no_replace "$tmpdir/archive.sha256" "${dest}.sha256" || publish_status=$?
+  if [ "$publish_status" -ne 0 ]; then
     rm -f "$dest"
     cleanup_tmp
-    echo "failed to publish offsite archive checksum: ${dest}.sha256" >&2
+    if [ "$publish_status" -eq 10 ]; then
+      echo "refusing to overwrite existing offsite archive checksum: ${dest}.sha256" >&2
+    else
+      echo "failed to publish offsite archive checksum: ${dest}.sha256" >&2
+    fi
     return 1
   fi
   cleanup_tmp
@@ -357,6 +458,34 @@ except OSError:
 PY
 }
 
+# backup_verify_published_checksum FILE CHECKSUM_FILE
+# Verifies that a published archive is non-empty and matches the SHA-256
+# recorded in its sibling checksum file.
+backup_verify_published_checksum() {
+  local file="$1"
+  local checksum_file="$2"
+  local expected actual
+  if [ ! -s "$file" ]; then
+    echo "published offsite archive is missing or empty: $file" >&2
+    return 1
+  fi
+  if [ ! -s "$checksum_file" ]; then
+    echo "published offsite checksum is missing or empty: $checksum_file" >&2
+    return 1
+  fi
+  expected="$(awk 'NR == 1 { print $1 }' "$checksum_file")"
+  if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "published offsite checksum is malformed: $checksum_file" >&2
+    return 1
+  fi
+  actual="$(pg_sha256_file "$file")" || return 1
+  if [ "$actual" != "$expected" ]; then
+    echo "published offsite archive checksum mismatch: $file" >&2
+    return 1
+  fi
+  return 0
+}
+
 # backup_publish_offsite_file SRC DEST_DIR FILE_NAME [KEY_FILE]
 # Copies SRC into DEST_DIR/FILE_NAME (or FILE_NAME.enc when KEY_FILE is given)
 # with checksum verification and no-overwrite semantics. Re-publishing an
@@ -377,20 +506,19 @@ backup_publish_offsite_file() {
   if [ -n "$key_file" ]; then
     dest="${dest_dir%/}/${file_name}.enc"
     if [ -e "$dest" ]; then
-      local existing_plain
-      existing_plain="$(mktemp "${dest_dir}/.${file_name}.verify.XXXXXX")" || return 1
-      if backup_decrypt_file "$dest" "$existing_plain" "$key_file"; then
-        local existing_hash
-        existing_hash="$(pg_sha256_file "$existing_plain" || true)"
-        rm -f "$existing_plain"
-        if [ "$existing_hash" = "$src_hash" ]; then
-          printf '%s\n' "$dest"
-          return 0
-        fi
-      else
-        rm -f "$existing_plain"
+      local existing_status=0
+      backup_decrypt_verify_sha256 "$dest" "$key_file" "$src_hash" || existing_status=$?
+      if [ "$existing_status" -eq 0 ]; then
+        printf '%s\n' "$dest"
+        return 0
       fi
-      echo "refusing to overwrite offsite file with different content: $file_name" >&2
+      if [ "$existing_status" -eq 10 ]; then
+        echo "cannot decrypt existing offsite file with the configured key: $file_name" >&2
+      elif [ "$existing_status" -eq 11 ]; then
+        echo "refusing to overwrite offsite file with different content: $file_name" >&2
+      else
+        echo "failed to verify existing offsite file: $file_name" >&2
+      fi
       return 1
     fi
   else
@@ -418,6 +546,23 @@ backup_publish_offsite_file() {
       echo "encrypted offsite file is empty: $file_name" >&2
       return 1
     fi
+    local verify_status=0
+    backup_decrypt_verify_sha256 "$tmp" "$key_file" "$src_hash" || verify_status=$?
+    if [ "$verify_status" -eq 10 ]; then
+      rm -f "$tmp"
+      echo "failed to decrypt encrypted offsite file with the configured key: $file_name" >&2
+      return 1
+    fi
+    if [ "$verify_status" -eq 11 ]; then
+      rm -f "$tmp"
+      echo "decrypted offsite file failed sha256 verification: $file_name" >&2
+      return 1
+    fi
+    if [ "$verify_status" -ne 0 ]; then
+      rm -f "$tmp"
+      echo "failed to verify encrypted offsite file: $file_name" >&2
+      return 1
+    fi
   else
     if ! cp "$src" "$tmp"; then
       rm -f "$tmp"
@@ -442,19 +587,20 @@ backup_publish_offsite_file() {
   rm -f "$tmp"
   if [ "$publish_status" -eq 10 ]; then
     if [ -n "$key_file" ]; then
-      local compare_plain
-      compare_plain="$(mktemp "${dest_dir}/.${file_name}.verify.XXXXXX")" || return 1
-      if backup_decrypt_file "$dest" "$compare_plain" "$key_file"; then
-        local compare_hash
-        compare_hash="$(pg_sha256_file "$compare_plain" || true)"
-        rm -f "$compare_plain"
-        if [ "$compare_hash" = "$src_hash" ]; then
-          printf '%s\n' "$dest"
-          return 0
-        fi
-      else
-        rm -f "$compare_plain"
+      local compare_status=0
+      backup_decrypt_verify_sha256 "$dest" "$key_file" "$src_hash" || compare_status=$?
+      if [ "$compare_status" -eq 0 ]; then
+        printf '%s\n' "$dest"
+        return 0
       fi
+      if [ "$compare_status" -eq 10 ]; then
+        echo "cannot decrypt existing offsite file with the configured key: $file_name" >&2
+      elif [ "$compare_status" -eq 11 ]; then
+        echo "refusing to overwrite offsite file with different content: $file_name" >&2
+      else
+        echo "failed to verify existing offsite file: $file_name" >&2
+      fi
+      return 1
     else
       local existing_hash
       existing_hash="$(pg_sha256_file "$dest" || true)"

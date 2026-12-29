@@ -29,7 +29,7 @@ async fn marker_row(store: &Store) -> Result<(String, Option<String>, bool, bool
 async fn isolation_marker_initializes_tightens_refuses_and_relaxes() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_isolation_init").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         match store.read_isolation_profile_marker().await {
             Err(ma_store::StoreError::IsolationProfileMarkerMissing) => {}
@@ -164,7 +164,7 @@ async fn isolation_marker_initializes_tightens_refuses_and_relaxes() {
             ));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("isolation marker init/tighten/relax lifecycle");
@@ -174,7 +174,7 @@ async fn isolation_marker_initializes_tightens_refuses_and_relaxes() {
 async fn isolation_marker_concurrent_startups_never_regress() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_isolation_race").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let barrier = Arc::new(Barrier::new(9));
         let mut tasks = Vec::new();
@@ -221,7 +221,7 @@ async fn isolation_marker_concurrent_startups_never_regress() {
             return Err("concurrent startups regressed the marker".to_owned());
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("concurrent isolation marker startups");
@@ -231,7 +231,7 @@ async fn isolation_marker_concurrent_startups_never_regress() {
 async fn restored_marker_is_compared_on_startup() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_isolation_restore").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         // A restored snapshot already contains a strict marker row.
         sqlx::query(
@@ -279,7 +279,7 @@ async fn restored_marker_is_compared_on_startup() {
             ));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("restored marker startup comparison");
@@ -293,7 +293,7 @@ async fn isolation_marker_works_for_runtime_role_across_workspace_contexts() {
     let (db_name, fresh_url) =
         create_temp_database(&base_admin, "runtide_isolation_runtime_role").await;
     let (role, password) = rls::role_identity("runtide_isolation_app");
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let temp_admin = connect_migrated(&fresh_url).await?;
         rls::create_role(
             &temp_admin,
@@ -348,7 +348,7 @@ async fn isolation_marker_works_for_runtime_role_across_workspace_contexts() {
             })
             .await?;
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     rls::drop_role(&base_admin, &role).await;

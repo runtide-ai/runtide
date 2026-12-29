@@ -45,6 +45,14 @@ version bump.
 - Rust crate APIs are internal unless a crate is explicitly published as a library; current
   workspace crates are `publish = false`.
 
+### Removal schedule for legacy coordinator rows
+
+`multiagent.type = "coordinator"` is rejected on create/update since ADR 0072. The `0.3.0`
+release removes the read-only legacy projection: migration `0080_legacy_coordinator_cleanup.sql`
+rewrites stored coordinator rows to `multiagent_20261001` with `subagents`, `workflows`, and
+`advisor` disabled, with migration steps in [`upgrade.md`](upgrade.md) (ADR 0074). No legacy
+coordinator decode branch remains.
+
 ## Deprecation policy
 
 - Public wire features, CLI flags, environment variables, and chart values that are being removed

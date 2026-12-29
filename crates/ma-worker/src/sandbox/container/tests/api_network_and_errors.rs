@@ -378,6 +378,115 @@ async fn docker_api_network_and_container_error_paths() {
 }
 
 #[tokio::test]
+async fn docker_api_remove_force_409_requires_confirmed_gone() {
+    let inspects = Arc::new(AtomicUsize::new(0));
+    let inspects_clone = inspects.clone();
+    let mock = CustomMockDocker::start(
+        "api-remove-409",
+        Arc::new(move |method, path| match (method, path) {
+            ("DELETE", p) if p.contains("/containers/race") => {
+                json_resp(409, json!({ "message": "removal in progress" }))
+            }
+            ("GET", p) if p.contains("/containers/race/json") => {
+                let n = inspects_clone.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    json_resp(500, json!({ "message": "daemon restarting" }))
+                } else {
+                    json_resp(404, json!({ "message": "removed" }))
+                }
+            }
+            ("DELETE", p) if p.contains("/containers/stuck") => {
+                json_resp(409, json!({ "message": "removal in progress" }))
+            }
+            ("GET", p) if p.contains("/containers/stuck/json") => {
+                json_resp(500, json!({ "message": "daemon down" }))
+            }
+            _ => json_resp(
+                500,
+                json!({ "message": format!("unhandled {method} {path}") }),
+            ),
+        }),
+    );
+    let backend = mock.backend();
+    backend
+        .remove_force("race")
+        .await
+        .expect("transient inspect failure is retried until 404 confirms removal");
+    assert!(inspects.load(Ordering::SeqCst) >= 2);
+    let stuck =
+        tokio::time::timeout(Duration::from_millis(100), backend.remove_force("stuck")).await;
+    assert!(
+        stuck.is_err(),
+        "non-404 inspect failures must never report successful removal"
+    );
+    mock.stop();
+}
+
+#[tokio::test]
+async fn docker_api_ensure_image_inspects_then_pulls_only_when_missing() {
+    let pulls = Arc::new(AtomicUsize::new(0));
+    let pulls_clone = pulls.clone();
+    let mock = CustomMockDocker::start(
+        "api-ensure-image",
+        Arc::new(move |method, path| match (method, path) {
+            ("GET", p) if p.contains("/images/present/json") => {
+                json_resp(200, json!({ "Id": "sha256:present" }))
+            }
+            ("GET", p) if p.contains("/images/missing/json") => {
+                json_resp(404, json!({ "message": "no such image" }))
+            }
+            ("GET", p) if p.contains("/images/broken/json") => {
+                json_resp(500, json!({ "message": "daemon error" }))
+            }
+            ("POST", p) if p.contains("/images/create") => {
+                pulls_clone.fetch_add(1, Ordering::SeqCst);
+                (
+                    200,
+                    "application/json".to_owned(),
+                    b"{\"status\":\"Done\"}\n".to_vec(),
+                )
+            }
+            _ => json_resp(
+                500,
+                json!({ "message": format!("unhandled {method} {path}") }),
+            ),
+        }),
+    );
+    let backend = mock.backend();
+    backend
+        .ensure_image("present")
+        .await
+        .expect("present image");
+    assert_eq!(pulls.load(Ordering::SeqCst), 0);
+    backend
+        .ensure_image("missing")
+        .await
+        .expect("missing image pulls");
+    assert_eq!(pulls.load(Ordering::SeqCst), 1);
+    assert!(backend.ensure_image("broken").await.is_err());
+    mock.stop();
+}
+
+#[tokio::test]
+async fn image_pull_stream_bounds_stalls_and_drains_progress() {
+    use futures_util::stream;
+    let stalling =
+        stream::pending::<Result<bollard::models::CreateImageInfo, bollard::errors::Error>>();
+    let error = tokio::time::timeout(
+        Duration::from_secs(1),
+        api::consume_image_pull("img", stalling, Duration::from_millis(50)),
+    )
+    .await
+    .expect("stall is bounded")
+    .expect_err("stalled pull fails");
+    assert!(error.to_string().contains("stalled"), "{error}");
+    let immediate = stream::iter(vec![Ok(bollard::models::CreateImageInfo::default())]);
+    api::consume_image_pull("img", immediate, Duration::from_millis(50))
+        .await
+        .expect("progress stream drains");
+}
+
+#[tokio::test]
 async fn docker_api_exec_stderr_and_inspect_errors_and_ping_ok() {
     use futures_util::StreamExt;
 

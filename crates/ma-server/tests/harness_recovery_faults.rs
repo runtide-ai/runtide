@@ -29,7 +29,6 @@ mod wake_suite;
 use std::collections::VecDeque;
 use std::error::Error;
 use std::future::Future;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -85,7 +84,7 @@ struct Env {
     router: Router,
     workspace_id: String,
     admin_key: String,
-    blob_dir: PathBuf,
+    blob_dir: common::TempBlobDir,
 }
 
 impl Env {
@@ -100,10 +99,9 @@ impl Env {
                 true,
             )
             .await?;
-        let blob_dir =
-            std::env::temp_dir().join(format!("runtide-recovery-faults-{}", workspace.id));
+        let blob_dir = common::TempBlobDir::new(&workspace.id);
         let mut state = AppState::for_tests(store.clone());
-        state.blob = Arc::new(LocalBlobStore::new(blob_dir.clone()));
+        state.blob = Arc::new(LocalBlobStore::new(blob_dir.path().to_path_buf()));
         state.kms = Arc::new(LocalKms::new(KMS_KEY));
         state.max_body_bytes = 4 * 1024 * 1024;
         Ok(Self {
@@ -116,11 +114,11 @@ impl Env {
     }
 
     fn cleanup_dir(&self) {
-        let _ = std::fs::remove_dir_all(&self.blob_dir);
+        let _ = std::fs::remove_dir_all(self.blob_dir.path());
     }
 }
 
-/// Runs `run` against a dedicated temporary database and always drops it.
+/// Runs `run` against a dedicated temporary database and always drops it, even on panic.
 async fn with_env<F, Fut>(prefix: &str, run: F)
 where
     F: FnOnce(Env) -> Fut,
@@ -128,14 +126,17 @@ where
 {
     let admin = support::db::connect_admin().await;
     let (name, fresh_url) = create_temp_database(&admin, prefix).await;
-    let outcome = match Env::connect(&fresh_url).await {
-        Ok(env) => run(env).await,
-        Err(error) => Err(error),
-    };
+    let outcome = support::db::catch_unwind(async {
+        let env = Env::connect(&fresh_url).await?;
+        run(env).await
+    })
+    .await;
     drop_temp_database(&admin, &name).await;
     drop(admin);
-    if let Err(error) = outcome {
-        panic!("{prefix} failed: {error}");
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => panic!("{prefix} failed: {error}"),
+        Err(payload) => std::panic::resume_unwind(payload),
     }
 }
 
@@ -1083,7 +1084,6 @@ async fn recovery_commit_fault_rolls_back_and_settles_the_call_once() {
             "the canonical result stays unique across repeated recovery"
         );
         assert_gap_free_sequence(&env.store, &session_id).await?;
-        env.cleanup_dir();
         Ok(())
     })
     .await;
@@ -1291,7 +1291,6 @@ async fn concurrent_recoverers_settle_once_and_a_stale_owner_cannot_commit() {
             status == "idle" && stop_reason == Some(json!({"type": "end_turn"})),
             "the takeover session must stay consistent: {status} {stop_reason:?}"
         );
-        env.cleanup_dir();
         Ok(())
     })
     .await;
@@ -1533,7 +1532,6 @@ async fn partial_multi_call_recovery_settles_only_the_unresolved_call_once() {
             "a repeated recovery pass must not duplicate results"
         );
         assert_gap_free_sequence(&env.store, &session_id).await?;
-        env.cleanup_dir();
         Ok(())
     })
     .await;
@@ -1839,7 +1837,6 @@ async fn stale_attempt_recovery_fault_aborts_the_attempt_once() {
             "repeated recovery must not duplicate the cancellation artifacts"
         );
         assert_gap_free_sequence(&env.store, &dispatch.session_id).await?;
-        env.cleanup_dir();
         Ok(())
     })
     .await;

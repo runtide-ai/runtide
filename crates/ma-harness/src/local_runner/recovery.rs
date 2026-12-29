@@ -8,6 +8,7 @@ use serde_json::json;
 
 use crate::StoredEvent;
 use crate::events;
+use crate::step_commit::model_usage_json;
 
 use super::host::InMemoryHost;
 
@@ -33,6 +34,39 @@ fn owns_thread(event: &StoredEvent, thread_id: &str) -> bool {
         .is_none_or(|thread| thread == thread_id)
 }
 
+/// Appends synthetic error ends for persisted model request starts that have no matching end.
+///
+/// A persisted snapshot taken mid-request can end between `span.model_request_start` and its end
+/// event; projection would otherwise merge every later event into that dangling span. Settlement
+/// mirrors the server's abandoned-attempt abort (`is_error = true`, zero usage) and is idempotent.
+pub(crate) fn close_dangling_model_spans(host: &InMemoryHost, thread_id: &str) -> usize {
+    let timestamp = events::now_timestamp();
+    let usage = model_usage_json(None);
+    let drafts: Vec<_> = {
+        let events = host.events();
+        let closed: HashSet<&str> = events
+            .iter()
+            .filter(|event| owns_thread(event, thread_id))
+            .filter(|event| event.event_type == "span.model_request_end")
+            .filter_map(|event| events::data_str(&event.data, "model_request_start_id"))
+            .collect();
+        events
+            .iter()
+            .filter(|event| {
+                owns_thread(event, thread_id)
+                    && event.event_type == "span.model_request_start"
+                    && !closed.contains(event.id.as_str())
+            })
+            .map(|event| events::model_request_end(&event.id, true, &usage, &timestamp))
+            .collect()
+    };
+    let appended = drafts.len();
+    for draft in drafts {
+        host.append_draft(draft);
+    }
+    appended
+}
+
 /// Appends synthetic error results for persisted tool calls without a canonical result.
 ///
 /// Settlement is idempotent, never re-executes tools, and leaves fully paired logs untouched.
@@ -47,7 +81,7 @@ pub(crate) fn settle_orphan_tool_uses(host: &InMemoryHost, thread_id: &str) -> u
         .collect();
     let timestamp = events::now_timestamp();
     let mut appended = 0;
-    for event in &events {
+    for event in events.iter() {
         if !owns_thread(event, thread_id)
             || settled.contains(event.id.as_str())
             || !matches!(

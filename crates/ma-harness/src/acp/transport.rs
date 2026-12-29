@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agent_client_protocol_schema::v1::{ContentBlock, SessionUpdate};
@@ -243,10 +244,10 @@ pub struct AcpOpenRequest {
     pub session_id: String,
     /// Requested model id from the frozen agent snapshot, when configured.
     pub model: Option<String>,
-    /// Full deterministic replay prompt for fresh or stateless ACP sessions.
-    pub replay_prompt: Vec<ContentBlock>,
-    /// Incremental prompt sent only when a live, clean ACP session binding is reused.
-    pub incremental_prompt: Option<Vec<ContentBlock>>,
+    /// Shared deterministic replay prompt for fresh or stateless ACP sessions.
+    pub replay_prompt: Arc<Vec<ContentBlock>>,
+    /// Shared incremental prompt sent only when a live, clean ACP session binding is reused.
+    pub incremental_prompt: Option<Arc<Vec<ContentBlock>>>,
 }
 
 /// ACP transport that runs a standard `initialize` → `session/new` → `session/prompt` turn.

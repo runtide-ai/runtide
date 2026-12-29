@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SPEC = ROOT / "spec/anthropic/openapi.json"
 PINS = ROOT / "spec/pins.md"
-SERVER = ROOT / "crates/ma-server/src/router.rs"
+SERVER = ROOT / "crates/ma-http/src/router.rs"
 
 # Upstream resource groups that this server implements. Every operation in these
 # groups in the pinned OpenAPI snapshot must be wired in `build_router`, and the

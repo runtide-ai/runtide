@@ -158,12 +158,19 @@ fn profile_names_and_derived_worker_ids_are_label_safe() {
     }
     assert_eq!(
         derived_worker_id(LAUNCH_ID),
-        "ma-worker-launcher-0123456789ab"
+        "ma-worker-launcher-456789abcdef"
     );
     assert_eq!(
         derived_worker_id("launch_short"),
         "ma-worker-launcher-short"
     );
+    let same_millisecond_a = "launch_0192000000007e000000000000000001";
+    let same_millisecond_b = "launch_0192000000007e000000000000000002";
+    assert_ne!(
+        derived_worker_id(same_millisecond_a),
+        derived_worker_id(same_millisecond_b)
+    );
+    assert!(is_label_safe(&derived_worker_id(same_millisecond_a)));
 }
 
 #[test]

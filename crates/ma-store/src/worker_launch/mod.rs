@@ -71,7 +71,7 @@ impl Store {
         launcher_id: &str,
     ) -> Result<Transaction<'static, Postgres>, StoreError> {
         validate_launcher_id(launcher_id)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_primary_tx().await?;
         sqlx::query("SELECT set_config('app.launcher_id', $1, true)")
             .bind(launcher_id)
             .execute(&mut *tx)
@@ -155,6 +155,33 @@ pub(crate) async fn audit_launch_action(
         .await
 }
 
+async fn audit_credential_revocations(
+    store: &Store,
+    conn: &mut PgConnection,
+    workspace_id: &str,
+    reason: &str,
+    actor: &str,
+    revoked: &[String],
+) -> Result<(), StoreError> {
+    let details = serde_json::json!({"reason": reason});
+    for credential_id in revoked {
+        store
+            .append_audit_with_details(
+                &mut *conn,
+                workspace_id,
+                actor,
+                "worker_launch.credential_revoked",
+                Some("environment_key"),
+                Some(credential_id.as_str()),
+                "success",
+                None,
+                Some(&details),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 /// Revokes the active launch-bound environment credential for one launch and
 /// audits each revoked credential id (never key material).
 pub(crate) async fn revoke_launch_credentials(
@@ -176,27 +203,55 @@ pub(crate) async fn revoke_launch_credentials(
     .bind(now)
     .fetch_all(&mut *conn)
     .await?;
-    let details = serde_json::json!({"reason": reason});
-    for credential_id in &revoked {
-        store
-            .append_audit_with_details(
-                &mut *conn,
-                workspace_id,
-                actor,
-                "worker_launch.credential_revoked",
-                Some("environment_key"),
-                Some(credential_id.as_str()),
-                "success",
-                None,
-                Some(&details),
-            )
-            .await?;
-    }
+    audit_credential_revocations(store, conn, workspace_id, reason, actor, &revoked).await?;
     Ok(revoked)
 }
 
-/// Revokes every active launch-bound credential in a Workspace for archive.
-pub(crate) async fn revoke_workspace_launch_credentials(
+/// Revokes every active environment credential for one Environment that is not
+/// backing a live work claim, including manually issued keys that are not bound
+/// to a launch. Keys backing live claims are retained so archived in-flight
+/// settlement and poll can still authenticate.
+pub(crate) async fn revoke_environment_credentials(
+    store: &Store,
+    conn: &mut PgConnection,
+    workspace_id: &str,
+    environment_id: &str,
+    reason: &str,
+    actor: &str,
+    now: OffsetDateTime,
+) -> Result<u64, StoreError> {
+    let revoked: Vec<String> = sqlx::query_scalar(
+        "UPDATE environment_keys ek SET revoked_at = $3 \
+         WHERE ek.workspace_id = $1 AND ek.environment_id = $2 AND ek.revoked_at IS NULL \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM environment_work w \
+               WHERE w.workspace_id = ek.workspace_id \
+                 AND w.environment_id = ek.environment_id \
+                 AND w.claimed_at IS NOT NULL \
+                 AND w.state IN ('queued','starting','active','stopping') \
+                 AND (ek.launch_request_id IS NULL OR EXISTS ( \
+                     SELECT 1 FROM environment_worker_launches l \
+                     WHERE l.workspace_id = ek.workspace_id \
+                       AND l.id = ek.launch_request_id \
+                       AND l.worker_id = w.claim_worker_id \
+                 )) \
+           ) \
+         RETURNING ek.id",
+    )
+    .bind(workspace_id)
+    .bind(environment_id)
+    .bind(now)
+    .fetch_all(&mut *conn)
+    .await?;
+    audit_credential_revocations(store, conn, workspace_id, reason, actor, &revoked).await?;
+    Ok(revoked.len() as u64)
+}
+
+/// Revokes every active environment credential in a Workspace that is not
+/// backing a live work claim, including manually issued keys that are not bound
+/// to a launch. Keys backing live claims are retained so archived in-flight
+/// settlement and poll can still authenticate.
+pub(crate) async fn revoke_workspace_environment_credentials(
     store: &Store,
     conn: &mut PgConnection,
     workspace_id: &str,
@@ -205,30 +260,27 @@ pub(crate) async fn revoke_workspace_launch_credentials(
     now: OffsetDateTime,
 ) -> Result<u64, StoreError> {
     let revoked: Vec<String> = sqlx::query_scalar(
-        "UPDATE environment_keys SET revoked_at = $2 \
-         WHERE workspace_id = $1 AND launch_request_id IS NOT NULL \
-           AND revoked_at IS NULL \
-         RETURNING id",
+        "UPDATE environment_keys ek SET revoked_at = $2 \
+         WHERE ek.workspace_id = $1 AND ek.revoked_at IS NULL \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM environment_work w \
+               WHERE w.workspace_id = ek.workspace_id \
+                 AND w.environment_id = ek.environment_id \
+                 AND w.claimed_at IS NOT NULL \
+                 AND w.state IN ('queued','starting','active','stopping') \
+                 AND (ek.launch_request_id IS NULL OR EXISTS ( \
+                     SELECT 1 FROM environment_worker_launches l \
+                     WHERE l.workspace_id = ek.workspace_id \
+                       AND l.id = ek.launch_request_id \
+                       AND l.worker_id = w.claim_worker_id \
+                 )) \
+           ) \
+         RETURNING ek.id",
     )
     .bind(workspace_id)
     .bind(now)
     .fetch_all(&mut *conn)
     .await?;
-    let details = serde_json::json!({"reason": reason});
-    for credential_id in &revoked {
-        store
-            .append_audit_with_details(
-                &mut *conn,
-                workspace_id,
-                actor,
-                "worker_launch.credential_revoked",
-                Some("environment_key"),
-                Some(credential_id.as_str()),
-                "success",
-                None,
-                Some(&details),
-            )
-            .await?;
-    }
+    audit_credential_revocations(store, conn, workspace_id, reason, actor, &revoked).await?;
     Ok(revoked.len() as u64)
 }

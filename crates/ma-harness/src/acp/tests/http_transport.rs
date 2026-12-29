@@ -241,7 +241,7 @@ fn open_request() -> AcpOpenRequest {
         workspace_id: "ws_1".to_owned(),
         session_id: "sesn_1".to_owned(),
         model: None,
-        replay_prompt: vec![ContentBlock::Text(TextContent::new("run"))],
+        replay_prompt: Arc::new(vec![ContentBlock::Text(TextContent::new("run"))]),
         incremental_prompt: None,
     }
 }
@@ -431,6 +431,80 @@ async fn http_prompt_remote_error_is_terminal_and_reports_code_and_message() {
     assert!(
         failed.failure.message.contains("quota exhausted"),
         "upstream message missing from: {}",
+        failed.failure.message
+    );
+}
+
+#[tokio::test]
+async fn http_setup_remote_error_classifies_transient_and_protocol_codes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&attempts);
+    let responder: Responder = Box::new(move |frame| {
+        let JsonRpcFrame::Request(request) = frame else {
+            panic!("expected a request frame");
+        };
+        match request.method.as_str() {
+            "initialize" => {
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Reply::remote_error(&request.id, -32603, "agent is starting")
+                } else {
+                    Reply::result(&request.id, json!({"protocolVersion": 1}))
+                }
+            }
+            "session/new" => Reply::result(&request.id, json!({"sessionId": "acp_http_1"})),
+            "session/prompt" => Reply::result(&request.id, json!({"stopReason": "end_turn"})),
+            other => panic!("unexpected method {other}"),
+        }
+    });
+    let mut endpoint = serve_endpoint(4, responder).await;
+    let driver = AcpBridgeDriver::new(bridge_config(endpoint.url.clone(), None)).expect("driver");
+    let host = MockHost::new();
+    let mut input = step_input(vec![user_event()], STEP_TIMEOUT);
+    input.max_attempts = 2;
+    let outcome = driver.execute_step(&host, &input).await.expect("step");
+    assert!(
+        matches!(outcome, DriverStepOutcome::Completed(_)),
+        "a transient setup error must retry to completion"
+    );
+    endpoint.finish().await;
+    assert_eq!(
+        endpoint.methods(),
+        vec!["initialize", "initialize", "session/new", "session/prompt"]
+    );
+    assert_eq!(host.retries.lock().expect("retries").len(), 1);
+
+    let responder: Responder = Box::new(|frame| {
+        let JsonRpcFrame::Request(request) = frame else {
+            panic!("expected a request frame");
+        };
+        if request.method == "initialize" {
+            Reply::remote_error(&request.id, -32601, "Method not found")
+        } else {
+            panic!("protocol-shape setup errors must not retry");
+        }
+    });
+    let mut endpoint = serve_endpoint(1, responder).await;
+    let driver = AcpBridgeDriver::new(bridge_config(endpoint.url.clone(), None)).expect("driver");
+    let host = MockHost::new();
+    let mut input = step_input(vec![user_event()], STEP_TIMEOUT);
+    input.max_attempts = 3;
+    let outcome = driver.execute_step(&host, &input).await.expect("step");
+    let DriverStepOutcome::Failed(failed) = outcome else {
+        panic!("expected failed outcome for a protocol error");
+    };
+    endpoint.finish().await;
+    assert!(
+        !failed.failure.retryable,
+        "protocol code must stay terminal"
+    );
+    assert!(!failed.exhausted);
+    assert_eq!(host.attempts.lock().expect("attempts").len(), 1);
+    assert!(host.retries.lock().expect("retries").is_empty());
+    assert!(
+        failed.failure.message.contains("-32601"),
+        "code missing from: {}",
         failed.failure.message
     );
 }

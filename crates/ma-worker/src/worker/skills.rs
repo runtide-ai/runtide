@@ -4,6 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use ma_api::resources::{
+    MAX_SKILL_BUNDLE_ENTRIES, MAX_SKILL_ENTRY_BYTES, MAX_SKILL_UNCOMPRESSED_BYTES,
+};
 use serde_json::Value;
 use tracing::debug;
 
@@ -99,7 +102,7 @@ pub(super) async fn extract_skill_zip(
     let entries = tokio::task::spawn_blocking(move || -> Result<Vec<(String, Vec<u8>)>, String> {
         let cursor = std::io::Cursor::new(bytes);
         let mut archive = zip::ZipArchive::new(cursor).map_err(|error| error.to_string())?;
-        if archive.len() > 512 {
+        if archive.len() > MAX_SKILL_BUNDLE_ENTRIES {
             return Err("skill archive contains too many entries".to_owned());
         }
         let mut extracted = Vec::new();
@@ -110,7 +113,7 @@ pub(super) async fn extract_skill_zip(
             if file.is_dir() {
                 continue;
             }
-            if file.size() > 16 * 1024 * 1024 {
+            if file.size() > u64::try_from(MAX_SKILL_ENTRY_BYTES).unwrap_or(u64::MAX) {
                 return Err("skill archive entry is too large".to_owned());
             }
             let Some(path) = file.enclosed_name() else {
@@ -142,7 +145,7 @@ pub(super) async fn extract_skill_zip(
             std::io::Read::read_to_end(&mut file, &mut content)
                 .map_err(|error| error.to_string())?;
             total_bytes = total_bytes.saturating_add(content.len());
-            if total_bytes > 64 * 1024 * 1024 {
+            if total_bytes > MAX_SKILL_UNCOMPRESSED_BYTES {
                 return Err("skill archive is too large".to_owned());
             }
             extracted.push((relative, content));

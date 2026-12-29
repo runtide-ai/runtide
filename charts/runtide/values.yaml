@@ -1,6 +1,6 @@
 # Default values for the Runtide Helm chart.
 # Every environment variable wired here is read by the current ma-server or
-# ma-worker code. See docs/helm.md for the full values reference and required
+# ma-worker code. See docs/reference/helm-values.md for the full values reference and required
 # external services.
 
 nameOverride: ""

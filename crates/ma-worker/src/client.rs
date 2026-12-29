@@ -5,7 +5,6 @@
 use std::time::Duration;
 
 use base64::Engine;
-use futures_util::StreamExt;
 use ma_api::{MANAGED_AGENTS_BETA, SUPPORTED_ANTHROPIC_VERSION};
 use ma_tls::ensure_crypto_provider;
 use reqwest::{Method, Response};
@@ -13,7 +12,9 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use thiserror::Error;
 
+mod response;
 mod work_secret;
+use response::{MEMORY_LIST_PAGE_LIMIT, read_json, read_limited, read_memory_list_json};
 use work_secret::decode_work_secret;
 
 /// Worker client errors.
@@ -614,12 +615,12 @@ impl WorkerClient {
                 ),
                 token,
             )
-            .query(&[("limit", "100"), ("view", "full")]);
+            .query(&[("limit", MEMORY_LIST_PAGE_LIMIT), ("view", "full")]);
         if let Some(page) = page {
             request = request.query(&[("page", page)]);
         }
         let response = Self::send_checked(request).await?;
-        let value = read_json(response).await?;
+        let value = read_memory_list_json(response).await?;
         let data = value
             .get("data")
             .and_then(Value::as_array)
@@ -694,34 +695,6 @@ fn encode_path_segment(value: &str) -> String {
         }
     }
     output
-}
-
-async fn read_limited(response: Response, max_bytes: usize) -> Result<Vec<u8>, WorkerError> {
-    if let Some(length) = response.content_length()
-        && length > max_bytes as u64
-    {
-        return Err(WorkerError::InvalidResponse(format!(
-            "response exceeds {max_bytes} bytes"
-        )));
-    }
-    let mut stream = response.bytes_stream();
-    let mut buffer = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if buffer.len().saturating_add(chunk.len()) > max_bytes {
-            return Err(WorkerError::InvalidResponse(format!(
-                "response exceeds {max_bytes} bytes"
-            )));
-        }
-        buffer.extend_from_slice(&chunk);
-    }
-    Ok(buffer)
-}
-
-async fn read_json(response: Response) -> Result<Value, WorkerError> {
-    let bytes = read_limited(response, 4 * 1024 * 1024).await?;
-    serde_json::from_slice(&bytes)
-        .map_err(|error| WorkerError::InvalidResponse(format!("invalid JSON: {error}")))
 }
 
 fn parse_latest_event_seq(value: &Value) -> Result<i64, WorkerError> {

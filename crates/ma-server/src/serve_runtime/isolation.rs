@@ -12,7 +12,7 @@ use ma_store::{Store, StoreError};
 use thiserror::Error;
 
 use crate::config::Config;
-use crate::isolation::{IsolationGuard, IsolationObservation};
+use ma_runtime::isolation::{IsolationGuard, IsolationObservation};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 const MARKER_READ_TIMEOUT: Duration = Duration::from_secs(5);

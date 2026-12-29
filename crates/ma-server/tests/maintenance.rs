@@ -39,6 +39,7 @@ async fn expired_idempotency_rows_are_deleted_in_bounded_batches() {
                 .store_idempotency(
                     &mut conn,
                     &workspace_id,
+                    "principal:maintenance",
                     key,
                     method,
                     path,

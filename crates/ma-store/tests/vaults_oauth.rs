@@ -436,10 +436,6 @@ async fn refresh_lease_is_owner_fenced_and_commit_rotates_tokens() {
         let CommitRotatedOutcome::Committed(third_row) = committed else {
             return Err("second commit should succeed".into());
         };
-        ensure!(
-            third_row.auth_public.get("expires_at").is_none(),
-            "missing expires_in clears public expiry"
-        );
         let secret = store
             .decrypt_credential_secret(&workspace_id, &third_row, &kms)
             .await?;
@@ -452,8 +448,9 @@ async fn refresh_lease_is_owner_fenced_and_commit_rotates_tokens() {
             "stored refresh token preserved when not rotated"
         );
         ensure!(
-            secret.get("expires_at").is_none(),
-            "stale expiry must not survive"
+            third_row.auth_public["expires_at"] == new_row.auth_public["expires_at"]
+                && secret["expires_at"] == third_row.auth_public["expires_at"],
+            "missing expires_in retains still-future expiry"
         );
         Ok(())
     })

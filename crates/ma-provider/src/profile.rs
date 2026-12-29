@@ -6,8 +6,40 @@ use std::fmt;
 
 use secrecy::SecretString;
 use serde::Deserialize;
+use url::Url;
 
 use crate::transport::validate_provider_base_url;
+
+/// Returns whether two URLs share scheme, host, and effective port.
+#[must_use]
+pub fn urls_share_origin(left: &str, right: &str) -> bool {
+    match (Url::parse(left), Url::parse(right)) {
+        (Ok(left), Ok(right)) => left.origin() == right.origin(),
+        _ => false,
+    }
+}
+
+/// Resolves an omitted catalog key, inheriting the profile key only on the same origin.
+pub fn resolve_catalog_key(
+    catalog_base_url: &str,
+    profile_base_url: &str,
+    catalog_key: Option<SecretString>,
+    profile_key: Option<&SecretString>,
+) -> Result<Option<SecretString>, String> {
+    if let Some(key) = catalog_key {
+        return Ok(Some(key));
+    }
+    let Some(profile_key) = profile_key else {
+        return Ok(None);
+    };
+    if !urls_share_origin(catalog_base_url, profile_base_url) {
+        return Err(
+            "catalog origin differs; set catalog.api_key or catalog.api_key_env explicitly"
+                .to_owned(),
+        );
+    }
+    Ok(Some(profile_key.clone()))
+}
 
 /// Wire protocol spoken by a configured model provider profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -47,7 +79,7 @@ pub struct CatalogConfig {
     pub protocol: ProviderProtocol,
     /// Validated catalog base URL.
     pub base_url: String,
-    /// Optional catalog API key (server-side only); config loading inherits the profile key.
+    /// Optional catalog API key (server-side only); inherits the profile key only on the same origin.
     pub api_key: Option<SecretString>,
     /// Whether the catalog's native model listing endpoint is queried.
     pub list_models: bool,
@@ -166,11 +198,20 @@ impl ModelProviderProfile {
             .map_or(self.base_url.as_str(), |catalog| catalog.base_url.as_str())
     }
 
-    /// Returns the API key used for catalog discovery, inheriting the profile key when unset.
+    /// Returns the API key used for catalog discovery, inheriting the profile key only when the
+    /// catalog and profile URLs share an origin.
     #[must_use]
     pub fn catalog_api_key(&self) -> Option<&SecretString> {
         match &self.catalog {
-            Some(catalog) => catalog.api_key.as_ref().or(self.api_key.as_ref()),
+            Some(catalog) => {
+                if let Some(key) = catalog.api_key.as_ref() {
+                    Some(key)
+                } else if urls_share_origin(&catalog.base_url, &self.base_url) {
+                    self.api_key.as_ref()
+                } else {
+                    None
+                }
+            }
             None => self.api_key.as_ref(),
         }
     }
@@ -197,6 +238,15 @@ impl ModelProviderProfile {
         validate_provider_base_url(&self.base_url)?;
         if let Some(catalog) = &self.catalog {
             catalog.validate()?;
+            if catalog.api_key.is_none()
+                && self.api_key.is_some()
+                && !urls_share_origin(&catalog.base_url, &self.base_url)
+            {
+                return Err(
+                    "catalog base_url is on a different origin than the profile base_url; set catalog.api_key or catalog.api_key_env explicitly instead of inheriting the inference API key"
+                        .to_owned(),
+                );
+            }
         }
         for model in &self.models {
             validate_model_id(model)?;

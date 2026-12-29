@@ -753,8 +753,6 @@ fn launcher_wire_debug_output_redacts_plaintext_secrets() {
     };
     let request = CredentialRequestBody {
         lease_token: "ma_lau_lease_secret".to_owned(),
-        worker_id: Some("worker-1".to_owned()),
-        rotate: Some(false),
     };
     let claimed = ClaimedLaunchWire {
         launch_request_id: "launch_1".to_owned(),

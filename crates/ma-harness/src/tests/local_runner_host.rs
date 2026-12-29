@@ -61,7 +61,7 @@ async fn poisoned_locks_preserve_state_across_read_and_write_paths() {
         .begin_attempt(DriverAttemptStart {
             provider_id: "test".to_owned(),
             wire_model: "test-model".to_owned(),
-            system_prompt: String::new(),
+            system_prompt: Arc::from(""),
             message_count: 1,
             tool_count: 0,
             tools_sha256: crate::manifest::tools_sha256(&[]),
@@ -117,7 +117,7 @@ async fn poisoned_locks_preserve_state_across_read_and_write_paths() {
         .begin_attempt(DriverAttemptStart {
             provider_id: "test".to_owned(),
             wire_model: "test-model".to_owned(),
-            system_prompt: String::new(),
+            system_prompt: Arc::from(""),
             message_count: 1,
             tool_count: 0,
             tools_sha256: crate::manifest::tools_sha256(&[]),

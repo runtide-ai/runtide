@@ -23,7 +23,7 @@ pub(super) enum HeadError {
 
 /// Errors while reading a bounded request body.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum BodyError {
+pub(crate) enum BodyError {
     /// The body exceeded the configured size limit.
     TooLarge,
     /// The chunked or length framing was malformed.
@@ -191,7 +191,7 @@ pub(super) async fn read_exact_bounded<R: AsyncRead + Unpin>(
 }
 
 /// Reads a chunked request body bounded by `max` bytes.
-pub(super) async fn read_chunked_bounded<R: AsyncBufRead + Unpin>(
+pub(crate) async fn read_chunked_bounded<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max: usize,
     max_line_bytes: usize,
@@ -250,11 +250,10 @@ async fn read_crlf_line<R: AsyncBufRead + Unpin>(
         if line.len().saturating_add(consume) > limit.saturating_add(2) {
             return Err(BodyError::Malformed);
         }
-        let ends_with_cr = newline.is_some_and(|index| index > 0 && available[index - 1] == b'\r');
         line.extend_from_slice(&available[..consume]);
         reader.consume(consume);
         if newline.is_some() {
-            if !ends_with_cr {
+            if line.len() < 2 || line[line.len() - 2] != b'\r' {
                 return Err(BodyError::Malformed);
             }
             let content_len = line.len() - 2;

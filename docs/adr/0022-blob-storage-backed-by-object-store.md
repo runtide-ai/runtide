@@ -4,6 +4,7 @@
 - **Deciders**: Runtide maintainers
 - **Related**: [ADR 0005](0005-storage-secrets-and-migrations.md)
 - **Amended by**: [ADR 0026](0026-local-blob-io-error-classification.md) (local object_store IO failures surface as `BlobError::Io`), [ADR 0031](0031-security-hardening-for-1.0.md) (plaintext HTTP endpoint access limited to loopback development endpoints)
+- **Implementation note**: S3 stores enable bounded retries (3 retries within a 45-second retry timeout) for idempotent blob operations while keeping the 5-second connect and 30-second request timeouts and disabled bulk delete; the decision body above is retained as accepted history.
 
 ## Context
 

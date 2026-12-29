@@ -260,6 +260,41 @@ fn kubernetes_options(
 
 #[cfg(unix)]
 #[tokio::test]
+async fn kubernetes_exec_transport_failure_preserves_healthy_pod() {
+    let base = fresh_root("kubernetes-exec-healthy");
+    std::fs::create_dir_all(&base).expect("base");
+    let runtime = FakePodRuntime::new(base.clone());
+    let root = base.join("root");
+    let sandbox = KubernetesPodSandbox::create(root.clone(), kubernetes_options(&base, &runtime))
+        .await
+        .expect("sandbox");
+    let (_stop_tx, mut stop) = watch::channel(false);
+    runtime.fail_next_exec();
+    let failed = sandbox
+        .execute("bash", &json!({"command": "printf nope"}), &mut stop)
+        .await;
+    assert!(failed.is_error, "{}", failed.content);
+    assert!(failed.content.contains("failed"), "{}", failed.content);
+    assert_eq!(runtime.pod_names().len(), 1, "healthy Pod must be kept");
+    assert_eq!(runtime.remove_count(), 0);
+    assert_eq!(runtime.create_count(), 1);
+    let healthy = sandbox
+        .execute("bash", &json!({"command": "printf pod-healthy"}), &mut stop)
+        .await;
+    assert!(!healthy.is_error, "{}", healthy.content);
+    assert_eq!(healthy.content, "pod-healthy");
+    assert_eq!(
+        runtime.create_count(),
+        1,
+        "next exec reuses the healthy Pod"
+    );
+    sandbox.cleanup().await.expect("cleanup");
+    assert!(runtime.pod_names().is_empty());
+    let _ = std::fs::remove_dir_all(base);
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn kubernetes_fake_persistent_shell_state_restart_exit_and_cleanup() {
     let base = fresh_root("kubernetes-shell");
     std::fs::create_dir_all(&base).expect("base");

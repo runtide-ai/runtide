@@ -354,3 +354,60 @@ async fn enrollment_completion_is_atomic_under_concurrency() {
     .await;
     assert_not_found(status, &headers, &body);
 }
+
+#[tokio::test]
+async fn api_pipeline_echoes_client_request_id_but_persists_server_minted_id() {
+    let server = setup().await;
+    let client_id = "production-us-west-2 rollout-42";
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/user_profiles?beta=true")
+        .header("x-api-key", &server.admin_key)
+        .header("anthropic-beta", ma_api::MANAGED_AGENTS_BETA)
+        .header("content-type", "application/json")
+        .header("x-request-id", client_id)
+        .body(Body::from(
+            json!({"external_id": "ext_req_id", "name": "Request Id User"}).to_string(),
+        ))
+        .expect("request");
+    let response = server
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok()),
+        Some(client_id),
+        "the response must echo the supplied client request id"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("body");
+    let body: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(body["type"], "user_profile");
+
+    let persisted: Option<String> = server
+        .store
+        .with_workspace_context(server.workspace_id.as_str(), async {
+            sqlx::query_scalar(
+                "SELECT request_id FROM audit_log \
+                 WHERE workspace_id = $1 AND action = 'user_profile.create' \
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(&server.workspace_id)
+            .fetch_optional(server.store.pool())
+            .await
+        })
+        .await
+        .expect("audit query")
+        .flatten();
+    let persisted = persisted.expect("audit request id");
+    assert!(persisted.starts_with("req_"), "{persisted}");
+    assert_eq!(persisted.len(), "req_".len() + 32, "{persisted}");
+    assert_ne!(persisted, client_id);
+}

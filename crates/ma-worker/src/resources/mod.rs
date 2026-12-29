@@ -253,15 +253,21 @@ async fn hydrate_file(
     sandbox: &dyn Sandbox,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), WorkerError> {
-    let file_id = resource
+    let Some(file_id) = resource
         .get("file_id")
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            WorkerError::InvalidResponse(
-                "file resource is missing file_id; the attached file may have been deleted"
-                    .to_owned(),
-            )
-        })?;
+        .filter(|file_id| !file_id.is_empty())
+    else {
+        let resource_id = resource
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("<missing>");
+        tracing::warn!(
+            resource_id,
+            "skipping file resource whose attached file was deleted"
+        );
+        return Ok(());
+    };
     let mount_path = resource
         .get("mount_path")
         .and_then(Value::as_str)

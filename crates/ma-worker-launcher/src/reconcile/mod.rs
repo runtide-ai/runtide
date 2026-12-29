@@ -50,14 +50,6 @@ pub struct ShutdownSummary {
     pub credentials_removed: usize,
 }
 
-/// Result of bounded snapshot paging with a completeness marker.
-pub(super) struct SnapshotFetch {
-    /// Fetched launch rows in server order.
-    pub(super) rows: Vec<SnapshotRow>,
-    /// Whether paging reached `next_cursor = null` and therefore covers the full snapshot.
-    pub(super) complete: bool,
-}
-
 /// Stateful reconcile engine for one launcher process.
 pub struct ReconcileEngine {
     config: LauncherConfig,
@@ -113,23 +105,13 @@ impl ReconcileEngine {
         self.managed.len()
     }
 
-    pub(super) fn snapshot_max_rows(&self) -> usize {
-        self.config.reaper_batch.saturating_mul(2).max(1)
-    }
-
     /// Prepares the work root, primed snapshot, and startup recovery.
     pub async fn startup(&mut self, now: OffsetDateTime) -> Result<StartupSummary, WorkRootError> {
         work_root::ensure_work_root(&self.work_root).await?;
-        match self.fetch_snapshot_rows(self.snapshot_max_rows()).await {
-            Ok(fetched) if fetched.complete => {
-                self.record_snapshot(&fetched.rows);
+        match self.fetch_snapshot_rows().await {
+            Ok(rows) => {
+                self.record_snapshot(&rows);
                 self.try_recovery(now).await
-            }
-            Ok(_) => {
-                tracing::warn!(
-                    "startup snapshot incomplete; deferring work-root recovery to a complete snapshot"
-                );
-                Ok(StartupSummary::default())
             }
             Err(error) => {
                 tracing::warn!(%error, "startup snapshot unavailable; deferring work-root recovery");
@@ -228,9 +210,8 @@ impl ReconcileEngine {
     }
 
     async fn prime_snapshot(&mut self) {
-        match self.fetch_snapshot_rows(self.snapshot_max_rows()).await {
-            Ok(fetched) if fetched.complete => self.record_snapshot(&fetched.rows),
-            Ok(_) => tracing::warn!("launcher snapshot priming returned an incomplete page set"),
+        match self.fetch_snapshot_rows().await {
+            Ok(rows) => self.record_snapshot(&rows),
             Err(error) => tracing::warn!(%error, "launcher snapshot priming failed"),
         }
     }
@@ -267,46 +248,31 @@ impl ReconcileEngine {
         result
     }
 
-    pub(super) async fn fetch_snapshot_rows(
-        &self,
-        max_rows: usize,
-    ) -> Result<SnapshotFetch, ClientError> {
-        if max_rows == 0 {
-            return Ok(SnapshotFetch {
-                rows: Vec::new(),
-                complete: false,
-            });
-        }
+    pub(super) async fn fetch_snapshot_rows(&self) -> Result<Vec<SnapshotRow>, ClientError> {
+        const SNAPSHOT_PAGE_LIMIT: i64 = 500;
         let mut rows = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-            let remaining = max_rows.saturating_sub(rows.len());
-            if remaining == 0 {
-                return Ok(SnapshotFetch {
-                    rows,
-                    complete: false,
-                });
-            }
-            let limit = i64::try_from(remaining.clamp(1, 500)).unwrap_or(500);
             let page = self
                 .fetch_snapshot_page(SnapshotQuery {
-                    limit,
+                    limit: SNAPSHOT_PAGE_LIMIT,
                     cursor: cursor.clone(),
                 })
                 .await?;
             let received = page.launches.len();
             rows.extend(page.launches);
             let Some(next) = page.next_cursor else {
-                return Ok(SnapshotFetch {
-                    rows,
-                    complete: true,
-                });
+                return Ok(rows);
             };
-            if rows.len() >= max_rows || received == 0 {
-                return Ok(SnapshotFetch {
-                    rows,
-                    complete: false,
-                });
+            if received == 0 {
+                return Err(ClientError::InvalidResponse(
+                    "snapshot page returned no rows with a next cursor".to_owned(),
+                ));
+            }
+            if cursor.as_deref() == Some(next.as_str()) {
+                return Err(ClientError::InvalidResponse(
+                    "snapshot cursor did not advance".to_owned(),
+                ));
             }
             cursor = Some(next);
         }
@@ -348,12 +314,9 @@ impl ReconcileEngine {
         &self,
         launch_request_id: &str,
         lease_token: &SecretString,
-        worker_id: &str,
     ) -> Result<IssuedCredential, ClientError> {
         let request = CredentialRequest {
             lease_token: lease_token.clone(),
-            worker_id: Some(worker_id.to_owned()),
-            rotate: true,
         };
         let started = Instant::now();
         let result = self.api.issue_credential(launch_request_id, request).await;

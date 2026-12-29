@@ -263,8 +263,14 @@ endpoints, and effective container env/args. It checks:
   `_sqlx_migrations`, and background/migration role privilege separation;
 - applied migration count, success flags, order, and SHA-384 checksums against `migrations/*.sql`
   (use `--migrations-dir DIR` to validate a target against another checkout/release directory);
-- `GET /healthz` (`200` + `{"status":"ok"}`), `GET /readyz` (`200` + `{"status":"ready"}`), and
-  authenticated `GET /metrics` when `MA_METRICS_TOKEN` is set;
+- `GET /healthz` (`200` + `{"status":"ok"}`), `GET /readyz` (`200` + `{"status":"ready"}`),
+  authenticated `GET /metrics` when `MA_METRICS_TOKEN` is set, and a fail-closed exposure probe
+  for `/metrics`: an anonymous `200` always fails, an authenticated token requires anonymous
+  `401`/`403`, and a missing token passes only when anonymous access returns `401`/`403`/`404`
+  (protected or not routed) instead of being recorded as a skip;
+- a `GET /internal/launcher/snapshot?limit=1` exposure probe at the server URL: `403`/`404` is
+  expected, while `200` or `401` fails because the internal launcher route must not be routed
+  through the public edge;
 - server/worker replicas (`>= 2`) and ready replicas, `RollingUpdate` with `maxUnavailable: 0`,
   server startup/liveness/readiness probes, server/worker termination grace periods, non-root
   read-only filesystems, disabled ServiceAccount token automount, server and worker PDBs, pinned

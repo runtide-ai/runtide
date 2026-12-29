@@ -159,6 +159,9 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-assets-${{ inputs.tag }}
+      cancel-in-progress: false
     permissions:
       contents: write
       id-token: write
@@ -172,28 +175,34 @@ jobs:
           pattern: release-binary-*
           path: dist
           merge-multiple: true
-      - name: Fetch existing release assets for unified SHA256SUMS
+      - name: Reconcile existing release assets for unified SHA256SUMS
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          asset_count="$(gh release view "$RELEASE_TAG" --json assets --jq '.assets | length')"
-          if [ "$asset_count" -gt 0 ]; then
-            mkdir -p existing
-            gh release download "$RELEASE_TAG" --dir existing
-            shopt -s nullglob
-            for file in existing/*; do
-              base="$(basename "$file")"
-              case "$base" in
+          mkdir -p dist
+          existing_names="$(mktemp)"
+          trap 'rm -f "$existing_names"' EXIT
+          for attempt in 1 2 3; do
+            gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' > "$existing_names"
+            added=0
+            while IFS= read -r name; do
+              [ -n "$name" ] || continue
+              case "$name" in
                 SHA256SUMS|*.sig|*.pem|*.asc|runtide-*.tar.gz|runtide-*.zip)
-                  ;;
-                *)
-                  cp "$file" "dist/$base"
+                  continue
                   ;;
               esac
-            done
-          fi
+              if [ ! -e "dist/$name" ]; then
+                gh release download "$RELEASE_TAG" --pattern "$name" --dir dist --clobber
+                added=1
+              fi
+            done < "$existing_names"
+            if [ "$added" -eq 0 ]; then
+              break
+            fi
+          done
           ls -lh dist/
       - name: Install cosign when signing is configured
         env:
@@ -240,3 +249,27 @@ jobs:
         run: |
           set -euo pipefail
           gh release upload "$RELEASE_TAG" dist/* --clobber
+          verify_dir="$(mktemp -d)"
+          trap 'rm -rf "$verify_dir"' EXIT
+          gh release download "$RELEASE_TAG" --pattern SHA256SUMS --dir "$verify_dir" --clobber
+          if ! cmp -s dist/SHA256SUMS "$verify_dir/SHA256SUMS"; then
+            echo "uploaded SHA256SUMS did not match the assembled manifest; re-uploading once" >&2
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+            gh release download "$RELEASE_TAG" --pattern SHA256SUMS --dir "$verify_dir" --clobber
+            if ! cmp -s dist/SHA256SUMS "$verify_dir/SHA256SUMS"; then
+              echo "uploaded SHA256SUMS still does not match the assembled manifest" >&2
+              exit 1
+            fi
+          fi
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' > "$verify_dir/assets.txt"
+          missing=0
+          while IFS= read -r entry; do
+            [ -n "$entry" ] || continue
+            if ! grep -qxF "$entry" "$verify_dir/assets.txt"; then
+              echo "release is missing an asset listed in SHA256SUMS: $entry" >&2
+              missing=1
+            fi
+          done < <(awk '{print $2}' dist/SHA256SUMS)
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi

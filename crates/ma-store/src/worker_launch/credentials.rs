@@ -16,7 +16,7 @@ use super::{
 use crate::identity::generate_bearer;
 use crate::{Store, StoreError, is_database_code};
 
-/// Input for issuing/rotating a launch-bound worker credential.
+/// Input for issuing a launch-bound worker credential (revoke-then-issue).
 #[derive(Debug, Clone, Copy)]
 pub struct IssueWorkerLaunchCredential<'a> {
     /// Launcher identity label.
@@ -25,8 +25,6 @@ pub struct IssueWorkerLaunchCredential<'a> {
     pub launch_request_id: &'a str,
     /// Plaintext lease token presented by the launcher.
     pub lease_token: &'a str,
-    /// Whether the launcher is rotating an existing credential.
-    pub rotate: bool,
 }
 
 /// Result of issuing a launch-bound worker credential.
@@ -67,8 +65,8 @@ impl fmt::Debug for IssuedWorkerLaunchCredential {
 }
 
 impl Store {
-    /// Issues or rotates the launch-bound `ma_env_...` credential for a
-    /// claimed launch, revoking the previous credential in the same transaction.
+    /// Issues the launch-bound `ma_env_...` credential for a claimed launch,
+    /// revoking any previous credential in the same transaction.
     pub async fn issue_worker_launch_credential(
         &self,
         request: IssueWorkerLaunchCredential<'_>,
@@ -92,7 +90,6 @@ impl Store {
                 "launch state does not accept a credential issue",
             ));
         }
-        let _ = request.rotate;
         let actor = launch_actor(request.launcher_id);
         let revoked_ids = revoke_launch_credentials(
             self,

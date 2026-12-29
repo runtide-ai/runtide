@@ -72,7 +72,7 @@ async fn worker_writes_memory_changes_back_after_tool_call() {
     let (status, listing) = send(
         &server.router,
         "GET",
-        &format!("/v1/memory_stores/{memory_store_id}/memories"),
+        &format!("/v1/memory_stores/{memory_store_id}/memories?view=full"),
         Auth::ApiKey(&server.admin_key),
         None,
         &[],
@@ -167,7 +167,7 @@ async fn worker_updates_and_deletes_memories_after_tool_call() {
     let (status, listing) = send(
         &server.router,
         "GET",
-        &format!("/v1/memory_stores/{memory_store_id}/memories"),
+        &format!("/v1/memory_stores/{memory_store_id}/memories?view=full"),
         Auth::ApiKey(&server.admin_key),
         None,
         &[],
@@ -291,7 +291,7 @@ async fn worker_memory_sync_conflict_surfaces_on_tool_result_without_overwrite()
     let (status, listing) = send(
         &server.router,
         "GET",
-        &format!("/v1/memory_stores/{memory_store_id}/memories"),
+        &format!("/v1/memory_stores/{memory_store_id}/memories?view=full"),
         Auth::ApiKey(&server.admin_key),
         None,
         &[],

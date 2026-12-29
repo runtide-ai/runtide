@@ -285,6 +285,14 @@ async fn wait_for_shutdown(shutdown: &mut Option<watch::Receiver<bool>>) {
     }
 }
 
+pub(crate) fn session_notification_payload_if(
+    enabled: bool,
+    workspace_id: &str,
+    session_id: &str,
+) -> Option<String> {
+    enabled.then(|| session_notification_payload(workspace_id, session_id, None))
+}
+
 pub(crate) fn session_notification_payload(
     workspace_id: &str,
     session_id: &str,

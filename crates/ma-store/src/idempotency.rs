@@ -32,6 +32,8 @@ pub struct IdempotencyRecord {
     pub status_code: i16,
     /// Stored JSON response body.
     pub response_body: Value,
+    /// Stored replay-safe response headers.
+    pub response_headers: Value,
 }
 
 /// Outcome of claiming an idempotency key before executing a write handler.
@@ -45,6 +47,27 @@ pub enum IdempotencyClaim {
     Claimed(IdempotencyLease),
 }
 
+#[derive(Debug, Clone)]
+struct ClaimScope {
+    workspace: String,
+    principal: String,
+    key: String,
+    method: String,
+    path: String,
+}
+impl ClaimScope {
+    async fn lock(&self, store: &Store) -> Result<Transaction<'static, Postgres>, StoreError> {
+        store
+            .lock_idempotency(
+                &self.workspace,
+                &self.principal,
+                &self.key,
+                &self.method,
+                &self.path,
+            )
+            .await
+    }
+}
 /// Short-lived ownership of an in-progress idempotency row.
 ///
 /// Dropping an active lease spawns a best-effort release so a canceled request
@@ -52,10 +75,7 @@ pub enum IdempotencyClaim {
 #[derive(Debug)]
 pub struct IdempotencyLease {
     store: Store,
-    workspace_id: String,
-    key: String,
-    method: String,
-    path: String,
+    scope: ClaimScope,
     token: String,
     armed: bool,
 }
@@ -87,23 +107,21 @@ impl IdempotencyLease {
         }
     }
 
-    /// Extends the lease while this request still owns the in-progress row.
-    async fn renew(&self) -> Result<bool, StoreError> {
-        let mut transaction = self
-            .store
-            .lock_idempotency(&self.workspace_id, &self.key, &self.method, &self.path)
-            .await?;
+    /// Extends the lease while this request still owns the row by claim token,
+    /// even if the lease lapsed during a stall.
+    pub async fn renew(&self) -> Result<bool, StoreError> {
+        let mut transaction = self.scope.lock(&self.store).await?;
         let result = sqlx::query(
             "UPDATE idempotency_keys \
-             SET expires_at = now() + make_interval(secs => $6) \
-             WHERE workspace_id = $1 AND key = $2 AND method = $3 AND path = $4 \
-               AND status_code = 0 AND response_body = to_jsonb($5::text) \
-               AND expires_at > now()",
+             SET expires_at = now() + make_interval(secs => $7) \
+             WHERE workspace_id = $1 AND principal_key = $2 AND key = $3 AND method = $4 AND path = $5 \
+               AND status_code = 0 AND response_body = to_jsonb($6::text)",
         )
-        .bind(&self.workspace_id)
-        .bind(&self.key)
-        .bind(&self.method)
-        .bind(&self.path)
+        .bind(&self.scope.workspace)
+        .bind(&self.scope.principal)
+        .bind(&self.scope.key)
+        .bind(&self.scope.method)
+        .bind(&self.scope.path)
         .bind(&self.token)
         .bind(f64::from(IDEMPOTENCY_CLAIM_LEASE_SECONDS))
         .execute(&mut *transaction)
@@ -121,27 +139,27 @@ impl IdempotencyLease {
         request_hash: &[u8],
         status_code: u16,
         response_body: &Value,
+        response_headers: &Value,
     ) -> Result<bool, StoreError> {
         let status = i16::try_from(status_code)
             .map_err(|_| StoreError::Invalid("status code out of range".to_owned()))?;
-        let mut transaction = self
-            .store
-            .lock_idempotency(&self.workspace_id, &self.key, &self.method, &self.path)
-            .await?;
+        let mut transaction = self.scope.lock(&self.store).await?;
         let result = sqlx::query(
             "UPDATE idempotency_keys SET \
-               request_hash = $5, status_code = $6, response_body = $7, \
+               request_hash = $6, status_code = $7, response_body = $8, response_headers = $9, \
                created_at = now(), expires_at = now() + interval '24 hours' \
-             WHERE workspace_id = $1 AND key = $2 AND method = $3 AND path = $4 \
-               AND status_code = 0 AND response_body = to_jsonb($8::text)",
+             WHERE workspace_id = $1 AND principal_key = $2 AND key = $3 AND method = $4 AND path = $5 \
+               AND status_code = 0 AND response_body = to_jsonb($10::text)",
         )
-        .bind(&self.workspace_id)
-        .bind(&self.key)
-        .bind(&self.method)
-        .bind(&self.path)
+        .bind(&self.scope.workspace)
+        .bind(&self.scope.principal)
+        .bind(&self.scope.key)
+        .bind(&self.scope.method)
+        .bind(&self.scope.path)
         .bind(request_hash)
         .bind(status)
         .bind(response_body)
+        .bind(response_headers)
         .bind(&self.token)
         .execute(&mut *transaction)
         .await?;
@@ -153,15 +171,7 @@ impl IdempotencyLease {
 
     /// Removes the in-progress row so a failed request can be retried.
     pub async fn release(mut self) -> Result<bool, StoreError> {
-        let result = release_claim_row(
-            &self.store,
-            &self.workspace_id,
-            &self.key,
-            &self.method,
-            &self.path,
-            &self.token,
-        )
-        .await;
+        let result = release_claim_row(&self.store, &self.scope, &self.token).await;
         if result.is_ok() {
             self.armed = false;
         }
@@ -176,15 +186,10 @@ impl Drop for IdempotencyLease {
         }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let store = self.store.clone();
-            let workspace_id = self.workspace_id.clone();
-            let key = self.key.clone();
-            let method = self.method.clone();
-            let path = self.path.clone();
+            let scope = self.scope.clone();
             let token = self.token.clone();
             handle.spawn(async move {
-                if let Err(error) =
-                    release_claim_row(&store, &workspace_id, &key, &method, &path, &token).await
-                {
+                if let Err(error) = release_claim_row(&store, &scope, &token).await {
                     tracing::warn!(%error, "failed to release abandoned idempotency claim");
                 }
             });
@@ -194,24 +199,20 @@ impl Drop for IdempotencyLease {
 
 async fn release_claim_row(
     store: &Store,
-    workspace_id: &str,
-    key: &str,
-    method: &str,
-    path: &str,
+    scope: &ClaimScope,
     token: &str,
 ) -> Result<bool, StoreError> {
-    let mut transaction = store
-        .lock_idempotency(workspace_id, key, method, path)
-        .await?;
+    let mut transaction = scope.lock(store).await?;
     let result = sqlx::query(
         "DELETE FROM idempotency_keys \
-         WHERE workspace_id = $1 AND key = $2 AND method = $3 AND path = $4 \
-           AND status_code = 0 AND response_body = to_jsonb($5::text)",
+         WHERE workspace_id = $1 AND principal_key = $2 AND key = $3 AND method = $4 AND path = $5 \
+           AND status_code = 0 AND response_body = to_jsonb($6::text)",
     )
-    .bind(workspace_id)
-    .bind(key)
-    .bind(method)
-    .bind(path)
+    .bind(&scope.workspace)
+    .bind(&scope.principal)
+    .bind(&scope.key)
+    .bind(&scope.method)
+    .bind(&scope.path)
     .bind(token)
     .execute(&mut *transaction)
     .await?;
@@ -244,11 +245,12 @@ impl Store {
     pub async fn lock_idempotency(
         &self,
         workspace_id: &str,
+        principal_key: &str,
         key: &str,
         method: &str,
         path: &str,
     ) -> Result<Transaction<'static, Postgres>, StoreError> {
-        let mut transaction = self.lock_pool().begin().await?;
+        let mut transaction = self.begin_lock_tx().await?;
         sqlx::query(
             "SELECT set_config('lock_timeout', '5s', true), \
                     set_config('app.workspace_id', $1, true)",
@@ -256,7 +258,7 @@ impl Store {
         .bind(workspace_id)
         .execute(&mut *transaction)
         .await?;
-        let lock_key = format!("{workspace_id}\n{key}\n{method}\n{path}");
+        let lock_key = format!("{workspace_id}\n{principal_key}\n{key}\n{method}\n{path}");
         let locked = sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(lock_key)
             .execute(&mut *transaction)
@@ -279,6 +281,7 @@ impl Store {
     pub async fn claim_idempotency(
         &self,
         workspace_id: &str,
+        principal_key: &str,
         key: &str,
         method: &str,
         path: &str,
@@ -287,10 +290,17 @@ impl Store {
         let deadline = tokio::time::Instant::now() + IDEMPOTENCY_CLAIM_WAIT_TIMEOUT;
         loop {
             let mut transaction = self
-                .lock_idempotency(workspace_id, key, method, path)
+                .lock_idempotency(workspace_id, principal_key, key, method, path)
                 .await?;
             let record = self
-                .load_idempotency(&mut transaction, workspace_id, key, method, path)
+                .load_idempotency(
+                    &mut transaction,
+                    workspace_id,
+                    principal_key,
+                    key,
+                    method,
+                    path,
+                )
                 .await?;
             if let Some(record) = record {
                 let in_progress = record.status_code == IN_PROGRESS_STATUS_CODE;
@@ -316,6 +326,7 @@ impl Store {
                 .insert_idempotency_claim(
                     &mut transaction,
                     workspace_id,
+                    principal_key,
                     key,
                     method,
                     path,
@@ -327,10 +338,13 @@ impl Store {
             if claimed {
                 return Ok(IdempotencyClaim::Claimed(IdempotencyLease {
                     store: self.clone(),
-                    workspace_id: workspace_id.to_owned(),
-                    key: key.to_owned(),
-                    method: method.to_owned(),
-                    path: path.to_owned(),
+                    scope: ClaimScope {
+                        workspace: workspace_id.to_owned(),
+                        principal: principal_key.to_owned(),
+                        key: key.to_owned(),
+                        method: method.to_owned(),
+                        path: path.to_owned(),
+                    },
                     token,
                     armed: true,
                 }));
@@ -343,6 +357,7 @@ impl Store {
         &self,
         conn: &mut PgConnection,
         workspace_id: &str,
+        principal_key: &str,
         key: &str,
         method: &str,
         path: &str,
@@ -351,17 +366,19 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let result = sqlx::query(
             "INSERT INTO idempotency_keys \
-             (workspace_id, key, method, path, request_hash, status_code, response_body, expires_at) \
-             VALUES ($1, $2, $3, $4, $5, 0, $6, now() + make_interval(secs => $7)) \
-             ON CONFLICT (workspace_id, key, method, path) DO UPDATE SET \
+             (workspace_id, principal_key, key, method, path, request_hash, status_code, response_body, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, 0, $7, now() + make_interval(secs => $8)) \
+             ON CONFLICT (workspace_id, principal_key, key, method, path) DO UPDATE SET \
                request_hash = EXCLUDED.request_hash, \
                status_code = EXCLUDED.status_code, \
                response_body = EXCLUDED.response_body, \
+               response_headers = '{}'::jsonb, \
                created_at = now(), \
                expires_at = EXCLUDED.expires_at \
              WHERE idempotency_keys.expires_at <= now()",
         )
         .bind(workspace_id)
+        .bind(principal_key)
         .bind(key)
         .bind(method)
         .bind(path)
@@ -380,16 +397,19 @@ impl Store {
         &self,
         conn: &mut PgConnection,
         workspace_id: &str,
+        principal_key: &str,
         key: &str,
         method: &str,
         path: &str,
     ) -> Result<Option<IdempotencyRecord>, StoreError> {
         sqlx::query_as::<_, IdempotencyRecord>(
-            "SELECT request_hash, status_code, response_body FROM idempotency_keys \
-             WHERE workspace_id = $1 AND key = $2 AND method = $3 AND path = $4 \
+            "SELECT request_hash, status_code, response_body, response_headers \
+             FROM idempotency_keys \
+             WHERE workspace_id = $1 AND principal_key = $2 AND key = $3 AND method = $4 AND path = $5 \
                AND expires_at > now()",
         )
         .bind(workspace_id)
+        .bind(principal_key)
         .bind(key)
         .bind(method)
         .bind(path)
@@ -411,7 +431,7 @@ impl Store {
         }
         let result = sqlx::query(
             "WITH expired AS ( \
-               SELECT workspace_id, key, method, path FROM idempotency_keys \
+               SELECT workspace_id, principal_key, key, method, path FROM idempotency_keys \
                WHERE expires_at <= now() \
                ORDER BY expires_at \
                LIMIT $1 \
@@ -420,12 +440,13 @@ impl Store {
              DELETE FROM idempotency_keys AS target \
              USING expired \
              WHERE target.workspace_id = expired.workspace_id \
+               AND target.principal_key = expired.principal_key \
                AND target.key = expired.key \
                AND target.method = expired.method \
                AND target.path = expired.path",
         )
         .bind(batch_limit)
-        .execute(&self.pool)
+        .execute(&mut *self.acquire_primary_conn().await?)
         .await?;
         Ok(result.rows_affected())
     }
@@ -436,6 +457,7 @@ impl Store {
         &self,
         conn: &mut PgConnection,
         workspace_id: &str,
+        principal_key: &str,
         key: &str,
         method: &str,
         path: &str,
@@ -447,9 +469,9 @@ impl Store {
             .map_err(|_| StoreError::Invalid("status code out of range".to_owned()))?;
         sqlx::query(
             "INSERT INTO idempotency_keys \
-             (workspace_id, key, method, path, request_hash, status_code, response_body, expires_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, now() + interval '24 hours') \
-             ON CONFLICT (workspace_id, key, method, path) DO UPDATE SET \
+             (workspace_id, principal_key, key, method, path, request_hash, status_code, response_body, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + interval '24 hours') \
+             ON CONFLICT (workspace_id, principal_key, key, method, path) DO UPDATE SET \
                request_hash = EXCLUDED.request_hash, \
                status_code = EXCLUDED.status_code, \
                response_body = EXCLUDED.response_body, \
@@ -457,6 +479,7 @@ impl Store {
                expires_at = EXCLUDED.expires_at",
         )
         .bind(workspace_id)
+        .bind(principal_key)
         .bind(key)
         .bind(method)
         .bind(path)
@@ -472,26 +495,5 @@ impl Store {
 async fn release_lock(transaction: Transaction<'static, Postgres>) {
     if let Err(error) = transaction.commit().await {
         tracing::warn!(%error, "failed to release idempotency lock");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn request_hash_is_stable_and_query_order_independent() {
-        let first = request_hash("POST", "/v1/agents", "b=2&a=1", b"{\"name\":\"x\"}");
-        let second = request_hash("POST", "/v1/agents", "a=1&b=2", b"{\"name\":\"x\"}");
-        assert_eq!(first, second);
-        assert_eq!(first.len(), 32);
-    }
-
-    #[test]
-    fn request_hash_distinguishes_method_path_and_body() {
-        let base = request_hash("POST", "/v1/agents", "", b"{}");
-        assert_ne!(base, request_hash("PUT", "/v1/agents", "", b"{}"));
-        assert_ne!(base, request_hash("POST", "/v1/environments", "", b"{}"));
-        assert_ne!(base, request_hash("POST", "/v1/agents", "", b"{\"a\":1}"));
     }
 }

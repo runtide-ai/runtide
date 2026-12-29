@@ -109,6 +109,23 @@ fn owned_ordering_matches_replay_and_duplicate_semantics() {
 }
 
 #[test]
+fn owned_ordering_handles_repeated_ids_without_quadratic_scan() {
+    const DUPLICATES: usize = 50_000;
+    let event = new_event("dup", "user.interrupt", json!({"v": 1}));
+    let events = vec![event; DUPLICATES];
+    let new_rows = vec![stored_row(
+        "dup",
+        1,
+        None,
+        "user.interrupt",
+        json!({"v": 1}),
+    )];
+    let owned = Store::ordered_event_rows_owned(&events, HashMap::new(), new_rows);
+    assert_eq!(owned.len(), DUPLICATES);
+    assert!(owned.iter().all(|row| row.id == "dup" && row.seq == 1));
+}
+
+#[test]
 fn primary_visibility_rules_match_adr_0045() {
     // Primary thread rows are always visible.
     assert!(is_primary_visible(true, "agent.message", &json!({})));
@@ -349,6 +366,100 @@ fn superseding_user_message_converges_open_outcome_rows() {
     apply_projection(&mut outcomes, &model_start, active.as_deref(), true);
     assert_eq!(outcomes[0]["result"], "interrupted");
     assert_eq!(outcomes[0]["completed_at"], "2026-01-01T00:00:05.000Z");
+}
+
+#[test]
+fn late_needs_revision_end_does_not_reopen_terminal_outcome_row() {
+    let outcome_id = "outc_1";
+    let mut outcomes = vec![outcome_row()];
+    outcomes[0]["result"] = json!("evaluating");
+    let mut active = Some(outcome_id.to_owned());
+    let message = new_event(
+        "sevt_msg",
+        "user.message",
+        json!({
+            "type": "user.message",
+            "processed_at": "2026-01-01T00:00:05.000Z",
+            "content": [{"type": "text", "text": "new task"}],
+        }),
+    );
+    advance_active_outcome(&mut active, &message);
+    apply_projection(&mut outcomes, &message, active.as_deref(), true);
+    assert_eq!(outcomes[0]["result"], "interrupted");
+    assert_eq!(outcomes[0]["completed_at"], "2026-01-01T00:00:05.000Z");
+
+    let late_end = new_event(
+        "sevt_late_end",
+        "span.outcome_evaluation_end",
+        json!({
+            "type": "span.outcome_evaluation_end",
+            "outcome_id": outcome_id,
+            "iteration": 0,
+            "result": "needs_revision",
+            "explanation": "late verdict",
+            "processed_at": "2026-01-01T00:00:06.000Z",
+        }),
+    );
+    advance_active_outcome(&mut active, &late_end);
+    apply_projection(&mut outcomes, &late_end, active.as_deref(), true);
+    assert_eq!(outcomes[0]["result"], "interrupted");
+    assert_eq!(
+        outcomes[0]["explanation"],
+        "outcome evaluation superseded by newer user input"
+    );
+    assert_eq!(outcomes[0]["completed_at"], "2026-01-01T00:00:05.000Z");
+    assert!(!has_open_outcome(&outcomes));
+
+    let mut terminal = vec![outcome_row()];
+    terminal[0]["result"] = json!("satisfied");
+    terminal[0]["completed_at"] = json!("2026-01-01T00:00:02.000Z");
+    let late_for_terminal = new_event(
+        "sevt_late_terminal_end",
+        "span.outcome_evaluation_end",
+        json!({
+            "type": "span.outcome_evaluation_end",
+            "outcome_id": outcome_id,
+            "iteration": 0,
+            "result": "needs_revision",
+            "explanation": "late verdict",
+            "processed_at": "2026-01-01T00:00:06.000Z",
+        }),
+    );
+    apply_projection(&mut terminal, &late_for_terminal, None, true);
+    assert_eq!(terminal[0]["result"], "satisfied");
+    assert_eq!(terminal[0]["completed_at"], "2026-01-01T00:00:02.000Z");
+}
+
+#[test]
+fn primary_user_interrupt_converges_open_outcome_rows() {
+    let mut outcomes = vec![outcome_row()];
+    outcomes[0]["result"] = json!("running");
+    let mut active = Some("outc_1".to_owned());
+    let interrupt = new_event(
+        "sevt_interrupt",
+        "user.interrupt",
+        json!({
+            "type": "user.interrupt",
+            "processed_at": "2026-01-01T00:00:07.000Z",
+        }),
+    );
+    advance_active_outcome(&mut active, &interrupt);
+    apply_projection(&mut outcomes, &interrupt, active.as_deref(), true);
+    assert!(active.is_none());
+    assert_eq!(outcomes[0]["result"], "interrupted");
+    assert_eq!(
+        outcomes[0]["explanation"],
+        "outcome evaluation interrupted by user"
+    );
+    assert_eq!(outcomes[0]["completed_at"], "2026-01-01T00:00:07.000Z");
+    assert!(!has_open_outcome(&outcomes));
+
+    let mut child_outcomes = vec![outcome_row()];
+    child_outcomes[0]["result"] = json!("evaluating");
+    apply_projection(&mut child_outcomes, &interrupt, None, false);
+    assert_eq!(child_outcomes[0]["result"], "evaluating");
+    assert!(child_outcomes[0]["completed_at"].is_null());
+    assert!(has_open_outcome(&child_outcomes));
 }
 
 #[test]

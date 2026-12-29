@@ -482,6 +482,104 @@ async fn local_shell_isolated_per_sandbox_and_sanitized_environment() {
     second.cleanup().await.expect("cleanup second");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn local_shell_watchdog_disarm_kills_before_closing_stdin() {
+    use std::process::Stdio;
+    use tokio::process::Command;
+    let mut sentinel = Command::new("/bin/bash")
+        .args(["--noprofile", "--norc", "-c", "sleep 30"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("spawn sentinel");
+    let sentinel_pid = sentinel.id().expect("sentinel pid") as i32;
+    let marker = std::env::temp_dir().join(format!("ma-worker-watchdog-{}", uuid::Uuid::now_v7()));
+    let script = format!(
+        "read; touch '{}'; kill -KILL -- -{sentinel_pid}",
+        marker.display()
+    );
+    let mut watchdog = Command::new("/bin/bash")
+        .args(["--noprofile", "--norc", "-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .expect("spawn watchdog");
+    let watchdog_stdin = watchdog.stdin.take();
+    super::super::local_shell::disarm_watchdog(Some(watchdog), watchdog_stdin).await;
+    assert_process_alive(sentinel_pid).await;
+    assert!(
+        !marker.exists(),
+        "watchdog observed stdin EOF before it was disarmed"
+    );
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(sentinel_pid),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+    let _ = sentinel.wait().await;
+    let _ = tokio::fs::remove_file(&marker).await;
+}
+
+#[tokio::test]
+async fn local_shell_bash_spill_preserves_raw_bytes_and_stream_boundary() {
+    let sandbox = sandbox().await;
+    let (_stop_tx, mut rx) = watch::channel(false);
+    let result = sandbox
+        .execute(
+            "bash",
+            &json!({
+                "command": "printf '\\377\\376'; for i in $(seq 1 3000); do echo \"line-$i\"; done; printf '\\375\\374' >&2"
+            }),
+            &mut rx,
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.content);
+    assert!(
+        result
+            .content
+            .contains("full output saved to .tmp/bash-output-"),
+        "{}",
+        &result.content[..result.content.len().min(260)]
+    );
+    let marker_at = result
+        .content
+        .find(".tmp/bash-output-")
+        .expect("spill path in marker");
+    let end = result.content[marker_at..]
+        .find(".log")
+        .map(|offset| marker_at + offset + ".log".len())
+        .expect("spill path ends in .log");
+    let spilled = sandbox.workdir().join(&result.content[marker_at..end]);
+    let bytes = tokio::fs::read(&spilled)
+        .await
+        .unwrap_or_else(|error| panic!("read {}: {error}", spilled.display()));
+    assert!(
+        bytes.starts_with(&[0xFF, 0xFE]),
+        "raw stdout bytes must be preserved at the head"
+    );
+    assert!(
+        bytes.ends_with(&[0xFD, 0xFC]),
+        "raw stderr bytes must be preserved at the tail"
+    );
+    let boundary = b"\n----- stderr -----\n";
+    assert!(
+        bytes
+            .windows(boundary.len())
+            .any(|window| window == boundary),
+        "spill must label the stdout/stderr boundary"
+    );
+    assert!(
+        !bytes.windows(3).any(|window| window == [0xEF, 0xBF, 0xBD]),
+        "raw spill must not contain UTF-8 replacement characters"
+    );
+    assert!(bytes.windows(9).any(|window| window == b"line-3000"));
+    sandbox.cleanup().await.expect("cleanup");
+}
+
 #[tokio::test]
 async fn local_shell_serializes_concurrent_commands() {
     let sandbox = std::sync::Arc::new(sandbox().await);

@@ -20,6 +20,10 @@
 set -euo pipefail
 umask 077
 
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/backup-lib.sh
+. "$script_dir/backup-lib.sh"
+
 usage() {
   sed -n '2,19p' "$0"
 }
@@ -137,11 +141,16 @@ cp -a "$base_backup" "$staging"
 
 : >"$staging/recovery.signal"
 
-if [ -e "$target_dir" ]; then
-  echo "refusing to overwrite existing target directory: $target_dir" >&2
+publish_status=0
+backup_publish_dir_no_replace "$staging" "$target_dir" || publish_status=$?
+if [ "$publish_status" -ne 0 ]; then
+  if [ "$publish_status" -eq 10 ]; then
+    echo "refusing to overwrite existing target directory: $target_dir" >&2
+  else
+    echo "failed to publish PITR target directory: $target_dir" >&2
+  fi
   exit 1
 fi
-mv "$staging" "$target_dir"
 staging=""
 echo "pitr_target=$target_dir"
 echo "recovery_target_time=${recovery_target_time:-end-of-archive}"

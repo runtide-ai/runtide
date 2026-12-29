@@ -6,6 +6,7 @@ use sqlx::{FromRow, PgConnection};
 use time::OffsetDateTime;
 
 use crate::attribution::ResourceAttribution;
+use crate::skill_directory::ensure_skill_directory_available_tx;
 use crate::{Store, StoreError};
 
 const SKILL_COLUMNS: &str =
@@ -125,6 +126,7 @@ impl Store {
     ) -> Result<(SkillRow, SkillVersionRow), StoreError> {
         let attribution = actor.into();
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        ensure_skill_directory_available_tx(&mut tx, workspace_id, None, directory).await?;
         let skill = sqlx::query_as::<_, SkillRow>(&format!(
             "INSERT INTO skills \
              (id, workspace_id, display_title, source, latest_version, next_version, \
@@ -275,6 +277,8 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?;
         let next = current_next.ok_or(StoreError::NotFound)? + 1;
+        ensure_skill_directory_available_tx(&mut tx, workspace_id, Some(skill_id), directory)
+            .await?;
         let version = next.to_string();
         let row = sqlx::query_as::<_, SkillVersionRow>(&format!(
             "INSERT INTO skill_versions \

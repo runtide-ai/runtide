@@ -48,17 +48,17 @@ pub fn normalize_oidc_issuer(value: &str) -> Result<String, IdentityNormalizatio
     Ok(normalized.to_owned())
 }
 
-/// Normalizes an OIDC subject: rejects ASCII control characters, trims ASCII
-/// space only, and rejects an empty result.
+/// Validates an OIDC subject without folding distinct subjects: rejects ASCII
+/// control characters and whitespace-only values, but preserves the exact
+/// string (leading/trailing spaces are part of the identity).
 pub fn normalize_oidc_subject(value: &str) -> Result<String, IdentityNormalizationError> {
     if has_ascii_control(value) {
         return Err(IdentityNormalizationError::ControlSubject);
     }
-    let normalized = value.trim_matches(' ');
-    if normalized.is_empty() {
+    if value.trim_matches(' ').is_empty() {
         return Err(IdentityNormalizationError::EmptySubject);
     }
-    Ok(normalized.to_owned())
+    Ok(value.to_owned())
 }
 
 /// Derives the deterministic global user id for normalized `(issuer, subject)`:
@@ -241,7 +241,7 @@ impl Store {
         .bind(issuer)
         .bind(subject)
         .bind(display_name)
-        .fetch_one(self.pool())
+        .fetch_one(&mut *self.acquire_primary_conn().await?)
         .await
         .map_err(map_identity_function_error)
     }
@@ -270,7 +270,7 @@ impl Store {
     /// role has no direct grants on the global identity tables.
     pub async fn list_user_identity_issuers(&self) -> Result<Vec<String>, StoreError> {
         sqlx::query_scalar("SELECT DISTINCT issuer FROM user_identities ORDER BY issuer")
-            .fetch_all(self.pool())
+            .fetch_all(&mut *self.acquire_primary_conn().await?)
             .await
             .map_err(StoreError::from)
     }

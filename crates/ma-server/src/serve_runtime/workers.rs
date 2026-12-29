@@ -12,6 +12,7 @@ use ma_store::outbox::{DEFAULT_OUTBOX_BATCH, DEFAULT_OUTBOX_RETENTION_HOURS};
 use ma_store::retention::{DEFAULT_RETENTION_BATCH, DEFAULT_TOMBSTONE_MAX_ATTEMPTS};
 use tokio::sync::{mpsc, watch};
 
+use crate::config::WorkerLaunchConfig;
 use crate::harness::HarnessRuntime;
 
 use super::tasks::BackgroundTasks;
@@ -24,6 +25,7 @@ const OUTBOX_CLEANUP_INTERVAL: Duration = Duration::from_secs(300);
 const OUTBOX_MAX_BATCHES: usize = 20;
 const RETENTION_MAX_BATCHES: usize = 10;
 const DEPLOYMENT_SCHEDULER_INTERVAL: Duration = Duration::from_secs(15);
+const WORKER_LAUNCH_SWEEP_TASK: &str = "worker_launch_presence_sweep";
 
 /// Spawns idempotency cleanup, outbox processing, retention sweeps, and
 /// deployment scheduling on `tasks`.
@@ -67,6 +69,48 @@ pub(super) fn spawn_maintenance_workers(
             async move { run_deployment_scheduler_tick(&store, kms.as_ref()).await }
         },
     );
+}
+
+/// Spawns the presence sweep for Environment worker auto-launch when the
+/// feature is enabled.
+pub(super) fn spawn_worker_launch_presence_sweep(
+    tasks: &mut BackgroundTasks,
+    store: &Store,
+    config: &WorkerLaunchConfig,
+) {
+    if !config.enabled {
+        return;
+    }
+    let sweep_store = store.clone();
+    let failure_threshold = config.failure_threshold;
+    let presence_timeout_seconds = config.presence_timeout_seconds;
+    let sweep_batch = config.sweep_batch;
+    let interval = Duration::from_secs(config.sweep_seconds.max(1));
+    tasks.spawn_periodic(WORKER_LAUNCH_SWEEP_TASK, interval, move || {
+        let store = sweep_store.clone();
+        async move {
+            match crate::worker_launch_sweep::run_worker_launch_presence_sweep_tick(
+                &store,
+                failure_threshold,
+                presence_timeout_seconds,
+                sweep_batch,
+            )
+            .await
+            {
+                Ok(result) if result.expired > 0 || result.failed > 0 => {
+                    tracing::info!(
+                        expired = result.expired,
+                        failed = result.failed,
+                        "worker launch presence sweep completed"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(error = %error, "worker launch presence sweep failed");
+                }
+            }
+        }
+    });
 }
 
 /// Subscribes to session notifications (forwarding workspace wakeups) and
@@ -240,13 +284,19 @@ async fn run_deployment_scheduler_tick(store: &Store, kms: &dyn Kms) {
     )
     .await
     {
-        Ok(summary) if summary.fired > 0 || summary.failed > 0 || summary.swept > 0 => {
+        Ok(summary)
+            if summary.fired > 0
+                || summary.failed > 0
+                || summary.swept > 0
+                || summary.errored > 0 =>
+        {
             tracing::info!(
                 scanned = summary.scanned,
                 fired = summary.fired,
                 failed = summary.failed,
                 auto_paused = summary.auto_paused,
                 swept = summary.swept,
+                errored = summary.errored,
                 "deployment scheduler tick completed"
             );
         }

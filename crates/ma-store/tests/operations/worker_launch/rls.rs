@@ -15,7 +15,7 @@ async fn workspace_and_launcher_plane_rls_isolation_and_key_policy() {
     ensure_runtime_roles(&base_admin).await;
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_wl_rls").await;
     let (role_name, role_password) = rls::role_identity("runtide_wl_rls_app");
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let temp_admin = super::super::connect_migrated(&fresh_url).await?;
         rls::create_role(
             &temp_admin,
@@ -400,7 +400,7 @@ async fn workspace_and_launcher_plane_rls_isolation_and_key_policy() {
             return Err(format!("launcher GUC leaked after commit: {after_tx}"));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     rls::drop_role(&base_admin, &role_name).await;

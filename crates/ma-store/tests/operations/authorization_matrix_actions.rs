@@ -21,7 +21,7 @@ use super::support::db::{create_temp_database, database_url, drop_temp_database,
 async fn action_matrix_across_profiles_roles_grants_and_ownership() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_matrix_act").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = seed_fixture(&store).await?;
         let context = context();
@@ -342,7 +342,7 @@ async fn action_matrix_across_profiles_roles_grants_and_ownership() {
             .map_err(|error| format!("{} viewer owner share: {error}", profile.as_str()))?;
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("action matrix");
@@ -352,7 +352,7 @@ async fn action_matrix_across_profiles_roles_grants_and_ownership() {
 async fn ownership_claim_creator_and_audit_matrix() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_matrix_own").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = seed_fixture(&store).await?;
         let context = context();
@@ -614,7 +614,7 @@ async fn ownership_claim_creator_and_audit_matrix() {
         )
         .map_err(|error| format!("strict workspace_members grant: {error}"))?;
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("ownership claim creator audit matrix");

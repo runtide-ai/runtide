@@ -5,9 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.0] - 2026-12-30
 
 ### Changed
+
+- **Breaking (legacy `coordinator` removal, ADR 0074, migration `0080_legacy_coordinator_cleanup.sql`)**:
+  the read-only `multiagent.type = "coordinator"` legacy projection is removed. Stored
+  coordinator rows in `agent_versions.config` and `sessions.agent_snapshot` are rewritten to
+  `multiagent_20261001` with `subagents`, `workflows`, and `advisor` disabled, so the agent keeps
+  its model, system prompt, tools, and execution settings but drops the legacy `agents` roster and
+  runs single-thread; delegation is configured again with `multiagent.subagents.predefined_agents`
+  on a new agent version. Sessions whose snapshot was rewritten admit as single-thread sessions.
+  Legacy coordinator rows are rejected everywhere; see `docs/upgrade.md` (0.3.0) for the migration
+  steps and the privileged migration-role requirement.
 
 - **Breaking (`multiagent_20261001`, ADR 0072, migration `0067_multiagent_20261001.sql`)**:
   - Replaced legacy `multiagent.type = "coordinator"`, `delegate_to_agent`, and the
@@ -32,6 +42,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     instead of `agent.multiagent.agents[].skills`.
 
 ### Added
+
+- Tunnel and certificate extension gate: `MA_TUNNELS_ENABLED` (default `false`) keeps the
+  tunnels/certificates extension off and makes its routes return `409 tunnels_disabled` until an
+  operator enables it.
+- Separately sized background database pool (`MA_DATABASE_BACKGROUND_URL`,
+  `MA_DATABASE_BACKGROUND_MAX_CONNECTIONS`) plus `MA_HARNESS_CLAIM_BATCH_SIZE` (default 32, bounded
+  1-256) for claim and sweep work, and a `runtide_db_pool_acquire_wait_seconds` histogram in
+  `/metrics` covering primary and lock pool acquisition.
+- Worker-launcher quickstart: the Docker quickstart stack now starts the worker launcher instead
+  of a directly configured worker.
 
 - Upstream drift fail-closed wire slice: `list_threads` `statuses[]` filtering, `refusal` session
   and thread stop reasons, `session.usage` budget-pause snapshots, default
@@ -250,6 +270,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the public Ingress; NetworkPolicy remains L3/L4 only and does not provide path filtering.
 
 ### Fixed
+
+- Hardening audit across the workspace: idempotency claims are renewed by token even after lease
+  expiry, exhausted unprocessed outbox rows are cleaned after retention, chunked-transfer CRLF
+  lines parse across read buffers, non-text ACP agent message chunks emit a visible placeholder,
+  orphaned egress CA trust directories are swept with other stale work-root entries, and
+  `reclaim_older_than_ms` is clamped to 1000 ms in both server and worker configuration.
+- Documented HTTP and wire contracts are enforced: `405` responses carry `Allow`, session
+  pagination and cursor behavior match the pinned surface, and document citations, text media
+  types, and cron expressions are validated strictly.
+- Deployment and scheduler correctness: unpausing a deployment clears its schedule cursor, cron
+  occurrences match literal wall-clock time across DST changes, and Kubernetes NetworkPolicies
+  are cleaned up when pod start or reconciliation fails.
+- Provider, storage, and worker fixes: bounded S3 retries; MCP OAuth rotation keeps a still-future
+  `expires_at` when `expires_in` is omitted; provider context-window matching uses catalog-shaped
+  200k/1M families; sandbox edits are atomic with idempotent replay headers; and worker shell
+  watchdog teardown, path rewrites, and raw-byte handling are hardened.
 
 - Outcome recovery and failed-attempt usage (ADR 0063): execution loss or lease expiry during
   outcome evaluation now re-enters evaluation in the recovered primary run instead of permanently

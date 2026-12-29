@@ -22,7 +22,7 @@ use super::support::db::{create_temp_database, database_url, drop_temp_database,
 async fn deployment_updates_rotate_secrets_and_load_rejects_unsupported_versions() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_depl_secret").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_depl_secret");
         seed_workspace(&store, &workspace).await?;
@@ -224,7 +224,7 @@ async fn deployment_updates_rotate_secrets_and_load_rejects_unsupported_versions
             other => return Err(format!("duplicate deployment must conflict, got {other:?}")),
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("deployment secret rotation scenarios");

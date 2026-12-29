@@ -2,6 +2,7 @@
 
 //! Unit tests for work queue fencing and lease predicates.
 
+use super::heartbeat::{MAX_HEARTBEAT_TTL_SECONDS, MIN_HEARTBEAT_TTL_SECONDS, clamp_heartbeat_ttl};
 use super::*;
 use ma_domain::WorkState;
 use time::OffsetDateTime;
@@ -31,6 +32,21 @@ fn session_auth(
 }
 
 #[test]
+fn heartbeat_ttl_clamps_to_server_policy_range() {
+    assert_eq!(clamp_heartbeat_ttl(1), MIN_HEARTBEAT_TTL_SECONDS);
+    assert_eq!(
+        clamp_heartbeat_ttl(MIN_HEARTBEAT_TTL_SECONDS),
+        MIN_HEARTBEAT_TTL_SECONDS
+    );
+    assert_eq!(clamp_heartbeat_ttl(90), 90);
+    assert_eq!(
+        clamp_heartbeat_ttl(MAX_HEARTBEAT_TTL_SECONDS),
+        MAX_HEARTBEAT_TTL_SECONDS
+    );
+    assert_eq!(clamp_heartbeat_ttl(i32::MAX), MAX_HEARTBEAT_TTL_SECONDS);
+}
+
+#[test]
 fn session_fence_state_predicate_allows_stopping_only_for_memory_writes() {
     for state in [WorkState::Starting.as_str(), WorkState::Active.as_str()] {
         assert!(session_fence_state_allowed(state, false), "{state}");
@@ -55,12 +71,20 @@ fn session_token_fencing_checks_generation_state_and_lease() {
     let now = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(950);
     let stopping = session_auth(WorkState::Stopping.as_str(), 3, 3);
     assert!(!stopping.session_access_allowed(now));
+    assert!(!stopping.session_ack_allowed(now));
     assert!(stopping.session_heartbeat_allowed(now));
     assert!(stopping.session_stop_allowed(now));
     assert!(stopping.session_memory_access_allowed(now));
 
+    let queued = session_auth(WorkState::Queued.as_str(), 3, 3);
+    assert!(!queued.session_access_allowed(now));
+    assert!(queued.session_ack_allowed(now));
+    assert!(session_auth(WorkState::Starting.as_str(), 3, 3).session_ack_allowed(now));
+    assert!(session_auth(WorkState::Active.as_str(), 3, 3).session_ack_allowed(now));
+
     let stale = session_auth(WorkState::Active.as_str(), 2, 3);
     assert!(!stale.session_access_allowed(now));
+    assert!(!stale.session_ack_allowed(now));
     assert!(!stale.session_memory_access_allowed(now));
 
     let mut expired = session_auth(WorkState::Active.as_str(), 3, 3);
@@ -72,6 +96,11 @@ fn session_token_fencing_checks_generation_state_and_lease() {
     let mut revoked = session_auth(WorkState::Active.as_str(), 3, 3);
     revoked.revoked_at = Some(now);
     assert!(!revoked.session_access_allowed(now));
+    assert!(!revoked.session_ack_allowed(now));
+    let expired_ack = session_auth(WorkState::Queued.as_str(), 3, 3);
+    assert!(
+        !expired_ack.session_ack_allowed(OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(990))
+    );
 }
 
 fn fence_work(state: &'static str) -> SessionFenceWork<'static> {

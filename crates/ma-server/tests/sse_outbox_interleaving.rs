@@ -279,9 +279,9 @@ struct Frame {
     data: Value,
 }
 
-fn parse_frames(buffer: &mut String, frames: &mut VecDeque<Frame>) {
-    while let Some(position) = buffer.find("\n\n") {
-        let raw = buffer[..position].to_owned();
+fn parse_frames(buffer: &mut Vec<u8>, frames: &mut VecDeque<Frame>) {
+    while let Some(position) = buffer.windows(2).position(|window| window == b"\n\n") {
+        let raw = String::from_utf8(buffer[..position].to_vec()).expect("utf8 frame");
         buffer.drain(..position + 2);
         let mut event = None;
         let mut id = None;
@@ -310,7 +310,7 @@ fn parse_frames(buffer: &mut String, frames: &mut VecDeque<Frame>) {
 
 struct SseReader {
     stream: BodyDataStream,
-    buffer: String,
+    buffer: Vec<u8>,
     pending: VecDeque<Frame>,
 }
 
@@ -333,7 +333,7 @@ impl SseReader {
         );
         Ok(Self {
             stream: response.into_body().into_data_stream(),
-            buffer: String::new(),
+            buffer: Vec::new(),
             pending: VecDeque::new(),
         })
     }
@@ -355,7 +355,7 @@ impl SseReader {
                     return Err(format!("SSE chunk error: {error}").into());
                 }
                 Ok(Some(Ok(chunk))) => {
-                    self.buffer.push_str(std::str::from_utf8(&chunk)?);
+                    self.buffer.extend_from_slice(&chunk);
                     parse_frames(&mut self.buffer, &mut self.pending);
                 }
             }
@@ -388,7 +388,7 @@ impl SseReader {
     /// silence; an empty result proves the stream stays quiet.
     async fn drain_quiet(&mut self, window: Duration) -> TestResult<Vec<Frame>> {
         while let Ok(Some(Ok(chunk))) = tokio::time::timeout(window, self.stream.next()).await {
-            self.buffer.push_str(std::str::from_utf8(&chunk)?);
+            self.buffer.extend_from_slice(&chunk);
             parse_frames(&mut self.buffer, &mut self.pending);
         }
         Ok(self.pending.drain(..).collect())

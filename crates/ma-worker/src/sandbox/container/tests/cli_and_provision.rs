@@ -75,6 +75,15 @@ case "$cmd" in
     if [ -f "$STATE/pull-fail" ]; then echo "registry err" >&2; exit 1; fi
     echo "pulled"
     ;;
+  image)
+    if [ "$2" = "inspect" ]; then
+      if [ -f "$STATE/image-missing" ]; then echo "Error: No such image" >&2; exit 1; fi
+      echo '[{{"Id":"sha256:fake"}}]'
+      exit 0
+    fi
+    echo "unsupported image command" >&2
+    exit 1
+    ;;
   start)
     if [ -f "$STATE/start-fail" ]; then echo "start err" >&2; exit 1; fi
     echo "started"
@@ -150,6 +159,21 @@ esac
     std::fs::write(state.join("ps-fail"), b"1").expect("ps-fail");
     assert!(backend.list_managed().await.is_err());
     let _ = std::fs::remove_file(state.join("ps-fail"));
+
+    // ensure_image inspects first and pulls only when the image is missing.
+    backend
+        .ensure_image("alpine:3.20")
+        .await
+        .expect("present image");
+    std::fs::write(state.join("image-missing"), b"1").expect("image-missing");
+    backend
+        .ensure_image("alpine:3.20")
+        .await
+        .expect("missing image pulls");
+    std::fs::write(state.join("pull-fail"), b"1").expect("flag");
+    assert!(backend.ensure_image("alpine:3.20").await.is_err());
+    let _ = std::fs::remove_file(state.join("pull-fail"));
+    let _ = std::fs::remove_file(state.join("image-missing"));
 
     // create_and_start: missing image triggers pull + retry; pull failure; create failure; start failure.
     let spec = spec::build_session_spec(
@@ -335,6 +359,87 @@ async fn container_sandbox_proxied_credential_registration_and_validation() {
 
     let _ = std::fs::remove_dir_all(&base);
     runtime.cleanup();
+}
+
+#[tokio::test]
+async fn cleanup_provision_retries_network_removal_until_network_disappears() {
+    let runtime = FakeContainerRuntime::new("prov-net-retry");
+    runtime.seed_network("runtide-net-retry", &[("runtide.managed", "true")]);
+    runtime.fail_once("network-rm");
+    let backend = CliBackend::new(fake_options(&runtime));
+    let cleanup = provision::ProvisionCleanup {
+        network: Some("runtide-net-retry".to_owned()),
+        proxy: None,
+        ca_dir: None,
+    };
+    provision::cleanup_provision(&backend, cleanup, Duration::from_millis(2_000)).await;
+    assert!(
+        !runtime
+            .network_names()
+            .contains(&"runtide-net-retry".to_owned()),
+        "network must be removed after retry"
+    );
+    assert_eq!(
+        runtime.count("network rm"),
+        2,
+        "transient network removal failure is retried"
+    );
+    runtime.cleanup();
+}
+
+#[tokio::test]
+async fn reuse_rebuilds_proxied_container_when_egress_proxy_listener_died() {
+    let runtime = FakeContainerRuntime::new("prov-proxy-reuse");
+    let base = fresh_root("prov-proxy-reuse");
+    std::fs::create_dir_all(&base).expect("base");
+    let mut opts = fake_options(&runtime);
+    opts.egress = SandboxEgressMode::Proxied;
+    opts.egress_config = crate::sandbox::egress::EgressConfig::default();
+    opts.egress_config.proxy_port = 0;
+    opts.egress_resolver = Some(Arc::new(crate::sandbox::egress::SystemEgressResolver));
+    let sandbox = ContainerSandbox::create(base.join("root"), opts)
+        .await
+        .expect("sandbox");
+    let (_stop_tx, mut stop) = watch::channel(false);
+    let first = sandbox
+        .execute("bash", &json!({"command": "printf first"}), &mut stop)
+        .await;
+    assert!(!first.is_error, "{}", first.content);
+    assert_eq!(runtime.count("create "), 1);
+    let old_name = runtime.container_names()[0].clone();
+    let proxy = sandbox
+        .active_proxy
+        .lock()
+        .expect("proxy lock")
+        .clone()
+        .expect("active proxy");
+    proxy.shutdown().await.expect("shutdown proxy");
+    assert!(!proxy.is_running());
+    let second = sandbox
+        .execute(
+            "bash",
+            &json!({"command": "printf second", "restart": true}),
+            &mut stop,
+        )
+        .await;
+    assert!(!second.is_error, "{}", second.content);
+    assert_eq!(second.content, "second");
+    assert_eq!(
+        runtime.count("create "),
+        2,
+        "dead proxy listener forces a fresh provision"
+    );
+    assert_ne!(runtime.container_names()[0], old_name);
+    let new_proxy = sandbox
+        .active_proxy
+        .lock()
+        .expect("proxy lock")
+        .clone()
+        .expect("active proxy");
+    assert!(new_proxy.is_running());
+    sandbox.cleanup().await.expect("cleanup");
+    runtime.cleanup();
+    let _ = std::fs::remove_dir_all(base);
 }
 
 pub(super) async fn assert_replaced_container_binding(

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::StoredEvent;
-use crate::budget::{OutputBudget, fit_output_tokens};
+use crate::budget::{OutputBudget, estimate_prompt_tokens, fit_output_tokens_for_prompt};
 use crate::context::{CompactionCheckpoint, ModelContext, latest_compaction_checkpoint};
 use crate::driver::{CompactionTrigger, DriverError, HarnessHost};
 use crate::model::{
@@ -30,7 +30,7 @@ pub use self::transcript::{
 };
 
 use self::request::{
-    build_compaction_request_for, chunk_fits, compaction_window, largest_fitting_prefix,
+    ChunkBudget, build_compaction_request_for, compaction_window, largest_fitting_prefix,
     merge_usage,
 };
 
@@ -38,6 +38,8 @@ use self::request::{
 pub const COMPACTION_TRIGGER_PERCENT: u64 = 80;
 /// Maximum bytes of each summarized tool result sent to the summarizer (~2 KiB).
 pub const COMPACTED_TOOL_RESULT_MAX_BYTES: usize = 2 * 1024;
+/// Maximum bytes of each summarized tool-call input sent to the summarizer (~2 KiB).
+pub const COMPACTED_TOOL_INPUT_MAX_BYTES: usize = 2 * 1024;
 /// Poll interval for interrupt and lease checks while summarizing.
 const COMPACTION_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -116,15 +118,23 @@ pub enum CompactionRun {
 /// still trigger fallback compaction through `ContextOverflow`.
 #[must_use]
 pub fn compaction_pressure(context_window: Option<u64>, context: &ModelContext) -> Option<u64> {
-    let window = context_window.filter(|window| *window > 0)?;
-    match fit_output_tokens(
-        Some(window),
+    context_window.filter(|window| *window > 0)?;
+    let prompt_tokens = estimate_prompt_tokens(
         &context.system,
         &context.tools.tools,
         &context.messages,
-        None,
         context.usage_anchor,
-    ) {
+    );
+    compaction_pressure_for_prompt(context_window, prompt_tokens)
+}
+
+/// Returns estimated prompt tokens when an already-estimated prompt crosses the trigger.
+pub(crate) fn compaction_pressure_for_prompt(
+    context_window: Option<u64>,
+    prompt_tokens: u64,
+) -> Option<u64> {
+    let window = context_window.filter(|window| *window > 0)?;
+    match fit_output_tokens_for_prompt(Some(window), prompt_tokens, None) {
         OutputBudget::ContextOverflow { prompt_tokens, .. } => Some(prompt_tokens),
         OutputBudget::Fit {
             prompt_tokens,
@@ -197,6 +207,7 @@ pub async fn run_compaction(
     };
     let context_window = host
         .context_window_override(route.provider_id(), route.wire_model())
+        .or_else(|| route.context_window())
         .or_else(|| crate::budget::known_context_window(route.wire_model()));
     let max_tokens = compaction_max_output_tokens(context_window);
     let window = compaction_window(context_window);
@@ -235,15 +246,8 @@ async fn summarize_chunks(
     let mut final_summary = None;
     let mut remaining = plan.transcript.as_str();
     while !remaining.is_empty() {
-        let fits = |candidate: &str| {
-            chunk_fits(
-                previous.as_deref(),
-                candidate,
-                session_id,
-                window,
-                max_tokens,
-            )
-        };
+        let budget = ChunkBudget::new(previous.as_deref(), window, max_tokens);
+        let fits = |candidate: &str| budget.fits(candidate);
         let end = if fits(remaining) {
             remaining.len()
         } else {

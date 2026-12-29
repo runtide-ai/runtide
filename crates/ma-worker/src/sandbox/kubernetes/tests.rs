@@ -442,18 +442,37 @@ async fn kubernetes_api_runtime_covers_tls_token_and_http_error_paths() {
     // 3. Local HTTP mock server exercising 404, 500, invalid JSON, and rollback on Pod create failure.
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorded_for_server = Arc::clone(&recorded);
     let server = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let mut buf = [0u8; 4096];
             let n = stream.read(&mut buf).await.unwrap_or(0);
             let req = String::from_utf8_lossy(&buf[..n]);
             let first = req.lines().next().unwrap_or_default();
+            recorded_for_server
+                .lock()
+                .expect("recorded lock")
+                .push(first.to_owned());
             let (status, body) = if first.starts_with("GET ") && first.contains("/pods/missing") {
                 (404, r#"{"kind":"Status"}"#.to_owned())
             } else if first.starts_with("GET ") && first.contains("/pods/badjson") {
                 (200, "not-json".to_owned())
             } else if first.starts_with("GET ") && first.contains("/pods/err") {
                 (500, r#"{"message":"boom"}"#.to_owned())
+            } else if first.starts_with("GET ") && first.contains("/pods/stuck") {
+                (500, r#"{"message":"terminating"}"#.to_owned())
+            } else if first.starts_with("GET ") && first.contains("/networkpolicies?") {
+                (
+                    200,
+                    json!({
+                        "items": [
+                            { "metadata": { "name": "policy-b", "labels": { "runtide.managed": "true" } } },
+                            { "metadata": { "name": "policy-a", "labels": { "runtide.managed": "true" } } }
+                        ]
+                    })
+                    .to_string(),
+                )
             } else if first.starts_with("GET ") && first.contains("/pods?") {
                 (
                     200,
@@ -469,6 +488,10 @@ async fn kubernetes_api_runtime_covers_tls_token_and_http_error_paths() {
                 (409, r#"{"reason":"AlreadyExists"}"#.to_owned())
             } else if first.starts_with("POST ") && first.contains("/pods") {
                 (500, r#"{"message":"quota exceeded"}"#.to_owned())
+            } else if first.starts_with("DELETE ") && first.contains("/networkpolicies/stuck") {
+                (200, r#"{}"#.to_owned())
+            } else if first.starts_with("DELETE ") && first.contains("/pods/stuck") {
+                (202, r#"{}"#.to_owned())
             } else if first.starts_with("DELETE ")
                 && (first.contains("/networkpolicies/") || first.contains("/pods/gone"))
             {
@@ -496,10 +519,31 @@ async fn kubernetes_api_runtime_covers_tls_token_and_http_error_paths() {
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].name, "pod-a");
     assert_eq!(listed[1].name, "pod-b");
+    let policies = rt.list_managed_network_policies().await.expect("policies");
+    assert_eq!(policies.len(), 2);
+    assert_eq!(policies[0].name, "policy-a");
+    assert_eq!(policies[1].name, "policy-b");
 
     // remove_force: 404 pod + 404 netpol succeeds idempotently; 500 pod fails.
     rt.remove_force("gone").await.expect("404 ok");
     assert!(rt.remove_force("err").await.is_err());
+    // A Pod wait failure still attempts NetworkPolicy deletion before returning.
+    assert!(rt.remove_force("stuck").await.is_err());
+    {
+        let requests = recorded.lock().expect("recorded lock");
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.starts_with("DELETE ") && line.contains("/networkpolicies/stuck")),
+            "policy delete must be attempted after Pod wait failure: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|line| line.starts_with("DELETE ") && line.contains("/pods/stuck")),
+            "Pod delete must be attempted: {requests:?}"
+        );
+    }
 
     // create_and_start: 409 netpol accepted, 500 pod triggers rollback delete_network_policy.
     let mut pod_labels = BTreeMap::new();

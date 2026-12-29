@@ -2,6 +2,9 @@
 
 //! Skill version alias resolution and workspace isolation for prompt exposure.
 
+use ma_store::{Store, StoreError};
+
+use super::support::db::{create_temp_database, database_url, drop_temp_database};
 use super::{default_agent_config, seed_workspace, setup, unique};
 
 #[tokio::test]
@@ -88,4 +91,157 @@ async fn skill_version_resolution_handles_aliases_and_workspace_scope() {
         other_workspace.is_empty(),
         "skills must not resolve outside their owning workspace"
     );
+}
+
+#[tokio::test]
+async fn skill_directories_collide_case_insensitively_within_workspace() {
+    let admin = Store::connect(&database_url())
+        .await
+        .expect("admin connect");
+    let (db_name, fresh_url) = create_temp_database(&admin, "runtide_skill_directories").await;
+    let outcome = crate::support::db::guard::<(), String, _>(async {
+        let store = super::support::db::connect_migrated(&fresh_url)
+            .await
+            .map_err(|error| error.to_string())?;
+        skill_directory_collision_scenario(&store).await
+    })
+    .await;
+    drop_temp_database(&admin, &db_name).await;
+    outcome.expect("skill directory collision");
+}
+
+async fn skill_directory_collision_scenario(store: &Store) -> Result<(), String> {
+    let workspace_a = unique("ws_skill_dir_a");
+    let workspace_b = unique("ws_skill_dir_b");
+    seed_workspace(
+        store,
+        &workspace_a,
+        &unique("agt_skill_dir_a"),
+        &unique("env_skill_dir_a"),
+        &default_agent_config(),
+    )
+    .await;
+    seed_workspace(
+        store,
+        &workspace_b,
+        &unique("agt_skill_dir_b"),
+        &unique("env_skill_dir_b"),
+        &default_agent_config(),
+    )
+    .await;
+
+    let first_skill = unique("skill_dir");
+    store
+        .create_skill(
+            &first_skill,
+            &unique("skillver_dir"),
+            &workspace_a,
+            None,
+            "First",
+            "",
+            "Shared-Dir",
+            "bundle-a",
+            1,
+            &"1".repeat(64),
+            "test",
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+
+    let collision = store
+        .create_skill(
+            &unique("skill_dir"),
+            &unique("skillver_dir"),
+            &workspace_a,
+            None,
+            "Second",
+            "",
+            "shared-dir",
+            "bundle-b",
+            1,
+            &"2".repeat(64),
+            "test",
+        )
+        .await;
+    match collision {
+        Err(StoreError::Conflict(message)) if message.contains("already used by another skill") => {
+        }
+        other => {
+            return Err(format!(
+                "case-insensitive directory collision must conflict: {other:?}"
+            ));
+        }
+    }
+
+    // Another workspace may use the same sanitized directory.
+    store
+        .create_skill(
+            &unique("skill_dir"),
+            &unique("skillver_dir"),
+            &workspace_b,
+            None,
+            "Other workspace",
+            "",
+            "shared-dir",
+            "bundle-c",
+            1,
+            &"3".repeat(64),
+            "test",
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+
+    // Versions of the same skill may reuse or change their directory, but the
+    // new directory becomes reserved against other skills.
+    store
+        .create_skill_version(
+            &unique("skillver_dir"),
+            &workspace_a,
+            &first_skill,
+            "First",
+            "",
+            "Shared-Dir",
+            "bundle-d",
+            1,
+            &"4".repeat(64),
+            "test",
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    store
+        .create_skill_version(
+            &unique("skillver_dir"),
+            &workspace_a,
+            &first_skill,
+            "First",
+            "",
+            "changed-dir",
+            "bundle-e",
+            1,
+            &"5".repeat(64),
+            "test",
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    let changed_collision = store
+        .create_skill(
+            &unique("skill_dir"),
+            &unique("skillver_dir"),
+            &workspace_a,
+            None,
+            "Third",
+            "",
+            "Changed-Dir",
+            "bundle-f",
+            1,
+            &"6".repeat(64),
+            "test",
+        )
+        .await;
+    if !matches!(changed_collision, Err(StoreError::Conflict(_))) {
+        return Err(format!(
+            "changed version directory must stay reserved: {changed_collision:?}"
+        ));
+    }
+    Ok(())
 }

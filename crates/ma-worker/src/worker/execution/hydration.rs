@@ -111,7 +111,7 @@ pub(super) async fn hydrate_skills(
             .filter(|value| !value.is_empty())
             .unwrap_or("skill")
             .to_owned();
-        let directory = ma_api::resources::sanitize_skill_directory(&raw_directory);
+        let directory = ma_domain::sanitize_skill_directory(&raw_directory);
         reserve_skill_directory(&mut skill_directories, &directory)?;
         let bytes = match await_or_cancel(
             cancel_rx,

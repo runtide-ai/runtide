@@ -19,10 +19,7 @@ use crate::policy::{EvaluatedPermission, ToolCatalog};
 use crate::provider::{
     CacheBreakpoints, ModelProviderRoute, ModelRequest, ProviderFailure, extract_model_output,
 };
-use crate::retry::{
-    ErrorClass, ProviderErrorKind, classify_failure, official_error_type, retry_delay,
-    retry_delay_with_entropy,
-};
+use crate::retry::{ProviderErrorKind, official_error_type, retry_delay, retry_delay_with_entropy};
 use crate::{HarnessError, StoredEvent};
 
 use self::context_helpers::{derive_model_context, derive_model_context_with_mcp};
@@ -383,19 +380,6 @@ fn interrupted_span_projects_no_partial_assistant_message() {
 
 #[test]
 fn retry_classification_and_backoff_are_bounded() {
-    let rate_limit = ProviderFailure {
-        message: "slow down".to_owned(),
-        retryable: true,
-        retry_after: Some(Duration::from_secs(10)),
-        error_type: official_error_type(ProviderErrorKind::RateLimit).to_owned(),
-        context_overflow: false,
-    };
-    assert!(matches!(
-        classify_failure(&rate_limit),
-        ErrorClass::Retryable {
-            retry_after: Some(_)
-        }
-    ));
     assert_eq!(
         official_error_type(ProviderErrorKind::RateLimit),
         "model_rate_limited_error"
@@ -439,14 +423,6 @@ fn retry_classification_and_backoff_are_bounded() {
     let upper = retry_delay_with_entropy(1, None, u64::MAX);
     assert!(upper >= Duration::from_millis(250) && upper <= Duration::from_micros(312_500));
 
-    let auth = ProviderFailure {
-        message: "bad key".to_owned(),
-        retryable: false,
-        retry_after: None,
-        error_type: official_error_type(ProviderErrorKind::Authentication).to_owned(),
-        context_overflow: false,
-    };
-    assert_eq!(classify_failure(&auth), ErrorClass::Terminal);
     assert_eq!(
         official_error_type(ProviderErrorKind::Authentication),
         "model_request_failed_error"

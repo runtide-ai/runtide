@@ -6,14 +6,18 @@ Messages provider (`mock_provider.py`) streams a `bash` tool call followed by a 
 and the server is configured with `MA_ANTHROPIC_BASE_URL` pointing at it. The CI
 `official-worker-compat` matrix starts the mock provider with `--probe-unknown-tools`, so each
 official worker receives unknown `send_to_agent` and `web_search` tool-use events before the
-`bash` call; a worker that stops or reports a fatal tool error for them fails its smoke.
+`bash` call; a worker that stops or reports a fatal tool error for them fails its smoke. Every
+worker smoke also asserts from the paginated session event log that both probe `agent.tool_use`
+events appeared, each settled with an error tool result, and neither was reported as a successful
+tool result.
 
 Files:
 
 - `mock_provider.py` — local `/v1/messages` SSE mock provider. `--probe-unknown-tools`
   additionally emits `agent.tool_use` blocks for `send_to_agent` and `web_search` before the
   `bash` call so the official-worker smoke matrix verifies that each worker ignores unknown tool
-  names instead of reporting an error or stopping work (ADR 0045 / ADR 0072).
+  names instead of reporting an error or stopping work (ADR 0045 / ADR 0072); smokes fail if
+  either probe is missing from the event log, has no tool result, or settles as a success.
 - `python_worker_smoke.py` — official Python `EnvironmentWorker`.
 - `typescript/` — official TypeScript `EnvironmentWorker` (`@anthropic-ai/sdk` 1.21.0).
 - `go/` — official Go `EnvironmentWorker` (`anthropic-sdk-go` v1.84.0).

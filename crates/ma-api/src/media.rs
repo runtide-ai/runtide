@@ -20,6 +20,87 @@ pub const MAX_MEDIA_BLOCKS_PER_CONTENT: usize = 100;
 pub const MAX_MEDIA_URL_LENGTH: usize = 4096;
 /// Maximum file identifier length in bytes.
 pub const MAX_MEDIA_FILE_ID_LENGTH: usize = 128;
+/// Maximum uploaded file name length in bytes.
+pub const MAX_FILE_FILENAME_BYTES: usize = 255;
+/// Maximum uploaded MIME type length in bytes.
+pub const MAX_FILE_MIME_TYPE_BYTES: usize = 255;
+
+/// Validation failure for uploaded file metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileMetadataError {
+    /// The file name exceeds [`MAX_FILE_FILENAME_BYTES`] bytes.
+    InvalidFilename,
+    /// The MIME type exceeds [`MAX_FILE_MIME_TYPE_BYTES`] bytes.
+    InvalidMimeType,
+    /// The file name contains control characters.
+    ControlCharacterInFilename,
+    /// The MIME type contains control characters.
+    ControlCharacterInMimeType,
+}
+
+impl fmt::Display for FileMetadataError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidFilename => write!(
+                formatter,
+                "filename must be at most {MAX_FILE_FILENAME_BYTES} bytes"
+            ),
+            Self::InvalidMimeType => write!(
+                formatter,
+                "mime_type must be at most {MAX_FILE_MIME_TYPE_BYTES} bytes"
+            ),
+            Self::ControlCharacterInFilename => {
+                formatter.write_str("filename must not contain control characters")
+            }
+            Self::ControlCharacterInMimeType => {
+                formatter.write_str("mime_type must not contain control characters")
+            }
+        }
+    }
+}
+
+/// Validates and normalizes caller-supplied file upload metadata.
+///
+/// The file name replaces path separators with `_` and falls back to `"upload"`
+/// when empty; the MIME type is reduced to its lowercase essence without
+/// parameters, falling back to `application/octet-stream` when empty.
+pub fn normalize_file_upload_metadata(
+    filename: &str,
+    mime_type: &str,
+) -> Result<(String, String), FileMetadataError> {
+    if filename.chars().any(char::is_control) {
+        return Err(FileMetadataError::ControlCharacterInFilename);
+    }
+    let mut filename: String = filename
+        .chars()
+        .map(|character| match character {
+            '/' | '\\' => '_',
+            other => other,
+        })
+        .collect();
+    if filename.is_empty() {
+        filename = "upload".to_owned();
+    }
+    if filename.len() > MAX_FILE_FILENAME_BYTES {
+        return Err(FileMetadataError::InvalidFilename);
+    }
+    if mime_type.chars().any(char::is_control) {
+        return Err(FileMetadataError::ControlCharacterInMimeType);
+    }
+    if mime_type.len() > MAX_FILE_MIME_TYPE_BYTES {
+        return Err(FileMetadataError::InvalidMimeType);
+    }
+    let essence = media_type_essence(mime_type);
+    let mime_type = if essence.is_empty() {
+        "application/octet-stream".to_owned()
+    } else {
+        essence
+    };
+    if mime_type.len() > MAX_FILE_MIME_TYPE_BYTES {
+        return Err(FileMetadataError::InvalidMimeType);
+    }
+    Ok((filename, mime_type))
+}
 
 /// Error returned while validating a base64 payload without decoding it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

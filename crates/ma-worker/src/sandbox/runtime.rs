@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Container runtime availability seam for session containers (ADR 0040).
-//!
-//! The production probe talks to the local Docker daemon through `bollard`. Tests substitute the
-//! [`ContainerRuntimeProbe`] trait with Docker-available and Docker-unavailable fixtures so
-//! admission and lifecycle decisions run without a daemon.
+//! Container runtime availability types and the local Docker probe for session containers
+//! (ADR 0040).
 
 use std::time::Duration;
 
-use async_trait::async_trait;
 use bollard::Docker;
 
 /// Timeout for the one-shot local Docker daemon reachability probe.
@@ -40,43 +36,6 @@ pub enum ContainerRuntimeUnavailableReason {
     ConnectionFailed,
     /// The daemon did not answer before the probe timeout.
     TimedOut,
-}
-
-/// Probes whether the container runtime is usable without exposing daemon internals.
-#[async_trait]
-pub trait ContainerRuntimeProbe: Send + Sync {
-    /// Runs a bounded availability probe.
-    async fn probe(&self) -> ContainerRuntimeAvailability;
-}
-
-/// Production probe for the local Docker daemon.
-#[derive(Debug, Clone)]
-pub struct DockerRuntimeProbe {
-    timeout: Duration,
-}
-
-impl Default for DockerRuntimeProbe {
-    fn default() -> Self {
-        Self::new(DOCKER_PROBE_TIMEOUT)
-    }
-}
-
-impl DockerRuntimeProbe {
-    /// Creates a Docker daemon probe with the given timeout.
-    #[must_use]
-    pub fn new(timeout: Duration) -> Self {
-        Self { timeout }
-    }
-}
-
-#[async_trait]
-impl ContainerRuntimeProbe for DockerRuntimeProbe {
-    async fn probe(&self) -> ContainerRuntimeAvailability {
-        match connect_local_docker(self.timeout).await {
-            Ok(_) => ContainerRuntimeAvailability::Available,
-            Err(reason) => ContainerRuntimeAvailability::Unavailable(reason),
-        }
-    }
 }
 
 /// Connects to the local Docker daemon and verifies it answers a ping within `timeout`.

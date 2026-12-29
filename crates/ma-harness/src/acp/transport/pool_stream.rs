@@ -22,7 +22,7 @@ pub(super) struct PromptSpec {
     pub(super) key: PoolKey,
     pub(super) session_id: String,
     pub(super) model: Option<String>,
-    pub(super) prompt: Vec<ContentBlock>,
+    pub(super) prompt: Arc<Vec<ContentBlock>>,
 }
 
 struct PendingPrompt {
@@ -182,7 +182,7 @@ impl AcpStepStream for PooledAcpStream {
         let (tx, rx) = mpsc::unbounded_channel();
         let prompt_id = entry.next_id();
         let acp_session = SessionId::new(acp_session_id.clone());
-        let frame = build_prompt_request(prompt_id.clone(), &acp_session, prompt)
+        let frame = build_prompt_request(prompt_id.clone(), &acp_session, prompt.as_slice())
             .map_err(AcpTransportError::from_protocol)?;
         {
             let mut runtime = lock(&entry.runtime);

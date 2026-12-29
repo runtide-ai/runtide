@@ -151,11 +151,11 @@ async fn complete_maps_upstream_statuses_to_provider_errors() {
         (404, ModelsError::NotFound("model not found".to_owned())),
         (
             429,
-            ModelsError::RateLimit("model provider rate limit exceeded".to_owned()),
+            ModelsError::RateLimit("model provider rate limit exceeded".to_owned(), None),
         ),
         (
             529,
-            ModelsError::Overloaded("model provider is overloaded".to_owned()),
+            ModelsError::Overloaded("model provider is overloaded".to_owned(), None),
         ),
         (
             500,
@@ -218,6 +218,29 @@ async fn complete_rejects_non_json_success_bodies() {
         error,
         ModelsError::Api("model provider returned an invalid response".to_owned())
     );
+}
+
+#[tokio::test]
+async fn complete_rejects_oversized_success_bodies() {
+    let oversized_body = format!(
+        "{{\"completion\":\"{}\",\"id\":\"compl\",\"model\":\"m\",\"stop_reason\":null,\"type\":\"completion\"}}",
+        "x".repeat(2 * 1024 * 1024 + 16)
+    );
+    let mock = MockProvider::start(vec![MockResponse::raw(
+        axum::http::StatusCode::OK,
+        "application/json",
+        &oversized_body,
+    )])
+    .await;
+    let error = models_client_at(&mock.base_url())
+        .complete(&completion_payload())
+        .await
+        .expect_err("success body exceeds the 2 MiB cap");
+    assert_eq!(
+        error,
+        ModelsError::Api("model provider returned an oversized response".to_owned())
+    );
+    assert_eq!(mock.request_count(), 1);
 }
 
 #[tokio::test]

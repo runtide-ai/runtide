@@ -78,43 +78,44 @@ async fn check_grant_limits(
     replacing_active: bool,
 ) -> Result<(), StoreError> {
     let replace = i64::from(replacing_active);
-    let mut resource_query = QueryBuilder::<Postgres>::new(
-        "SELECT count(*) FROM resource_grants g WHERE g.workspace_id = ",
-    );
-    resource_query
+    // Active count - replace + 1 > MAX is equivalent to a row existing at offset MAX + replace - 1.
+    let resource_offset = MAX_ACTIVE_GRANTS_PER_RESOURCE as i64 + replace - 1;
+    let grantee_offset = MAX_ACTIVE_GRANTS_PER_GRANTEE as i64 + replace - 1;
+    let mut query =
+        QueryBuilder::<Postgres>::new("SELECT EXISTS (SELECT 1 FROM resource_grants g WHERE ");
+    query
+        .push("g.workspace_id = ")
         .push_bind(workspace_id)
         .push(" AND g.resource_type = ")
         .push_bind(resource_type.as_str())
         .push(" AND g.resource_id = ")
         .push_bind(resource_id)
         .push(" AND ");
-    push_active_grant_filter(&mut resource_query);
-    let resource_active: i64 = resource_query
-        .build_query_scalar()
-        .fetch_one(&mut *conn)
-        .await?;
-    if resource_active - replace + 1 > MAX_ACTIVE_GRANTS_PER_RESOURCE as i64 {
-        return Err(StoreError::invalid(
-            ErrorCode::GrantLimitExceeded,
-            "active grant limit per resource exceeded",
-        ));
-    }
-    let mut grantee_query = QueryBuilder::<Postgres>::new(
-        "SELECT count(*) FROM resource_grants g WHERE g.workspace_id = ",
-    );
-    grantee_query
+    push_active_grant_filter(&mut query);
+    query
+        .push(" LIMIT 1 OFFSET ")
+        .push_bind(resource_offset)
+        .push("), EXISTS (SELECT 1 FROM resource_grants g WHERE g.workspace_id = ")
         .push_bind(workspace_id)
         .push(" AND g.grantee_type = ")
         .push_bind(input.grantee_type.as_str())
         .push(" AND g.grantee_id = ")
         .push_bind(&input.grantee_id)
         .push(" AND ");
-    push_active_grant_filter(&mut grantee_query);
-    let grantee_active: i64 = grantee_query
-        .build_query_scalar()
-        .fetch_one(&mut *conn)
-        .await?;
-    if grantee_active - replace + 1 > MAX_ACTIVE_GRANTS_PER_GRANTEE as i64 {
+    push_active_grant_filter(&mut query);
+    query
+        .push(" LIMIT 1 OFFSET ")
+        .push_bind(grantee_offset)
+        .push(")");
+    let (resource_at_limit, grantee_at_limit): (bool, bool) =
+        query.build_query_as().fetch_one(&mut *conn).await?;
+    if resource_at_limit {
+        return Err(StoreError::invalid(
+            ErrorCode::GrantLimitExceeded,
+            "active grant limit per resource exceeded",
+        ));
+    }
+    if grantee_at_limit {
         return Err(StoreError::invalid(
             ErrorCode::GrantLimitExceeded,
             "active grant limit per grantee exceeded",

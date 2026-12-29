@@ -18,7 +18,7 @@ name = "ma-worker"
 path = "src/main.rs"
 
 [dependencies]
-ma-tls = { path = "../ma-tls", version = "0.1.0" }
+ma-tls = { path = "../ma-tls", version = "0.3.0" }
 anyhow.workspace = true
 async-trait.workspace = true
 base64.workspace = true
@@ -26,9 +26,9 @@ bollard.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 hex.workspace = true
-ma-api = { path = "../ma-api", version = "0.1.0" }
-ma-domain = { path = "../ma-domain", version = "0.1.0" }
-ma-probe = { path = "../ma-probe", version = "0.1.0" }
+ma-api = { path = "../ma-api", version = "0.3.0" }
+ma-domain = { path = "../ma-domain", version = "0.3.0" }
+ma-probe = { path = "../ma-probe", version = "0.3.0" }
 regex.workspace = true
 reqwest.workspace = true
 ring.workspace = true

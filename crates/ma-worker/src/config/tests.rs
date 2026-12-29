@@ -37,9 +37,15 @@ fn validates_defaults_and_rejects_invalid_values() {
     let mut valid = config.clone();
     valid.bash_timeout_ms = MAX_TOOL_TIMEOUT_MS;
     valid.validate().expect("max bash timeout is valid");
-    let mut invalid = config;
+    let mut invalid = config.clone();
     invalid.poll_block_ms = 1_000;
     assert!(invalid.validate().is_err());
+    let mut invalid = config.clone();
+    invalid.reclaim_older_than_ms = 999;
+    assert!(invalid.validate().is_err());
+    let mut valid = config;
+    valid.reclaim_older_than_ms = 1_000;
+    valid.validate().expect("minimum reclaim window is valid");
 }
 
 #[test]

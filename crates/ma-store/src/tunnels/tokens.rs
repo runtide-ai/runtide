@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 use super::{TUNNEL_COLUMNS, TunnelRow, TunnelTokenSecret};
 use crate::Store;
 use crate::StoreError;
+use crate::dek::{MAX_DEK_FENCE_RETRIES, dek_version_unusable};
 use crate::kms::{Kms, field_aad, open, random_bytes, seal};
 
 /// Generates a fresh connector token value.
@@ -112,54 +113,68 @@ impl Store {
         kms: &dyn Kms,
         actor: &str,
     ) -> Result<TunnelTokenSecret, StoreError> {
-        let active = self.get_or_create_active_dek(workspace_id, kms).await?;
         let aad = Self::tunnel_token_aad(workspace_id, id);
-        let (nonce, ciphertext) = seal(&active.key, &aad, new_token_plaintext.as_bytes())?;
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        let row = sqlx::query_as::<_, TunnelRow>(&format!(
-            "SELECT {TUNNEL_COLUMNS} FROM tunnels \
-             WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
-        ))
-        .bind(workspace_id)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(StoreError::NotFound)?;
-        if row.archived_at.is_some() {
-            return Err(StoreError::Conflict(
-                "tunnel is archived; its token cannot be rotated".to_owned(),
-            ));
+        let mut fence_attempts = 0usize;
+        loop {
+            let active = self.get_or_create_active_dek(workspace_id, kms).await?;
+            let (nonce, ciphertext) = seal(&active.key, &aad, new_token_plaintext.as_bytes())?;
+            let mut tx = self.begin_scoped_tx(workspace_id).await?;
+            if !self
+                .fence_dek_version_tx(&mut tx, workspace_id, active.version)
+                .await?
+            {
+                tx.rollback().await?;
+                fence_attempts += 1;
+                if fence_attempts >= MAX_DEK_FENCE_RETRIES {
+                    return Err(dek_version_unusable(active.version));
+                }
+                continue;
+            }
+            let row = sqlx::query_as::<_, TunnelRow>(&format!(
+                "SELECT {TUNNEL_COLUMNS} FROM tunnels \
+                 WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
+            ))
+            .bind(workspace_id)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+            if row.archived_at.is_some() {
+                return Err(StoreError::Conflict(
+                    "tunnel is archived; its token cannot be rotated".to_owned(),
+                ));
+            }
+            sqlx::query(
+                "UPDATE tunnels SET token_id = $3, token_nonce = $4, token_ciphertext = $5, \
+                 token_encryption_version = 1, token_dek_version = $6, updated_at = now() \
+                 WHERE workspace_id = $1 AND id = $2",
+            )
+            .bind(workspace_id)
+            .bind(id)
+            .bind(token_id)
+            .bind(&nonce)
+            .bind(&ciphertext)
+            .bind(active.version)
+            .execute(&mut *tx)
+            .await?;
+            let details = reason.map(|reason| json!({ "reason": reason }));
+            self.append_audit_with_details(
+                &mut tx,
+                workspace_id,
+                actor,
+                "tunnel.rotate_token",
+                Some("tunnel"),
+                Some(id),
+                "success",
+                None,
+                details.as_ref(),
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(TunnelTokenSecret {
+                id: token_id.to_owned(),
+                token: new_token_plaintext.to_owned(),
+            });
         }
-        sqlx::query(
-            "UPDATE tunnels SET token_id = $3, token_nonce = $4, token_ciphertext = $5, \
-             token_encryption_version = 1, token_dek_version = $6, updated_at = now() \
-             WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(workspace_id)
-        .bind(id)
-        .bind(token_id)
-        .bind(&nonce)
-        .bind(&ciphertext)
-        .bind(active.version)
-        .execute(&mut *tx)
-        .await?;
-        let details = reason.map(|reason| json!({ "reason": reason }));
-        self.append_audit_with_details(
-            &mut tx,
-            workspace_id,
-            actor,
-            "tunnel.rotate_token",
-            Some("tunnel"),
-            Some(id),
-            "success",
-            None,
-            details.as_ref(),
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(TunnelTokenSecret {
-            id: token_id.to_owned(),
-            token: new_token_plaintext.to_owned(),
-        })
     }
 }

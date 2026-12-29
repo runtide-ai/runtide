@@ -115,7 +115,7 @@ async fn openai_data_list_normalizes_sorts_dedupes_and_paginates_locally() {
         assert_model_info_shape(model, false);
     }
     assert_eq!(first["data"][0]["display_name"], "GPT 4.1");
-    assert_eq!(first["data"][0]["created_at"], "1970-01-01T00:00:00Z");
+    assert_eq!(first["data"][0]["created_at"], "2023-11-14T22:13:20Z");
     assert_eq!(first["data"][1]["display_name"], "GPT 5");
     assert_eq!(first["data"][1]["created_at"], "2026-01-02T03:04:05+00:00");
 
@@ -467,15 +467,15 @@ async fn openai_failures_never_fall_back_or_fabricate_empty_lists() {
         ),
         (
             StatusCode::TOO_MANY_REQUESTS,
-            ModelsError::RateLimit("model provider rate limit exceeded".to_owned()),
+            ModelsError::RateLimit("model provider rate limit exceeded".to_owned(), None),
         ),
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            ModelsError::Api("model provider returned an error".to_owned()),
+            ModelsError::Unavailable("model provider is unavailable".to_owned(), None),
         ),
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            ModelsError::Api("model provider returned an error".to_owned()),
+            ModelsError::Unavailable("model provider is unavailable".to_owned(), None),
         ),
         (
             StatusCode::BAD_REQUEST,

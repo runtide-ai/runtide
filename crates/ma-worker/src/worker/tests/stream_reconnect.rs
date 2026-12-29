@@ -14,6 +14,7 @@ use serde_json::json;
 use crate::client::tests::mock_server::{MockServer, Reply, raw_frame};
 use crate::sandbox::ToolExecution;
 
+use super::super::sse::MAX_SSE_BUFFER_BYTES;
 use super::super::tools::tool_result_event_id;
 use super::fakes::FakeSandbox;
 use super::harness::*;
@@ -323,4 +324,77 @@ async fn reconnect_does_not_suppress_live_calls_of_a_reclaimed_claim() {
         "a reconnect under the same claimed generation must not suppress a live call"
     );
     assert_eq!(server.count("POST", "/v1/sessions/session_1/events"), 1);
+}
+
+fn oversized_frame(seq: i64) -> Vec<u8> {
+    let mut text = format!("event: user.tool_result\nid: {seq}\ndata: ");
+    text.push_str(&"x".repeat(MAX_SSE_BUFFER_BYTES + 128));
+    text.push_str("\n\n");
+    raw_frame(&text)
+}
+
+#[tokio::test]
+async fn oversized_durable_frame_is_skipped_and_replay_continues() {
+    let (server, end) = outcome_for(vec![
+        Reply::Stream(vec![status_running(1), oversized_frame(2)]),
+        Reply::Stream(vec![tool_use(3, "sevt_bash", "echo hi"), terminated(4)]),
+    ])
+    .await;
+    assert_eq!(end, "terminated");
+    assert_eq!(
+        stream_cursors(&server),
+        vec!["0", "2"],
+        "the reconnect must resume after the oversized frame id"
+    );
+    assert_eq!(
+        server.count("POST", "/v1/sessions/session_1/events"),
+        1,
+        "events after the skipped frame must still execute"
+    );
+}
+
+#[tokio::test]
+async fn malformed_json_frame_with_numeric_id_is_skipped() {
+    let malformed = raw_frame("event: agent.tool_use\nid: 2\ndata: {not-json}\n\n");
+    let (server, end) = outcome_for(vec![
+        Reply::Stream(vec![status_running(1), malformed]),
+        Reply::Stream(vec![terminated(3)]),
+    ])
+    .await;
+    assert_eq!(end, "terminated");
+    assert_eq!(
+        stream_cursors(&server),
+        vec!["0", "2"],
+        "a durable malformed frame with numeric id must not pin the cursor"
+    );
+}
+
+#[tokio::test]
+async fn repeated_no_progress_stream_failures_stop_work_instead_of_looping() {
+    let error_frames = || Reply::Stream(vec![raw_frame("event: error\ndata: {}\n\n")]);
+    let server = MockServer::start(session_fixture(vec![
+        error_frames(),
+        error_frames(),
+        error_frames(),
+        error_frames(),
+    ]))
+    .await;
+    let worker = dev_worker(|_| {});
+    let sandbox = Arc::new(FakeSandbox::with_execution(".", ToolExecution::ok("hi")));
+    let error = drive_claimed_session(&worker, &server, sandbox)
+        .await
+        .expect_err("repeated no-progress reconnects must fail the attachment");
+    assert!(
+        error.to_string().contains("no progress"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        server.count("GET", "*/events/stream"),
+        3,
+        "the pump must escalate after bounded no-progress reconnects"
+    );
+    assert!(
+        stream_cursors(&server).iter().all(|cursor| cursor == "0"),
+        "no-progress reconnects must not advance the cursor"
+    );
 }

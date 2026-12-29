@@ -314,12 +314,17 @@ where
 {
     let admin = crate::support::db::connect_admin().await;
     let (name, url) = crate::support::db::create_temp_database(&admin, prefix).await;
-    let context = TestContext::connect_at(&url, SetupOptions::new(true, 4 * 1024 * 1024)).await;
-    let handle = tokio::spawn(async move { run(context).await });
-    let outcome = handle.await;
+    let outcome = crate::support::db::catch_unwind(async {
+        let context = TestContext::connect_at(&url, SetupOptions::new(true, 4 * 1024 * 1024)).await;
+        let handle = tokio::spawn(async move { run(context).await });
+        if let Err(error) = handle.await {
+            std::panic::resume_unwind(error.into_panic());
+        }
+    })
+    .await;
     crate::support::db::drop_temp_database(&admin, &name).await;
-    if let Err(error) = outcome {
-        std::panic::resume_unwind(error.into_panic());
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
     }
 }
 

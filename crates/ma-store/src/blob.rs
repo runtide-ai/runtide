@@ -150,11 +150,10 @@ impl BlobStore for LocalBlobStore {
                     .get(&path)
                     .await
                     .map_err(|error| map_store_error(key, error))?;
-                let bytes = result
+                result
                     .bytes()
                     .await
-                    .map_err(|error| map_store_error(key, error))?;
-                Ok(bytes)
+                    .map_err(|error| map_store_error(key, error))
             }
         }
     }
@@ -273,8 +272,10 @@ impl S3BlobStore {
         let store = builder
             .with_virtual_hosted_style_request(false)
             .with_disable_bulk_delete(true)
+            // Idempotent blob operations retry transient S3 failures within a bounded budget.
             .with_retry(RetryConfig {
-                max_retries: 0,
+                max_retries: 3,
+                retry_timeout: Duration::from_secs(45),
                 ..RetryConfig::default()
             })
             .build()
@@ -301,11 +302,10 @@ impl BlobStore for S3BlobStore {
             .get(&path)
             .await
             .map_err(|error| map_store_error(key, error))?;
-        let bytes = result
+        result
             .bytes()
             .await
-            .map_err(|error| map_store_error(key, error))?;
-        Ok(bytes)
+            .map_err(|error| map_store_error(key, error))
     }
 
     async fn delete(&self, key: &str) -> Result<(), BlobError> {

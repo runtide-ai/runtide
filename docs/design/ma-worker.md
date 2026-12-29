@@ -133,7 +133,11 @@ rooted at a fresh per-claim private directory (`<work_root>/work-<hash>-<claim-i
 and removed on cleanup unless `--keep-workdirs` is set; hydrated/created files are mode `0600`.
 Each claim uses its own directory, and creation refuses an existing root instead of deleting it, so
 multiple workers sharing `--work-root` never remove another claim's active sandbox. Cleanup removes
-only the root this sandbox created. `Sandbox::capabilities()` reports
+only the root this sandbox created. With `--keep-workdirs` unset, the worker also reclaims orphaned
+`work-*` and `.ma-worker-ro-*` entries under `--work-root`: at startup when they are older than the
+heartbeat lease TTL and predate process start, and on each idle-reaper tick when they are older than
+one hour and not a live claim's work prefix; symlinks and unrelated entries are never touched.
+`Sandbox::capabilities()` reports
 `SandboxCapabilities::local()` (`LocalProcess` isolation, no read-only mount, resource-limit, or
 egress enforcement, process-tree cleanup only), and `is_production_ready()` is false.
 
@@ -158,15 +162,20 @@ egress enforcement, process-tree cleanup only), and `is_production_ready()` is f
 - `bash`: one lazy `/bin/bash --noprofile --norc` persistent shell per sandbox/claim with pipes
   (no PTY) and a sentinel protocol on fds 30/31 (per-call random nonce, `eval`, `</dev/null`) so
   cwd, environment, and background jobs persist across calls while each call gets its exact exit
-  code and bounded stdout/stderr (existing tail truncation and `.tmp/bash-output-*` spill apply).
-  The sanitized environment baseline is `PATH`, `HOME`, `PWD`, `TMPDIR`, `TERM=dumb`, `PS1=`,
-  `PS2=`, and `HISTFILE=` with no inherited worker credentials. Before each local-provider call,
-  complete `/workspace` path tokens (`/workspace` and `/workspace/...`, bounded by shell separators,
-  whitespace, quotes, `=`, `:`, `(`, and backticks) are rewritten to the actual sandbox root while
-  `/workspaces` and `/workspace2` are left untouched; if the root path contains characters that are
-  not safe to insert into an unquoted shell word, commands containing `/workspace` tokens are
-  rejected instead of quoted. The shell runs in its own process group with an unreaped group anchor
-  and a watchdog that kills the group when the worker's stdin closes. `timeout_ms` defaults to the
+  code and bounded stdout/stderr (tail truncation applies, and a truncated result spills the
+  captured raw stdout/stderr bytes to `.tmp/bash-output-*.log`, separating non-empty streams with an
+  ASCII stderr boundary line; the model-facing text stays lossy UTF-8). The sanitized environment
+  baseline is `PATH`, `HOME`, `PWD`, `TMPDIR`, `TERM=dumb`, `PS1=`, `PS2=`, and `HISTFILE=` with no
+  inherited worker credentials. Before each local-provider call, complete `/workspace` path tokens
+  (`/workspace` and `/workspace/...`, bounded by shell separators, whitespace, quotes, `=`, `:`,
+  `(`, `{`, `[`, `,`, backticks, and `${name...}` `#`/`%` removal operators, and terminated by
+  closing `)`, `}`, and `]` among the existing boundaries) are rewritten to the actual sandbox root
+  while `/workspaces` and `/workspace2` are left untouched; if the root path contains characters
+  that are not safe to insert into an unquoted shell word, commands containing `/workspace` tokens
+  are rejected instead of quoted. The shell runs in its own process group with an unreaped group
+  anchor and a watchdog that kills the group when the worker's stdin closes; teardown disarms and
+  reaps the watchdog before closing its stdin so a stale process-group id cannot be signalled.
+  `timeout_ms` defaults to the
   validated `bash_timeout_ms` (`1..=600000`); timeout, cancellation, process exit, or transport
   loss kills the shell/background jobs (including Linux `setsid` descendants) and marks the shell
   gone, so later calls are refused until `restart: true` (`restart: true` with an empty command
@@ -218,12 +227,21 @@ per claimed work item, reused across `bash` tool calls:
   timeout, cancellation, exit, restart, or cleanup kills the shell process tree and background
   jobs through the existing pid-file kill exec while keeping the healthy container. A shell that
   times out, is cancelled, exits, or loses its exec stream is gone and calls are refused until
-  `restart: true`; claim cleanup kills the shell before removing the container;
+  `restart: true`; claim cleanup kills the shell before removing the container. An exec-start
+  failure removes the container only after inspect proves it is missing, stopped, or no longer
+  matches the claim labels; transient runtime or transport errors keep the healthy container and
+  its tracking so the next bash call retries exec;
 - work completion, server stop, lease loss, idle reclamation, the per-worker container cap, and
   worker shutdown force-remove containers within the bounded cleanup timeout; containers left by a
   crashed worker are reconciled by labels before new work is claimed when the same stable worker
   identity (`MA_WORKER_ID`) runs again on the host runtime (other worker identities are foreign and
-  untouched), and runtime-unavailable probes fail closed. Session containers and Pods carry a
+  untouched), and runtime-unavailable probes fail closed. Force-removal counts only a 404 as gone
+  and retries transient removal/inspect failures within the bounded cleanup timeout; a create
+  cancelled by timeout is removed and verified gone before provision tracking is released, and
+  egress network removal retries until the cleanup bound. A proxied container whose egress proxy
+  listener is no longer running is rebuilt rather than reused, and the session proxy listener
+  retries transient accept failures with bounded backoff instead of stopping. Session containers
+  and Pods carry a
   provider instance identity (Docker container ID, Kubernetes Pod UID plus generation, or local
   workdir identity) captured at admission. Idle reclamation reports
   `(work_id, claim_generation, session_id, instance_identity)` to the worker attachment manager;
@@ -237,7 +255,10 @@ per claimed work item, reused across `bash` tool calls:
 When the runtime is `docker` (default) and a local Docker daemon socket is reachable, commands run
 through the Docker HTTP API via `bollard`; otherwise the configured runtime CLI performs
 create/start/exec/inspect/list/remove. `podman` and absolute runtime paths always use the CLI.
-Missing local images are pulled like `docker run` does.
+Missing local images are pulled like `docker run` does before the bounded create/start step; the
+Docker API pull stream uses an independent idle-progress budget renewed by each progress event,
+the CLI pull has its own longer timeout, and the Kubernetes Pod runtime allows a longer
+create-and-start wait covering image pull and readiness.
 `Sandbox::capabilities()` reports `SandboxCapabilities::container()` (container isolation,
 read-only mounts, resource limits, egress control, process-tree cleanup), and
 `is_production_ready()` is true; the production deployment profile refuses the local provider.
@@ -288,24 +309,35 @@ before tool execution:
 - attached memory stores: list memories through the session token, convert each relative memory
   `path` to a file under the resource `mount_path` directory, and write its content. `read_write`
   mounts write sandbox changes back after each completed tool call and on clean session end or
-  graceful stop with CAS preconditions (a conflict blocks further sync for that mount and surfaces
-  as a tool or final-sync error); read-only mounts deny write/edit tools and are mounted read-only
-  in the container provider.
+  graceful stop with CAS preconditions. A conflict is scoped to the conflicting path and surfaces
+  as a tool or final-sync error on every sync while leaving that path's server content untouched;
+  unrelated paths keep syncing and later syncs retry the conflicting path. A deleted mount root
+  directory is recreated before each sync so local deletions propagate and new files upload;
+  read-only mounts deny write/edit tools and are mounted read-only in the container provider.
 - `github_repository` resources: clone the HTTPS repository (development profile also permits HTTP
   loopback fixtures) into the resource `mount_path` using the active credential from the
   session-token-only `POST /v1/runtide/session-resources/{resource_id}/git-credential` extension;
   branch and commit checkouts are validated during hydration. Authenticated in-sandbox
   `git push`/`fetch` is not supported.
 
+Resource mount paths are validated to the same canonical workspace view used by hydration when
+resources are attached: the `/workspace` root, the reserved internal roots `skills` and `.tmp`,
+and overlapping paths after `/workspace` alias stripping and case folding (for example `/data`
+with `/workspace/data`, or `/A` with `/a`) are rejected at the API/store boundary before
+persistence.
+
 Hydration failures abort the work with a logged error and cleanup; the worker does not execute tools
 against a partially hydrated workspace silently. Successful hydration writes a marker file
 (`.tmp/.runtide-hydrated`); re-admission removes the prior mount targets and skills tree and
 reconciles the desired session state without duplicating read-only mounts. Cleanup failures enter a
-visible `CleanupFailed` state that retains attachment capacity until provider absence is confirmed
-and retries with bounded exponential backoff; provider `NotFound`/already-absent cleanup is an
-idempotent success. While the claim is still active and not server-stopped, heartbeat continues
-during cleanup and failed force-stop requests retry with bounded backoff until the stop is
-accepted or the lease stops being authoritative.
+visible `CleanupFailed` state that retains attachment capacity and retries with bounded exponential
+backoff up to a fixed attempt limit; once the limit is reached the worker records the failure
+metric, logs a warning with the work id and work root, and releases attachment capacity as
+best-effort cleanup so a permanently failing cleanup cannot hold capacity or close the poll gate
+indefinitely. Provider `NotFound`/already-absent cleanup is an idempotent success. While the claim
+is still active and not server-stopped, heartbeat continues during cleanup and failed force-stop
+requests retry with bounded backoff until the stop is accepted or the lease stops being
+authoritative.
 
 ## 6. Worker presence and launch attribution
 

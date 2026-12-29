@@ -19,18 +19,21 @@ provisioned separately.
   `--encryption-key-file`) flags can be appended to `archive_command` without
   changing the local plaintext archive needed by `restore_command`.
 - `configmap-backup.yaml`: non-secret `MA_BACKUP_KMS_REFERENCE`, metrics
-  directory, prune retention counts/days, and optional offsite/encryption
+  directory, prune retention counts/days (including the `MA_BACKUP_WAL_DIR`
+  WAL mirror and `MA_BACKUP_KEEP_WAL_DAYS`), and optional offsite/encryption
   settings.
 - `pvc-backup.yaml`: shared storage for backup sets, base backups, blob export
-  staging, drill evidence, `wal-archive/` mirror (for the PITR drill), and
-  `metrics/` textfile metrics.
+  staging, drill evidence, `wal-archive/` mirror (for the PITR drill and WAL
+  pruning), and `metrics/` textfile metrics.
 - `cronjob-backup-set.yaml`: every 6 hours, creates and verifies a complete
   backup set (dump, checksum, blob archive or reference, schema/migrations
   metadata, commit, KMS reference), optionally stages it offsite.
 - `cronjob-pitr-basebackup.yaml`: daily verified base backup with
   `backup_manifest` and `basebackup.json`, optionally staged offsite.
 - `cronjob-backup-prune.yaml`: daily retention pruning of backup sets, base
-  backups, and evidence under `/backups` with removed-byte reporting.
+  backups, evidence, and the `/backups/wal-archive/` WAL mirror under
+  `/backups` with removed-byte reporting; WAL needed by retained base backups
+  is never removed.
 - `cronjob-restore-drill.yaml`: weekly logical restore drill against the
   newest backup set and a real PITR drill (`scripts/pitr-restore-drill.sh`)
   against the newest base backup plus `/backups/wal-archive/`, writing JSON
@@ -49,7 +52,12 @@ environment:
    (adjust paths and archive destination), restart PostgreSQL for
    `archive_mode = on`, and confirm segments are written to the archive and
    copied offsite. `pg_stat_archiver.failed_count` and archive lag must be
-   monitored and alerted.
+   monitored and alerted. The prune CronJob prunes the `/backups/wal-archive`
+   mirror; the PostgreSQL server's own `archive_command` destination is on a
+   different volume and must be pruned separately with
+   `backup-prune.sh --root <parent> --wal-dir <archive-dir>` (or archived
+   directly to a mounted copy of `/backups/wal-archive`), otherwise that
+   volume grows without bound.
 2. **Credentials**: create the `runtide-backup` Secret (never commit it):
    - `database-url`: a role that can read the whole database for `pg_dump`
      (backup role or schema owner), with the production SSL/password policy.
@@ -59,7 +67,14 @@ environment:
 3. **Blob snapshot pipeline**: populate
    `/backups/blob-export/runtide-blobs.tar` from a blob snapshot paired with
    the database backup window (local blob directory export or S3 snapshot
-   export). For S3 versioning, adapt the CronJob to pass
+   export). The backup-set CronJob passes
+   `MA_BACKUP_BLOB_EXPORT_MAX_AGE_MINUTES` (default `480`, slightly above the
+   6-hour backup interval) to `backup-set.sh`, which fails closed with a stale
+   export error when the archive is older than that limit and records the
+   source modification time as `blobs.exported_at_epoch` in the manifest.
+   Refreshing to a content-addressed export plus an atomic `latest` symlink
+   switch is recommended so the archive never disappears mid-run. For S3
+   versioning, adapt the CronJob to pass
    `--blobs-reference <snapshot-reference>` from your snapshot automation
    instead of `--blobs-archive`; the manifest then records that blob content
    was not verified by the backup-set verifier.
@@ -71,15 +86,20 @@ environment:
    backup-set and basebackup manifests record only a key reference; they never
    contain key material.
 6. **Monitoring**: alert on failed or missed CronJob runs, backup-set
-   verification failures, WAL archive failures, and drill report status
-   `failed` or `within_rto_target: false`. Jobs write Prometheus textfile
-   metrics under `/backups/metrics/` when `MA_BACKUP_METRICS_DIR` is set (see
-   Monitoring and metrics below).
+   verification failures, WAL archive failures, drill report status
+   `failed` or `within_rto_target: false`, and WAL archive size/free bytes on
+   the backup PVC and the PostgreSQL archive volume (for example node_exporter
+   filesystem alerts with thresholds sized to the retention window and write
+   rate). Jobs write Prometheus textfile metrics under `/backups/metrics/`
+   when `MA_BACKUP_METRICS_DIR` is set (see Monitoring and metrics below).
 7. **PITR drill WAL mirror**: make the durable WAL archive available at
    `/backups/wal-archive/` for the weekly PITR drill (for example a shared
-   archive volume or periodic copy of the `archive_command` destination).
-   The drill starts an ephemeral PostgreSQL server under `/tmp` from a copy of
-   the newest base backup, replays archived WAL until promotion, verifies core
+   archive volume or periodic copy of the `archive_command` destination). The
+   backup-prune CronJob prunes this directory with `--wal-dir` and
+   `MA_BACKUP_KEEP_WAL_DAYS`, retaining WAL from the oldest retained base
+   backup's manifest start LSN onward. The drill starts an ephemeral
+   PostgreSQL server under `/tmp` from a copy of the newest base backup,
+   replays archived WAL until promotion, verifies core
    tables/migrations/tombstones, and cleans up. It requires at least one WAL
    segment restored from the archive (`--min-restored-wal-files`, default 1).
 
@@ -133,18 +153,28 @@ The default is offsite staging disabled, matching local-only behavior.
   Backup sets and base backups become `NAME.tar.gz.enc` plus a sibling
   `.sha256`; WAL files become `FILE_NAME.enc` in the offsite directory. The
   local `/backups` copy remains plaintext so restore and PITR replay work
-  unchanged. Decrypt an offsite archive for restore with
-  `openssl enc -d -aes-256-cbc -pbkdf2 -md sha256 -pass file:KEY -in NAME.tar.gz.enc -out NAME.tar.gz`
-  and `openssl enc -d -aes-256-cbc -pbkdf2 -md sha256 -pass file:KEY -in FILE.enc -out FILE`.
-  Encryption requires an offsite directory; requesting a key without one fails
-  closed.
+  unchanged. Every encrypted copy is decrypted back and checked against the
+  plaintext SHA-256 before publication; a wrong key or KDF mismatch fails the
+  publish instead of producing an unverifiable offsite copy. Encryption and
+  decryption use an explicit PBKDF2 iteration count (`-iter 600000`), so
+  restore does not depend on the OpenSSL version's default; decrypt an offsite
+  archive for restore with
+  `openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -pass file:KEY -in NAME.tar.gz.enc -out NAME.tar.gz`
+  and decrypt an offsite dump/WAL file with
+  `openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -md sha256 -pass file:KEY -in FILE.enc -out FILE`.
+  The backup image (`postgres:17-bookworm`) ships OpenSSL 3.x; restore hosts
+  must use an OpenSSL with PBKDF2 and explicit `-iter` support (OpenSSL 1.1.0+
+  or 3.x) and the same key bytes. Encryption requires an offsite directory;
+  requesting a key without one fails closed.
 - Prune offsite storage separately with
   `scripts/backup-prune.sh --root <offsite-root>` under the same retention
   policy; the CronJob only prunes `/backups`. The prune script recognizes
   encrypted set/basebackup archives (`.tar.gz.enc` plus `.sha256`),
   root-level standalone dumps (`runtide-*.dump[.enc]` plus `.sha256`) by
-  timestamp, and root-level WAL files/`.enc` segments by age; WAL files have
-  no embedded timestamp and are pruned only when `--keep-days` is positive.
+  timestamp, and root-level or `--wal-dir` WAL files/`.enc` segments by age;
+  WAL files have no embedded timestamp, are pruned only when
+  `--keep-wal-days` (defaulting to `--keep-days`) is positive, and segments
+  needed by retained base backups are protected from removal.
 - Offsite static encryption uses AES-256-CBC/PBKDF2 without a MAC; integrity
   relies on the sibling `.sha256` stored in the same trust domain. Use a
   signed/immutable offsite store or additional KMS-backed integrity controls
@@ -154,14 +184,27 @@ The default is offsite staging disabled, matching local-only behavior.
 backup sets, 7 base backups, and 30 evidence reports, and keeps anything newer
 than 30 days. Configure with `MA_BACKUP_KEEP_SETS`,
 `MA_BACKUP_KEEP_BASEBACKUPS`, `MA_BACKUP_KEEP_EVIDENCE`, and
-`MA_BACKUP_KEEP_DAYS` (wired in `cronjob-backup-prune.yaml`). It only considers
-recognized names: `sets/runtide-YYYYMMDDTHHMMSSZ/`,
+`MA_BACKUP_KEEP_DAYS` (wired in `cronjob-backup-prune.yaml`). Archived WAL is
+read from `--wal-dir`/`MA_BACKUP_WAL_DIR`, defaulting to `ROOT/wal-archive`
+when present (the ConfigMap sets `/backups/wal-archive`), with root-level WAL
+files also recognized for offsite layouts. WAL keeps segments newer than
+`--keep-wal-days`/`MA_BACKUP_KEEP_WAL_DAYS` (default `--keep-days`) and never
+removes WAL newer than the oldest retained base backup or at or after its
+`backup_manifest` start LSN (falling back to the retained base-backup
+timestamps when no manifest start LSN is available). The script refuses
+a finite `--keep-wal-days` smaller than `--keep-days` while retaining base
+backups (and rejects a finite window when `--keep-days=0` retains base
+backups; `0` disables WAL age pruning), refuses symlinked entries or
+directories outside the root, and refuses an all-zero retention policy. It
+only considers recognized names: `sets/runtide-YYYYMMDDTHHMMSSZ/`,
 `basebackups/runtide-YYYYMMDDTHHMMSSZ/`,
-`evidence/(restore-drill|pitr-restore-drill)-YYYYMMDDTHHMMSSZ.json`, and
-root-level `runtide-YYYYMMDDTHHMMSSZ.dump[.enc]` (with `.sha256`). It refuses
-symlinked entries, directories outside the root, and an all-zero retention
-policy, and prints removed entries and `removed_bytes`. Preview with
-`--dry-run`; test locally against a temporary directory before deploying.
+`evidence/(restore-drill|pitr-restore-drill)-YYYYMMDDTHHMMSSZ.json`,
+root-level `runtide-YYYYMMDDTHHMMSSZ.dump[.enc]` (with `.sha256`), and WAL
+segment/history/backup files (with optional `.enc`). When no WAL directory or
+root-level WAL is present it prints `kind=wal status=no_wal_at_root` with a
+`--wal-dir` hint instead of a silent retained count. It prints removed
+entries and `removed_bytes`. Preview with `--dry-run`; test locally against a
+temporary directory before deploying.
 
 ## Monitoring and metrics
 
@@ -192,11 +235,13 @@ the repository does not ship a node_exporter or Prometheus server. Assumptions:
   `0644` so a collector running as another user can read them (pre-create the
   directory with the permissions your collector needs if it already exists);
   `.last_success` state files are mode `0600`.
-- Alert on `runtide_backup_job_status{job=~"backup-set|pitr-basebackup|restore-drill|pitr-restore-drill"} == 0`,
+- Alert on `runtide_backup_job_status{job=~"backup-set|pitr-basebackup|backup-prune|restore-drill|pitr-restore-drill"} == 0`,
   on stale jobs (`time() - runtide_backup_job_last_success_timestamp_seconds > <2x schedule interval>`),
-  on missing metrics, and on `pg_stat_archiver.failed_count`/archive lag.
-  Drill reports remain the source of truth for RPO/RTO evidence and
-  `within_rto_target`.
+  on missing metrics, on `pg_stat_archiver.failed_count`/archive lag, and on
+  WAL archive size/free bytes on `/backups` and the PostgreSQL archive volume
+  (filesystem usage alerts and/or a size check on `wal-archive/` so the
+  archive cannot fill the volume before pruning). Drill reports remain the
+  source of truth for RPO/RTO evidence and `within_rto_target`.
 
 ## Evidence and drills
 

@@ -220,7 +220,7 @@ async fn doctor_and_metrics_report_worker_launch_state() {
                 &router,
                 &credentials_uri,
                 &token,
-                json!({"lease_token": failed_lease, "worker_id": "worker-1", "rotate": false}),
+                json!({"lease_token": failed_lease}),
             )
             .await;
             assert_eq!(status, StatusCode::OK);
@@ -289,6 +289,8 @@ async fn doctor_and_metrics_report_worker_launch_state() {
                 "runtide_worker_launch_active 1\n",
                 "runtide_worker_launch_state{state=\"requested\"} 1\n",
                 "runtide_worker_launch_state{state=\"failed\"} 1\n",
+                "runtide_worker_launch_stuck{kind=\"requested\"} 1\n",
+                "runtide_worker_launch_stuck{kind=\"cleanup\"} 1\n",
             ] {
                 assert!(metrics.contains(expected), "missing {expected:?} in:\n{metrics}");
             }
@@ -368,6 +370,8 @@ async fn doctor_and_metrics_report_worker_launch_state() {
                 "{}",
                 worker_launch.message
             );
+            assert_eq!(worker_launch.status, ma_server::doctor::CheckStatus::Warn);
+            assert!(worker_launch.remediation.is_some());
             let rendered = format!(
                 "{}\n{}",
                 ma_server::doctor::render_text(&report),

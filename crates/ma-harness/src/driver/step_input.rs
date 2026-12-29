@@ -30,14 +30,14 @@ pub struct DriverStepInput {
     /// interrupts in `begin_attempt`, so drivers must not use this flag to
     /// skip interrupt checks.
     pub idle_requires_action: bool,
-    /// Frozen agent configuration snapshot.
-    pub agent_snapshot: Value,
+    /// Frozen agent configuration snapshot (shared across steps).
+    pub agent_snapshot: Arc<Value>,
     /// Committed canonical session events in sequence order (shared read-only slice).
-    pub events: Arc<[StoredEvent]>,
+    pub events: Arc<Vec<StoredEvent>>,
     /// Prior model attempt replay states keyed by `span.model_request_start` id.
-    pub attempts: HashMap<String, AttemptState>,
+    pub attempts: Arc<HashMap<String, AttemptState>>,
     /// Pre-discovered MCP tools keyed by server name (vault credentials stay in host).
-    pub discovered_mcp: BTreeMap<String, Vec<McpDiscoveredTool>>,
+    pub discovered_mcp: Arc<BTreeMap<String, Vec<McpDiscoveredTool>>>,
     /// Frozen per-thread MCP exposure plan (empty/default keeps eager legacy behavior).
     pub mcp_exposure: McpExposurePlan,
     /// Memory store resources attached to this session.

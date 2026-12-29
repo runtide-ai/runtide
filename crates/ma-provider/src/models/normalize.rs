@@ -10,6 +10,8 @@ use crate::profile::validate_model_id;
 
 /// Epoch sentinel used when a provider does not report a valid release timestamp.
 pub(crate) const EPOCH_SENTINEL: &str = "1970-01-01T00:00:00Z";
+/// Largest accepted Unix-seconds timestamp (`2100-01-01T00:00:00Z`).
+const MAX_CREATED_UNIX_SECONDS: u64 = 4_102_444_800;
 
 /// A provider-neutral normalized model record cached and rendered per request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,46 +61,50 @@ pub(crate) fn explicit_catalog(models: &[String]) -> Result<Vec<NormalizedModel>
 /// Parses an OpenAI-compatible model list response into a normalized catalog.
 pub(crate) fn parse_openai_catalog(value: &Value) -> Result<Vec<NormalizedModel>, ModelsError> {
     let object = value.as_object().ok_or_else(invalid_list)?;
-    // When a response carries both shapes, `data` takes precedence over `models`.
-    if let Some(data) = object.get("data") {
-        let items = data.as_array().ok_or_else(invalid_list)?;
-        let mut entries = Vec::with_capacity(items.len());
-        for item in items {
-            entries.push(parse_model_entry(item)?);
-        }
-        return Ok(sorted_deduped(entries));
-    }
+    // Prefer the first supported shape that yields a non-empty list: `data[]` takes
+    // precedence over `models`, while `data: null` or an empty `data` falls back to `models`.
+    let data_empty = match object.get("data") {
+        Some(Value::Array(items)) if !items.is_empty() => return parse_model_items(items),
+        Some(Value::Array(_)) => true,
+        Some(Value::Null) | None => false,
+        Some(_) => return Err(invalid_list()),
+    };
     match object.get("models") {
-        Some(Value::Array(items)) => {
-            let mut entries = Vec::with_capacity(items.len());
-            for item in items {
-                entries.push(parse_model_entry(item)?);
-            }
-            Ok(sorted_deduped(entries))
-        }
-        Some(Value::Object(map)) => {
-            let mut entries = Vec::with_capacity(map.len());
-            for (id, raw) in map {
-                validate_model_id(id).map_err(|_| invalid_list())?;
-                match raw {
-                    Value::Object(fields) => entries.push(model_from_fields(id, fields)),
-                    Value::String(name) => entries.push(NormalizedModel {
-                        id: id.clone(),
-                        display_name: non_empty_name(name).unwrap_or_else(|| id.clone()),
-                        created_at: EPOCH_SENTINEL.to_owned(),
-                    }),
-                    Value::Null => entries.push(NormalizedModel {
-                        id: id.clone(),
-                        display_name: id.clone(),
-                        created_at: EPOCH_SENTINEL.to_owned(),
-                    }),
-                    _ => return Err(invalid_list()),
-                }
-            }
-            Ok(sorted_deduped(entries))
-        }
+        Some(Value::Array(items)) => parse_model_items(items),
+        Some(Value::Object(map)) => parse_model_map(map),
+        None | Some(Value::Null) if data_empty => Ok(Vec::new()),
         _ => Err(invalid_list()),
     }
+}
+
+fn parse_model_items(items: &[Value]) -> Result<Vec<NormalizedModel>, ModelsError> {
+    let mut entries = Vec::with_capacity(items.len());
+    for item in items {
+        entries.push(parse_model_entry(item)?);
+    }
+    Ok(sorted_deduped(entries))
+}
+
+fn parse_model_map(map: &Map<String, Value>) -> Result<Vec<NormalizedModel>, ModelsError> {
+    let mut entries = Vec::with_capacity(map.len());
+    for (id, raw) in map {
+        validate_model_id(id).map_err(|_| invalid_list())?;
+        match raw {
+            Value::Object(fields) => entries.push(model_from_fields(id, fields)),
+            Value::String(name) => entries.push(NormalizedModel {
+                id: id.clone(),
+                display_name: non_empty_name(name).unwrap_or_else(|| id.clone()),
+                created_at: EPOCH_SENTINEL.to_owned(),
+            }),
+            Value::Null => entries.push(NormalizedModel {
+                id: id.clone(),
+                display_name: id.clone(),
+                created_at: EPOCH_SENTINEL.to_owned(),
+            }),
+            _ => return Err(invalid_list()),
+        }
+    }
+    Ok(sorted_deduped(entries))
 }
 
 fn parse_model_entry(value: &Value) -> Result<NormalizedModel, ModelsError> {
@@ -130,9 +136,10 @@ fn model_from_fields(id: &str, fields: &Map<String, Value>) -> NormalizedModel {
                 .get(*key)
                 .and_then(Value::as_str)
                 .filter(|value| is_rfc3339(value))
+                .map(str::to_owned)
         })
-        .unwrap_or(EPOCH_SENTINEL)
-        .to_owned();
+        .or_else(|| numeric_created(fields).map(epoch_seconds_to_rfc3339))
+        .unwrap_or_else(|| EPOCH_SENTINEL.to_owned());
     NormalizedModel {
         id: id.to_owned(),
         display_name,
@@ -144,7 +151,7 @@ fn non_empty_name(name: &str) -> Option<String> {
     (!name.trim().is_empty()).then(|| name.to_owned())
 }
 
-fn sorted_deduped(mut models: Vec<NormalizedModel>) -> Vec<NormalizedModel> {
+pub(crate) fn sorted_deduped(mut models: Vec<NormalizedModel>) -> Vec<NormalizedModel> {
     models.sort_by(|left, right| left.id.cmp(&right.id));
     models.dedup_by(|later, earlier| later.id == earlier.id);
     models
@@ -288,6 +295,44 @@ fn digits(bytes: &[u8], start: usize, len: usize) -> Option<u32> {
         value = value * 10 + u32::from(digit - b'0');
     }
     Some(value)
+}
+
+fn numeric_created(fields: &Map<String, Value>) -> Option<u64> {
+    ["created_at", "created"].iter().find_map(|key| {
+        fields
+            .get(*key)
+            .and_then(Value::as_u64)
+            .filter(|seconds| *seconds <= MAX_CREATED_UNIX_SECONDS)
+    })
+}
+
+fn epoch_seconds_to_rfc3339(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let remainder = seconds % 86_400;
+    let hour = remainder / 3_600;
+    let minute = (remainder % 3_600) / 60;
+    let second = remainder % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year, month, day)
 }
 
 fn days_in_month(year: u32, month: u32) -> u32 {

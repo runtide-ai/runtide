@@ -88,16 +88,21 @@ fn poll_work_sql() -> String {
                  updated_at = $4 \
              WHERE workspace_id = $1 AND environment_id = $2 \
                AND id = ( \
-                 SELECT id FROM environment_work \
-                  WHERE workspace_id = $1 AND environment_id = $2 \
-                    AND state IN ('{queued}', '{starting}', '{active}') \
+                 SELECT ew.id FROM environment_work ew \
+                   JOIN sessions s \
+                     ON s.workspace_id = ew.workspace_id AND s.id = ew.data_id \
+                  WHERE ew.workspace_id = $1 AND ew.environment_id = $2 \
+                    AND ew.state IN ('{queued}', '{starting}', '{active}') \
                     AND ( \
-                      (state = '{queued}' AND (claimed_at IS NULL OR claimed_at <= $6)) \
+                      (ew.state = '{queued}' \
+                       AND (ew.claimed_at IS NULL OR ew.claimed_at <= $6)) \
                       OR {HEARTBEAT_PREDICATE} \
                     ) \
-                 ORDER BY COALESCE(claimed_at, created_at) ASC, created_at ASC, id ASC \
+                 ORDER BY COALESCE(ew.claimed_at, ew.created_at) ASC, \
+                          ew.created_at ASC, ew.id ASC \
                  LIMIT 1 \
-                 FOR UPDATE SKIP LOCKED \
+                 FOR UPDATE OF ew SKIP LOCKED \
+                 FOR NO KEY UPDATE OF s SKIP LOCKED \
                ) \
                AND ( \
                  (state = '{queued}' AND (claimed_at IS NULL OR claimed_at <= $6)) \

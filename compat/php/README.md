@@ -19,3 +19,11 @@ required. `RUNTIDE_SMOKE_SSE_TIMEOUT_MS` (default `15000`) bounds the session SS
 stream test. PHP 8.1 or newer and a PSR-18 HTTP client (Guzzle is required by
 `composer.json`) are needed. The script exits nonzero on failure and performs
 best-effort cleanup of created resources.
+
+## Coverage
+
+This Tier 2 smoke covers the `environments`, `agents`, `files`, and `sessions`
+resource groups (including session events/SSE, update, and archive). Memory
+stores, skills, and vaults are covered by the Tier 1 smokes
+(`compat/typescript`, `compat/python`, `compat/go`, `compat/java`); the checked
+per-language matrix lives in `../coverage.json`.

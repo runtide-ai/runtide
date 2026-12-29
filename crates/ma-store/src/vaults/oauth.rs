@@ -10,8 +10,39 @@ use super::{
     CREDENTIAL_COLUMNS, CREDENTIAL_COLUMNS_C, CommitRotatedOutcome, CredentialRow,
     RotatedOAuthToken, duration_millis, sync_oauth_public_projection,
 };
+use crate::dek::{MAX_DEK_FENCE_RETRIES, dek_version_unusable};
 use crate::kms::{Kms, field_aad, open, seal};
 use crate::{Store, StoreError};
+
+fn apply_rotated_expiry(
+    secret: &mut Map<String, Value>,
+    public: &mut Map<String, Value>,
+    expires_at: Option<OffsetDateTime>,
+) -> Result<(), StoreError> {
+    let Some(expires_at) = expires_at else {
+        let existing = secret.get("expires_at").cloned();
+        let retain = existing
+            .as_ref()
+            .and_then(Value::as_str)
+            .and_then(|text| {
+                OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()
+            })
+            .is_some_and(|expiry| expiry > OffsetDateTime::now_utc());
+        if retain && let Some(value) = existing {
+            public.insert("expires_at".to_owned(), value);
+        } else {
+            secret.remove("expires_at");
+            public.remove("expires_at");
+        }
+        return Ok(());
+    };
+    let text = expires_at
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|error| StoreError::Invalid(error.to_string()))?;
+    secret.insert("expires_at".to_owned(), Value::String(text.clone()));
+    public.insert("expires_at".to_owned(), Value::String(text));
+    Ok(())
+}
 
 impl Store {
     /// Claims the single-flight OAuth refresh lease for an active credential.
@@ -132,10 +163,23 @@ impl Store {
         kms: &dyn Kms,
         actor: &str,
     ) -> Result<CommitRotatedOutcome, StoreError> {
-        let active = self.get_or_create_active_dek(workspace_id, kms).await?;
+        let mut active = self.get_or_create_active_dek(workspace_id, kms).await?;
         let mut prefetched_old_dek: Option<(i32, Zeroizing<[u8; 32]>)> = None;
+        let mut fence_attempts = 0usize;
         loop {
             let mut tx = self.begin_scoped_tx(workspace_id).await?;
+            if !self
+                .fence_dek_version_tx(&mut tx, workspace_id, active.version)
+                .await?
+            {
+                tx.rollback().await?;
+                fence_attempts += 1;
+                if fence_attempts >= MAX_DEK_FENCE_RETRIES {
+                    return Err(dek_version_unusable(active.version));
+                }
+                active = self.get_or_create_active_dek(workspace_id, kms).await?;
+                continue;
+            }
             let current = sqlx::query_as::<_, CredentialRow>(&format!(
                 "SELECT {CREDENTIAL_COLUMNS_C} \
                  FROM credentials c \
@@ -210,19 +254,7 @@ impl Store {
                 );
             }
             let mut public = current.auth_public.as_object().cloned().unwrap_or_default();
-            match rotated.expires_at {
-                Some(expires_at) => {
-                    let text = expires_at
-                        .format(&time::format_description::well_known::Rfc3339)
-                        .map_err(|error| StoreError::Invalid(error.to_string()))?;
-                    secret.insert("expires_at".to_owned(), Value::String(text.clone()));
-                    public.insert("expires_at".to_owned(), Value::String(text));
-                }
-                None => {
-                    secret.remove("expires_at");
-                    public.remove("expires_at");
-                }
-            }
+            apply_rotated_expiry(&mut secret, &mut public, rotated.expires_at)?;
             sync_oauth_public_projection(&mut public, &secret);
             let bytes = Zeroizing::new(
                 serde_json::to_vec(&Value::Object(secret))

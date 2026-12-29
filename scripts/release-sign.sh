@@ -76,7 +76,8 @@ sha256_file() {
 # Validate inputs and ensure basenames are unique in the manifest.
 manifest="$output_dir/SHA256SUMS"
 manifest_lines="$(mktemp)"
-trap 'rm -f "$manifest_lines"' EXIT
+manifest_tmp=""
+trap 'rm -f "$manifest_lines" "$manifest_tmp"' EXIT
 : > "$manifest_lines"
 for file in "${files[@]}"; do
   if [ ! -f "$file" ]; then
@@ -92,7 +93,10 @@ for file in "${files[@]}"; do
   printf '%s  %s\n' "$hash" "$base" >> "$manifest_lines"
 done
 
-sort -k2 "$manifest_lines" > "$manifest"
+manifest_tmp="${output_dir}/.SHA256SUMS.tmp.$$"
+sort -k2 "$manifest_lines" > "$manifest_tmp"
+mv "$manifest_tmp" "$manifest"
+manifest_tmp=""
 echo "wrote $manifest (${#files[@]} artifacts)"
 
 sign_files=("${files[@]}" "$manifest")

@@ -80,12 +80,14 @@ impl Store {
         after_id: Option<&str>,
         limit: i64,
     ) -> Result<Vec<EnvironmentWorkRow>, StoreError> {
-        self.ensure_environment_active(workspace_id, environment_id)
-            .await?;
         let mut conn = self.scoped_conn(workspace_id).await?;
-        sqlx::query_as::<_, EnvironmentWorkRow>(&format!(
+        let rows = sqlx::query_as::<_, EnvironmentWorkRow>(&format!(
             "SELECT {WORK_COLUMNS} FROM environment_work \
              WHERE workspace_id = $1 AND environment_id = $2 AND ($3::text IS NULL OR id > $3) \
+               AND EXISTS ( \
+                   SELECT 1 FROM environments e \
+                   WHERE e.workspace_id = $1 AND e.id = $2 AND e.archived_at IS NULL \
+               ) \
              ORDER BY id ASC LIMIT $4"
         ))
         .bind(workspace_id)
@@ -93,8 +95,21 @@ impl Store {
         .bind(after_id)
         .bind(limit)
         .fetch_all(&mut *conn)
-        .await
-        .map_err(Into::into)
+        .await?;
+        if rows.is_empty() {
+            let environment_active: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM environments \
+                 WHERE workspace_id = $1 AND id = $2 AND archived_at IS NULL)",
+            )
+            .bind(workspace_id)
+            .bind(environment_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if !environment_active {
+                return Err(StoreError::NotFound);
+            }
+        }
+        Ok(rows)
     }
 
     /// Updates work metadata via merge patch.

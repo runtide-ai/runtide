@@ -260,6 +260,8 @@ fn is_evidence_event(event_type: &str) -> bool {
             | "agent.mcp_tool_use"
             | "agent.mcp_tool_result"
             | "agent.custom_tool_use"
+            | "user.tool_result"
+            | "user.custom_tool_result"
             | "session.error"
     ) || event_type.starts_with("session.thread_")
 }
@@ -380,9 +382,10 @@ const EVIDENCE_KEYS: [&str; 23] = [
 
 /// Builds bounded, redacted canonical judge evidence from primary-visible events.
 ///
-/// Only `agent.*` outcome-relevant events and `session.error` / `session.thread_*` events are
-/// included. Agent statements are preserved as claims; they never substitute for tool evidence
-/// in the judge prompt.
+/// Only outcome-relevant `agent.*` events, client-executed tool results (`user.tool_result`,
+/// `user.custom_tool_result`), and `session.error` / `session.thread_*` events are included.
+/// Agent statements are preserved as claims; they never substitute for tool evidence in the
+/// judge prompt.
 #[must_use]
 pub fn build_canonical_evidence(
     events: &[StoredEvent],

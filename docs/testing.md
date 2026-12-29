@@ -11,6 +11,24 @@ This document describes the test strategy enforced locally and in CI.
 | Integration (database) | `crates/*/tests/*.rs` | Requires Postgres through `MA_DATABASE_URL`. `DATABASE_URL` is defined by `.env.example` and CI for future `#[sqlx::test]` adoption; current suites read `MA_DATABASE_URL` directly. |
 | Compatibility | `compat/{typescript,python,go,java,csharp,ruby,php}`, `compat/worker`, `scripts/check-spec-surface.py`, `scripts/check-pins.py`, `scripts/check-upstream-drift.py` | Pinned Tier 1 official TypeScript, Python, Go, and Java SDK smokes, Tier 2 official C#, Ruby, and PHP SDK smokes, and official Python/TypeScript/Go `EnvironmentWorker` and `ant` CLI worker smokes against a live local server with a local mock Anthropic Messages provider (the official-worker matrix enables `--probe-unknown-tools` so each worker receives unknown `send_to_agent`/`web_search` tool-use events before `bash`); pinned OpenAPI digest/route surface, SDK/CLI/image pin consistency, and the scheduled upstream SDK/CLI/OpenAPI drift report. |
 
+## CI tiers
+
+`.github/workflows/ci.yml` runs three tiers; job conditions are the source of truth:
+
+- **PR fast set (target ≤ 10 min)**: `repo-checks`, `build-server`, `fmt`, `clippy`, `docs`,
+  `deny`, `secrets`, and `test-unit` (`cargo test --workspace --lib --bins --all-features` plus
+  the leaf `ma-api`/`ma-domain` contract tests; no Postgres).
+- **Nightly / main push / release tag full set**: SDK compatibility matrices, official worker
+  matrix, `s3-integration`, `container-sandbox-docker-api`, `docker-build`, full Postgres `test`
+  (including the seconds-level append+fan-out microbenchmark in
+  `crates/ma-server/tests/performance_scaling.rs` and the work-claim microbenchmark in
+  `crates/ma-server/tests/work_queue_hotpath/reaper_cases.rs`), and `coverage`.
+- **Release gate (tag only)**: `release-check` plus every full job and release artifacts.
+
+Integration tests that truly need Postgres stay in the full tier; pure routing/validation tests
+belong in the leaf contract suites or unit tests so they run in the PR fast set. Ratchets only
+tighten; no new standalone gate scripts are added for these tiers.
+
 ## Local CI-equivalent gate
 
 `make local-ci` (`scripts/local-ci.sh`) is the pre-push gate that runs the locally reproducible CI
@@ -43,7 +61,8 @@ not write the pre-push marker. A successful full run on a clean worktree writes 
 current HEAD that `.githooks/pre-push` reuses instead of repeating `make check` for each push. Any
 new commit or dirty worktree falls back to the normal hook. Jobs that depend on GitHub-hosted
 services or additional toolchains (Helm, SDK/worker compatibility smokes, MinIO/S3 integration,
-container image build/scan, and secrets scan) still require PR CI before merge.
+container image build/scan, and secrets scan) run in the full nightly/main/tag CI tier; PR CI runs
+the fast set described under [CI tiers](#ci-tiers).
 
 ## Database tests
 
@@ -111,9 +130,9 @@ container image build/scan, and secrets scan) still require PR CI before merge.
   in a dedicated temporary database, idempotent and failed-launch retry admission/counter clearing,
   and the churn rate lane across environment create/delete, desired-state, and retry writes
   (including another Workspace's independence and explicit timestamp backdating for window
-  rollover). `crates/ma-server/src/config/tests/worker_launch.rs` covers defaults, bounds,
+  rollover). `crates/ma-runtime/src/config/tests/worker_launch.rs` covers defaults, bounds,
   lease clamping and the lease >= 2 * presence startup cross-check offline;
-  `crates/ma-server/src/config/tests/worker_launch_credentials.rs` covers launcher credential
+  `crates/ma-runtime/src/config/tests/worker_launch_credentials.rs` covers launcher credential
   plaintext/`sha256` parsing, stable labels, duplicate/malformed/empty rejection, file mode
   `0600`/symlink/regular-file checks, constant-time digest comparison over every accepted digest,
   source precedence, startup validation, and secret-redacted `config check`/doctor output. The
@@ -126,9 +145,9 @@ container image build/scan, and secrets scan) still require PR CI before merge.
   pagination/cursor/limit clamp, global-cap headroom, doctor stuck-launch stats, `/metrics`
   counters/gauges (including claim/report-derived transition and backoff metrics), and a restricted
   non-superuser application-role test asserting the launcher lane sees only its five RLS policies
-  (manual keys invisible, presence read-only, no Environment or audit reads). The background
-  presence-sweep loop is not wired in this build, so `runtide_worker_launch_presence_expired_total`
-  and its test trigger are deferred with that wiring; doctor's Workspaces-at-cap statistic is also
+  (manual keys invisible, presence read-only, no Environment or audit reads). The server-side
+  presence sweep is covered by a tick test asserting the stale `online` launch transition and
+  `runtide_worker_launch_presence_expired_total`; doctor's Workspaces-at-cap statistic is still
   deferred because the launcher-lane RLS cannot read `workspace_limits`.
 - `crates/ma-worker-launcher` tests (`cargo test -p ma-worker-launcher --locked`) are offline and
   deterministic, driving time with explicit `OffsetDateTime` values and sequencing concurrency with
@@ -391,8 +410,8 @@ target-hardware/sandbox measurement gaps — are summarized in
 - `scripts/check-doc-drift.sh`, `scripts/check-license-headers.sh`, and
   `scripts/check-env-example.sh` share the `repo-checks` job with spec/pin checks.
 - Security-hardening unit and integration coverage includes production HTTPS/config validation
-  (`crates/ma-server/src/config/tests.rs`), request auth/header/rate-limit/JWKS behavior
-  (`crates/ma-server/src/middleware/tests.rs`), RBAC/owner-revocation and OIDC workspace scoping
+  (`crates/ma-runtime/src/config/tests.rs`), request auth/header/rate-limit/JWKS behavior
+  (`crates/ma-http/src/middleware/tests.rs`), RBAC/owner-revocation and OIDC workspace scoping
   (`crates/ma-server/tests/identity_rbac.rs`, `crates/ma-store/tests/oidc_identity_scope.rs`),
   S3 endpoint scheme policy (`crates/ma-store/tests/blob_http_policy.rs`), OAuth refresh/validation
   egress and RLS heartbeat (`crates/ma-server/tests/mcp_oauth_validate.rs`), shared IP classification

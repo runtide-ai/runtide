@@ -13,8 +13,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ma_domain::worker_contract::WorkerInvocation;
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, watch};
 
+use self::registry::{LocalChild, LocalExit, LocalRegistry};
 use super::{
     LABEL_LAUNCH_REQUEST_ID, LABEL_PROFILE, OwnedResource, Provider, ProviderError,
     ProviderResource, ProviderStatus, StartRequest, StartedResource, provider_labels,
@@ -23,40 +23,10 @@ use crate::config::ProfileConfig;
 use crate::placeholder::{PlaceholderValues, is_label_safe, render_args};
 use crate::work_root::{ProviderFile, read_provider_file, write_provider_file};
 
+mod process;
+mod registry;
+
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[derive(Debug, Clone, Copy)]
-enum LocalExit {
-    Running,
-    Exited(Option<i32>),
-}
-
-#[derive(Debug)]
-struct LocalChild {
-    pid: u32,
-    exit: LocalExit,
-}
-
-#[derive(Debug)]
-struct LocalRegistry {
-    children: Mutex<BTreeMap<String, LocalChild>>,
-    changes: watch::Sender<u64>,
-}
-
-impl LocalRegistry {
-    fn new() -> Self {
-        let (changes, _) = watch::channel(0_u64);
-        Self {
-            children: Mutex::new(BTreeMap::new()),
-            changes,
-        }
-    }
-
-    fn notify(&self) {
-        self.changes
-            .send_modify(|value| *value = value.wrapping_add(1));
-    }
-}
 
 /// Runs the reference worker binary as a child process.
 #[derive(Debug)]
@@ -83,19 +53,7 @@ impl LocalProcessProvider {
     ///
     /// Returns `None` when the launch is not tracked by this provider instance.
     pub async fn wait_for_exit(&self, launch_id: &str) -> Option<Option<i32>> {
-        let mut receiver = self.registry.changes.subscribe();
-        loop {
-            {
-                let children = self.registry.children.lock().await;
-                let child = children.get(launch_id)?;
-                if let LocalExit::Exited(code) = child.exit {
-                    return Some(code);
-                }
-            }
-            if receiver.changed().await.is_err() {
-                return None;
-            }
-        }
+        self.registry.wait_for_exit(launch_id).await
     }
 
     fn labels(&self, request: &StartRequest) -> BTreeMap<String, String> {
@@ -157,12 +115,14 @@ impl LocalProcessProvider {
         })?;
         let provider_ref = format!("local-{pid}");
         let labels = self.labels(request);
+        let generation = self.registry.next_generation();
         {
             let mut children = self.registry.children.lock().await;
             children.insert(
                 request.launch_request_id.clone(),
                 LocalChild {
                     pid,
+                    generation,
                     exit: LocalExit::Running,
                 },
             );
@@ -183,6 +143,7 @@ impl LocalProcessProvider {
         }
         let registry = Arc::clone(&self.registry);
         let launch_id = request.launch_request_id.clone();
+        let watched_pid = pid;
         tokio::spawn(async move {
             let code = match child.wait().await {
                 Ok(status) => status.code(),
@@ -190,7 +151,10 @@ impl LocalProcessProvider {
             };
             {
                 let mut children = registry.children.lock().await;
-                if let Some(entry) = children.get_mut(&launch_id) {
+                if let Some(entry) = children.get_mut(&launch_id)
+                    && entry.pid == watched_pid
+                    && entry.generation == generation
+                {
                     entry.exit = LocalExit::Exited(code);
                 }
             }
@@ -318,7 +282,15 @@ impl Provider for LocalProcessProvider {
         let Some(pid) = parse_provider_ref_pid(&resource.provider_ref) else {
             return ProviderStatus::Missing;
         };
-        match pid_alive(pid).await {
+        let worker_id = resource.worker_id.as_deref().unwrap_or("");
+        match process::pid_matches_worker(
+            &self.worker_binary,
+            pid,
+            worker_id,
+            &resource.launch_request_id,
+        )
+        .await
+        {
             Ok(true) => ProviderStatus::Running,
             Ok(false) => ProviderStatus::Missing,
             Err(_) => ProviderStatus::Unreachable,
@@ -328,18 +300,36 @@ impl Provider for LocalProcessProvider {
     async fn stop(&self, resource: &ProviderResource) -> Result<(), ProviderError> {
         let tracked = {
             let children = self.registry.children.lock().await;
-            children
-                .get(&resource.launch_request_id)
-                .map(|child| (child.pid, matches!(child.exit, LocalExit::Running)))
+            children.get(&resource.launch_request_id).map(|child| {
+                (
+                    child.pid,
+                    child.generation,
+                    matches!(child.exit, LocalExit::Running),
+                )
+            })
         };
-        if let Some((pid, running)) = tracked {
+        if let Some((pid, generation, running)) = tracked {
             if running {
-                let _ = kill_pid(pid).await;
-                let _ = tokio::time::timeout(
+                kill_pid(pid).await?;
+                let reaped = tokio::time::timeout(
                     STOP_TIMEOUT,
-                    self.wait_for_exit(&resource.launch_request_id),
+                    self.registry
+                        .wait_for_generation_exit(&resource.launch_request_id, generation),
                 )
                 .await;
+                let exited = match reaped {
+                    Ok(Some(_)) | Ok(None) => true,
+                    Err(_) => matches!(pid_alive(pid).await, Ok(false)),
+                };
+                if !exited {
+                    return Err(ProviderError::Command {
+                        program: self.worker_binary.clone(),
+                        reason: format!(
+                            "child process {pid} was not reaped within {}s",
+                            STOP_TIMEOUT.as_secs()
+                        ),
+                    });
+                }
             }
             let mut children = self.registry.children.lock().await;
             children.remove(&resource.launch_request_id);
@@ -348,10 +338,18 @@ impl Provider for LocalProcessProvider {
         let Some(pid) = parse_provider_ref_pid(&resource.provider_ref) else {
             return Ok(());
         };
-        match pid_alive(pid).await {
+        let worker_id = resource.worker_id.as_deref().unwrap_or("");
+        match process::pid_matches_worker(
+            &self.worker_binary,
+            pid,
+            worker_id,
+            &resource.launch_request_id,
+        )
+        .await
+        {
             Ok(false) => Ok(()),
             Ok(true) => {
-                let _ = kill_pid(pid).await;
+                kill_pid(pid).await?;
                 Ok(())
             }
             Err(error) => Err(error),

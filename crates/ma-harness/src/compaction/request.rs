@@ -2,7 +2,10 @@
 
 //! Budget-aware summarization request construction and transcript chunking.
 
-use crate::budget::{OUTPUT_FIT_HEADWAY_TOKENS, OutputBudget, fit_output_tokens};
+use crate::budget::{
+    OUTPUT_FIT_HEADWAY_TOKENS, OutputBudget, estimate_user_text_prompt_tokens,
+    fit_output_tokens_for_prompt,
+};
 use crate::model::{Message, ModelUsage};
 use crate::provider::{CacheBreakpoints, ModelRequest};
 
@@ -49,6 +52,81 @@ pub fn build_compaction_request(plan: &CompactionPlan, session_id: &str) -> Mode
     )
 }
 
+const COMPACTION_PROMPT_PREFIX: &str = "Update the structured handoff summary using the conversation below. \
+     Respond with the summary text only.\n\n<conversation>\n";
+const COMPACTION_PROMPT_SUFFIX: &str = "\n</conversation>";
+
+fn content_prefix(previous_summary: Option<&str>) -> String {
+    let mut prefix = String::new();
+    if let Some(previous) = previous_summary {
+        prefix.push_str("<previous-summary>\n");
+        prefix.push_str(&escape_boundary_tags(previous));
+        prefix.push_str("\n</previous-summary>\n\n");
+    }
+    prefix.push_str(COMPACTION_PROMPT_PREFIX);
+    prefix
+}
+
+fn char_count(text: &str) -> u64 {
+    if text.is_ascii() {
+        text.len() as u64
+    } else {
+        text.chars().count() as u64
+    }
+}
+
+/// Precomputed compaction request overhead for repeated chunk-fit probes.
+pub(super) struct ChunkBudget {
+    window: u64,
+    max_tokens: u64,
+    prefix_bytes: u64,
+    prefix_chars: u64,
+    suffix_bytes: u64,
+    suffix_chars: u64,
+}
+
+impl ChunkBudget {
+    pub(super) fn new(previous_summary: Option<&str>, window: u64, max_tokens: u64) -> Self {
+        let prefix = content_prefix(previous_summary);
+        Self {
+            window,
+            max_tokens,
+            prefix_bytes: prefix.len() as u64,
+            prefix_chars: char_count(&prefix),
+            suffix_bytes: COMPACTION_PROMPT_SUFFIX.len() as u64,
+            suffix_chars: char_count(COMPACTION_PROMPT_SUFFIX),
+        }
+    }
+
+    /// Returns whether a summarization request over `candidate` fits `window`.
+    pub(super) fn fits(&self, candidate: &str) -> bool {
+        let bytes = self
+            .prefix_bytes
+            .saturating_add(candidate.len() as u64)
+            .saturating_add(self.suffix_bytes);
+        let chars = self
+            .prefix_chars
+            .saturating_add(char_count(candidate))
+            .saturating_add(self.suffix_chars);
+        let prompt_tokens =
+            estimate_user_text_prompt_tokens(COMPACTION_SYSTEM_PROMPT, bytes, chars);
+        match fit_output_tokens_for_prompt(Some(self.window), prompt_tokens, Some(self.max_tokens))
+        {
+            OutputBudget::Fit {
+                prompt_tokens,
+                context_window,
+                ..
+            } => {
+                prompt_tokens
+                    .saturating_add(self.max_tokens)
+                    .saturating_add(OUTPUT_FIT_HEADWAY_TOKENS)
+                    <= context_window
+            }
+            OutputBudget::ContextOverflow { .. } => false,
+        }
+    }
+}
+
 /// Builds one summarization request over a transcript chunk and prior summary.
 #[must_use]
 pub(super) fn build_compaction_request_for(
@@ -57,18 +135,9 @@ pub(super) fn build_compaction_request_for(
     session_id: &str,
     max_tokens: u64,
 ) -> ModelRequest {
-    let mut content = String::new();
-    if let Some(previous) = previous_summary {
-        content.push_str("<previous-summary>\n");
-        content.push_str(&escape_boundary_tags(previous));
-        content.push_str("\n</previous-summary>\n\n");
-    }
-    content.push_str(
-        "Update the structured handoff summary using the conversation below. \
-         Respond with the summary text only.\n\n<conversation>\n",
-    );
+    let mut content = content_prefix(previous_summary);
     content.push_str(transcript);
-    content.push_str("\n</conversation>");
+    content.push_str(COMPACTION_PROMPT_SUFFIX);
     ModelRequest {
         system: COMPACTION_SYSTEM_PROMPT.to_owned(),
         messages: vec![Message::user(content)],
@@ -76,44 +145,6 @@ pub(super) fn build_compaction_request_for(
         max_tokens: Some(max_tokens),
         session_id: Some(session_id.to_owned()),
         cache: CacheBreakpoints::default(),
-    }
-}
-
-/// Returns whether a summarization request over `candidate` fits `window`.
-///
-/// Bounds the prompt plus the requested output cap (and generation headroom) against the
-/// window, using the running prior summary so later chunks shrink after the summary grows.
-#[must_use]
-pub(super) fn chunk_fits(
-    previous_summary: Option<&str>,
-    candidate: &str,
-    session_id: &str,
-    window: u64,
-    max_tokens: u64,
-) -> bool {
-    let request = build_compaction_request_for(previous_summary, candidate, session_id, max_tokens);
-    let Some(requested) = request.max_tokens else {
-        return true;
-    };
-    match fit_output_tokens(
-        Some(window),
-        &request.system,
-        &request.tools,
-        &request.messages,
-        Some(requested),
-        None,
-    ) {
-        OutputBudget::Fit {
-            prompt_tokens,
-            context_window,
-            ..
-        } => {
-            prompt_tokens
-                .saturating_add(requested)
-                .saturating_add(OUTPUT_FIT_HEADWAY_TOKENS)
-                <= context_window
-        }
-        OutputBudget::ContextOverflow { .. } => false,
     }
 }
 

@@ -72,6 +72,13 @@ impl ContainerRuntime for DefaultContainerRuntime {
         self.cli.probe().await
     }
 
+    async fn ensure_image(&self, image: &str) -> Result<(), RuntimeError> {
+        if let Some(api) = self.api_backend().await {
+            return api.ensure_image(image).await;
+        }
+        self.cli.ensure_image(image).await
+    }
+
     async fn create_and_start(&self, spec: &ContainerSpec) -> Result<(), RuntimeError> {
         if let Some(api) = self.api_backend().await {
             return api.create_and_start(spec).await;

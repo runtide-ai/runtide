@@ -27,7 +27,6 @@ async fn credential_issue_rotate_stores_hash_and_authenticates_once() {
                 launcher_id: "default",
                 launch_request_id: &launch_id,
                 lease_token: &token,
-                rotate: false,
             })
             .await
             .expect("issue");
@@ -95,7 +94,6 @@ async fn credential_issue_rotate_stores_hash_and_authenticates_once() {
                 launcher_id: "default",
                 launch_request_id: &launch_id,
                 lease_token: &token,
-                rotate: true,
             })
             .await
             .expect("rotate");
@@ -160,7 +158,6 @@ async fn credential_issue_rotate_stores_hash_and_authenticates_once() {
                         launcher_id: "default",
                         launch_request_id: &launch_id,
                         lease_token: &token,
-                        rotate: true,
                     })
                     .await
             }));
@@ -215,7 +212,6 @@ async fn credential_issue_requires_live_lease_and_live_launch_state() {
                 launcher_id: "default",
                 launch_request_id: &launch_id,
                 lease_token: "ltr_wrong",
-                rotate: false,
             })
             .await;
         assert!(matches!(
@@ -243,7 +239,6 @@ async fn credential_issue_requires_live_lease_and_live_launch_state() {
                 launcher_id: "default",
                 launch_request_id: &launch_id,
                 lease_token: &token,
-                rotate: false,
             })
             .await;
         assert!(matches!(
@@ -316,7 +311,6 @@ async fn credential_issue_requires_live_lease_and_live_launch_state() {
                 launcher_id: "default",
                 launch_request_id: &id2,
                 lease_token: &cleanup_claim.lease_token,
-                rotate: false,
             })
             .await;
         assert!(matches!(
@@ -350,7 +344,6 @@ async fn credential_issue_requires_live_lease_and_live_launch_state() {
                 launcher_id: "default",
                 launch_request_id: &unique("launch_missing"),
                 lease_token: "ltr_missing",
-                rotate: false,
             })
             .await;
         assert!(matches!(missing, Err(StoreError::NotFound)));

@@ -13,6 +13,7 @@ use ma_harness::provider::{ModelProviderRoute, ModelRequest, ModelRouteResolver,
 use ma_server::harness::HarnessRuntime;
 use ma_store::Store;
 use ma_store::sessions::NewSessionEvent;
+use ma_store::usage::WorkspaceLimitsUpdate;
 use serde_json::{Value, json};
 
 use super::multiagent::{create_named_agent, drain_runs};
@@ -115,6 +116,61 @@ async fn stream_error_after_step_finish_retains_failed_attempt_usage() {
     let session = get_session(&router, &admin_key, &session_id).await;
     assert_eq!(session["usage"]["input_tokens"], 17);
     assert_eq!(session["usage"]["output_tokens"], 8);
+}
+
+#[tokio::test]
+async fn outcome_budget_stop_usage_snapshot_includes_final_attempt_usage() {
+    let (router, store, workspace_id, admin_key) = setup().await;
+    store
+        .set_workspace_limits(
+            &workspace_id,
+            WorkspaceLimitsUpdate {
+                requests_per_minute: None,
+                monthly_token_budget: Some(1),
+                max_active_sessions: None,
+                max_active_workers: None,
+            },
+            "test",
+        )
+        .await
+        .expect("limits");
+    let agent_id = create_agent(&router, &admin_key).await;
+    let env_id = create_environment(&router, &admin_key).await;
+    let session = create_outcome_session(
+        &router,
+        &admin_key,
+        &agent_id,
+        &env_id,
+        json!([define_outcome_event(
+            "Budgeted",
+            json!({"type": "text", "content": "Done"}),
+            Some(3),
+        )]),
+    )
+    .await;
+    let session_id = session["id"].as_str().expect("session id").to_owned();
+    let route = ScriptedRoute::new(
+        &store,
+        &workspace_id,
+        &session_id,
+        vec![ScriptedReply::Text("done".to_owned())],
+        None,
+    );
+    let runtime = scripted_runtime(&store, &route);
+    assert!(runtime.run_once(Some(&workspace_id)).await.expect("run"));
+
+    let listing = events(&router, &admin_key, &session_id).await;
+    let usage_event = listing
+        .iter()
+        .find(|event| event["type"] == "session.usage")
+        .expect("budget stop emits session.usage");
+    let stored = get_session(&router, &admin_key, &session_id).await;
+    assert_eq!(usage_event["usage"]["input_tokens"], 10, "{usage_event}");
+    assert_eq!(usage_event["usage"]["output_tokens"], 5, "{usage_event}");
+    assert_eq!(
+        usage_event["usage"], stored["usage"],
+        "budget-stop snapshot must match the committed session usage"
+    );
 }
 
 #[tokio::test]

@@ -408,7 +408,11 @@ impl ModelProviderRoute for ScriptedRoute {
         if self.interrupt_on_request == Some(request_index) {
             let id = new_id(IdPrefix::Event);
             let interrupt = NewSessionEvent {
-                payload: json!({"type": "user.interrupt", "id": id}),
+                payload: json!({
+                    "type": "user.interrupt",
+                    "id": id,
+                    "processed_at": "2026-01-01T00:00:00.000Z",
+                }),
                 id,
                 event_type: "user.interrupt".to_owned(),
                 thread_id: None,

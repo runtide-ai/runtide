@@ -167,17 +167,30 @@ pub struct PodInspect {
     pub labels: BTreeMap<String, String>,
 }
 
+/// Default bound for one Pod create attempt, including image pull and readiness wait.
+const DEFAULT_POD_CREATE_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Backend operations used by Kubernetes Pod sandbox lifecycle management.
 #[async_trait]
 pub trait PodRuntime: Send + Sync + Debug {
     /// Probes runtime availability.
     async fn probe(&self) -> ContainerRuntimeAvailability;
+    /// Upper bound for one create-and-start attempt, including image pull.
+    fn create_timeout(&self) -> Duration {
+        DEFAULT_POD_CREATE_TIMEOUT
+    }
     /// Creates the deny-all NetworkPolicy and starts the sandbox Pod, waiting until it is ready.
     async fn create_and_start(&self, spec: &PodSpec) -> Result<(), PodRuntimeError>;
     /// Inspects a Pod; `Ok(None)` means it does not exist.
     async fn inspect(&self, name: &str) -> Result<Option<PodInspect>, PodRuntimeError>;
     /// Lists Pods carrying the managed label.
     async fn list_managed(&self) -> Result<Vec<ObservedContainer>, PodRuntimeError>;
+    /// Lists NetworkPolicies carrying the managed label.
+    async fn list_managed_network_policies(
+        &self,
+    ) -> Result<Vec<ObservedContainer>, PodRuntimeError>;
+    /// Removes one NetworkPolicy; missing policies are already removed.
+    async fn remove_network_policy(&self, name: &str) -> Result<(), PodRuntimeError>;
     /// Starts one exec process.
     async fn start_exec(&self, spec: &PodExecSpec) -> Result<PodExecProcess, PodRuntimeError>;
     /// Force-removes a Pod and its NetworkPolicy; missing resources are already removed.

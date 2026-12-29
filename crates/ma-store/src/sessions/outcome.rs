@@ -46,6 +46,9 @@ const TERMINAL_RESULTS: [&str; 4] = [
 /// Explanation recorded when newer user input supersedes an unfinished outcome.
 const SUPERSEDED_EXPLANATION: &str = "outcome evaluation superseded by newer user input";
 
+/// Explanation recorded when a primary interrupt stops an unfinished outcome.
+const INTERRUPTED_EXPLANATION: &str = "outcome evaluation interrupted by user";
+
 fn is_terminal_outcome(entry: &Value) -> bool {
     entry
         .get("result")
@@ -60,10 +63,10 @@ pub(super) fn has_open_outcome(outcomes: &[Value]) -> bool {
 
 /// Converges every non-terminal outcome row except `keep` to the terminal `interrupted` result.
 ///
-/// Superseded outcomes emit no synthetic end span; the aggregate row settles at the superseding
-/// event timestamp so `has_open_outcome` and later model-request projection stop treating it as
-/// active.
-fn converge_superseded(outcomes: &mut [Value], keep: Option<&str>, at: Value) {
+/// Superseded and interrupted outcomes emit no synthetic end span; the aggregate row settles at
+/// the stopping event timestamp so `has_open_outcome` and later model-request projection stop
+/// treating it as active.
+fn converge_outcomes(outcomes: &mut [Value], keep: Option<&str>, at: Value, explanation: &str) {
     for entry in outcomes.iter_mut() {
         if entry.get("type").and_then(Value::as_str) != Some("outcome_evaluation")
             || is_terminal_outcome(entry)
@@ -74,9 +77,17 @@ fn converge_superseded(outcomes: &mut [Value], keep: Option<&str>, at: Value) {
             continue;
         }
         entry["result"] = json!("interrupted");
-        entry["explanation"] = json!(SUPERSEDED_EXPLANATION);
+        entry["explanation"] = json!(explanation);
         entry["completed_at"] = at.clone();
     }
+}
+
+fn converge_superseded(outcomes: &mut [Value], keep: Option<&str>, at: Value) {
+    converge_outcomes(outcomes, keep, at, SUPERSEDED_EXPLANATION);
+}
+
+fn converge_interrupted(outcomes: &mut [Value], at: Value) {
+    converge_outcomes(outcomes, None, at, INTERRUPTED_EXPLANATION);
 }
 
 /// Loads the active outcome id from committed state events inside the caller's transaction.
@@ -151,9 +162,10 @@ fn find_outcome<'a>(outcomes: &'a mut [Value], outcome_id: &str) -> Option<&'a m
 /// `user.define_outcome` rows are created by the caller. A primary model request for the active
 /// outcome marks `running` while the agent produces or revises work; evaluation start/ongoing
 /// mark `evaluating`; end stores the verdict and sets `completed_at` only for terminal results
-/// (`needs_revision` stays non-terminal). Superseding `user.message`/`user.define_outcome` events
-/// converge older non-terminal rows only when `belongs_to_primary` (the same primary-thread
-/// predicate used for active-outcome derivation); child-thread events never close a primary row.
+/// (`needs_revision` stays non-terminal). Superseding `user.message`/`user.define_outcome` and
+/// stopping `user.interrupt` events converge older non-terminal rows only when
+/// `belongs_to_primary` (the same primary-thread predicate used for active-outcome derivation);
+/// child-thread events never close a primary row.
 pub(super) fn apply_projection(
     outcomes: &mut [Value],
     event: &NewSessionEvent,
@@ -203,6 +215,9 @@ pub(super) fn apply_projection(
                 .get("result")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            if is_terminal_outcome(entry) && !TERMINAL_RESULTS.contains(&result) {
+                return;
+            }
             entry["result"] = json!(result);
             entry["explanation"] = payload.get("explanation").cloned().unwrap_or(Value::Null);
             if let Some(iteration) = payload.get("iteration").and_then(Value::as_i64) {
@@ -222,6 +237,10 @@ pub(super) fn apply_projection(
             let keep = payload.get("outcome_id").and_then(Value::as_str);
             let at = payload.get("processed_at").cloned().unwrap_or(Value::Null);
             converge_superseded(outcomes, keep, at);
+        }
+        "user.interrupt" if belongs_to_primary => {
+            let at = payload.get("processed_at").cloned().unwrap_or(Value::Null);
+            converge_interrupted(outcomes, at);
         }
         _ => {}
     }

@@ -240,6 +240,66 @@ async fn batch_processing_marks_each_row_once_and_never_reclaims() {
 }
 
 #[tokio::test]
+async fn exhausted_unprocessed_rows_are_cleaned_after_retention() {
+    with_temp_database("runtide_outbox_exhausted_cleanup", |url| async move {
+        let store = connect_migrated(&url).await?;
+        let (workspace_id, ids) = seed_outbox_rows(&store, 3).await?;
+        let exhausted = ids[0];
+        let pending = ids[1];
+        let live_final_claim = ids[2];
+        sqlx::query(
+            "UPDATE event_outbox SET attempts = $2, available_at = now() - interval '10 days' \
+             WHERE id = $1",
+        )
+        .bind(exhausted)
+        .bind(ma_store::outbox::DEFAULT_OUTBOX_MAX_ATTEMPTS)
+        .execute(store.pool())
+        .await?;
+        sqlx::query(
+            "UPDATE event_outbox SET attempts = $2, claimed_by = 'worker-live', \
+                    claimed_at = now(), available_at = now() - interval '10 days' \
+             WHERE id = $1",
+        )
+        .bind(live_final_claim)
+        .bind(ma_store::outbox::DEFAULT_OUTBOX_MAX_ATTEMPTS)
+        .execute(store.pool())
+        .await?;
+
+        let deleted = store.cleanup_processed_event_outbox(24 * 7, 10).await?;
+        ensure!(
+            deleted == 1,
+            "only the inactive exhausted row must be cleaned, deleted {deleted}"
+        );
+        for (id, expected) in [
+            (exhausted, false),
+            (pending, true),
+            (live_final_claim, true),
+        ] {
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM event_outbox WHERE id = $1)")
+                    .bind(id)
+                    .fetch_one(store.pool())
+                    .await?;
+            ensure!(
+                exists == expected,
+                "row {id} existence {exists} != {expected}"
+            );
+        }
+
+        sqlx::query("DELETE FROM event_outbox WHERE workspace_id = $1")
+            .bind(&workspace_id)
+            .execute(store.pool())
+            .await?;
+        sqlx::query("DELETE FROM workspaces WHERE id = $1")
+            .bind(&workspace_id)
+            .execute(store.pool())
+            .await?;
+        Ok(())
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn claim_reclaims_expired_claims_and_stops_at_max_attempts() {
     with_temp_database("runtide_outbox_lease", |url| async move {
         let store = connect_migrated(&url).await?;

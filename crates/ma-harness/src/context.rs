@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::model::{AssistantMessage, Message};
 use serde_json::Value;
 
-use crate::events::{content_text, data_str};
+use crate::events::data_str;
 use crate::media::ResolvedMediaFile;
 use crate::policy::{McpExposurePlan, ToolCatalog};
 use crate::{HarnessError, StoredEvent};
@@ -19,7 +19,7 @@ mod reinjection;
 mod skills;
 
 use self::anchor::select_usage_anchor;
-use self::projection::{project_span, tool_results, user_content};
+use self::projection::{input_event_message, project_span, tool_results};
 use self::reinjection::reinject_checkpoint_context;
 pub use self::skills::SkillResource;
 use self::skills::render_skill_section;
@@ -250,6 +250,40 @@ pub fn derive_model_context_with_mcp_exposure(
     resolved_files: &HashMap<String, ResolvedMediaFile>,
     mcp_exposure: &McpExposurePlan,
 ) -> Result<ModelContext, HarnessError> {
+    derive_model_context_with_mcp_exposure_digest(
+        events,
+        snapshot,
+        thread_id,
+        attempts,
+        route_provider,
+        route_model,
+        discovered_mcp,
+        memory_stores,
+        skills,
+        checkpoint,
+        resolved_files,
+        mcp_exposure,
+    )
+    .map(|(context, _)| context)
+}
+
+/// Internal variant of [`derive_model_context_with_mcp_exposure`] that also returns the exposed
+/// tool-catalog digest when usage-anchor validation computed it, avoiding a second catalog hash.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn derive_model_context_with_mcp_exposure_digest(
+    events: &[StoredEvent],
+    snapshot: &Value,
+    thread_id: &str,
+    attempts: &HashMap<String, AttemptState>,
+    route_provider: &str,
+    route_model: &str,
+    discovered_mcp: &BTreeMap<String, Vec<crate::mcp_types::McpDiscoveredTool>>,
+    memory_stores: &[MemoryStoreResource],
+    skills: &[SkillResource],
+    checkpoint: Option<&CompactionCheckpoint>,
+    resolved_files: &HashMap<String, ResolvedMediaFile>,
+    mcp_exposure: &McpExposurePlan,
+) -> Result<(ModelContext, Option<String>), HarnessError> {
     let system = render_system(
         snapshot,
         memory_stores,
@@ -278,7 +312,7 @@ pub fn derive_model_context_with_mcp_exposure(
         None => events,
     };
     let results = tool_results(slice, thread_id, resolved_files);
-    let anchor_source = select_usage_anchor(
+    let (anchor_source, tools_sha256) = select_usage_anchor(
         slice,
         thread_id,
         attempts,
@@ -311,36 +345,12 @@ pub fn derive_model_context_with_mcp_exposure(
             anchor_prefix = Some(messages.len());
         }
         match event.event_type.as_str() {
-            "user.message" => {
-                let content = user_content(event.data.get("content"), resolved_files);
-                if !content.is_empty() {
-                    messages.push(Message::user_parts(content));
-                }
-                index += 1;
-            }
-            "user.define_outcome" => {
-                if let Some(text) = crate::outcome::render_outcome_message(&event.data) {
-                    messages.push(Message::user(text));
-                }
-                index += 1;
-            }
-            "agent.thread_message_received" => {
-                // Only child threads receive delegated prompts (from_agent_name is omitted when
-                // the sender is the primary thread); primary-thread received messages are
-                // excluded because the matching send_to_agent / spawn_inline_agent tool_result
-                // carries the output.
-                if event.data.get("from_agent_name").is_none() {
-                    let content = user_content(event.data.get("content"), resolved_files);
-                    if !content.is_empty() {
-                        messages.push(Message::user_parts(content));
-                    }
-                }
-                index += 1;
-            }
-            "system.message" => {
-                let text = content_text(event.data.get("content"));
-                if !text.is_empty() {
-                    messages.push(Message::system(text));
+            "user.message"
+            | "user.define_outcome"
+            | "agent.thread_message_received"
+            | "system.message" => {
+                if let Some(message) = input_event_message(event, resolved_files) {
+                    messages.push(message);
                 }
                 index += 1;
             }
@@ -354,6 +364,7 @@ pub fn derive_model_context_with_mcp_exposure(
                     route_provider,
                     route_model,
                     &results,
+                    resolved_files,
                 )?;
                 if assistant_added
                     && anchor_source
@@ -381,10 +392,13 @@ pub fn derive_model_context_with_mcp_exposure(
             prefix_message_count,
         })
     });
-    Ok(ModelContext {
-        system,
-        messages,
-        tools,
-        usage_anchor,
-    })
+    Ok((
+        ModelContext {
+            system,
+            messages,
+            tools,
+            usage_anchor,
+        },
+        tools_sha256,
+    ))
 }

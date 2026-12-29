@@ -255,12 +255,15 @@ fn mcp_content_blocks_map_images_and_use_short_placeholders() {
             .expect("one canonical block")
     }
 
-    let image = canonical_block(ContentBlock::Image(ImageContent::new("AAEC", "image/png")));
+    let image = canonical_block(ContentBlock::Image(ImageContent::new(
+        "iVBORw0KGgo=",
+        "image/png",
+    )));
     assert_eq!(
         image,
         json!({
             "type": "image",
-            "source": {"type": "base64", "media_type": "image/png", "data": "AAEC"}
+            "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
         })
     );
     let invalid_image = canonical_block(ContentBlock::Image(ImageContent::new("***", "image/png")));
@@ -286,7 +289,7 @@ fn mcp_content_blocks_map_images_and_use_short_placeholders() {
         ResourceContents::BlobResourceContents {
             uri: "file:///c.png".to_owned(),
             mime_type: Some("image/png".to_owned()),
-            blob: "Yw==".to_owned(),
+            blob: "iVBORw0KGgo=".to_owned(),
             meta: None,
         },
     ));
@@ -294,7 +297,7 @@ fn mcp_content_blocks_map_images_and_use_short_placeholders() {
         image_resource,
         json!({
             "type": "image",
-            "source": {"type": "base64", "media_type": "image/png", "data": "Yw=="}
+            "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
         })
     );
     let binary_resource = canonical_block(ContentBlock::resource(
@@ -325,7 +328,7 @@ fn mcp_result_media_limits_degrade_with_deterministic_placeholders() {
 
     let max_blocks = crate::media::MAX_MEDIA_BLOCKS_PER_CONTENT;
     let images: Vec<ContentBlock> = (0..=max_blocks)
-        .map(|_| ContentBlock::Image(ImageContent::new("AAEC", "image/png")))
+        .map(|_| ContentBlock::Image(ImageContent::new("iVBORw0KGgo=", "image/png")))
         .collect();
     let converted = crate::mcp::content::blocks_to_canonical(images);
     assert_eq!(converted.len(), max_blocks + 1);
@@ -340,8 +343,8 @@ fn mcp_result_media_limits_degrade_with_deterministic_placeholders() {
     );
 
     let images = vec![
-        ContentBlock::Image(ImageContent::new("AAEC", "image/png")),
-        ContentBlock::Image(ImageContent::new("AAEC", "image/png")),
+        ContentBlock::Image(ImageContent::new("/9j/", "image/jpeg")),
+        ContentBlock::Image(ImageContent::new("/9j/", "image/jpeg")),
     ];
     let byte_limited = crate::mcp::content::blocks_to_canonical_with_limits(images, 10, 3);
     assert_eq!(byte_limited[0]["type"], "image");
@@ -355,7 +358,7 @@ fn mcp_result_media_limits_degrade_with_deterministic_placeholders() {
             ResourceContents::BlobResourceContents {
                 uri: "file:///c.png".to_owned(),
                 mime_type: Some("image/png".to_owned()),
-                blob: "Yw==".to_owned(),
+                blob: "iVBORw0KGgo=".to_owned(),
                 meta: None,
             },
         )],
@@ -365,5 +368,69 @@ fn mcp_result_media_limits_degrade_with_deterministic_placeholders() {
     assert_eq!(
         resource,
         vec![json!({"type": "text", "text": "[MCP image omitted: media limit exceeded]"})]
+    );
+}
+
+#[test]
+fn mcp_image_payloads_require_matching_magic_bytes() {
+    use rmcp::model::{ContentBlock, ImageContent, ResourceContents};
+
+    fn canonical_block(block: ContentBlock) -> Value {
+        crate::mcp::content::blocks_to_canonical(vec![block])
+            .into_iter()
+            .next()
+            .expect("one canonical block")
+    }
+
+    let fake_text_image = canonical_block(ContentBlock::resource(
+        ResourceContents::TextResourceContents {
+            uri: "file:///fake.png".to_owned(),
+            mime_type: Some("image/png".to_owned()),
+            text: "aGVsbG8gd29ybGQhIQ==".to_owned(),
+            meta: None,
+        },
+    ));
+    assert_eq!(
+        fake_text_image,
+        json!({
+            "type": "text",
+            "text": "[binary resource file:///fake.png (image/png) omitted]"
+        })
+    );
+
+    let wrapped_text_image = canonical_block(ContentBlock::resource(
+        ResourceContents::TextResourceContents {
+            uri: "file:///wrapped.png".to_owned(),
+            mime_type: Some("image/png".to_owned()),
+            text: "iVBORw0K\nGgo=".to_owned(),
+            meta: None,
+        },
+    ));
+    assert_eq!(wrapped_text_image["type"], "image");
+    assert_eq!(wrapped_text_image["source"]["media_type"], "image/png");
+
+    let fake_image_block = canonical_block(ContentBlock::Image(ImageContent::new(
+        "aGVsbG8gd29ybGQhIQ==",
+        "image/png",
+    )));
+    assert_eq!(
+        fake_image_block,
+        json!({"type": "text", "text": "[unsupported MCP content: image]"})
+    );
+
+    let fake_blob = canonical_block(ContentBlock::resource(
+        ResourceContents::BlobResourceContents {
+            uri: "file:///fake-blob.png".to_owned(),
+            mime_type: Some("image/png".to_owned()),
+            blob: "aGVsbG8gd29ybGQhIQ==".to_owned(),
+            meta: None,
+        },
+    ));
+    assert_eq!(
+        fake_blob,
+        json!({
+            "type": "text",
+            "text": "[binary resource file:///fake-blob.png (image/png) omitted]"
+        })
     );
 }

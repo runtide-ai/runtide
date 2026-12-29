@@ -34,7 +34,7 @@ async fn claim_harness_runs_batch_scopes_workspaces_and_enforces_limit_and_cap()
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_batch_claims").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let ws_a = bootstrap_workspace(&store, "ws_batch_a").await?;
         let ws_b = bootstrap_workspace(&store, "ws_batch_b").await?;
@@ -163,7 +163,7 @@ async fn claim_harness_runs_batch_scopes_workspaces_and_enforces_limit_and_cap()
             ));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("batched harness run claims");
@@ -174,7 +174,7 @@ async fn list_session_tool_calls_uses_schema_open_states() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_tool_calls").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace_id = bootstrap_workspace(&store, "ws_tool_states").await?;
         let session_id = create_run_session(&store, &workspace_id).await;
@@ -238,7 +238,7 @@ async fn list_session_tool_calls_uses_schema_open_states() {
             return Err("listed tool calls must belong to the session's run".to_owned());
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("open tool-call listing");
@@ -249,7 +249,7 @@ async fn claim_harness_runs_batch_interleaves_workspaces_fairly() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_fair_claims").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let mut workspaces = Vec::new();
         for label in ["ws_fair_a", "ws_fair_b", "ws_fair_c"] {
@@ -367,7 +367,7 @@ async fn claim_harness_runs_batch_interleaves_workspaces_fairly() {
             ));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("fair batched harness run claims");
@@ -378,7 +378,7 @@ async fn fair_claim_migration_adds_matching_partial_indexes() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_claim_indexes").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let indexes: Vec<(String, bool, bool, Vec<String>, String)> = sqlx::query_as(
             "SELECT c.relname, i.indisvalid, i.indisready, \
@@ -461,7 +461,7 @@ async fn fair_claim_migration_adds_matching_partial_indexes() {
             }
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("claim partial indexes");
@@ -472,7 +472,7 @@ async fn claim_harness_runs_batch_skips_locked_rows_and_reclaims_expired_leases(
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_claim_locks").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = bootstrap_workspace(&store, "ws_claim_locks").await?;
         for _ in 0..3 {
@@ -573,7 +573,7 @@ async fn claim_harness_runs_batch_skips_locked_rows_and_reclaims_expired_leases(
             ));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("claim locking and lease reclaim");
@@ -584,7 +584,7 @@ async fn concurrent_claim_batches_never_dispatch_the_same_run_twice() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_claim_race").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = bootstrap_workspace(&store, "ws_claim_race").await?;
         for _ in 0..8 {
@@ -648,7 +648,7 @@ async fn concurrent_claim_batches_never_dispatch_the_same_run_twice() {
             }
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("concurrent claim batches");

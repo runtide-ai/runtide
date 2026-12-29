@@ -296,6 +296,7 @@ async fn launcher_lane_rls_and_permission_negatives() {
     let (role, password) = crate::support::rls::role_identity("runtide_wl_launcher_app");
     let role_for_test = role.clone();
     let password_for_test = password.clone();
+    let outcome = crate::support::db::catch_unwind(async {
     crate::support::db::with_temp_database("runtide_wl_launcher_rls", |fresh_url| async move {
     let context =
         TestContext::connect_at(&fresh_url, SetupOptions::new(true, 4 * 1024 * 1024)).await;
@@ -378,7 +379,7 @@ async fn launcher_lane_rls_and_permission_negatives() {
         &router,
         &format!("/internal/launcher/launches/{launch_a_id}/credentials"),
         &token,
-        json!({"lease_token": lease_a, "worker_id": "worker-a", "rotate": false}),
+        json!({"lease_token": lease_a}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{issued}");
@@ -395,7 +396,7 @@ async fn launcher_lane_rls_and_permission_negatives() {
         &router,
         &format!("/internal/launcher/launches/{launch_a_id}/credentials"),
         &token,
-        json!({"lease_token": lease_a, "worker_id": "worker-a", "rotate": true}),
+        json!({"lease_token": lease_a}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{rotated}");
@@ -507,5 +508,10 @@ async fn launcher_lane_rls_and_permission_negatives() {
     Ok::<(), String>(())
     })
     .await;
+    })
+    .await;
     crate::support::rls::drop_role(&admin, &role).await;
+    if let Err(payload) = outcome {
+        std::panic::resume_unwind(payload);
+    }
 }

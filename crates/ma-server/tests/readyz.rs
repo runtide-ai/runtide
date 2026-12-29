@@ -30,6 +30,7 @@ fn app_state(store: ma_store::Store) -> AppState {
         )),
         kms: Arc::new(LocalKms::new("test-master-key")),
         max_body_bytes: 1024 * 1024,
+        request_body_timeout: std::time::Duration::from_secs(60),
         enrollment_base_url: "http://127.0.0.1:8080".to_owned(),
         session_fanout: fanout,
         models: ma_server::default_models_client(),
@@ -38,8 +39,9 @@ fn app_state(store: ma_store::Store) -> AppState {
         oauth_runtime: ma_server::mcp_oauth::OAuthRuntimeConfig::default(),
         harnesses: Arc::new(ma_harness::registry::HarnessRegistry::new()),
         runtime_settings_defaults: ma_server::runtime_settings::RuntimeSettings::default(),
-        isolation_guard: Arc::new(ma_server::isolation::IsolationGuard::default()),
+        isolation_guard: Arc::new(ma_runtime::isolation::IsolationGuard::default()),
         worker_launch: ma_server::config::WorkerLaunchConfig::default(),
+        extensions: ma_server::config::ExtensionsConfig::default(),
     }
 }
 

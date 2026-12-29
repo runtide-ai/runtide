@@ -1,17 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# Daily retention pruning for backup sets, PITR base backups, and drill
-# evidence under /backups. Uses scripts/backup-prune.sh, which keeps the newest
-# configured count per kind plus anything newer than MA_BACKUP_KEEP_DAYS, only
-# touches recognized entry names, refuses symlinks and paths outside the root,
-# and reports removed bytes. Retention counts and the metrics directory come
-# from the runtide-backup-config ConfigMap (see configmap-backup.yaml).
+# Daily retention pruning for backup sets, PITR base backups, drill evidence,
+# and the /backups/wal-archive WAL mirror. Uses scripts/backup-prune.sh, which
+# keeps the newest configured count per kind plus anything newer than
+# MA_BACKUP_KEEP_DAYS, keeps archived WAL newer than MA_BACKUP_KEEP_WAL_DAYS
+# and any WAL needed by a retained base backup (from its backup_manifest start
+# LSN, else the retained base-backup timestamp), only touches recognized entry
+# names, refuses symlinks and paths outside the root, and reports removed
+# bytes. Retention counts, WAL directory, and the metrics directory come from
+# the runtide-backup-config ConfigMap (see configmap-backup.yaml).
 #
 # Before applying:
-#   - Size MA_BACKUP_KEEP_SETS, MA_BACKUP_KEEP_BASEBACKUPS, and
-#     MA_BACKUP_KEEP_EVIDENCE for the deletion window and offsite copy cadence.
+#   - Size MA_BACKUP_KEEP_SETS, MA_BACKUP_KEEP_BASEBACKUPS,
+#     MA_BACKUP_KEEP_EVIDENCE, and MA_BACKUP_KEEP_WAL_DAYS for the deletion
+#     window and offsite copy cadence. Keep MA_BACKUP_KEEP_WAL_DAYS at or above
+#     MA_BACKUP_KEEP_DAYS so WAL retention covers retained base backups.
 #   - Prune the offsite mount separately by running the same script with
 #     --root <offsite-root> on the copy host; the CronJob only prunes /backups.
+#   - Prune the PostgreSQL server's archive_command destination separately (run
+#     backup-prune.sh on that volume with --root <parent> --wal-dir <archive>),
+#     or archive directly to a mounted copy of this volume.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -54,10 +62,12 @@ spec:
                   set -euo pipefail
                   exec /opt/runtide/scripts/backup-prune.sh \
                     --root /backups \
+                    --wal-dir "${MA_BACKUP_WAL_DIR:?MA_BACKUP_WAL_DIR must be configured}" \
                     --keep-sets "${MA_BACKUP_KEEP_SETS:?MA_BACKUP_KEEP_SETS must be configured}" \
                     --keep-basebackups "${MA_BACKUP_KEEP_BASEBACKUPS:?MA_BACKUP_KEEP_BASEBACKUPS must be configured}" \
                     --keep-evidence "${MA_BACKUP_KEEP_EVIDENCE:?MA_BACKUP_KEEP_EVIDENCE must be configured}" \
-                    --keep-days "${MA_BACKUP_KEEP_DAYS:?MA_BACKUP_KEEP_DAYS must be configured}"
+                    --keep-days "${MA_BACKUP_KEEP_DAYS:?MA_BACKUP_KEEP_DAYS must be configured}" \
+                    --keep-wal-days "${MA_BACKUP_KEEP_WAL_DAYS:?MA_BACKUP_KEEP_WAL_DAYS must be configured}"
               env:
                 - name: MA_BACKUP_KEEP_SETS
                   valueFrom:
@@ -79,6 +89,16 @@ spec:
                     configMapKeyRef:
                       name: runtide-backup-config
                       key: MA_BACKUP_KEEP_DAYS
+                - name: MA_BACKUP_WAL_DIR
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_WAL_DIR
+                - name: MA_BACKUP_KEEP_WAL_DAYS
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_KEEP_WAL_DAYS
                 - name: MA_BACKUP_METRICS_DIR
                   valueFrom:
                     configMapKeyRef:

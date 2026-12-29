@@ -2,7 +2,7 @@
 
 //! Public work queue row, heartbeat, stats, and session credential types.
 
-use ma_domain::{AuthContext, Binding, Principal, Scope, WorkspaceId};
+use ma_domain::{AuthContext, Binding, Principal, Scope, WorkState, WorkspaceId};
 use time::OffsetDateTime;
 
 use super::fence::{heartbeat_lease_live, session_fence_state_allowed};
@@ -137,6 +137,24 @@ impl SessionTokenAuth {
     /// current, and lease unexpired.
     pub fn session_access_allowed(&self, now: OffsetDateTime) -> bool {
         self.allowed(false, now)
+    }
+
+    /// Whether a session token may acknowledge its claimed work. The claim is
+    /// still `queued` before acknowledgement, so it is allowed from `queued`
+    /// through `active` while the issued lease is live.
+    pub fn session_ack_allowed(&self, now: OffsetDateTime) -> bool {
+        self.active()
+            && matches!(
+                WorkState::parse(&self.work_state),
+                Some(WorkState::Queued | WorkState::Starting | WorkState::Active)
+            )
+            && heartbeat_lease_live(
+                self.latest_heartbeat_at,
+                self.acknowledged_at,
+                self.claimed_at,
+                self.heartbeat_ttl_seconds,
+                now,
+            )
     }
 
     /// Whether a session token may heartbeat its work claim. A graceful stop

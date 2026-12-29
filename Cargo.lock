@@ -1842,8 +1842,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "ma-admin"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ma-api",
+ "ma-domain",
+ "ma-runtime",
+ "ma-store",
+ "ma-tls",
+ "reqwest",
+ "secrecy",
+ "serde_json",
+ "thiserror",
+ "url",
+]
+
+[[package]]
 name = "ma-api"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -1860,7 +1878,7 @@ dependencies = [
 
 [[package]]
 name = "ma-domain"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "hex",
  "serde",
@@ -1871,10 +1889,11 @@ dependencies = [
 
 [[package]]
 name = "ma-harness"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "agent-client-protocol-schema",
  "async-trait",
+ "base64 0.22.1",
  "futures-util",
  "hex",
  "ma-api",
@@ -1894,8 +1913,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "ma-http"
+version = "0.3.0"
+dependencies = [
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "jsonwebtoken",
+ "ma-api",
+ "ma-domain",
+ "ma-harness",
+ "ma-provider",
+ "ma-runtime",
+ "ma-store",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "time",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tower-http",
+ "tracing",
+ "url",
+ "uuid",
+ "zip",
+]
+
+[[package]]
 name = "ma-probe"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "thiserror",
  "tokio",
@@ -1904,7 +1953,7 @@ dependencies = [
 
 [[package]]
 name = "ma-provider"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1919,20 +1968,17 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
- "tokio-stream",
  "url",
 ]
 
 [[package]]
-name = "ma-server"
-version = "0.1.0"
+name = "ma-runtime"
+version = "0.3.0"
 dependencies = [
- "anyhow",
  "async-trait",
  "axum",
  "base64 0.22.1",
  "bytes",
- "clap",
  "hex",
  "jsonwebtoken",
  "ma-api",
@@ -1941,8 +1987,6 @@ dependencies = [
  "ma-provider",
  "ma-store",
  "ma-tls",
- "ma-worker",
- "ma-worker-launcher",
  "reqwest",
  "ring",
  "secrecy",
@@ -1953,19 +1997,53 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
- "tokio-stream",
- "tower",
- "tower-http",
  "tracing",
  "tracing-subscriber",
  "url",
  "uuid",
- "zip",
+]
+
+[[package]]
+name = "ma-server"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "clap",
+ "hex",
+ "hyper",
+ "hyper-util",
+ "ma-admin",
+ "ma-api",
+ "ma-domain",
+ "ma-harness",
+ "ma-http",
+ "ma-provider",
+ "ma-runtime",
+ "ma-store",
+ "ma-worker",
+ "ma-worker-launcher",
+ "ring",
+ "secrecy",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "thiserror",
+ "time",
+ "tokio",
+ "tokio-stream",
+ "tower",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
 name = "ma-store"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -1992,14 +2070,14 @@ dependencies = [
 
 [[package]]
 name = "ma-tls"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "rustls",
 ]
 
 [[package]]
 name = "ma-worker"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2033,7 +2111,7 @@ dependencies = [
 
 [[package]]
 name = "ma-worker-launcher"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",

@@ -719,3 +719,65 @@ async fn runtime_settings_accepts_oidc_and_respects_role_permissions() {
     assert_eq!(updated["overrides"]["thinking_content_enabled"], true);
     jwks_task.abort();
 }
+
+#[tokio::test]
+async fn runtime_settings_recovers_from_invalid_stored_overrides() {
+    let server = TestServer::connect(SetupOptions::new(false, 4 * 1024 * 1024)).await;
+    let router = &server.router;
+    let key = &server.admin_key;
+    server
+        .store
+        .set_workspace_runtime_settings(
+            &server.workspace_id,
+            &json!({
+                "thinking_content_enabled": true,
+                "web_timeout_seconds": 0,
+                "unknown_key": 1,
+                "mcp_max_tools": null,
+            }),
+            "test",
+        )
+        .await
+        .expect("seed invalid stored overrides");
+    let (status, got) = send(
+        router,
+        "GET",
+        "/v1/runtide/runtime-settings",
+        Auth::ApiKey(key),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["values"]["thinking_content_enabled"], true);
+    assert_eq!(
+        got["values"]["web_timeout_seconds"],
+        got["defaults"]["web_timeout_seconds"]
+    );
+    assert_eq!(got["overrides"], json!({"thinking_content_enabled": true}));
+    let (status, patched) = send(
+        router,
+        "PATCH",
+        "/v1/runtide/runtime-settings",
+        Auth::ApiKey(key),
+        Some(json!({"web_timeout_seconds": 5})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{patched}");
+    assert_eq!(patched["values"]["web_timeout_seconds"], 5);
+    assert_eq!(
+        patched["overrides"],
+        json!({"thinking_content_enabled": true, "web_timeout_seconds": 5})
+    );
+    let stored = server
+        .store
+        .get_workspace_runtime_settings(&server.workspace_id)
+        .await
+        .expect("stored overrides")
+        .expect("stored row");
+    assert_eq!(
+        stored,
+        json!({"thinking_content_enabled": true, "web_timeout_seconds": 5})
+    );
+}

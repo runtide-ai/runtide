@@ -4,7 +4,8 @@
 //! per route, and no failure leaks upstream bodies, credentials, or endpoints.
 
 use ma_provider::{
-    MAX_MODEL_LIST_LIMIT, ModelListQuery, ModelsClient, ModelsError, ProviderConfig,
+    MAX_MODEL_CURSOR_BYTES, MAX_MODEL_LIST_LIMIT, ModelListQuery, ModelsClient, ModelsError,
+    ProviderConfig,
 };
 use serde_json::{Value, json};
 
@@ -39,12 +40,12 @@ const STATUS_CASES: [(u16, &str); 10] = [
     (400, "model provider rejected the request"),
     (401, "model provider authentication failed"),
     (403, "model provider denied access"),
-    (408, "model provider returned an unexpected response"),
+    (408, "model provider is unavailable"),
     (422, "model provider rejected the request"),
     (429, "model provider rate limit exceeded"),
     (302, "model provider returned an unexpected response"),
-    (500, "model provider returned an error"),
-    (503, "model provider returned an error"),
+    (500, "model provider is unavailable"),
+    (503, "model provider is unavailable"),
     (529, "model provider is overloaded"),
 ];
 
@@ -170,6 +171,32 @@ async fn rejects_out_of_policy_page_sizes_before_contacting_the_provider() {
         assert_eq!(
             error,
             ModelsError::InvalidRequest("limit must be between 1 and 1000".to_owned())
+        );
+    }
+    assert_eq!(mock.request_count(), 0);
+}
+
+#[tokio::test]
+async fn rejects_empty_and_oversized_cursors_before_contacting_the_provider() {
+    let mock = MockProvider::start(Vec::new()).await;
+    let client = models_client_at(&mock.base_url());
+    for (before_id, after_id) in [
+        (Some(String::new()), None),
+        (None, Some(String::new())),
+        (Some("a".repeat(MAX_MODEL_CURSOR_BYTES + 1)), None),
+        (None, Some("a".repeat(MAX_MODEL_CURSOR_BYTES + 1))),
+    ] {
+        let error = client
+            .list_models(&ModelListQuery {
+                before_id,
+                after_id,
+                ..ModelListQuery::default()
+            })
+            .await
+            .expect_err("cursor out of bounds");
+        assert_eq!(
+            error,
+            ModelsError::InvalidRequest("cursor must be 1-256 characters".to_owned())
         );
     }
     assert_eq!(mock.request_count(), 0);

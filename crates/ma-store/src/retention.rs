@@ -43,7 +43,8 @@ pub const DEFAULT_ENVIRONMENT_WORK_RETENTION_DAYS: i64 = 30;
 pub const DEFAULT_WORKER_LAUNCH_HISTORY_RETENTION_DAYS: i64 = 30;
 /// Default rows considered per bounded retention/tombstone batch.
 pub const DEFAULT_RETENTION_BATCH: i64 = 100;
-/// Default maximum attempts before a tombstone stops being claimed.
+/// Default maximum attempts before an exhausted tombstone is re-queued with a
+/// fresh retry budget.
 pub const DEFAULT_TOMBSTONE_MAX_ATTEMPTS: i32 = 5;
 
 const MAX_RETENTION_OVERRIDE_DAYS: i64 = 36_500;

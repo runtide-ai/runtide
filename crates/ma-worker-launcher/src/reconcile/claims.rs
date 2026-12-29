@@ -10,7 +10,7 @@ use ma_domain::{LauncherReportEvent, WorkerLaunchState};
 use time::OffsetDateTime;
 
 use super::types::{
-    ManagedLaunch, ManagedPhase, PRESENCE_FRESH_SECONDS, resource_from_claim, resource_from_file,
+    ManagedLaunch, ManagedPhase, presence_is_fresh, resource_from_claim, resource_from_file,
 };
 use super::{ReconcileEngine, work_root};
 use crate::client::{ClaimedLaunch, IssuedCredential};
@@ -124,7 +124,7 @@ impl ReconcileEngine {
         }
         let worker_id = derived_worker_id(&entry.launch_request_id);
         match self
-            .send_credential(&entry.launch_request_id, &entry.lease_token, &worker_id)
+            .send_credential(&entry.launch_request_id, &entry.lease_token)
             .await
         {
             Ok(issued) => {
@@ -142,21 +142,17 @@ impl ReconcileEngine {
         provider: &dyn Provider,
         now: OffsetDateTime,
     ) -> Option<AdoptionInfo> {
-        if let Some(row) = self.last_snapshot.get(&entry.launch_request_id) {
-            let fresh = row.state == WorkerLaunchState::Online
-                || row.presence_last_seen_at.is_some_and(|seen| {
-                    seen >= now - time::Duration::seconds(PRESENCE_FRESH_SECONDS)
-                });
-            if fresh {
-                return Some(AdoptionInfo {
-                    worker_id: row.worker_id.clone().or_else(|| entry.worker_id.clone()),
-                    provider_ref: row
-                        .provider_ref
-                        .clone()
-                        .or_else(|| entry.provider_ref.clone()),
-                    presence_fresh: true,
-                });
-            }
+        if let Some(row) = self.last_snapshot.get(&entry.launch_request_id)
+            && presence_is_fresh(row, now)
+        {
+            return Some(AdoptionInfo {
+                worker_id: row.worker_id.clone().or_else(|| entry.worker_id.clone()),
+                provider_ref: row
+                    .provider_ref
+                    .clone()
+                    .or_else(|| entry.provider_ref.clone()),
+                presence_fresh: true,
+            });
         }
         if let Ok(Some(file)) =
             work_root::read_provider_file(&self.work_root, &entry.launch_request_id).await
@@ -365,6 +361,14 @@ impl ReconcileEngine {
         provider_ref: String,
         now: OffsetDateTime,
     ) -> Option<ManagedLaunch> {
+        if error.is_lease_lost() && self.lease_handed_off(&entry, now) {
+            tracing::warn!(
+                launch_request_id = %entry.launch_request_id,
+                %error,
+                "worker_started report rejected after online handoff; dropping local lease without stopping the worker"
+            );
+            return None;
+        }
         if error.is_lease_lost() || error.is_not_claimable() {
             tracing::warn!(
                 launch_request_id = %entry.launch_request_id,

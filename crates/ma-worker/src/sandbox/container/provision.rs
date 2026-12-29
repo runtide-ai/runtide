@@ -6,11 +6,13 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use secrecy::SecretString;
-use tracing::warn;
+use tracing::{debug, warn};
 
+use super::super::EGRESS_CA_DIR_PREFIX;
 use super::super::contract::{Sandbox, SandboxError};
 use super::super::egress::{
     CredentialBinding, EgressAllowEntry, EgressConfig, EgressCredentialProvider,
@@ -63,25 +65,61 @@ pub(super) trait ContainerProvisioner: Send + Sync {
 }
 
 /// Releases proxy listener, CA trust directory, and internal network for one container.
-pub(super) async fn cleanup_provision(runtime: &dyn ContainerRuntime, cleanup: ProvisionCleanup) {
-    if let Some(proxy) = cleanup.proxy
+///
+/// Network removal retries every second while the network stays attached (a running container
+/// still attached to the network keeps it busy) until `cleanup_timeout` elapses.
+pub(super) async fn cleanup_provision(
+    runtime: &dyn ContainerRuntime,
+    cleanup: ProvisionCleanup,
+    cleanup_timeout: Duration,
+) {
+    shutdown_cleanup_proxy(cleanup.proxy).await;
+    remove_cleanup_dir(cleanup.ca_dir).await;
+    if let Some(network) = cleanup.network {
+        remove_network_until_deadline(runtime, &network, cleanup_timeout).await;
+    }
+}
+
+async fn shutdown_cleanup_proxy(proxy: Option<Arc<dyn SessionProxyHandle>>) {
+    if let Some(proxy) = proxy
         && let Err(error) = proxy.shutdown().await
     {
         warn!(error = %error, "egress proxy shutdown failed during container cleanup");
     }
-    if let Some(dir) = cleanup.ca_dir {
-        match tokio::fs::remove_dir_all(&dir).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                warn!(ca_dir = %dir.display(), error = %error, "failed to remove egress CA directory");
-            }
+}
+
+async fn remove_cleanup_dir(dir: Option<PathBuf>) {
+    let Some(dir) = dir else {
+        return;
+    };
+    match tokio::fs::remove_dir_all(&dir).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            warn!(ca_dir = %dir.display(), error = %error, "failed to remove egress CA directory");
         }
     }
-    if let Some(network) = cleanup.network
-        && let Err(error) = runtime.remove_network(&network).await
-    {
-        warn!(network = %network, error = %error, "failed to remove session egress network");
+}
+
+async fn remove_network_until_deadline(
+    runtime: &dyn ContainerRuntime,
+    network: &str,
+    cleanup_timeout: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + cleanup_timeout;
+    loop {
+        match runtime.remove_network(network).await {
+            Ok(()) => return,
+            Err(error) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    warn!(network = %network, error = %error, "failed to remove session egress network");
+                    return;
+                }
+                debug!(network = %network, error = %error, "session egress network removal failed; retrying");
+                tokio::time::sleep(Duration::from_secs(1).min(remaining)).await;
+            }
+        }
     }
 }
 
@@ -279,13 +317,13 @@ impl ContainerProvisioner for ContainerSandbox {
         let proxy = match self.create_session_proxy(identity).await {
             Ok(proxy) => proxy,
             Err(error) => {
-                cleanup_provision(runtime, cleanup).await;
+                cleanup_provision(runtime, cleanup, self.manager.cleanup_timeout()).await;
                 return Err(error);
             }
         };
         cleanup.proxy = Some(Arc::clone(&proxy));
         if let Err(error) = self.replay_claim_credentials(proxy.as_ref()).await {
-            cleanup_provision(runtime, cleanup).await;
+            cleanup_provision(runtime, cleanup, self.manager.cleanup_timeout()).await;
             return Err(error);
         }
         let addr = match proxy
@@ -297,7 +335,7 @@ impl ContainerProvisioner for ContainerSandbox {
         {
             Ok(addr) => addr,
             Err(error) => {
-                cleanup_provision(runtime, cleanup).await;
+                cleanup_provision(runtime, cleanup, self.manager.cleanup_timeout()).await;
                 return Err(SandboxError::Rejected(format!(
                     "failed to start session egress proxy: {error}"
                 )));
@@ -306,7 +344,7 @@ impl ContainerProvisioner for ContainerSandbox {
         let ca_dir = match prepare_ca_dir(self.local.workdir(), proxy.as_ref()).await {
             Ok(dir) => dir,
             Err(error) => {
-                cleanup_provision(runtime, cleanup).await;
+                cleanup_provision(runtime, cleanup, self.manager.cleanup_timeout()).await;
                 return Err(error);
             }
         };
@@ -314,7 +352,7 @@ impl ContainerProvisioner for ContainerSandbox {
         let mounts = match self.container_read_only_mounts() {
             Ok(mounts) => mounts,
             Err(message) => {
-                cleanup_provision(runtime, cleanup).await;
+                cleanup_provision(runtime, cleanup, self.manager.cleanup_timeout()).await;
                 return Err(SandboxError::Rejected(message));
             }
         };
@@ -334,7 +372,7 @@ impl ContainerProvisioner for ContainerSandbox {
         ) {
             Ok(spec) => spec,
             Err(message) => {
-                cleanup_provision(runtime, cleanup).await;
+                cleanup_provision(runtime, cleanup, self.manager.cleanup_timeout()).await;
                 return Err(SandboxError::Rejected(message));
             }
         };
@@ -394,7 +432,7 @@ async fn prepare_ca_dir(
         SandboxError::Rejected(format!("failed to prepare egress CA parent: {error}"))
     })?;
     let dir = parent.join(format!(
-        ".runtide-egress-ca-{}",
+        "{EGRESS_CA_DIR_PREFIX}{}",
         uuid::Uuid::now_v7().simple()
     ));
     tokio::fs::create_dir(&dir).await.map_err(|error| {

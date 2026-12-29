@@ -564,6 +564,25 @@ using the bundled scripts ([`release-checklist.md`](release-checklist.md),
 [`production-validation.md`](production-validation.md),
 [`production-sandbox-validation.md`](production-sandbox-validation.md)).
 
+### 0.3.0
+
+- **Legacy `multiagent.type = "coordinator"` rows are rewritten.** Migration
+  `0080_legacy_coordinator_cleanup.sql` replaces every stored `agent_versions.config` and
+  `sessions.agent_snapshot` carrying `multiagent.type = "coordinator"` with a
+  `multiagent_20261001` object where `subagents`, `workflows`, and `advisor` are disabled. The
+  agent's model, system prompt, tools, and execution settings are unchanged; the legacy `agents`
+  roster is dropped, so the agent runs single-thread and delegation is configured again through
+  `multiagent.subagents.predefined_agents` on a new agent version.
+- Session rows whose `agent_snapshot` was rewritten admit as single-thread sessions after the
+  upgrade; their `session_threads` rows and event history are unchanged.
+- The migration updates forced-RLS tables, so run `ma-server migrate` with the privileged
+  schema-owner/BYPASSRLS `MA_DATABASE_MIGRATE_URL` role as usual. A role that cannot read those
+  tables fails the migration with an explicit error instead of updating zero rows.
+- **`multiagent_20261001` is the only accepted `multiagent` shape.** Create and update reject
+  `coordinator` with `400 invalid_request_error`, `workflows` must be `{"type": "disabled"}`, and
+  `advisor` defaults to disabled (`enabled` returns `400`). See `CHANGELOG.md` and
+  [`compatibility.md`](compatibility.md).
+
 ## Workspace archive and owner recovery
 
 ### Archive operation

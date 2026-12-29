@@ -3,6 +3,7 @@
 //! Phase 3 of DEK rotation: explicit retirement of unreferenced non-active
 //! workspace DEK versions.
 
+use super::cache::DEK_RETIRE_CACHE_DRAIN_FACTOR;
 use super::types::WorkspaceKeyVersionMetadata;
 use crate::{Store, StoreError};
 
@@ -44,6 +45,30 @@ impl Store {
         if referenced {
             return Err(StoreError::Conflict(format!(
                 "workspace DEK version {dek_version} is still referenced by encrypted rows"
+            )));
+        }
+
+        let drain_seconds = i64::try_from(
+            self.dek_cache
+                .ttl()
+                .as_secs()
+                .saturating_mul(DEK_RETIRE_CACHE_DRAIN_FACTOR),
+        )
+        .unwrap_or(i64::MAX);
+        let drained: bool = sqlx::query_scalar(
+            "SELECT updated_at <= now() - ($3::bigint * interval '1 second') \
+             FROM workspace_data_key_versions \
+             WHERE workspace_id = $1 AND dek_version = $2",
+        )
+        .bind(workspace_id)
+        .bind(dek_version)
+        .bind(drain_seconds)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !drained {
+            return Err(StoreError::Conflict(format!(
+                "workspace DEK version {dek_version} was demoted too recently for \
+                 cross-replica cache drain; retry after {drain_seconds} seconds"
             )));
         }
 

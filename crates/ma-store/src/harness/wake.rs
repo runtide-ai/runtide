@@ -172,7 +172,9 @@ impl Store {
             return self.wake_parked_runs_in_workspace(workspace_id).await;
         }
         let sql = candidate_workspaces_sql();
-        let workspace_ids: Vec<String> = sqlx::query_scalar(&sql).fetch_all(self.pool()).await?;
+        let workspace_ids: Vec<String> = sqlx::query_scalar(&sql)
+            .fetch_all(&mut *self.acquire_primary_conn().await?)
+            .await?;
         let mut total = 0u64;
         for workspace_id in workspace_ids {
             match self.wake_parked_runs_in_workspace(&workspace_id).await {

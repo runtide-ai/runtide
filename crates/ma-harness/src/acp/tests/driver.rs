@@ -32,13 +32,13 @@ pub(super) fn step_input(events: Vec<StoredEvent>, step_timeout: Duration) -> Dr
         thread_id: "thr_1".to_owned(),
         session_status: "running".to_owned(),
         idle_requires_action: false,
-        agent_snapshot: json!({
+        agent_snapshot: Arc::new(json!({
             "system": "system",
             "tools": []
-        }),
-        events: Arc::from(events),
-        attempts: HashMap::new(),
-        discovered_mcp: BTreeMap::new(),
+        })),
+        events: Arc::new(events),
+        attempts: Arc::new(HashMap::new()),
+        discovered_mcp: Arc::new(BTreeMap::new()),
         mcp_exposure: crate::policy::McpExposurePlan::default(),
         memory_stores: Vec::new(),
         skills: Vec::new(),

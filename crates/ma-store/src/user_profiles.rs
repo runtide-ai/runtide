@@ -286,7 +286,7 @@ impl Store {
              FROM runtide_user_profile_enrollment_lookup($1)",
         )
         .bind(token_hash)
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *self.acquire_primary_conn().await?)
         .await
         .map_err(map_identity_function_error)?
         .ok_or(StoreError::NotFound)
@@ -305,7 +305,7 @@ impl Store {
         )
         .bind(token_hash)
         .bind(request_id)
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *self.acquire_primary_conn().await?)
         .await
         .map_err(map_identity_function_error)?
         .ok_or(StoreError::NotFound)

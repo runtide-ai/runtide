@@ -19,7 +19,7 @@ still requires target-hardware measurement, is in [`capacity-and-failure.md`](ca
 | `MA_DATABASE_MAX_LIFETIME_MS` | `1800000` | Maximum lifetime of pooled Postgres connections on both pools (`1..=86400000`); sessions are recycled after this lifetime |
 | `MA_DATABASE_POOL_MODE` | `direct` | `direct` for direct Postgres connections or `transaction_pooler` for PgBouncer transaction pooling (ADR 0034) |
 | `MA_DATABASE_LISTEN_URL` | primary/background URL | Direct Postgres URL for `LISTEN`/`NOTIFY` connections; required in `transaction_pooler` mode |
-| `MA_DEK_CACHE_TTL_SECONDS` | `120` | Bounded zeroizing DEK cache TTL in seconds (`0` disables caching; avoids per-request KMS roundtrips, ADR 0033) |
+| `MA_DEK_CACHE_TTL_SECONDS` | `120` | Bounded zeroizing DEK cache TTL in seconds (`0` disables caching, values above `86400` clamp to `86400`; avoids per-request KMS roundtrips, ADR 0033) |
 
 The database timeouts nest by scope: waiting for a pooled connection is bounded by
 `MA_DATABASE_ACQUIRE_TIMEOUT_MS`; once a connection is held, `MA_DATABASE_STATEMENT_TIMEOUT_MS`
@@ -97,8 +97,9 @@ background pool.
 Metrics `runtide_harness_interrupt_checks_total` and
 `runtide_harness_interrupt_db_checks_total` expose the fast-path share and database query rate;
 `runtide_db_pool_connections{pool="primary|lock",state="size|idle|max"}` exposes request/lock pool
-utilization. A harness scheduler tries to claim work first and only runs expired-work recovery
-when no run is currently claimable.
+utilization and `runtide_db_pool_acquire_wait_seconds` histograms the time spent waiting to
+acquire a connection from each pool. A harness scheduler tries to claim work first and only runs
+expired-work recovery when no run is currently claimable.
 
 ## Worker concurrency
 
@@ -264,6 +265,7 @@ counters):
 - `runtide_worker_polls_total`, `runtide_worker_poll_duration_seconds`,
   `runtide_worker_heartbeats_total`, `runtide_worker_heartbeat_duration_seconds`
 - `runtide_db_pool_connections{pool="primary|lock",state="size|idle|max"}`
+- `runtide_db_pool_acquire_wait_seconds{pool="primary|lock"}` (histogram; observed acquire waits)
 
 Cross-replica canonical SSE delivery and `Last-Event-ID` replay are covered by
 `crates/ma-server/tests/performance_scaling.rs`.
@@ -334,8 +336,9 @@ timeout or pool error appeared, and `/metrics` reported 32/32 pool connections i
 of each scale. The first-token and completion latency growth at 1,000/5,000 shows a local
 CPU/mock-server saturation bottleneck (5,000 chunked mock streams plus 10,000 server-side
 connections on 8 cores), not a correctness or lease failure; 10,000–30,000 concurrency was not
-measured and is not claimed. A dedicated pool-wait histogram is not exposed; pool sizing and
-absence of acquire errors are the recorded pool evidence. Benchmark caveats: RSS/FD are sampled
+measured and is not claimed. The baseline run predates the
+`runtide_db_pool_acquire_wait_seconds` histogram, so pool sizing and absence of acquire errors are
+the recorded pool evidence for that run. Benchmark caveats: RSS/FD are sampled
 every 0.5 s (peaks could be missed, and `lsof` line counts include non-socket descriptors), turn
 triggers release from one event so start instants can skew with event-loop wake-up, and `/metrics`
 requires `MA_METRICS_TOKEN` or `--metrics-token` when the endpoint is token-protected.
@@ -356,6 +359,13 @@ deletion tombstones. Before very large event tables become the bottleneck, measu
 p99 against the target table size and plan time/workspace partitioning plus per-partition retention
 as an additive migration; canonical `seq` and public event IDs remain unchanged across any
 partitioning change.
+
+`scripts/events-scale-benchmark.py` is the reproducible harness for those measurements against a
+bootstrapped Workspace: `seed` loads a synthetic agent/environment/sessions/events workload,
+`replay` measures paginated `GET /v1/sessions/{id}/events` latency and optional `replay=1` SSE
+streaming, and `explain` captures `EXPLAIN (ANALYZE, BUFFERS)` for the replay, max-seq, and
+representative append-insert statements. `runtide_db_pool_acquire_wait_seconds` is emitted per pool
+so the same run shows whether acquire wait contributes to latency.
 
 [ADR 0041](adr/0041-partition-session-events-and-usage-ledger.md) fixes the partition design:
 `session_events` is hash-partitioned by `session_id` and `usage_ledger` by `workspace_id` (16

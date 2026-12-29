@@ -93,6 +93,37 @@ fn test_certificate_pem() -> String {
 }
 
 #[tokio::test]
+async fn tunnels_are_disabled_by_default() {
+    let context = TestContext::connect(SetupOptions::new(true, 1024 * 1024)).await;
+    let mut state = context.state();
+    state.extensions.tunnels_enabled = false;
+    let server = TestServer {
+        router: ma_server::build_router(state),
+        store: context.store,
+        workspace_id: context.workspace_id,
+        admin_key: context.admin_key,
+        blob_dir: context.blob_dir,
+    };
+    let (status, body) = srv_send_with_headers(
+        &server,
+        "GET",
+        "/v1/tunnels?beta=true",
+        None,
+        &[("anthropic-beta", TUNNEL_BETA)],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["details"]["error_code"], "tunnels_disabled");
+
+    let (status, context) = srv_send(&server, "GET", "/v1/runtide/context", None).await;
+    assert_eq!(status, StatusCode::OK, "{context}");
+    assert_eq!(
+        context["capabilities"]["extensions"]["tunnels"],
+        json!({"tier": "extension_preview", "enabled": false, "data_plane": false})
+    );
+}
+
+#[tokio::test]
 async fn tunnels_tokens_certificates_archive_and_isolate() {
     let server = setup().await;
     let pem = test_certificate_pem();

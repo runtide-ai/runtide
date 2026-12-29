@@ -16,11 +16,11 @@ async fn non_text_structured_and_empty_content_keep_media_and_placeholders() {
             (
                 "picture".to_owned(),
                 json!({"content": [
-                        {"type": "image", "data": "AAEC", "mimeType": "image/png"},
+                        {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"},
                         {"type": "audio", "data": "YXVk", "mimeType": "audio/wav"},
                         {"type": "resource_link", "uri": "file:///a.txt", "name": "a.txt"},
                         {"type": "resource", "resource": {
-                            "uri": "file:///c.png", "mimeType": "image/png", "blob": "Yw=="
+                            "uri": "file:///c.png", "mimeType": "image/png", "blob": "iVBORw0KGgo="
                         }}
                     ],
                     "isError": false}),
@@ -72,7 +72,7 @@ async fn non_text_structured_and_empty_content_keep_media_and_placeholders() {
         picture[0],
         json!({
             "type": "image",
-            "source": {"type": "base64", "media_type": "image/png", "data": "AAEC"}
+            "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
         }),
         "{listing:?}"
     );
@@ -88,7 +88,7 @@ async fn non_text_structured_and_empty_content_keep_media_and_placeholders() {
         picture[3],
         json!({
             "type": "image",
-            "source": {"type": "base64", "media_type": "image/png", "data": "Yw=="}
+            "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
         })
     );
     assert!(

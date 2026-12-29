@@ -278,7 +278,7 @@ async fn work_retention_cuts_use_matching_indexes_without_seq_scan_or_sort() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_work_retention_plan").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let definitions: Vec<(String, String)> = sqlx::query_as(
             "SELECT indexname, indexdef FROM pg_indexes \
@@ -352,7 +352,7 @@ async fn work_retention_cuts_use_matching_indexes_without_seq_scan_or_sort() {
         let steady_tokens = explain_plan(&store, TERMINAL_TOKEN_CLEANUP_SQL).await?;
         assert_steady_token_plan(&steady_tokens)?;
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("work retention index and plan checks");

@@ -91,7 +91,7 @@ async fn http_lifecycle_outbox_tombstone_and_retention() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_retention_lifecycle").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = support::db::connect_migrated(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -105,12 +105,13 @@ async fn http_lifecycle_outbox_tombstone_and_retention() {
             )
             .await
             .map_err(|error| error.to_string())?;
-        let blob_dir = std::env::temp_dir().join(&workspace.id);
+        let blob_dir = common::TempBlobDir::new(&workspace.id);
         let state: AppState = AppState {
             store: store.clone(),
-            blob: Arc::new(LocalBlobStore::new(blob_dir)),
+            blob: Arc::new(LocalBlobStore::new(blob_dir.path().to_path_buf())),
             kms: Arc::new(LocalKms::new("retention-lifecycle-test-secret")),
             max_body_bytes: 4 * 1024 * 1024,
+            request_body_timeout: std::time::Duration::from_secs(60),
             enrollment_base_url: "http://127.0.0.1:8080".to_owned(),
             session_fanout: Arc::new(SessionEventFanout::new(store.clone())),
             models: ma_server::default_models_client(),
@@ -119,8 +120,9 @@ async fn http_lifecycle_outbox_tombstone_and_retention() {
             oauth_runtime: ma_server::mcp_oauth::OAuthRuntimeConfig::default(),
             harnesses: Arc::new(ma_harness::registry::HarnessRegistry::new()),
             runtime_settings_defaults: ma_server::runtime_settings::RuntimeSettings::default(),
-            isolation_guard: Arc::new(ma_server::isolation::IsolationGuard::default()),
+            isolation_guard: Arc::new(ma_runtime::isolation::IsolationGuard::default()),
             worker_launch: ma_server::config::WorkerLaunchConfig::default(),
+            extensions: ma_server::config::ExtensionsConfig::default(),
         };
         let router = build_router(state);
         let key = issued.key.clone();
@@ -277,7 +279,7 @@ async fn http_lifecycle_outbox_tombstone_and_retention() {
             return Err(format!("unexpected retention audit rows: {audit_rows:?}"));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("HTTP outbox/tombstone/retention lifecycle");

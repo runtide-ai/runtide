@@ -29,9 +29,15 @@ use super::{ScriptedResolver, ScriptedRoute, create_environment, events, send};
 
 const STDIO_MOCK: &str = r#"
 import json, sys
-mode = sys.argv[1] if len(sys.argv) > 1 else "multi"
-prompt_marker = sys.argv[2] if len(sys.argv) > 2 else ""
-cancel_marker = sys.argv[3] if len(sys.argv) > 3 else ""
+args = sys.argv[1:]
+mode = args[0] if args else "multi"
+prompt_marker = ""
+cancel_marker = ""
+for index, value in enumerate(args):
+    if value == "--prompt-marker" and index + 1 < len(args):
+        prompt_marker = args[index + 1]
+    elif value == "--cancel-marker" and index + 1 < len(args):
+        cancel_marker = args[index + 1]
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()
@@ -239,22 +245,19 @@ fn stdio_registry(
     prompt_marker: Option<&Path>,
     cancel_marker: Option<&Path>,
 ) -> Arc<HarnessRegistry> {
-    let mut args = vec![
-        "-c".to_owned(),
-        STDIO_MOCK.to_owned(),
-        mode.to_owned(),
-        prompt_marker
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        cancel_marker
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-    ];
-    args.retain(|value| !value.is_empty() || value == "-c");
+    let mut args = vec!["-c".to_owned(), STDIO_MOCK.to_owned(), mode.to_owned()];
+    if let Some(path) = prompt_marker {
+        args.push("--prompt-marker".to_owned());
+        args.push(path.to_string_lossy().into_owned());
+    }
+    if let Some(path) = cancel_marker {
+        args.push("--cancel-marker".to_owned());
+        args.push(path.to_string_lossy().into_owned());
+    }
     acp_registry(
         id,
         AcpTransportConfig::Stdio(StdioAcpConfig {
-            command: "/usr/bin/python3".to_owned(),
+            command: common::python3(),
             args,
             env: BTreeMap::new(),
             cwd: "/tmp".to_owned(),

@@ -79,7 +79,8 @@ Invariants:
 - execution state is driven only by the attachment actor;
 - no permit is held in `Parked` or `WaitPermit`;
 - `CleanupFailed` retains its attachment/reservation and counts in
-  `attachments + reservations` until provider absence is confirmed;
+  `attachments + reservations` until provider absence is confirmed or the bounded cleanup attempt
+  cap is reached and the attachment is released best-effort;
 - heartbeat and stream tasks never mutate attachment state directly.
 
 Actor input classes:
@@ -175,7 +176,8 @@ without holding an execution permit.
   server-stopped, heartbeat continues. Failed force-stop requests are retried with bounded
   exponential backoff alongside cleanup until the server accepts the stop, reports
   `stopping`/`stopped`, or the lease is invalidated; heartbeat stops after stop acceptance or
-  lease loss, and capacity is released only after provider absence is confirmed.
+  lease loss, and capacity is released after provider absence is confirmed or the bounded cleanup
+  attempt cap is reached (best-effort cleanup with a warning and failure metric).
 - At attachment/provider pressure, stop polling and leave work queued; never acquire a permit for a
   poll or silently abandon an acknowledged claim.
 - A sandbox binding already marked missing by a reaper, or provider cleanup returning
@@ -312,8 +314,8 @@ Use deterministic channels/clock injection and a fake sandbox provider:
 - canonical event inbox saturation does not delay/stop `StopRequested`, `LeaseLost`,
   `ExecutionFinished`, or permit guard release; control/result messages are processed with priority;
 - cleanup failure enters `CleanupFailed`, retains capacity reservation/heartbeat rules, retries
-  with backoff, and releases only after provider absence; queued/mid-admission cancellation and
-  stop/archive/terminate cases are covered;
+  with backoff, and releases after provider absence or the bounded attempt cap; queued/mid-admission
+  cancellation and stop/archive/terminate cases are covered;
 - reaper report covers matched `(work_id, claim_generation, instance_identity)`, late/unmatched/
   stale-generation/lease-lost reports, local no-op empty reports, and deletion after parking or
   before execution; instance identity change vs mere handle presence is distinguished; partial

@@ -148,9 +148,12 @@ impl AcpTransport for HttpAcpTransport {
         }
 
         let prompt_id = RequestId::Number(next_id);
-        let prompt_frame =
-            build_prompt_request(prompt_id.clone(), &session_id, request.replay_prompt)
-                .map_err(AcpTransportError::from_protocol)?;
+        let prompt_frame = build_prompt_request(
+            prompt_id.clone(),
+            &session_id,
+            request.replay_prompt.as_slice(),
+        )
+        .map_err(AcpTransportError::from_protocol)?;
 
         Ok(Box::new(HttpAcpStream {
             poster,

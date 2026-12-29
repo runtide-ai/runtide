@@ -142,7 +142,7 @@ async fn event_outbox_rows_are_written_atomically_and_processed() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_outbox").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace_id = unique("ws_outbox");
         let (agent_id, env_id) = seed_workspace(&store, &workspace_id).await;
@@ -246,7 +246,7 @@ async fn event_outbox_rows_are_written_atomically_and_processed() {
             return Err(format!("processed rows were claimed again: {again:?}"));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("outbox atomic creation and processing");
@@ -257,7 +257,7 @@ async fn outbox_batches_are_bounded_fenced_and_cleaned_up() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_outbox_batch").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace_id = unique("ws_outbox_batch");
         let (agent_id, env_id) = seed_workspace(&store, &workspace_id).await;
@@ -436,7 +436,7 @@ async fn outbox_batches_are_bounded_fenced_and_cleaned_up() {
             return Err("zero batch limit must be rejected".to_owned());
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("bounded fenced outbox batches and cleanup");
@@ -447,7 +447,7 @@ async fn retention_sweep_and_tombstones_respect_policy_and_active_sessions() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_retention").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace_id = unique("ws_retention");
         let (agent_id, env_id) = seed_workspace(&store, &workspace_id).await;
@@ -660,7 +660,7 @@ async fn retention_sweep_and_tombstones_respect_policy_and_active_sessions() {
             return Err(format!("active session was altered: {active_intact:?}"));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("retention sweep and tombstone processing");
@@ -671,7 +671,7 @@ async fn workspace_retention_overrides_apply_and_invalid_values_fall_back() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_retention_override").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace_id = unique("ws_override");
         let (agent_id, env_id) = seed_workspace(&store, &workspace_id).await;
@@ -748,7 +748,7 @@ async fn workspace_retention_overrides_apply_and_invalid_values_fall_back() {
             return Err("override retention did not delete archived session".to_owned());
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("workspace retention overrides");
@@ -759,7 +759,7 @@ async fn explicit_delete_records_tombstone_and_replay_removes_restored_rows() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_tombstone").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace_id = unique("ws_delete");
         let (agent_id, env_id) = seed_workspace(&store, &workspace_id).await;
@@ -864,7 +864,7 @@ async fn explicit_delete_records_tombstone_and_replay_removes_restored_rows() {
             return Err("replayed event tombstone must delete events but keep session".to_owned());
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("explicit delete tombstone and replay");
@@ -875,7 +875,7 @@ async fn tombstone_processor_retries_failures_and_refuses_active_sessions() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_tombstone_retry").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace_id = unique("ws_tombstone_retry");
         let (agent_id, env_id) = seed_workspace(&store, &workspace_id).await;
@@ -949,15 +949,15 @@ async fn tombstone_processor_retries_failures_and_refuses_active_sessions() {
         if second.claimed != 2 || second.failed != 2 {
             return Err(format!("expected second retry attempt: {second:?}"));
         }
-        let exhausted = store
+        let retried = store
             .process_deletion_tombstones(10, 2)
             .await
             .map_err(|error| error.to_string())?;
-        if exhausted.claimed != 0 {
-            return Err(format!("exhausted tombstones were claimed: {exhausted:?}"));
+        if retried.claimed != 2 || retried.failed != 2 {
+            return Err(format!("exhausted tombstones must retry: {retried:?}"));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("tombstone retries and active-session protection");
@@ -972,7 +972,7 @@ async fn background_bypassrls_role_operates_without_workspace_context() {
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_p6_background").await;
     let (app_role, app_password) = rls::role_identity("runtide_app");
     let (background_role, background_password) = rls::role_identity("runtide_bg");
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let temp_admin = connect_migrated(&fresh_url).await?;
         rls::create_role(
             &temp_admin,
@@ -1084,7 +1084,7 @@ async fn background_bypassrls_role_operates_without_workspace_context() {
             .map_err(|error| error.to_string())?;
         let _ = sweep;
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     rls::drop_role(&base_admin, &app_role).await;

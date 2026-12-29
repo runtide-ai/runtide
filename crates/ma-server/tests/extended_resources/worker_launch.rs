@@ -157,8 +157,8 @@ async fn extension_routes_contract_validation_disabled_and_auth() {
     assert_eq!(invalid["error"]["type"], "invalid_request_error");
     assert!(invalid["error"]["details"].is_null());
 
-    // Literal methods: wrong method on a known route returns 405.
-    let (status, wrong) = crate::common::send(
+    // Literal methods: wrong method on a known route returns 405 with Allow.
+    let (status, headers, wrong) = crate::common::send_with_headers(
         &router,
         "PATCH",
         &format!("/v1/runtide/environments/{environment_id}/worker-status"),
@@ -168,6 +168,13 @@ async fn extension_routes_contract_validation_disabled_and_auth() {
     )
     .await;
     assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{wrong}");
+    assert!(
+        headers
+            .get("allow")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|allow| allow.split(',').any(|method| method.trim() == "GET")),
+        "405 must advertise the supported methods: {headers:?}"
+    );
 
     // Cross-Workspace access returns 404.
     let (other_workspace, other_key) = bootstrap_second_workspace(&context.store).await;

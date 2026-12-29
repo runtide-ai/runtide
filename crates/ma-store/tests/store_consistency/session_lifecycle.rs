@@ -641,3 +641,50 @@ async fn renew_harness_lease_rejects_bad_ttl_and_stale_ownership() {
             .expect("expired-lease renewal")
     );
 }
+
+#[tokio::test]
+async fn max_active_sessions_admission_blocks_at_limit_and_releases_on_termination() {
+    let store = setup().await;
+    let workspace_id = unique("ws_active_limit");
+    let agent_id = unique("agt_active_limit");
+    let env_id = unique("env_active_limit");
+    seed_workspace(
+        &store,
+        &workspace_id,
+        &agent_id,
+        &env_id,
+        &default_agent_config(),
+    )
+    .await;
+    store
+        .set_workspace_limits(
+            &workspace_id,
+            ma_store::usage::WorkspaceLimitsUpdate {
+                max_active_sessions: Some(1),
+                ..ma_store::usage::WorkspaceLimitsUpdate::default()
+            },
+            "test",
+        )
+        .await
+        .expect("set limits");
+    let first = new_session_input(&workspace_id, &agent_id, &env_id, Vec::new());
+    let first_id = first.id.clone();
+    store
+        .create_session(&first, &kms(), "test")
+        .await
+        .expect("first active session");
+    let second = new_session_input(&workspace_id, &agent_id, &env_id, Vec::new());
+    assert!(matches!(
+        store.create_session(&second, &kms(), "test").await,
+        Err(StoreError::RateLimited(_))
+    ));
+    store
+        .set_session_status(&workspace_id, &first_id, "terminated", None, "test")
+        .await
+        .expect("terminate first session");
+    let replacement = new_session_input(&workspace_id, &agent_id, &env_id, Vec::new());
+    store
+        .create_session(&replacement, &kms(), "test")
+        .await
+        .expect("admission after termination");
+}

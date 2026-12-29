@@ -165,7 +165,7 @@ async fn seed_plan_data(store: &Store, workspace_id: &str) -> Result<(), String>
 async fn compiled_session_and_file_scopes_use_expected_indexes() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_plan").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_plan");
         seed_plan_data(&store, &workspace).await?;
@@ -296,7 +296,7 @@ async fn compiled_session_and_file_scopes_use_expected_indexes() {
             ));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("compiled authorization scope query plans");
@@ -310,7 +310,7 @@ fn subject_context(workspace_id: &str) -> SubjectContext {
 async fn authorized_point_reads_follow_grants_and_revocation_without_caching() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_point").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_point");
         seed_plan_data(&store, &workspace).await?;
@@ -357,7 +357,7 @@ async fn authorized_point_reads_follow_grants_and_revocation_without_caching() {
             other => return Err(format!("revoked grant must be 404, got {other:?}")),
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("authorized point reads");

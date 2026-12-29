@@ -13,6 +13,8 @@ use crate::sandbox::{LocalSandbox, LocalSandboxOptions};
 
 use super::*;
 
+mod conflicts;
+
 fn test_work_item() -> WorkItem {
     WorkItem {
         id: "work_1".to_owned(),
@@ -191,7 +193,6 @@ fn memory_mount(
             store_id: "store_1".to_owned(),
             relative_root: relative_root.to_owned(),
             baselines,
-            blocked: false,
             suppressed_errors: BTreeMap::new(),
             pending: BTreeMap::new(),
         }],
@@ -369,60 +370,6 @@ async fn sync_memory_skips_invalid_utf8_and_suppresses_repeated_errors() {
         .await;
     assert!(second.is_ok(), "{second:?}");
     assert_eq!(seen.lock().expect("seen lock").len(), 1);
-    server.abort();
-    let _ = sandbox.cleanup().await;
-}
-
-#[tokio::test]
-async fn sync_memory_conflict_blocks_mount_without_overwriting() {
-    let root = std::env::temp_dir().join(format!(
-        "ma-worker-sync-conflict-{}",
-        uuid::Uuid::now_v7().simple()
-    ));
-    let sandbox = LocalSandbox::create(root, LocalSandboxOptions::default())
-        .await
-        .expect("sandbox");
-    sandbox
-        .write_file("mnt/memory/notes/a.md", b"local-change")
-        .await
-        .expect("write");
-    let (base_url, seen, server) = start_memory_server(vec![(
-        409,
-        json!({"error": {"type": "memory_precondition_failed_error", "message": "conflict"}}),
-    )])
-    .await;
-    let client = WorkerClient::new(&base_url).expect("client");
-    let work = test_work_item();
-    let mut hydrated = memory_mount(
-        "mnt/memory/notes",
-        BTreeMap::from([(
-            "a.md".to_owned(),
-            MemoryBaseline {
-                memory_id: "mem_a".to_owned(),
-                sha256: sha256_hex("server"),
-            },
-        )]),
-    );
-    let first = hydrated
-        .sync_memory(&client, &work, &sandbox, None, false)
-        .await;
-    assert!(first.unwrap_err().contains("conflict"));
-    assert!(hydrated.memory_mounts[0].blocked);
-    assert_eq!(
-        tokio::fs::read_to_string(sandbox.workdir().join("mnt/memory/notes/a.md"))
-            .await
-            .expect("local preserved"),
-        "local-change"
-    );
-    let requests = seen.lock().expect("seen lock").clone();
-    assert_eq!(requests.len(), 2, "{requests:?}");
-    assert_eq!(requests[0].method, "POST");
-    assert_eq!(requests[1].method, "GET");
-    let second = hydrated
-        .sync_memory(&client, &work, &sandbox, None, false)
-        .await;
-    assert!(second.is_ok());
-    assert_eq!(seen.lock().expect("seen lock").len(), 2);
     server.abort();
     let _ = sandbox.cleanup().await;
 }
@@ -673,7 +620,6 @@ async fn sync_memory_reconciles_create_conflict_when_server_matches_local_conten
     assert_eq!(requests[1].method, "GET");
     assert_eq!(requests[1].path, "/v1/memory_stores/store_1/memories");
     let mount = &hydrated.memory_mounts[0];
-    assert!(!mount.blocked);
     assert_eq!(mount.baselines["a.md"].memory_id, "mem_1");
     assert_eq!(mount.baselines["a.md"].sha256, sha256_hex("new"));
     server.abort();
@@ -727,7 +673,6 @@ async fn sync_memory_reconciles_update_conflict_when_server_matches_local_conten
     assert_eq!(requests[1].method, "GET");
     assert_eq!(requests[1].path, "/v1/memory_stores/store_1/memories/mem_a");
     let mount = &hydrated.memory_mounts[0];
-    assert!(!mount.blocked);
     assert_eq!(mount.baselines["a.md"].sha256, sha256_hex("new"));
     server.abort();
     let _ = sandbox.cleanup().await;
@@ -739,7 +684,6 @@ fn pending_memory_helpers_match_snapshots_and_validate_responses() {
         store_id: "store_1".to_owned(),
         relative_root: "mnt/memory".to_owned(),
         baselines: BTreeMap::new(),
-        blocked: false,
         suppressed_errors: BTreeMap::new(),
         pending: BTreeMap::new(),
     };

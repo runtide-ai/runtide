@@ -22,10 +22,10 @@
 
 use anyhow::Context;
 use clap::Parser;
+use ma_admin::cli;
+use ma_admin::startup::{AdminCommand, Cli, Command, ConfigCommand};
 use ma_server::logging;
-use ma_server::startup::{AdminCommand, Cli, Command, ConfigCommand};
 
-mod cli;
 mod serve;
 
 #[cfg(test)]

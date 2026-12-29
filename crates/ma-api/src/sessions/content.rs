@@ -8,7 +8,8 @@ use crate::error::ApiError;
 use crate::media::{
     Base64LengthError, MAX_MEDIA_BLOCKS_PER_CONTENT, MAX_MEDIA_DOCUMENT_BYTES,
     MAX_MEDIA_FILE_ID_LENGTH, MAX_MEDIA_TOTAL_BYTES_PER_CONTENT, MediaUrlError, decoded_base64_len,
-    max_media_bytes, supported_document_media_type, supported_image_media_type, validate_media_url,
+    max_media_bytes, media_type_essence, supported_document_media_type, supported_image_media_type,
+    validate_media_url,
 };
 
 use super::{invalid, reject_unknown_keys, require_non_empty, require_object, require_string};
@@ -85,22 +86,35 @@ fn validate_document_metadata(object: &Map<String, Value>, path: &str) -> Result
     Ok(())
 }
 
+fn validate_citations(
+    object: &Map<String, Value>,
+    path: &str,
+    required: bool,
+) -> Result<(), ApiError> {
+    let field_path = format!("{path}.citations");
+    let citations = match object.get("citations") {
+        Some(value) => value,
+        None if required => return Err(invalid(format!("{field_path} is required"))),
+        None => return Ok(()),
+    };
+    if !required && citations.is_null() {
+        return Ok(());
+    }
+    let citations = require_object(citations, &field_path)?;
+    reject_unknown_keys(citations, &["enabled"], &field_path)?;
+    if !citations.get("enabled").is_some_and(Value::is_boolean) {
+        return Err(invalid(format!("{field_path}.enabled must be a boolean")));
+    }
+    Ok(())
+}
+
 fn validate_search_result(object: &Map<String, Value>, path: &str) -> Result<(), ApiError> {
     reject_unknown_keys(
         object,
         &["type", "citations", "content", "source", "title"],
         path,
     )?;
-    let citations = object
-        .get("citations")
-        .ok_or_else(|| invalid(format!("{path}.citations is required")))?;
-    let citations = require_object(citations, &format!("{path}.citations"))?;
-    reject_unknown_keys(citations, &["enabled"], &format!("{path}.citations"))?;
-    if !citations.get("enabled").is_some_and(Value::is_boolean) {
-        return Err(invalid(format!(
-            "{path}.citations.enabled must be a boolean"
-        )));
-    }
+    validate_citations(object, path, true)?;
     require_non_empty(object, "source", path)?;
     require_non_empty(object, "title", path)?;
     let content = object
@@ -134,12 +148,17 @@ fn validate_content_block(
             Ok(Some(bytes))
         }
         (ContentKind::User, "document") | (ContentKind::ToolResult, "document") => {
-            reject_unknown_keys(object, &["type", "source", "title", "context"], path)?;
+            reject_unknown_keys(
+                object,
+                &["type", "source", "title", "context", "citations"],
+                path,
+            )?;
             let source = object
                 .get("source")
                 .ok_or_else(|| invalid(format!("{path}.source is required")))?;
             let bytes = validate_source(source, &format!("{path}.source"), true, false)?;
             validate_document_metadata(object, path)?;
+            validate_citations(object, path, false)?;
             Ok(Some(bytes))
         }
         (ContentKind::User, "redacted") => {
@@ -198,7 +217,7 @@ fn validate_text_source(object: &Map<String, Value>, path: &str) -> Result<usize
         return Err(invalid(format!("{path}.data must not be empty")));
     }
     let media_type = require_non_empty(object, "media_type", path)?;
-    if media_type != "text/plain" {
+    if media_type_essence(&media_type) != "text/plain" {
         return Err(invalid(format!(
             "{path}.media_type must be text/plain for text sources"
         )));

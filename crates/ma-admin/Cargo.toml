@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "ma-admin"
+description = "Administrative CLI commands and startup parsing for Runtide"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ma-api = { path = "../ma-api", version = "0.3.0" }
+ma-domain = { path = "../ma-domain", version = "0.3.0" }
+ma-runtime = { path = "../ma-runtime", version = "0.3.0" }
+ma-store = { path = "../ma-store", version = "0.3.0" }
+ma-tls = { path = "../ma-tls", version = "0.3.0" }
+reqwest.workspace = true
+secrecy.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

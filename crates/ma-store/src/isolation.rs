@@ -62,7 +62,7 @@ impl Store {
         local: IsolationProfile,
         allow_relaxation: bool,
     ) -> Result<IsolationStartup, StoreError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_primary_tx().await?;
         let mut row = sqlx::query(
             "SELECT profile, previous_profile \
              FROM deployment_isolation_profile WHERE id = 1 FOR UPDATE",
@@ -151,7 +151,7 @@ impl Store {
         let profile = sqlx::query_scalar::<_, String>(
             "SELECT profile FROM deployment_isolation_profile WHERE id = 1",
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *self.acquire_primary_conn().await?)
         .await?;
         let Some(profile) = profile else {
             return Err(StoreError::IsolationProfileMarkerMissing);

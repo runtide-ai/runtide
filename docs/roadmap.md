@@ -143,11 +143,6 @@ Contract: [ADR 0067](adr/0067-environment-worker-auto-launch.md), executed in
 - Helm wiring (`server.workerLaunch.*`, `launcher.*`, launcher ConfigMap/Deployment/Secret mount,
   work-root volume, and NetworkPolicy) disabled by default; deployment, upgrade, backup/restore,
   testing, and reference documentation cover the current behavior.
-- Remaining follow-up: wire the server-side presence-sweep background loop to
-  `sweep_worker_launch_presence` using `MA_WORKER_LAUNCH_SWEEP_SECONDS` and
-  `MA_WORKER_LAUNCH_SWEEP_BATCH`, and emit
-  `runtide_worker_launch_presence_expired_total`; the storage/RLS layer and its tests exist, but no
-  `ma-server` task runs the sweep yet.
 
 Not implemented (ADR 0067 non-goals): profile discovery or listing APIs, per-Workspace profile
 definitions, short-TTL worker tokens and renewal, multi-replica desired counts, autoscaling,
@@ -311,35 +306,25 @@ Remaining in the extended API surface:
 
 - No tunnel data-plane or connector runtime is implemented: tunnels, certificates, and
   connector tokens are control-plane resources and credentials only, and no runtime routes MCP
-  traffic through the generated `t-*.tunnels...` domains. This is an explicit scope boundary for
-  the current stage; a future connector/runtime requires a separate ADR and deployment unit.
+  traffic through the generated `t-*.tunnels...` domains. The pinned tunnel routes are an
+  extension preview gated off by default (`MA_TUNNELS_ENABLED=false`). This is an explicit scope
+  boundary for the current stage; a future connector/runtime requires a separate ADR and
+  deployment unit.
 - The stateless `/v1/messages` API (8 operations) remains out of scope. OpenAI Agents API
   compatibility is a separate decision requiring its own ADR.
 
-## Runtime authorization and isolation profiles (planned)
+## Commercial authorization extensions (planned)
 
-Contract: [ADR 0064](adr/0064-runtime-authorization-core.md),
-[ADR 0065](adr/0065-isolation-profiles-and-authorization-audit.md),
-[ADR 0066](adr/0066-resource-sharing-transfer-claim-and-execution-authorization.md), and the
-[authorization core design](design/authorization-core.md).
-
-- Authorization core: typed subjects, resource ownership for human and service principals, explicit
-  grants with built-in resource roles, sharing/revocation/expiry, transfer and claim under
-  `/v1/runtide/**`, subresource inheritance, execution authorization and Confused Deputy checks,
-  structured authorization audit, and deployment isolation profiles (`workspace_shared` default,
-  `owner_scoped`, `owner_scoped_strict`) with a monotonic database marker and fail-closed
-  stale-replica gating.
-- Edition boundary: the open-source edition owns the complete base authorization loop above,
-  including built-in roles, owner/grant lifecycle, execution identity, and the built-in policy
-  provider with extension interfaces. Commercial/enterprise editions add Organization
-  productization and identity federation (SSO/SCIM/LDAP, IdP groups), custom roles, ABAC and
-  conditions, delegation, approval and break-glass governance workflows, external policy decision
-  points, compliance audit (WORM/SIEM/legal hold), and managed operations. Commercial providers
-  extend `Subject`, `RoleRegistry`, and `PolicyProvider` and do not fork the SQL filtering path or
-  build a parallel ACL model.
-- Compatibility: the default remains `workspace_shared` with pinned `/v1/**` wire unchanged;
-  sharing, transfer, claim, and capability fields are extension routes; the documented two-step
-  binary-then-profile rollout is the upgrade path.
+The base open-source authorization loop, built-in roles, owner/grant lifecycle, sharing, transfer,
+claim, execution authorization, structured audit, and isolation profiles (`workspace_shared`,
+`owner_scoped`, `owner_scoped_strict`) are implemented under ADR 0064–0066 and documented in
+[`admin-api.md`](admin-api.md), [`compatibility.md`](compatibility.md), and the
+[authorization core design](design/authorization-core.md). Remaining planned work is commercial /
+enterprise scope: Organization productization and identity federation (SSO/SCIM/LDAP, IdP groups),
+custom roles, ABAC and conditions, delegation, approval and break-glass governance workflows,
+external policy decision points, compliance audit (WORM/SIEM/legal hold), and managed operations.
+Commercial providers extend `Subject`, `RoleRegistry`, and `PolicyProvider` and do not fork the SQL
+filtering path or build a parallel ACL model.
 
 ## Upstream Managed Agents drift follow-ups (planned)
 

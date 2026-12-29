@@ -36,7 +36,7 @@ async fn nested_cache_creation_usage_is_ledgered_priced_and_budgeted() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_usage_ledger").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace_id = unique("ws_usage_ledger");
         store
@@ -215,7 +215,7 @@ async fn nested_cache_creation_usage_is_ledgered_priced_and_budgeted() {
             ));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("nested cache creation ledgering");
@@ -226,7 +226,7 @@ async fn batch_commit_harness_preserves_duplicate_attempt_and_tool_call_semantic
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_harness_batch").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace_id = unique("ws_harness_batch");
         store
@@ -431,7 +431,7 @@ async fn batch_commit_harness_preserves_duplicate_attempt_and_tool_call_semantic
             return Err(format!("unexpected second tool call row: {second:?}"));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("batched harness commit semantics");
@@ -442,7 +442,7 @@ async fn usage_cost_report_aggregates_once_and_bounds_top_sessions() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_usage_report").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace_id = unique("ws_usage_report");
         store
@@ -536,7 +536,7 @@ async fn usage_cost_report_aggregates_once_and_bounds_top_sessions() {
             return Err(format!("empty window must report zeros: {empty:?}"));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("usage report aggregation and session bound");

@@ -240,8 +240,9 @@ async fn local_sandbox_bash_spill_retention_is_bounded() {
 #[tokio::test]
 async fn local_sandbox_bash_utf8_tail_stays_on_char_boundaries() {
     let root = fresh_root("bash-utf8");
+    let max_output_bytes = 512;
     let options = LocalSandboxOptions {
-        max_output_bytes: 7,
+        max_output_bytes,
         ..Default::default()
     };
     let sandbox = LocalSandbox::create(root.clone(), options)
@@ -271,7 +272,11 @@ async fn local_sandbox_bash_utf8_tail_stays_on_char_boundaries() {
     let marker_end = result.content.rfind("]\n").expect("marker close") + 2;
     let tail = &result.content[marker_end..];
     assert!(!tail.is_empty(), "tail keeps whole characters");
-    assert!(tail.len() <= 7, "tail fits the byte limit: {}", tail.len());
+    assert!(
+        result.content.len() <= max_output_bytes,
+        "output fits the byte limit: {}",
+        result.content.len()
+    );
     assert!(tail.chars().any(|c| matches!(c, '中' | '文' | '日' | '語')));
     sandbox.cleanup().await.expect("cleanup");
 }

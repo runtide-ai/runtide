@@ -28,6 +28,8 @@ fn shared_access(workspace_id: &str) -> support::access::SharedAccessFixture {
     support::access::SharedAccessFixture::new(workspace_id, "test")
 }
 
+#[path = "store_consistency/multiagent_bulk_dispatch.rs"]
+mod multiagent_bulk_dispatch;
 #[path = "store_consistency/multiagent_roster.rs"]
 mod multiagent_roster;
 #[path = "store_consistency/session_active.rs"]
@@ -256,6 +258,58 @@ async fn environment_archive_and_delete_respect_session_references() {
         .authorized_delete_session(&access.as_access(), &session.id)
         .await
         .expect("delete session");
+    let deleted = store
+        .delete_environment(&workspace_id, &env_id, "test")
+        .await
+        .expect("delete unreferenced environment");
+    assert_eq!(deleted, env_id);
+}
+
+#[tokio::test]
+async fn environment_delete_rejects_referencing_deployment() {
+    let store = setup().await;
+    let workspace_id = unique("ws");
+    let agent_id = unique("agt");
+    let env_id = unique("env");
+    seed_workspace(
+        &store,
+        &workspace_id,
+        &agent_id,
+        &env_id,
+        &default_agent_config(),
+    )
+    .await;
+    let deployment_id = unique("depl");
+    sqlx::query(
+        "INSERT INTO deployments \
+         (id, workspace_id, name, agent_id, agent_version, environment_id, initial_events) \
+         VALUES ($1, $2, 'scheduled', $3, 1, $4, '[]'::jsonb)",
+    )
+    .bind(&deployment_id)
+    .bind(&workspace_id)
+    .bind(&agent_id)
+    .bind(&env_id)
+    .execute(store.pool())
+    .await
+    .expect("insert deployment");
+
+    let error = store
+        .delete_environment(&workspace_id, &env_id, "test")
+        .await
+        .expect_err("referenced environment must not delete");
+    match error {
+        StoreError::Conflict(message) => {
+            assert!(message.contains("deployments"), "{message}");
+        }
+        other => panic!("expected conflict, got {other:?}"),
+    }
+
+    sqlx::query("DELETE FROM deployments WHERE workspace_id = $1 AND id = $2")
+        .bind(&workspace_id)
+        .bind(&deployment_id)
+        .execute(store.pool())
+        .await
+        .expect("delete deployment");
     let deleted = store
         .delete_environment(&workspace_id, &env_id, "test")
         .await

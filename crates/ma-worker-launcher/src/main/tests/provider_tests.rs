@@ -228,6 +228,74 @@ async fn local_process_spawns_records_argv_env_and_labels_without_shell() {
     assert_eq!(provider.probe(&resource()).await, ProviderStatus::Missing);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn local_process_rejects_unrelated_process_with_reused_pid() {
+    let temp = TempDir::new("local-pid-reuse");
+    let provider = LocalProcessProvider::new(
+        PathBuf::from("/usr/bin/true"),
+        test_profile("default"),
+        temp.path().join("work"),
+    );
+    let mut sleeper = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn sleeper");
+    let pid = sleeper.id();
+    let resource = ProviderResource {
+        launch_request_id: "launch_reused1234".to_owned(),
+        provider_ref: format!("local-{pid}"),
+        workspace_id: None,
+        environment_id: None,
+        worker_id: Some("ma-worker-launcher-reused1234".to_owned()),
+        labels: BTreeMap::new(),
+    };
+    assert_eq!(provider.probe(&resource).await, ProviderStatus::Missing);
+    provider
+        .stop(&resource)
+        .await
+        .expect("stop must not signal");
+    let still_alive = sleeper.try_wait().expect("try_wait").is_none();
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    assert!(still_alive, "unrelated pid must not be killed");
+}
+
+#[tokio::test]
+async fn local_process_adopts_worker_verified_by_command_line() {
+    let temp = TempDir::new("local-adopt-verified");
+    let script = temp.path().join("stub.sh");
+    write_executable(&script, local_stub());
+    let work_root = temp.path().join("work");
+    let args_file = temp.path().join("args.txt");
+    let env_file = temp.path().join("env.txt");
+    let mut profile = test_profile("default");
+    profile.worker_env = BTreeMap::from([
+        ("STUB_ARGS_FILE".to_owned(), args_file.display().to_string()),
+        ("STUB_ENV_FILE".to_owned(), env_file.display().to_string()),
+        ("STUB_SLEEP".to_owned(), "1".to_owned()),
+    ]);
+    let provider = LocalProcessProvider::new(script.clone(), profile.clone(), work_root.clone());
+    let credential_file = work_root.join("launch_abcdef123456").join("credential");
+    ensure_launch_dir(&work_root, "launch_abcdef123456")
+        .await
+        .expect("launch dir");
+    let request = start_request(&work_root, credential_file);
+    let started = provider.start(&request).await.expect("start");
+    let observer = LocalProcessProvider::new(script, profile, work_root);
+    let resource = ProviderResource {
+        launch_request_id: "launch_abcdef123456".to_owned(),
+        provider_ref: started.provider_ref.clone(),
+        workspace_id: None,
+        environment_id: None,
+        worker_id: Some(started.worker_id.clone()),
+        labels: BTreeMap::new(),
+    };
+    assert_eq!(observer.probe(&resource).await, ProviderStatus::Running);
+    provider.stop(&resource).await.expect("stop tracked child");
+    assert_eq!(observer.probe(&resource).await, ProviderStatus::Missing);
+}
+
 #[tokio::test]
 async fn local_process_running_probe_stop_and_missing_pid_are_idempotent() {
     let temp = TempDir::new("local-running");

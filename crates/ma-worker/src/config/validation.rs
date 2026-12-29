@@ -103,9 +103,9 @@ impl WorkerConfig {
                 "poll_block_ms must be between 0 and 999".to_owned(),
             ));
         }
-        if self.reclaim_older_than_ms < 1 {
+        if self.reclaim_older_than_ms < 1_000 {
             return Err(ConfigError::Invalid(
-                "reclaim_older_than_ms must be at least 1".to_owned(),
+                "reclaim_older_than_ms must be at least 1000".to_owned(),
             ));
         }
         if self.heartbeat_ttl_seconds < 1 {

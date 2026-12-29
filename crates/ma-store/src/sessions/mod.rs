@@ -27,6 +27,7 @@ mod resources;
 pub(crate) mod routing;
 mod snapshot;
 mod status;
+mod status_event;
 mod thread_archive;
 mod threads;
 mod update;
@@ -40,8 +41,8 @@ pub(crate) use status::{SessionStatusWrite, archive_session_row_tx, transition_s
 pub(crate) use threads::terminate_thread_tx;
 pub use threads::{SessionStreamState, thread_cursor_key};
 use util::{
-    mount_paths_overlap, normalize_mount_path, repo_name, resource_id_for, slugify,
-    validate_mount_path,
+    canonical_mount_key, mount_paths_overlap, normalize_mount_path, repo_name, resource_id_for,
+    slugify, validate_mount_path,
 };
 
 #[cfg(test)]

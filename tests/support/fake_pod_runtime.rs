@@ -44,10 +44,12 @@ struct FakePod {
 struct FakeState {
     work_root: std::path::PathBuf,
     pods: BTreeMap<String, FakePod>,
+    policies: BTreeMap<String, BTreeMap<String, String>>,
     available: bool,
     fail_next_create: bool,
     fail_next_remove: bool,
     fail_next_list: bool,
+    fail_next_exec: bool,
     create_count: usize,
     remove_count: usize,
     specs: Vec<PodSpec>,
@@ -67,10 +69,12 @@ impl FakePodRuntime {
             state: Arc::new(Mutex::new(FakeState {
                 work_root: work_root.into(),
                 pods: BTreeMap::new(),
+                policies: BTreeMap::new(),
                 available: true,
                 fail_next_create: false,
                 fail_next_remove: false,
                 fail_next_list: false,
+                fail_next_exec: false,
                 create_count: 0,
                 remove_count: 0,
                 specs: Vec::new(),
@@ -119,6 +123,30 @@ impl FakePodRuntime {
                 generation: 1,
             },
         );
+    }
+
+    /// Records a managed NetworkPolicy as already present (for orphan tests).
+    pub fn seed_policy(&self, name: &str, labels: &[(&str, &str)]) {
+        let labels: BTreeMap<String, String> = labels
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        self.state
+            .lock()
+            .expect("state lock")
+            .policies
+            .insert(name.to_owned(), labels);
+    }
+
+    /// NetworkPolicies currently present in the fake cluster.
+    pub fn policy_names(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("state lock")
+            .policies
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Replaces the stored Pod with a new UID to simulate out-of-band replacement.
@@ -176,6 +204,11 @@ impl FakePodRuntime {
     pub fn fail_next_list(&self) {
         self.state.lock().expect("state lock").fail_next_list = true;
     }
+
+    /// Fails the next Pod exec start attempt once (for transport-failure tests).
+    pub fn fail_next_exec(&self) {
+        self.state.lock().expect("state lock").fail_next_exec = true;
+    }
 }
 
 #[async_trait]
@@ -207,6 +240,9 @@ impl PodRuntime for FakePodRuntime {
             ));
         }
         let counter = state.next_uid.fetch_add(1, Ordering::SeqCst);
+        state
+            .policies
+            .insert(spec.name.clone(), spec.labels.clone());
         state.pods.insert(
             spec.name.clone(),
             FakePod {
@@ -249,9 +285,37 @@ impl PodRuntime for FakePodRuntime {
         Ok(pods)
     }
 
+    async fn list_managed_network_policies(
+        &self,
+    ) -> Result<Vec<ObservedContainer>, PodRuntimeError> {
+        let state = self.state.lock().expect("state lock");
+        let mut policies: Vec<ObservedContainer> = state
+            .policies
+            .iter()
+            .filter(|(_, labels)| labels.get("runtide.managed").map(String::as_str) == Some("true"))
+            .map(|(name, labels)| ObservedContainer {
+                name: name.clone(),
+                labels: labels.clone(),
+            })
+            .collect();
+        policies.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(policies)
+    }
+
+    async fn remove_network_policy(&self, name: &str) -> Result<(), PodRuntimeError> {
+        self.state.lock().expect("state lock").policies.remove(name);
+        Ok(())
+    }
+
     async fn start_exec(&self, spec: &PodExecSpec) -> Result<PodExecProcess, PodRuntimeError> {
         let (work_sub_path, env, work_root) = {
-            let state = self.state.lock().expect("state lock");
+            let mut state = self.state.lock().expect("state lock");
+            if state.fail_next_exec {
+                state.fail_next_exec = false;
+                return Err(PodRuntimeError::Message(
+                    "mock pod exec transport failure".to_owned(),
+                ));
+            }
             let pod = state.pods.get(&spec.pod).ok_or_else(|| {
                 PodRuntimeError::Message(format!("mock pod {} does not exist", spec.pod))
             })?;
@@ -342,6 +406,7 @@ impl PodRuntime for FakePodRuntime {
             ));
         }
         state.pods.remove(name);
+        state.policies.remove(name);
         Ok(())
     }
 }

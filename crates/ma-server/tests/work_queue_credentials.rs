@@ -171,8 +171,8 @@ async fn upload_file(router: &Router, key: &str, filename: &str, bytes: &[u8]) -
     file["id"].as_str().expect("file id").to_owned()
 }
 
-async fn upload_skill(router: &Router, key: &str) -> String {
-    let boundary = "p3skillboundary";
+async fn upload_skill(router: &Router, key: &str, directory: &str) -> String {
+    let (boundary, filename) = ("skillboundary", format!("{directory}/SKILL.md"));
     let response = router
         .clone()
         .oneshot(multipart_request(
@@ -182,7 +182,7 @@ async fn upload_skill(router: &Router, key: &str) -> String {
             &[
                 (
                     "files",
-                    Some("p3-skill/SKILL.md"),
+                    Some(filename.as_str()),
                     "text/markdown",
                     b"# Skill\n",
                 ),
@@ -973,7 +973,7 @@ async fn session_token_route_scopes_and_resource_access() {
     let env_id = create_environment(&router, &admin_key, true).await;
     let (env_key, _) = create_env_key(&router, &admin_key, &env_id).await;
 
-    let skill_id = upload_skill(&router, &admin_key).await;
+    let skill_id = upload_skill(&router, &admin_key, "main-skill").await;
     let agent_id = create_agent(
         &router,
         &admin_key,
@@ -1272,7 +1272,7 @@ async fn session_token_route_scopes_and_resource_access() {
     .await;
     assert_eq!(status, StatusCode::OK, "{latest}");
     assert_eq!(latest["id"], version_id);
-    let other_skill = upload_skill(&router, &admin_key).await;
+    let other_skill = upload_skill(&router, &admin_key, "other-skill").await;
     let (status, _) = send(
         &router,
         "GET",

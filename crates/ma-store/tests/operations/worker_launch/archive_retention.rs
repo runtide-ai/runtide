@@ -16,6 +16,18 @@ async fn environment_archive_gates_revokes_and_delete_cascades() {
         let issued = issue_credential(&store, "default", &launch_id, &claimed.lease_token)
             .await
             .expect("credential");
+        let manual_key_id = format!("envkey_{}", uuid::Uuid::now_v7().simple());
+        let manual = store
+            .create_environment_key(&ws, &env, &manual_key_id, "test:manual")
+            .await
+            .expect("manual environment key");
+        assert!(
+            store
+                .authenticate_environment_key(&manual.key)
+                .await
+                .expect("auth")
+                .is_some()
+        );
 
         store
             .archive_environment(&ws, &env, "test:archive")
@@ -40,9 +52,25 @@ async fn environment_archive_gates_revokes_and_delete_cascades() {
                 .expect("auth")
                 .is_none()
         );
+        assert!(
+            store
+                .authenticate_environment_key(&manual.key)
+                .await
+                .expect("auth")
+                .is_none()
+        );
+        let listed = store
+            .list_environment_keys(&ws, &env)
+            .await
+            .expect("list environment keys");
+        let manual_row = listed
+            .iter()
+            .find(|row| row.id == manual_key_id)
+            .expect("manual key row");
+        assert!(manual_row.revoked_at.is_some());
         assert_eq!(
             audit_count(&store, &ws, "worker_launch.credential_revoked").await,
-            1
+            2
         );
         assert_eq!(
             audit_count(&store, &ws, "worker_launch.stopped").await,
@@ -122,6 +150,11 @@ async fn environment_archive_gates_revokes_and_delete_cascades() {
         )
         .await
         .expect("delete credential");
+        let manual_delete_id = format!("envkey_{}", uuid::Uuid::now_v7().simple());
+        let _ = store
+            .create_environment_key(&ws_del, &env_del, &manual_delete_id, "test:manual")
+            .await
+            .expect("delete manual credential");
         let _ = store
             .poll_environment_work(&ws_del, &env_del, Some("delete-worker"), 5000)
             .await
@@ -159,6 +192,11 @@ async fn workspace_archive_gates_every_row_and_terminalizes_current_launches() {
         let issued = issue_credential(&store, "default", &launch1, &claimed.lease_token)
             .await
             .expect("credential");
+        let manual_env2_id = format!("envkey_{}", uuid::Uuid::now_v7().simple());
+        let manual_env2 = store
+            .create_environment_key(&ws, &env2, &manual_env2_id, "test:manual")
+            .await
+            .expect("manual environment key");
 
         store
             .archive_workspace(&ws, "test:archive")
@@ -184,10 +222,17 @@ async fn workspace_archive_gates_every_row_and_terminalizes_current_launches() {
                 .expect("auth")
                 .is_none()
         );
+        assert!(
+            store
+                .authenticate_environment_key(&manual_env2.key)
+                .await
+                .expect("auth")
+                .is_none()
+        );
         assert_eq!(audit_count(&store, &ws, "worker_launch.stopped").await, 2);
         assert_eq!(
             audit_count(&store, &ws, "worker_launch.credential_revoked").await,
-            1
+            2
         );
         let claimed_after = claim(&store, "default", "launcher-b", 4, 32).await;
         assert!(claimed_after.launches.is_empty());

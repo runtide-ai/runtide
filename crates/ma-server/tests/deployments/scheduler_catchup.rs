@@ -6,14 +6,19 @@ use super::*;
 use ma_api::ids::{IdPrefix, new_id};
 use ma_api::schedule::CronSchedule;
 use ma_server::deployment_scheduler::{
-    DEPLOYMENT_SCHEDULE_JITTER_SECONDS, DeploymentSchedulerSummary,
+    DEPLOYMENT_SCHEDULE_JITTER_SECONDS, DeploymentSchedulerSummary, run_deployment_scheduler_tick,
 };
 use time::Duration;
+
+#[path = "../../../../tests/support/mod.rs"]
+mod support;
 
 #[path = "run_ownership.rs"]
 mod run_ownership;
 #[path = "scheduler_pagination.rs"]
 mod scheduler_pagination;
+#[path = "scheduler_unpause.rs"]
+mod scheduler_unpause;
 
 async fn tick(
     server: &TestServer,
@@ -24,7 +29,6 @@ async fn tick(
         .await
         .expect("scheduler tick")
 }
-
 async fn create_scheduled_deployment(
     server: &TestServer,
     deps: &Dependencies,
@@ -39,7 +43,6 @@ async fn create_scheduled_deployment(
     let created = create_deployment(server, body).await;
     created["id"].as_str().expect("deployment id").to_owned()
 }
-
 async fn runs_for(server: &TestServer, key: &str, deployment_id: &str) -> Vec<Value> {
     let (status, body) = srv_key_send(
         server,
@@ -274,6 +277,8 @@ async fn scheduler_claim_dedupe_and_stale_run_sweep() {
     let runs = runs_for(&server, &key, &deployment_id).await;
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0]["id"], first_run_id.as_str());
+    assert!(runs[0]["error"].is_null(), "{runs:?}");
+    assert!(runs[0]["session_id"].is_null(), "{runs:?}");
     assert_eq!(
         runs[0]["trigger_context"]["scheduled_at"],
         format_timestamp(occurrence)
@@ -563,4 +568,233 @@ async fn archive_racing_scheduled_claim_and_manual_run_leaves_no_stranded_runs()
     .await
     .expect("run count");
     assert_eq!(run_count, 0);
+}
+async fn fresh_server(fresh_url: &str) -> TestServer {
+    let context =
+        common::TestContext::connect_at(fresh_url, SetupOptions::new(true, 1024 * 1024)).await;
+    let router = ma_server::build_router(context.state());
+    TestServer {
+        router,
+        store: context.store,
+        workspace_id: context.workspace_id,
+        admin_key: context.admin_key,
+        blob_dir: context.blob_dir,
+    }
+}
+
+fn ordered_poison_healthy<'a>(
+    server_a: &'a TestServer,
+    server_b: &'a TestServer,
+) -> (&'a TestServer, &'a TestServer) {
+    if server_a.workspace_id < server_b.workspace_id {
+        (server_a, server_b)
+    } else {
+        (server_b, server_a)
+    }
+}
+
+#[tokio::test]
+async fn scheduler_isolates_workspace_failure_and_still_fires_later_workspaces() {
+    support::db::with_temp_database(
+        "runtide_deployment_scheduler_workspace_isolation",
+        |fresh_url| async move {
+            let server_a = fresh_server(&fresh_url).await;
+            let server_b = fresh_server(&fresh_url).await;
+            let (poison, healthy) = ordered_poison_healthy(&server_a, &server_b);
+            let kms = LocalKms::new(KMS_KEY);
+            let base = utc("2027-01-01T00:00:00Z");
+
+            // Poison workspace: claim a run early so the tick's stale-run sweep
+            // attempts to update `deployment_runs` and hits the injected fault.
+            let poison_deps = seed_dependencies(poison).await;
+            let poison_deployment_id =
+                create_scheduled_deployment(poison, &poison_deps, "* * * * *").await;
+            set_schedule_anchor(poison, &poison_deployment_id, base).await;
+            let revision = poison
+                .store
+                .get_deployment(&poison.workspace_id, &poison_deployment_id)
+                .await
+                .expect("poison deployment")
+                .revision;
+            let stale_run_id = new_id(IdPrefix::DeploymentRun);
+            let claimed = poison
+                .store
+                .claim_scheduled_deployment_run(
+                    &poison.workspace_id,
+                    &poison_deployment_id,
+                    &stale_run_id,
+                    revision,
+                    base + Duration::minutes(1),
+                    base + Duration::seconds(10),
+                )
+                .await
+                .expect("claim poison run");
+            assert!(claimed.is_some());
+
+            // Healthy workspace: due when the tick runs at base + 10m30s.
+            let healthy_deps = seed_dependencies(healthy).await;
+            let healthy_deployment_id =
+                create_scheduled_deployment(healthy, &healthy_deps, "* * * * *").await;
+            set_schedule_anchor(healthy, &healthy_deployment_id, base + Duration::minutes(9)).await;
+
+            sqlx::raw_sql(&format!(
+                "CREATE FUNCTION fail_scheduler_workspace() RETURNS trigger \
+                 LANGUAGE plpgsql AS $$ \
+                 BEGIN \
+                   IF current_setting('app.workspace_id', true) = '{}' THEN \
+                     RAISE EXCEPTION 'injected deployment scheduler workspace failure'; \
+                   END IF; \
+                   RETURN NEW; \
+                 END \
+                 $$; \
+                 CREATE TRIGGER fail_scheduler_workspace BEFORE UPDATE ON deployment_runs \
+                 FOR EACH ROW EXECUTE FUNCTION fail_scheduler_workspace();",
+                poison.workspace_id
+            ))
+            .execute(poison.store.pool())
+            .await
+            .expect("install workspace fault");
+
+            let summary = run_deployment_scheduler_tick(
+                &poison.store,
+                &kms,
+                base + Duration::minutes(10) + Duration::seconds(30),
+            )
+            .await
+            .expect("global tick");
+            assert_eq!(summary.errored, 1, "{summary:?}");
+            assert_eq!(summary.scanned, 1, "{summary:?}");
+            assert_eq!(summary.fired, 1, "{summary:?}");
+            assert_eq!(
+                scheduled_times(
+                    &runs_for(healthy, &healthy.admin_key, &healthy_deployment_id).await
+                ),
+                vec![base + Duration::minutes(10)]
+            );
+            let poison_runs = runs_for(poison, &poison.admin_key, &poison_deployment_id).await;
+            assert_eq!(poison_runs.len(), 1, "{poison_runs:?}");
+            let poison_error: Option<Value> = poison
+                .store
+                .with_workspace_context(poison.workspace_id.as_str(), async {
+                    sqlx::query_scalar(
+                        "SELECT error FROM deployment_runs WHERE workspace_id = $1 AND id = $2",
+                    )
+                    .bind(&poison.workspace_id)
+                    .bind(&stale_run_id)
+                    .fetch_one(poison.store.pool())
+                    .await
+                })
+                .await
+                .expect("poison run error");
+            assert!(poison_error.is_none(), "{poison_error:?}");
+            Ok::<(), String>(())
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn scheduler_isolates_deployment_failure_within_workspace() {
+    support::db::with_temp_database(
+        "runtide_deployment_scheduler_deployment_isolation",
+        |fresh_url| async move {
+            let server_a = fresh_server(&fresh_url).await;
+            let server_b = fresh_server(&fresh_url).await;
+            let (poison, healthy) = ordered_poison_healthy(&server_a, &server_b);
+            let kms = LocalKms::new(KMS_KEY);
+            let base = utc("2027-01-01T00:00:00Z");
+
+            let poison_deps = seed_dependencies(poison).await;
+            let poison_deployment_id =
+                create_scheduled_deployment(poison, &poison_deps, "* * * * *").await;
+            set_schedule_anchor(poison, &poison_deployment_id, base + Duration::minutes(9)).await;
+
+            let healthy_deps = seed_dependencies(healthy).await;
+            let healthy_deployment_id =
+                create_scheduled_deployment(healthy, &healthy_deps, "* * * * *").await;
+            set_schedule_anchor(healthy, &healthy_deployment_id, base + Duration::minutes(9)).await;
+
+            sqlx::raw_sql(&format!(
+                "CREATE FUNCTION fail_deployment_claim() RETURNS trigger \
+                 LANGUAGE plpgsql AS $$ \
+                 BEGIN \
+                   IF current_setting('app.workspace_id', true) = '{}' THEN \
+                     RAISE EXCEPTION 'injected deployment claim failure'; \
+                   END IF; \
+                   RETURN NEW; \
+                 END \
+                 $$; \
+                 CREATE TRIGGER fail_deployment_claim BEFORE UPDATE ON deployments \
+                 FOR EACH ROW EXECUTE FUNCTION fail_deployment_claim();",
+                poison.workspace_id
+            ))
+            .execute(poison.store.pool())
+            .await
+            .expect("install deployment fault");
+
+            let summary = run_deployment_scheduler_tick(
+                &poison.store,
+                &kms,
+                base + Duration::minutes(10) + Duration::seconds(30),
+            )
+            .await
+            .expect("global tick");
+            assert_eq!(summary.errored, 1, "{summary:?}");
+            assert_eq!(summary.scanned, 2, "{summary:?}");
+            assert_eq!(summary.fired, 1, "{summary:?}");
+            assert!(
+                runs_for(poison, &poison.admin_key, &poison_deployment_id)
+                    .await
+                    .is_empty()
+            );
+            assert_eq!(
+                scheduled_times(
+                    &runs_for(healthy, &healthy.admin_key, &healthy_deployment_id).await
+                ),
+                vec![base + Duration::minutes(10)]
+            );
+            Ok::<(), String>(())
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unreadable_stored_schedule_auto_pauses_with_explicit_reason() {
+    let server = setup().await;
+    let deps = seed_dependencies(&server).await;
+    let deployment_id = create_scheduled_deployment(&server, &deps, "0 0 * * *").await;
+    let workspace_id = server.workspace_id.clone();
+    let corrupt = format!(
+        "UPDATE deployments SET schedule_expression = 'invalid', schedule_anchor_at = \
+         '2020-01-01T00:00:00Z', schedule_last_run_at = NULL \
+         WHERE workspace_id = '{workspace_id}' AND id = '{deployment_id}'"
+    );
+    server
+        .store
+        .with_workspace_context(workspace_id.as_str(), async {
+            sqlx::raw_sql(&corrupt)
+                .execute(server.store.pool())
+                .await
+                .expect("corrupt schedule");
+        })
+        .await;
+    let kms = LocalKms::new(KMS_KEY);
+    let summary = tick(&server, &kms, utc("2027-01-01T00:00:00Z")).await;
+    assert_eq!(summary.unreadable, 1, "{summary:?}");
+    assert_eq!(summary.auto_paused, 1, "{summary:?}");
+    let (status, paused) = srv_key_send(
+        &server,
+        "GET",
+        &format!("/v1/deployments/{deployment_id}"),
+        &server.admin_key,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{paused}");
+    assert_eq!(paused["status"], "paused");
+    assert_eq!(
+        paused["paused_reason"],
+        json!({"type": "error", "error": {"type": "schedule_unreadable_error"}})
+    );
 }

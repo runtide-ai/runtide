@@ -75,42 +75,57 @@ pub(crate) async fn apply_child_dispatches_tx(
         (String::new(), 0)
     };
 
-    for dispatch in dispatches {
-        match dispatch {
-            ChildThreadDispatch::Spawn {
+    if spawn_count > 0 {
+        let mut spawn_ids: Vec<&str> = Vec::with_capacity(spawn_count);
+        let mut spawn_tool_use_ids: Vec<&str> = Vec::with_capacity(spawn_count);
+        let mut spawn_seqs: Vec<i64> = Vec::with_capacity(spawn_count);
+        let mut agent_snapshots: Vec<&Value> = Vec::with_capacity(spawn_count);
+        for dispatch in dispatches {
+            if let ChildThreadDispatch::Spawn {
                 child_thread_id,
                 spawn_tool_use_id,
                 agent_snapshot,
                 ..
-            } => {
+            } = dispatch
+            {
                 ThreadAgent::from_snapshot(agent_snapshot)
                     .map_err(|error| StoreError::Invalid(error.to_string()))?;
                 next_spawn_seq += 1;
-                sqlx::query(
-                    "INSERT INTO session_threads \
-                     (id, workspace_id, session_id, parent_thread_id, workflow_run_id, \
-                      spawn_tool_use_id, spawn_seq, status, agent_snapshot, active_since, \
-                      active_seconds, harness_id, harness_version) \
-                     VALUES ($1, $2, $3, $4, NULL, $5, $6, 'running', $7, $8, 0, $9, $10)",
-                )
-                .bind(child_thread_id)
-                .bind(workspace_id)
-                .bind(session_id)
-                .bind(primary_thread)
-                .bind(spawn_tool_use_id)
-                .bind(next_spawn_seq)
-                .bind(agent_snapshot)
-                .bind(now)
-                .bind(&harness_id)
-                .bind(harness_version)
-                .execute(&mut **tx)
-                .await?;
+                spawn_ids.push(child_thread_id.as_str());
+                spawn_tool_use_ids.push(spawn_tool_use_id.as_str());
+                spawn_seqs.push(next_spawn_seq);
+                agent_snapshots.push(agent_snapshot);
             }
-            ChildThreadDispatch::Resume {
-                child_thread_id, ..
-            } => {
-                resume_child_thread_tx(tx, workspace_id, session_id, child_thread_id, now).await?;
-            }
+        }
+        sqlx::query(
+            "INSERT INTO session_threads \
+             (id, workspace_id, session_id, parent_thread_id, workflow_run_id, \
+              spawn_tool_use_id, spawn_seq, status, agent_snapshot, active_since, \
+              active_seconds, harness_id, harness_version) \
+             SELECT u.id, $1, $2, $3, NULL, u.spawn_tool_use_id, u.spawn_seq, 'running', \
+                    u.agent_snapshot, $4, 0, $5, $6 \
+             FROM UNNEST($7::text[], $8::text[], $9::bigint[], $10::jsonb[]) \
+               AS u(id, spawn_tool_use_id, spawn_seq, agent_snapshot)",
+        )
+        .bind(workspace_id)
+        .bind(session_id)
+        .bind(primary_thread)
+        .bind(now)
+        .bind(&harness_id)
+        .bind(harness_version)
+        .bind(&spawn_ids)
+        .bind(&spawn_tool_use_ids)
+        .bind(&spawn_seqs)
+        .bind(&agent_snapshots)
+        .execute(&mut **tx)
+        .await?;
+    }
+    for dispatch in dispatches {
+        if let ChildThreadDispatch::Resume {
+            child_thread_id, ..
+        } = dispatch
+        {
+            resume_child_thread_tx(tx, workspace_id, session_id, child_thread_id, now).await?;
         }
     }
     Ok(())
@@ -235,6 +250,9 @@ pub(crate) async fn insert_child_runs_tx(
         .iter()
         .map(|row| (row.id.as_str(), row.seq))
         .collect();
+    let mut run_ids: Vec<String> = Vec::with_capacity(dispatches.len());
+    let mut thread_ids: Vec<&str> = Vec::with_capacity(dispatches.len());
+    let mut turn_start_seqs: Vec<i64> = Vec::with_capacity(dispatches.len());
     for dispatch in dispatches {
         let turn_start_seq = *seq_by_id.get(dispatch.input_event_id()).ok_or_else(|| {
             StoreError::Invalid(format!(
@@ -242,20 +260,26 @@ pub(crate) async fn insert_child_runs_tx(
                 dispatch.input_event_id()
             ))
         })?;
-        sqlx::query(
-            "INSERT INTO harness_runs \
-             (id, workspace_id, session_id, thread_id, turn_start_seq, state, runnable, \
-              wake_reason, cursor_seq) \
-             VALUES ($1, $2, $3, $4, $5, 'queued', true, 'agent.thread_message_received', 0)",
-        )
-        .bind(format!("hrun_{}", uuid::Uuid::now_v7().simple()))
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(dispatch.child_thread_id())
-        .bind(turn_start_seq)
-        .execute(&mut **tx)
-        .await?;
+        run_ids.push(format!("hrun_{}", uuid::Uuid::now_v7().simple()));
+        thread_ids.push(dispatch.child_thread_id());
+        turn_start_seqs.push(turn_start_seq);
     }
+    sqlx::query(
+        "INSERT INTO harness_runs \
+         (id, workspace_id, session_id, thread_id, turn_start_seq, state, runnable, \
+          wake_reason, cursor_seq) \
+         SELECT u.id, $1, $2, u.thread_id, u.turn_start_seq, 'queued', true, \
+                'agent.thread_message_received', 0 \
+         FROM UNNEST($3::text[], $4::text[], $5::bigint[]) \
+           AS u(id, thread_id, turn_start_seq)",
+    )
+    .bind(workspace_id)
+    .bind(session_id)
+    .bind(&run_ids)
+    .bind(&thread_ids)
+    .bind(&turn_start_seqs)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 

@@ -5,6 +5,7 @@
 //! workspace isolation.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use ma_store::Store;
 use ma_store::StoreError;
@@ -430,4 +431,39 @@ async fn rejected_session_updates_emit_no_event_and_stay_workspace_scoped() {
         .await
         .expect_err("cross-workspace event read");
     assert!(matches!(hidden, StoreError::NotFound));
+}
+
+#[tokio::test]
+async fn session_update_notifies_listeners_with_session_payload() {
+    let store = setup().await;
+    let (workspace_id, session_id, _thread_id) =
+        session_with(&store, Some("initial"), json!({})).await;
+    let mut notices = store
+        .subscribe_session_events()
+        .await
+        .expect("subscribe session events");
+    let access = super::shared_access(&workspace_id);
+    store
+        .authorized_update_session(
+            &access.as_access(),
+            &session_id,
+            &SessionUpdate {
+                title: Some(Some("changed".to_owned())),
+                ..SessionUpdate::default()
+            },
+        )
+        .await
+        .expect("update session");
+    let notice = loop {
+        let received = tokio::time::timeout(Duration::from_secs(5), notices.recv())
+            .await
+            .expect("session notification timeout")
+            .expect("session notification channel");
+        if received.session_id == session_id {
+            break received;
+        }
+    };
+    assert_eq!(notice.workspace_id.as_deref(), Some(workspace_id.as_str()));
+    assert_eq!(notice.session_id, session_id);
+    assert_eq!(notice.max_seq, None);
 }

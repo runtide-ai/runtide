@@ -168,7 +168,7 @@ fn limit_code(error: &StoreError) -> Option<&'static str> {
 async fn grant_limits_are_enforced_before_insert() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_lim").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_lim");
         let owner = "prin_share_owner";
@@ -243,7 +243,7 @@ async fn grant_limits_are_enforced_before_insert() {
             i64::from(MAX_ACTIVE_GRANTS_PER_RESOURCE as u32)
         );
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("grant limits");
@@ -253,7 +253,7 @@ async fn grant_limits_are_enforced_before_insert() {
 async fn per_grantee_limit_counts_workspace_wide_grants() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_pg").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_pg");
         let owner = "prin_share_owner";
@@ -318,7 +318,7 @@ async fn per_grantee_limit_counts_workspace_wide_grants() {
             .map_err(|error| format!("replace at limit: {error}"))?;
         assert_eq!(replaced.role_ref, "builtin:editor");
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("per-grantee grant limit");
@@ -328,7 +328,7 @@ async fn per_grantee_limit_counts_workspace_wide_grants() {
 async fn concurrent_grant_creations_cannot_exceed_the_resource_limit() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_cc").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = Arc::new(connect_migrated(&fresh_url).await?);
         let workspace = unique("ws_cc");
         let owner = "prin_share_owner";
@@ -374,7 +374,7 @@ async fn concurrent_grant_creations_cannot_exceed_the_resource_limit() {
             i64::from(MAX_ACTIVE_GRANTS_PER_RESOURCE as u32)
         );
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("concurrent grant creation");
@@ -386,7 +386,7 @@ async fn concurrent_grant_creations_cannot_exceed_the_resource_limit() {
 async fn sub_microsecond_expiry_stays_idempotent() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_exp").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_exp");
         let owner = "prin_share_owner";
@@ -437,7 +437,7 @@ async fn sub_microsecond_expiry_stays_idempotent() {
         assert_eq!(audit_count(&store, &workspace, "grant.created").await?, 1);
         assert_eq!(audit_count(&store, &workspace, "grant.revoked").await?, 0);
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("sub-microsecond expiry idempotency");
@@ -447,7 +447,7 @@ async fn sub_microsecond_expiry_stays_idempotent() {
 async fn orphan_and_grantee_revoke_queries_use_indexes() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_plan").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_plan");
         let owner = "prin_share_owner";
@@ -506,7 +506,7 @@ async fn orphan_and_grantee_revoke_queries_use_indexes() {
             ));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("revocation query plans");

@@ -301,6 +301,10 @@ async fn sessions_list_orders_and_pages_through_opaque_cursors() {
         loop {
             let (status, page) = key_send(&router, "GET", &uri, &key, None).await;
             assert_eq!(status, StatusCode::OK, "{uri}: {page}");
+            assert!(
+                page.get("prev_page").is_some_and(Value::is_null),
+                "sessions list must emit prev_page: {page}"
+            );
             seen.extend(ids(&page));
             let Some(next) = page["next_page"].as_str() else {
                 assert!(page["next_page"].is_null(), "{page}");

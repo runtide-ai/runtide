@@ -48,6 +48,8 @@ mod worker_launch_admin;
 mod worker_launch_admission;
 #[path = "extended_resources/worker_launch_support.rs"]
 mod worker_launch_support;
+#[path = "extended_resources/worker_launch_sweep.rs"]
+mod worker_launch_sweep;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 

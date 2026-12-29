@@ -113,7 +113,7 @@ pub trait LauncherApi: Send + Sync + fmt::Debug {
         launch_request_id: &str,
         request: ReportRequest,
     ) -> Result<ReportResponse, ClientError>;
-    /// Issues or rotates a launch-bound worker credential.
+    /// Issues a launch-bound worker credential (revoke-then-issue).
     async fn issue_credential(
         &self,
         launch_request_id: &str,
@@ -303,8 +303,6 @@ impl LauncherApi for LauncherClient {
         validate_launch_id(launch_request_id)?;
         let body = CredentialRequestBody {
             lease_token: request.lease_token.expose_secret().to_owned(),
-            worker_id: request.worker_id,
-            rotate: Some(request.rotate),
         };
         let path = format!("/internal/launcher/launches/{launch_request_id}/credentials");
         let wire: CredentialResponseWire =

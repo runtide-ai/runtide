@@ -57,16 +57,19 @@ pub struct CronSchedule {
 impl CronSchedule {
     /// Parses and validates a 5-field POSIX cron expression and IANA timezone.
     pub fn parse(expression: &str, timezone: &str) -> Result<Self, String> {
-        let trimmed = expression.trim();
-        if trimmed.is_empty() || expression.chars().count() > 256 {
+        let trimmed = expression.trim_matches(|character: char| character.is_ascii_whitespace());
+        if trimmed.is_empty() || trimmed.chars().count() > 256 {
             return Err("schedule expression must be 1-256 characters".to_owned());
+        }
+        if !trimmed.is_ascii() {
+            return Err("schedule expression contains unsupported characters".to_owned());
         }
         if timezone.is_empty() || timezone.chars().count() > 255 {
             return Err("schedule timezone must be 1-255 characters".to_owned());
         }
         let tz = TimeZone::get(timezone)
             .map_err(|_| format!("schedule timezone {timezone:?} is not a valid IANA timezone"))?;
-        let fields: Vec<&str> = trimmed.split_whitespace().collect();
+        let fields: Vec<&str> = trimmed.split_ascii_whitespace().collect();
         if fields.len() != 5 {
             return Err(
                 "schedule expression must have exactly 5 fields (minute hour day-of-month month day-of-week)"
@@ -271,12 +274,13 @@ impl CronSchedule {
     }
 
     fn resolve_local(&self, civil: DateTime) -> Option<OffsetDateTime> {
-        let timestamp = civil
-            .to_zoned_datetime(self.timezone.clone())
-            .ok()?
-            .timestamp()
-            .as_second();
-        OffsetDateTime::from_unix_timestamp(timestamp).ok()
+        let zoned = civil.to_zoned_datetime(self.timezone.clone()).ok()?;
+        // Literal wall-clock matching: a civil time the zone never shows (DST gap) has no
+        // occurrence. A repeated civil time (DST fold) resolves to its first occurrence.
+        if zoned.datetime() != civil {
+            return None;
+        }
+        OffsetDateTime::from_unix_timestamp(zoned.timestamp().as_second()).ok()
     }
 }
 
@@ -303,6 +307,9 @@ fn parse_field(raw: &str, spec: &FieldSpec) -> Result<u64, String> {
             Some((base, step)) => {
                 if step.is_empty() || step.contains('/') {
                     return Err(format!("{} field has an invalid step", spec.label));
+                }
+                if !step.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(format!("{} field step must be an integer", spec.label));
                 }
                 let parsed = step
                     .parse::<u32>()
@@ -356,7 +363,9 @@ fn parse_value(raw: &str, spec: &FieldSpec) -> Result<u32, String> {
     if raw.is_empty() {
         return Err(format!("{} field has an empty value", spec.label));
     }
-    if let Ok(value) = raw.parse::<u32>() {
+    if raw.bytes().all(|byte| byte.is_ascii_digit())
+        && let Ok(value) = raw.parse::<u32>()
+    {
         if value < spec.min || value > spec.max {
             return Err(format!(
                 "{} field value {value} is out of range {}..{}",

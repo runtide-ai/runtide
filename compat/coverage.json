@@ -1,0 +1,83 @@
+{
+  "tier1": {
+    "typescript": {
+      "source": "typescript/smoke.mjs",
+      "resources": [
+        "environments",
+        "agents",
+        "files",
+        "memory_stores",
+        "skills",
+        "vaults",
+        "sessions",
+        "threads",
+        "session_resources"
+      ]
+    },
+    "python": {
+      "source": "python/smoke.py",
+      "resources": [
+        "environments",
+        "agents",
+        "files",
+        "memory_stores",
+        "skills",
+        "vaults",
+        "sessions"
+      ]
+    },
+    "go": {
+      "source": "go/main.go",
+      "resources": [
+        "environments",
+        "agents",
+        "files",
+        "memory_stores",
+        "skills",
+        "vaults",
+        "sessions"
+      ]
+    },
+    "java": {
+      "source": "java/src/main/java/Smoke.java",
+      "resources": [
+        "environments",
+        "agents",
+        "files",
+        "memory_stores",
+        "skills",
+        "vaults",
+        "sessions"
+      ]
+    }
+  },
+  "tier2": {
+    "csharp": {
+      "source": "csharp/Program.cs",
+      "resources": [
+        "environments",
+        "agents",
+        "files",
+        "sessions"
+      ]
+    },
+    "ruby": {
+      "source": "ruby/smoke.rb",
+      "resources": [
+        "environments",
+        "agents",
+        "files",
+        "sessions"
+      ]
+    },
+    "php": {
+      "source": "php/smoke.php",
+      "resources": [
+        "environments",
+        "agents",
+        "files",
+        "sessions"
+      ]
+    }
+  }
+}

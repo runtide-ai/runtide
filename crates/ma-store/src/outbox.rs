@@ -165,7 +165,7 @@ impl Store {
         .bind(worker_id)
         .bind(max_attempts)
         .bind(claim_lease_seconds)
-        .fetch_all(self.pool())
+        .fetch_all(&mut *self.acquire_primary_conn().await?)
         .await?;
         Ok(rows)
     }
@@ -189,7 +189,7 @@ impl Store {
         .bind(row.id)
         .bind(worker_id)
         .bind(row.attempts)
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *self.acquire_primary_conn().await?)
         .await?;
         Ok(updated.is_some())
     }
@@ -212,7 +212,7 @@ impl Store {
         }
         let ids: Vec<i64> = rows.iter().map(|row| row.id).collect();
         let attempts: Vec<i32> = rows.iter().map(|row| row.attempts).collect();
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.begin_primary_tx().await?;
         crate::outbox_lock::lock_event_outbox_rows_tx(
             &mut tx,
             crate::outbox_lock::OutboxRowsLock::Ids(&ids),
@@ -292,7 +292,7 @@ impl Store {
         .bind(worker_id)
         .bind(&message)
         .bind(retry_after_seconds)
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *self.acquire_primary_conn().await?)
         .await?;
         Ok(updated.is_some())
     }
@@ -348,7 +348,9 @@ impl Store {
         })
     }
 
-    /// Deletes up to `batch_limit` processed rows older than `retention_hours`.
+    /// Deletes up to `batch_limit` processed rows older than `retention_hours`
+    /// and permanently exhausted unprocessed rows whose backoff has also
+    /// outlived the retention window and whose final claim is no longer live.
     pub async fn cleanup_processed_event_outbox(
         &self,
         retention_hours: i64,
@@ -367,9 +369,20 @@ impl Store {
         let result = sqlx::query(
             "WITH expired AS ( \
                SELECT id FROM event_outbox \
-               WHERE processed_at IS NOT NULL \
+               WHERE ( \
+                 processed_at IS NOT NULL \
                  AND processed_at < now() - ($1::double precision * interval '1 hour') \
-               ORDER BY processed_at ASC, id ASC \
+               ) OR ( \
+                 processed_at IS NULL \
+                 AND attempts >= $3 \
+                 AND ( \
+                   claimed_by IS NULL \
+                   OR claimed_at IS NULL \
+                   OR claimed_at < now() - ($4::double precision * interval '1 second') \
+                 ) \
+                 AND available_at < now() - ($1::double precision * interval '1 hour') \
+               ) \
+               ORDER BY COALESCE(processed_at, available_at) ASC, id ASC \
                LIMIT $2 \
                FOR UPDATE SKIP LOCKED \
              ) \
@@ -379,7 +392,9 @@ impl Store {
         )
         .bind(retention_hours)
         .bind(batch_limit)
-        .execute(self.pool())
+        .bind(DEFAULT_OUTBOX_MAX_ATTEMPTS)
+        .bind(DEFAULT_OUTBOX_CLAIM_LEASE_SECONDS)
+        .execute(&mut *self.acquire_primary_conn().await?)
         .await?;
         Ok(result.rows_affected())
     }

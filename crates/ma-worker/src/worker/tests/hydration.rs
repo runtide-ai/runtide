@@ -2,12 +2,14 @@
 
 //! Session resource hydration failure branches.
 //!
-//! Hydration runs before the model sees the sandbox: a resource that can no longer be fetched has
-//! to fail the claim with a typed error and must never leave a half-written file or a partial
-//! skill tree behind.
+//! Hydration runs before the model sees the sandbox: a resource whose reference was detached
+//! (its attached file or memory store was deleted) is skipped without failing admission, while a
+//! resource whose content fetch or layout is invalid fails the claim with a typed error and never
+//! leaves a half-written file or a partial skill tree behind.
 
 use std::sync::Arc;
 
+use ma_api::resources::MAX_MEMORY_CONTENT_BYTES;
 use serde_json::{Value, json};
 
 use crate::client::WorkerError;
@@ -86,24 +88,53 @@ fn paths_containing(server: &MockServer, needle: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn file_resource_without_a_file_id_reports_the_deleted_file() {
-    let (_server, outcome, sandbox) = hydrate(
+async fn file_resource_without_a_file_id_is_skipped() {
+    let (server, outcome, sandbox) = hydrate(
         "missing-id",
         session(json!([{"type": "file", "mount_path": "/data/a.txt"}]), None),
         vec![],
     )
     .await;
-    let error = match outcome {
-        Err(error) => error,
-        Ok(end) => panic!("hydration must reject a file resource without an id, got {end}"),
-    };
-    assert!(
-        error.to_string().contains("may have been deleted"),
-        "{error}"
+    assert_eq!(
+        outcome.expect("detached file must not fail admission"),
+        "terminated"
     );
     assert!(
         !sandbox.workdir().join("data/a.txt").exists(),
         "no partial file may be created"
+    );
+    assert!(
+        paths_containing(&server, "/files/").is_empty(),
+        "a detached file reference must not fetch file content"
+    );
+}
+
+#[tokio::test]
+async fn memory_store_resource_without_a_store_id_is_skipped() {
+    let (server, outcome, sandbox) = hydrate(
+        "missing-store-id",
+        session(
+            json!([{
+                "type": "memory_store",
+                "mount_path": "/mnt/memory/notes",
+                "access": "read_write"
+            }]),
+            None,
+        ),
+        vec![],
+    )
+    .await;
+    assert_eq!(
+        outcome.expect("detached memory store must not fail admission"),
+        "terminated"
+    );
+    assert!(
+        !sandbox.workdir().join("mnt/memory/notes").exists(),
+        "no partial memory mount may be created"
+    );
+    assert!(
+        paths_containing(&server, "/memory_stores/").is_empty(),
+        "a detached memory store reference must not fetch memories"
     );
 }
 
@@ -429,6 +460,55 @@ async fn final_memory_sync_timeout_surfaces_as_a_memory_sync_error() {
         server.count("POST", "/v1/memory_stores/store_1/memories"),
         1
     );
+}
+
+#[tokio::test]
+async fn memory_store_full_page_larger_than_default_json_cap_hydrates() {
+    let content = "\u{1}".repeat(MAX_MEMORY_CONTENT_BYTES);
+    let data: Vec<Value> = (0..20)
+        .map(|index| {
+            json!({
+                "id": format!("mem_{index}"),
+                "path": format!("/notes/{index}.md"),
+                "content": content,
+            })
+        })
+        .collect();
+    let extra = vec![route(
+        "GET",
+        "/v1/memory_stores/store_1/memories",
+        vec![Reply::json(200, json!({"data": data, "next_page": null}))],
+    )];
+    let session = json!({
+        "id": SESSION_ID,
+        "resources": [{
+            "type": "memory_store",
+            "memory_store_id": "store_1",
+            "mount_path": "/mnt/memory/notes",
+            "access": "read_write",
+        }],
+    });
+    let (server, outcome, sandbox) = hydrate("memory-large-page", session, extra).await;
+    assert_eq!(
+        outcome.expect("a large legal memory page must hydrate"),
+        "terminated"
+    );
+    let requests = server.matching("GET", "/v1/memory_stores/store_1/memories");
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(
+        requests[0].query.contains("limit=20"),
+        "memory list page must stay within the read budget: {}",
+        requests[0].query
+    );
+    assert!(
+        requests[0].query.contains("view=full"),
+        "{}",
+        requests[0].query
+    );
+    let written = tokio::fs::read_to_string(sandbox.workdir().join("mnt/memory/notes/notes/0.md"))
+        .await
+        .expect("hydrated memory file");
+    assert_eq!(written, content);
 }
 
 #[tokio::test]

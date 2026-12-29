@@ -17,7 +17,7 @@ async fn workspace_limits_ttl_cache_hides_remote_writes_and_local_writes_invalid
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_limits_cache").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store_a = connect_migrated(&fresh_url).await?;
         let store_b = Store::connect_with_config(StoreConfig {
             workspace_limits_cache_ttl: Duration::ZERO,
@@ -183,7 +183,7 @@ async fn workspace_limits_ttl_cache_hides_remote_writes_and_local_writes_invalid
             return Err("session quota check must observe the raised limit".to_owned());
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("workspace limits cache");

@@ -100,7 +100,8 @@ impl LocalSandbox {
                 path.file_name()
                     .ok_or_else(|| format!("path is required: {raw}"))?,
             );
-            if tokio::fs::symlink_metadata(&target).await.is_ok() {
+            let existed = tokio::fs::symlink_metadata(&target).await.is_ok();
+            if existed {
                 let canonical = tokio::fs::canonicalize(&target)
                     .await
                     .map_err(|error| format!("{display}: {error}"))?;
@@ -116,7 +117,9 @@ impl LocalSandbox {
             write_bytes_no_follow(&target, bytes)
                 .await
                 .map_err(|error| format!("failed to write {display}: {error}"))?;
-            let _ = set_private_file(&target).await;
+            if !existed {
+                let _ = set_private_file(&target).await;
+            }
             Ok(display)
         }
     }
@@ -147,9 +150,13 @@ impl LocalSandbox {
                     .open_read_write(&parts, &display, &read_only)
                     .map_err(|error| error.to_string())?;
                 let mut bytes = Vec::new();
-                let mut limited = std::io::Read::take(&file, (max_bytes as u64).saturating_add(1));
-                std::io::Read::read_to_end(&mut limited, &mut bytes)
-                    .map_err(|error| format!("failed to read {display}: {error}"))?;
+                {
+                    let mut limited =
+                        std::io::Read::take(&file, (max_bytes as u64).saturating_add(1));
+                    std::io::Read::read_to_end(&mut limited, &mut bytes)
+                        .map_err(|error| format!("failed to read {display}: {error}"))?;
+                }
+                drop(file);
                 if bytes.len() > max_bytes {
                     return Ok(EditOutcome::TooLarge(display));
                 }
@@ -173,7 +180,7 @@ impl LocalSandbox {
                     content.replacen(&old_string, &new_string, 1)
                 };
                 secure
-                    .replace_contents(file, updated.as_bytes(), &display)
+                    .replace_contents(&parts, &display, updated.as_bytes(), &read_only)
                     .map_err(|error| error.to_string())?;
                 Ok(EditOutcome::Edited(display))
             })
@@ -223,7 +230,6 @@ impl LocalSandbox {
             write_bytes_no_follow(&canonical, updated.as_bytes())
                 .await
                 .map_err(|error| format!("failed to write {display}: {error}"))?;
-            let _ = set_private_file(&canonical).await;
             Ok(EditOutcome::Edited(display))
         }
     }

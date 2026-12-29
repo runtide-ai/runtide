@@ -40,9 +40,34 @@ fn mount_path_validation_rejects_non_absolute_and_bad_segments() {
         "/workspace/repo.",
         "/workspace/repo\0x",
         "/a/...",
+        "/workspace",
+        "/skills/repo",
+        "/SKILLS/repo",
+        "/.tmp/work",
+        "/workspace/.TMP/work",
     ] {
         assert!(validate_mount_path(invalid).is_err(), "{invalid}");
     }
+}
+
+#[test]
+fn mount_paths_overlap_uses_worker_canonical_keys() {
+    for (left, right) in [
+        ("/data", "/workspace/data"),
+        ("/workspace/data", "/data"),
+        ("/Data", "/data"),
+        ("/workspace/A/B", "/a/b"),
+        ("/workspace/repo", "/workspace/repo/sub"),
+    ] {
+        assert!(
+            mount_paths_overlap(left, right),
+            "{left} and {right} must overlap"
+        );
+    }
+    assert!(!mount_paths_overlap("/workspace-one", "/workspace-two"));
+    assert!(!mount_paths_overlap("/a", "/b"));
+    assert_eq!(canonical_mount_key("/workspace/Data"), "data");
+    assert_eq!(canonical_mount_key("/Workspace/Data"), "workspace/data");
 }
 
 #[test]

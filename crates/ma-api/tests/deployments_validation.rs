@@ -9,7 +9,54 @@ use ma_api::resources::{
     MAX_DEPLOYMENT_VAULT_IDS, UpdateDeploymentRequest, parse_deployment_agent,
     run_error_auto_pauses, run_error_json,
 };
+use ma_api::schedule::CronSchedule;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
+
+fn utc(value: &str) -> OffsetDateTime {
+    OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).expect("timestamp")
+}
+
+#[test]
+fn cron_expression_rejects_signed_non_ascii_and_bom_inputs() {
+    for bad in [
+        "0 9 * * +1",
+        "0 9 * * 1/+2",
+        "0 9 * * 1\u{85}",
+        "\u{feff}0 9 * * *",
+    ] {
+        assert!(CronSchedule::parse(bad, "UTC").is_err(), "{bad:?}");
+    }
+    let padded = CronSchedule::parse(" 0 9 * * * ", "UTC").expect("padded schedule");
+    assert_eq!(padded.expression(), "0 9 * * *");
+    let long_padded = format!("0 9 * * *{}", " ".repeat(250));
+    assert!(CronSchedule::parse(&long_padded, "UTC").is_ok());
+}
+
+#[test]
+fn cron_literal_wall_clock_skips_dst_gap_and_uses_first_fold_occurrence() {
+    let gap = CronSchedule::parse("0 2 * * *", "America/New_York").expect("gap schedule");
+    let runs = gap.next_runs(utc("2026-03-07T12:00:00Z"), 2);
+    assert_eq!(
+        runs.iter()
+            .map(|run| ma_api::format_timestamp(*run))
+            .collect::<Vec<_>>(),
+        vec!["2026-03-09T06:00:00.000Z", "2026-03-10T06:00:00.000Z"]
+    );
+
+    let fold = CronSchedule::parse("0 * * * *", "America/New_York").expect("fold schedule");
+    let runs = fold.next_runs(utc("2026-11-01T04:30:00Z"), 3);
+    assert_eq!(
+        runs.iter()
+            .map(|run| ma_api::format_timestamp(*run))
+            .collect::<Vec<_>>(),
+        vec![
+            "2026-11-01T05:00:00.000Z",
+            "2026-11-01T07:00:00.000Z",
+            "2026-11-01T08:00:00.000Z",
+        ]
+    );
+}
 
 fn create_body() -> Value {
     json!({
@@ -235,6 +282,7 @@ fn update_validation_covers_present_nullable_and_optional_fields() {
 fn run_error_classification_and_shape() {
     assert!(!run_error_auto_pauses("session_rate_limited_error"));
     assert!(!run_error_auto_pauses("session_creation_rejected_error"));
+    assert!(!run_error_auto_pauses("session_creation_transient_error"));
     assert!(run_error_auto_pauses("agent_archived_error"));
     assert!(run_error_auto_pauses("unknown_error"));
     assert_eq!(

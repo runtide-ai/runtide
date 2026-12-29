@@ -43,7 +43,7 @@ impl Store {
              FROM runtide_authenticate_api_key($1) AS a",
         )
         .bind(hash)
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *self.acquire_primary_conn().await?)
         .await?;
         let Some(row) = row else {
             return Ok(None);

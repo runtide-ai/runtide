@@ -17,6 +17,10 @@ use crate::Store;
 use crate::pagination::push_created_at_bounds;
 use crate::work::SessionFence;
 
+/// Row cap per event INSERT statement; keeps bind parameters well below
+/// PostgreSQL's 65 535 extended-protocol parameter limit.
+const EVENT_INSERT_CHUNK_ROWS: usize = 500;
+
 impl Store {
     pub(crate) async fn load_existing_events(
         tx: &mut Transaction<'_, Postgres>,
@@ -180,14 +184,14 @@ impl Store {
                 belongs_to_primary,
             );
         }
-        let mut results: Vec<SessionEventRow> = Vec::new();
-        if !pending.is_empty() {
+        let mut results: Vec<SessionEventRow> = Vec::with_capacity(pending.len());
+        for chunk in pending.chunks(EVENT_INSERT_CHUNK_ROWS) {
             let mut builder = QueryBuilder::<Postgres>::new(
                 "WITH inserted AS (INSERT INTO session_events \
                  (workspace_id, session_id, seq, id, thread_id, type, data, primary_visible) ",
             );
             builder.push_values(
-                pending.iter(),
+                chunk.iter(),
                 |mut row, (seq, event, thread_id, primary_visible)| {
                     row.push_bind(workspace_id)
                         .push_bind(session_id)
@@ -207,15 +211,17 @@ impl Store {
                  SELECT workspace_id, session_id, seq, id, thread_id, event_type, \
                  data, primary_visible, created_at FROM inserted ORDER BY seq ASC"
             ));
-            results = builder
-                .build_query_as::<SessionEventRow>()
-                .fetch_all(&mut **tx)
-                .await?;
-            if results.len() != pending.len() {
-                return Err(StoreError::Database(sqlx::Error::Protocol(
-                    "session event batch returned an unexpected row count".to_owned(),
-                )));
-            }
+            results.extend(
+                builder
+                    .build_query_as::<SessionEventRow>()
+                    .fetch_all(&mut **tx)
+                    .await?,
+            );
+        }
+        if results.len() != pending.len() {
+            return Err(StoreError::Database(sqlx::Error::Protocol(
+                "session event batch returned an unexpected row count".to_owned(),
+            )));
         }
         Ok((results, new_count, new_actionable))
     }
@@ -249,14 +255,17 @@ impl Store {
     ) -> Vec<SessionEventRow> {
         let mut new_iter = new_rows.into_iter().peekable();
         let mut ordered = Vec::with_capacity(events.len());
+        let mut row_indices: HashMap<&str, usize> = HashMap::with_capacity(events.len());
         for event in events {
             if let Some(row) = existing.remove(&event.id) {
+                row_indices.insert(event.id.as_str(), ordered.len());
                 ordered.push(row);
             } else if new_iter.peek().is_some_and(|row| row.id == event.id) {
                 if let Some(row) = new_iter.next() {
+                    row_indices.insert(event.id.as_str(), ordered.len());
                     ordered.push(row);
                 }
-            } else if let Some(index) = ordered.iter().position(|row| row.id == event.id) {
+            } else if let Some(&index) = row_indices.get(event.id.as_str()) {
                 let row = ordered[index].clone();
                 ordered.push(row);
             }

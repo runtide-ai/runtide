@@ -102,10 +102,14 @@ fn parse_components(relative: &str, raw: &str) -> Result<(Vec<String>, String), 
 /// root. Returns `None` when the command contains no such token.
 ///
 /// A token starts at the beginning of the command or after whitespace, a quote, `=`, `:`, `(`,
-/// `` ` ``, or a common shell separator, and ends at the end of the command or before `/`,
-/// whitespace, a quote, or a common shell separator. `/workspaces` and `/workspace2` are left
-/// untouched. When the root path contains characters that are not safe to insert into an unquoted
-/// shell word, rewriting fails instead of quoting a possibly hostile path.
+/// `{`, `[`, `,`, `` ` ``, a common shell separator, or an operator inside a `${name...}` parameter
+/// expansion, and ends at the end of the command or before `/`, whitespace, a quote, `,`, `:`, `=`,
+/// `(`, `)`, `}` or `]`, or a common shell separator. That accepts parameter expansions and
+/// array subscripts such as `${VAR:-/workspace}`, `${VAR#/workspace}`, and `arr[/workspace]`.
+/// `/workspaces` and `/workspace2` are left untouched. A `/workspace` embedded after a mid-word
+/// character is deliberately left untouched, including after `}` in `${VAR}/workspace` and after
+/// a `#` outside `${...}`. When the root path contains characters that are not safe to insert
+/// into an unquoted shell word, rewriting fails instead of quoting a possibly hostile path.
 pub(crate) fn rewrite_workspace_paths(
     command: &str,
     root: &Path,
@@ -180,6 +184,27 @@ fn boundary_before(bytes: &[u8], index: usize) -> bool {
                 | b'['
                 | b','
         )
+        || parameter_expansion_operator(bytes, index)
+}
+
+/// Returns true when the character before `/workspace` at `index` belongs to the operator
+/// sequence of a `${name...}` parameter expansion (`${VAR:-/workspace}`, `${VAR#/workspace}`,
+/// `${VAR%%/workspace}`), so the following `/workspace` starts a complete token while a mid-word
+/// operator such as `https://host/#/workspace` does not.
+fn parameter_expansion_operator(bytes: &[u8], index: usize) -> bool {
+    const OPERATORS: &[u8] = b":-+=?#%";
+    if index == 0 || !OPERATORS.contains(&bytes[index - 1]) {
+        return false;
+    }
+    let mut cursor = index - 1;
+    while cursor > 0 && OPERATORS.contains(&bytes[cursor - 1]) {
+        cursor -= 1;
+    }
+    let name_end = cursor;
+    while cursor > 0 && (bytes[cursor - 1].is_ascii_alphanumeric() || bytes[cursor - 1] == b'_') {
+        cursor -= 1;
+    }
+    cursor >= 2 && cursor < name_end && bytes[cursor - 1] == b'{' && bytes[cursor - 2] == b'$'
 }
 
 fn boundary_after(bytes: &[u8], index: usize) -> bool {
@@ -203,5 +228,7 @@ fn boundary_after(bytes: &[u8], index: usize) -> bool {
                 | b','
                 | b':'
                 | b'='
+                | b'}'
+                | b']'
         )
 }

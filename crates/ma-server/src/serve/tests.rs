@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use ma_domain::authorization::IsolationProfile;
 use ma_harness::registry::HarnessRegistry;
-use ma_server::isolation::{IsolationGuard, IsolationGuardState};
+use ma_runtime::isolation::{IsolationGuard, IsolationGuardState};
 use ma_server::serve_runtime::isolation::{
     initialize_marker, reconcile_startup_with, run_heartbeat_loop,
 };

@@ -5,6 +5,39 @@
 //! `MA_DATABASE_URL`; each test runs against a fresh temporary database.
 
 use super::*;
+use std::time::Instant;
+
+/// Regression gate for the work-claim hot path: 25 consecutive polls on an isolated
+/// database must stay within a seconds-level budget. Full-scale contention benchmarks stay in
+/// `scripts/performance-benchmark.py`.
+#[tokio::test]
+async fn hotpath_microbench_work_claim_within_seconds_budget() {
+    with_temp_database("runtide_work_claim_microbench", |url| async move {
+        let store = connect_migrated(&url).await?;
+        let seeded = seed_workspace(&store).await?;
+        for _ in 0..25 {
+            create_session(&store, &seeded, &["user.message"]).await?;
+        }
+        let started = Instant::now();
+        for index in 0..25 {
+            let worker = format!("claim-bench-{index}");
+            let claimed = store
+                .poll_environment_work(&seeded.workspace_id, &seeded.env_id, Some(&worker), 1_000)
+                .await?;
+            ensure!(
+                claimed.is_some(),
+                "expected a queued work row for claim {index}"
+            );
+        }
+        let elapsed = started.elapsed();
+        ensure!(
+            elapsed <= Duration::from_secs(5),
+            "work-claim microbenchmark exceeded 5s budget: {elapsed:?}"
+        );
+        Ok(())
+    })
+    .await;
+}
 
 #[tokio::test]
 async fn heartbeat_stop_ack_outcomes_and_environment_guards_are_preserved() {

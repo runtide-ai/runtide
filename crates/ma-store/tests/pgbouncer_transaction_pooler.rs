@@ -45,7 +45,7 @@ async fn transaction_pooler_never_calls_session_scoped_set_config_and_enforces_r
     let role_name = unique("runtide_txpool_app");
     let role_password = "txpool-test-password";
 
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         // Apply migrations as owner first.
         let owner_store = Store::connect(&fresh_url)
             .await
@@ -167,13 +167,20 @@ async fn transaction_pooler_never_calls_session_scoped_set_config_and_enforces_r
 
         // Idempotency lock + store + load on lock_pool must succeed under RLS.
         let mut lock_tx = pooler_store
-            .lock_idempotency(&ws_a.id, "idem-tx-pooler", "POST", "/v1/agents")
+            .lock_idempotency(
+                &ws_a.id,
+                "principal:tx-pooler",
+                "idem-tx-pooler",
+                "POST",
+                "/v1/agents",
+            )
             .await
             .map_err(|error| format!("lock_idempotency: {error}"))?;
         pooler_store
             .store_idempotency(
                 &mut lock_tx,
                 &ws_a.id,
+                "principal:tx-pooler",
                 "idem-tx-pooler",
                 "POST",
                 "/v1/agents",
@@ -267,7 +274,7 @@ async fn transaction_pooler_never_calls_session_scoped_set_config_and_enforces_r
         bg_store.lock_pool().close().await;
         drop(setup);
         Ok(())
-    }
+    })
     .await;
 
     drop_temp_database(&admin, &db_name).await;

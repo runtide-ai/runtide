@@ -121,7 +121,7 @@ impl Store {
             .ok_or_else(|| StoreError::Invalid("lease ttl is out of range".to_owned()))?;
         let mut tx = match workspace_id {
             Some(ws) => self.begin_scoped_tx(ws).await?,
-            None => self.pool().begin().await?,
+            None => self.begin_primary_tx().await?,
         };
         let candidate_workspaces: Vec<String> = match workspace_id {
             Some(ws) => vec![ws.to_owned()],

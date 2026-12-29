@@ -24,6 +24,7 @@ fn catalog_cache_evicts_oldest_entry_at_capacity() {
             &format!("provider-{index}"),
             model(&format!("model-{index}")),
             None,
+            None,
             base + Duration::from_secs(index),
         );
     }
@@ -35,9 +36,15 @@ fn catalog_cache_evicts_oldest_entry_at_capacity() {
 fn catalog_cache_touch_refreshes_entry_and_clears_unsupported_marker() {
     let mut cache = CatalogCache::new();
     let now = Instant::now();
-    cache.insert("provider", model("model"), Some("etag".to_owned()), now);
+    cache.insert(
+        "provider",
+        model("model"),
+        Some("etag".to_owned()),
+        None,
+        now,
+    );
     cache.mark_unsupported("provider", now);
-    cache.touch("provider", now + Duration::from_secs(200));
+    cache.touch("provider", None, None, now + Duration::from_secs(200));
     assert!(
         cache
             .get("provider", now + Duration::from_secs(400))

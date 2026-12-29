@@ -1,26 +1,37 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# Safely prune expired backup sets, PITR base backups, and restore-drill
-# evidence under a backup root. Retention keeps the newest N entries of each
-# kind and any entry newer than --keep-days. Only recognized entry names are
-# considered, symlinks and paths outside the root are refused, and every
-# removed byte is reported.
+# Safely prune expired backup sets, PITR base backups, restore-drill evidence,
+# and archived WAL segments under a backup root. Retention keeps the newest N
+# entries of each kind and any entry newer than --keep-days. WAL uses its own
+# age window and never removes segments needed by a retained base backup
+# (derived from the base backup manifest start WAL/LSN, falling back to the
+# retained base-backup timestamps). Only recognized entry names are considered,
+# symlinks and paths outside the root are refused, and every removed byte is
+# reported.
 #
 # Usage:
-#   scripts/backup-prune.sh [--root DIR]
+#   scripts/backup-prune.sh [--root DIR] [--wal-dir DIR]
 #       [--keep-sets N] [--keep-basebackups N] [--keep-evidence N]
-#       [--keep-days N] [--metrics-dir DIR] [--dry-run]
+#       [--keep-days N] [--keep-wal-days N] [--metrics-dir DIR] [--dry-run]
 #
 # Environment:
 #   MA_BACKUP_ROOT             Backup root when --root is not supplied
 #                              (default: /backups).
+#   MA_BACKUP_WAL_DIR          Archived WAL directory when --wal-dir is not
+#                              supplied (default: ROOT/wal-archive when that
+#                              directory exists).
 #   MA_BACKUP_KEEP_SETS        Newest backup sets to keep (default: 14).
 #   MA_BACKUP_KEEP_BASEBACKUPS Newest base backups to keep (default: 7).
 #   MA_BACKUP_KEEP_EVIDENCE    Newest drill evidence files to keep
 #                              (default: 30).
 #   MA_BACKUP_KEEP_DAYS        Keep entries newer than this many days
 #                              (default: 30; 0 disables age retention).
+#   MA_BACKUP_KEEP_WAL_DAYS    Keep archived WAL newer than this many days
+#                              (default: --keep-days; 0 disables WAL age
+#                              pruning). While retaining base backups it
+#                              must be >= keep-days (or 0) and cannot be
+#                              finite when keep-days=0.
 #   MA_BACKUP_METRICS_DIR      Optional Prometheus textfile metrics directory
 #                              when --metrics-dir is not supplied.
 #
@@ -33,6 +44,9 @@
 #   sets|basebackups/.*.tmp.*, root/.*.tmp.*, root/.*.verify.*,
 #   root/runtide-*.dump*.tmp.*              stale staging older than 24h
 #   evidence/(restore-drill|pitr-restore-drill)-YYYYMMDDTHHMMSSZ.json
+#   WAL directory (--wal-dir / MA_BACKUP_WAL_DIR, or ROOT/wal-archive;
+#   root-level WAL files are also recognized) matching WAL segments,
+#   `.partial`, `.history`, `.backup`, and offsite `.enc` names
 #
 # --dry-run prints would_remove entries and reports would-remove bytes without
 # deleting anything. Unrecognized names are left untouched.
@@ -45,14 +59,16 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$script_dir/backup-lib.sh"
 
 usage() {
-  sed -n '2,39p' "$0"
+  awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
 }
 
 root="${MA_BACKUP_ROOT:-/backups}"
+wal_dir="${MA_BACKUP_WAL_DIR:-}"
 keep_sets="${MA_BACKUP_KEEP_SETS:-14}"
 keep_basebackups="${MA_BACKUP_KEEP_BASEBACKUPS:-7}"
 keep_evidence="${MA_BACKUP_KEEP_EVIDENCE:-30}"
 keep_days="${MA_BACKUP_KEEP_DAYS:-30}"
+keep_wal_days="${MA_BACKUP_KEEP_WAL_DAYS:-}"
 metrics_dir="${MA_BACKUP_METRICS_DIR:-}"
 dry_run=false
 while [ "$#" -gt 0 ]; do
@@ -60,6 +76,11 @@ while [ "$#" -gt 0 ]; do
     --root)
       [ "$#" -ge 2 ] || { echo "--root requires a value" >&2; exit 2; }
       root="$2"
+      shift 2
+      ;;
+    --wal-dir)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "--wal-dir requires a value" >&2; exit 2; }
+      wal_dir="$2"
       shift 2
       ;;
     --keep-sets)
@@ -80,6 +101,11 @@ while [ "$#" -gt 0 ]; do
     --keep-days)
       [ "$#" -ge 2 ] || { echo "--keep-days requires a value" >&2; exit 2; }
       keep_days="$2"
+      shift 2
+      ;;
+    --keep-wal-days)
+      [ "$#" -ge 2 ] || { echo "--keep-wal-days requires a value" >&2; exit 2; }
+      keep_wal_days="$2"
       shift 2
       ;;
     --metrics-dir)
@@ -106,7 +132,11 @@ if [ -z "$root" ]; then
   echo "--root is required" >&2
   exit 2
 fi
-for value in "$keep_sets" "$keep_basebackups" "$keep_evidence" "$keep_days"; do
+if [ -z "$keep_wal_days" ]; then
+  keep_wal_days="$keep_days"
+fi
+for value in "$keep_sets" "$keep_basebackups" "$keep_evidence" \
+  "$keep_days" "$keep_wal_days"; do
   if [[ ! "$value" =~ ^[0-9]+$ ]]; then
     echo "retention values must be non-negative integers" >&2
     exit 2
@@ -117,6 +147,14 @@ if [ "$keep_days" -eq 0 ]; then
     [ "$keep_evidence" -eq 0 ]; then
     echo "refusing retention policy with keep-days=0 and a zero keep count; set a positive keep count or --keep-days" >&2
     exit 2
+  fi
+fi
+if [ "$keep_wal_days" -gt 0 ]; then
+  if [ "$keep_basebackups" -gt 0 ] || [ "$keep_days" -gt 0 ]; then
+    if [ "$keep_days" -eq 0 ] || [ "$keep_wal_days" -lt "$keep_days" ]; then
+      echo "refusing retention policy where --keep-wal-days ($keep_wal_days) cannot cover retained base backups (--keep-days=$keep_days); set --keep-wal-days >= --keep-days or 0" >&2
+      exit 2
+    fi
   fi
 fi
 if [ ! -d "$root" ]; then
@@ -138,20 +176,33 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if ! python3 - "$root" "$keep_sets" "$keep_basebackups" "$keep_evidence" \
-  "$keep_days" "$dry_run" "$summary_file" <<'PY'
+if ! python3 - "$root" "$wal_dir" "$keep_sets" "$keep_basebackups" \
+  "$keep_evidence" "$keep_days" "$keep_wal_days" "$dry_run" \
+  "$summary_file" <<'PY'
 import datetime
+import json
 import os
 import re
 import shutil
 import sys
 import time
 
-root_arg, keep_sets_raw, keep_base_raw, keep_evidence_raw, keep_days_raw, dry_raw, summary_path = sys.argv[1:8]
+(
+    root_arg,
+    wal_dir_arg,
+    keep_sets_raw,
+    keep_base_raw,
+    keep_evidence_raw,
+    keep_days_raw,
+    keep_wal_days_raw,
+    dry_raw,
+    summary_path,
+) = sys.argv[1:10]
 keep_sets = int(keep_sets_raw)
 keep_base = int(keep_base_raw)
 keep_evidence = int(keep_evidence_raw)
 keep_days = int(keep_days_raw)
+keep_wal_days = int(keep_wal_days_raw)
 dry_run = dry_raw.lower() == "true"
 
 root_abs = os.path.abspath(root_arg)
@@ -189,6 +240,8 @@ kind_specs = [
 
 now = time.time()
 cutoff = now - keep_days * 86400 if keep_days > 0 else None
+wal_cutoff = now - keep_wal_days * 86400 if keep_wal_days > 0 else None
+WAL_SEGMENT_BYTES = 16 * 1024 * 1024
 
 
 def parse_stamp(stamp):
@@ -202,6 +255,47 @@ def inside_root(path):
         return os.path.commonpath([root_real, real]) == root_real and real != root_real
     except ValueError:
         return False
+
+
+def wal_segment_number(name):
+    base = name[:-4] if name.endswith(".enc") else name
+    base = base[:-8] if base.endswith(".partial") else base
+    match = re.fullmatch(
+        r"([0-9A-F]{24})(?:\.[0-9A-F]{8}\.backup)?", base
+    )
+    if not match:
+        return None
+    return int(match.group(1)[8:], 16)
+
+
+def lsn_to_segment(lsn):
+    if not isinstance(lsn, str) or "/" not in lsn:
+        return None
+    high, low = lsn.split("/", 1)
+    try:
+        value = (int(high, 16) << 32) | int(low, 16)
+    except ValueError:
+        return None
+    return value // WAL_SEGMENT_BYTES
+
+
+def basebackup_manifest_start_segment(path):
+    manifest_path = os.path.join(path, "backup_manifest")
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    ranges = manifest.get("WAL-Ranges") if isinstance(manifest, dict) else None
+    starts = []
+    if isinstance(ranges, list):
+        for entry in ranges:
+            if not isinstance(entry, dict):
+                continue
+            segment = lsn_to_segment(entry.get("Start-LSN"))
+            if segment is not None:
+                starts.append(segment)
+    return min(starts) if starts else None
 
 
 def entry_size(path):
@@ -231,9 +325,11 @@ total_retained_entries = 0
 print(f"prune_root={root_real}")
 print(
     f"keep_sets={keep_sets} keep_basebackups={keep_base} "
-    f"keep_evidence={keep_evidence} keep_days={keep_days} dry_run={str(dry_run).lower()}"
+    f"keep_evidence={keep_evidence} keep_days={keep_days} "
+    f"keep_wal_days={keep_wal_days} dry_run={str(dry_run).lower()}"
 )
 
+retained_basebackups = []
 for kind, subdir, keep_count, expected_kind, pattern in kind_specs:
     category_arg = os.path.join(root_abs, subdir)
     if os.path.islink(category_arg):
@@ -373,6 +469,14 @@ for kind, subdir, keep_count, expected_kind, pattern in kind_specs:
                 print(f"failed to prune {path}: {exc}", file=sys.stderr)
                 sys.exit(1)
         removed_bytes += size
+    if kind == "basebackups":
+        created_by_name = {
+            name: created for created, name, _path, _kind, _companion in candidates
+        }
+        for name, path, _entry_kind, _companion in retained:
+            created = created_by_name.get(name)
+            if created is not None:
+                retained_basebackups.append((created, name, path))
     removed_count = len(remove) + len(stale_staging)
     print(
         f"kind={kind} retained={len(retained)} removed={removed_count} "
@@ -382,11 +486,11 @@ for kind, subdir, keep_count, expected_kind, pattern in kind_specs:
     total_removed_entries += removed_count
     total_removed_bytes += removed_bytes
 
-# Offsite WAL segments are published directly under the offsite root (with an
-# optional .enc suffix). They have no embedded timestamp, so retention is
-# mtime-based via --keep-days; a zero keep-days leaves them untouched.
-wal_retained = []
-wal_remove = []
+# WAL segments have no embedded timestamp, so age retention is mtime-based.
+# Root-level WAL files (offsite layout) and the explicit/default WAL directory
+# are both recognized; segments needed by retained base backups are protected.
+wal_entries = []
+wal_dir_display = None
 root_staging = []
 dump_candidates = []
 for name in os.listdir(root_real):
@@ -462,30 +566,116 @@ for name in os.listdir(root_real):
         mtime = os.path.getmtime(path)
     except OSError:
         continue
-    if cutoff is not None and mtime < cutoff:
-        wal_remove.append((mtime, name, path))
-    else:
-        wal_retained.append((mtime, name, path))
-wal_removed_bytes = 0
-wal_retained_bytes = sum(entry_size(path) for _m, _n, path in wal_retained)
-for _mtime, name, path in wal_remove:
-    size = entry_size(path)
-    action = "would_remove" if dry_run else "remove"
-    print(f"kind=wal action={action} entry={name} bytes={size}")
-    if not dry_run:
-        try:
-            os.unlink(path)
-        except OSError as exc:
-            print(f"failed to prune {path}: {exc}", file=sys.stderr)
-            sys.exit(1)
-    wal_removed_bytes += size
-print(
-    f"kind=wal retained={len(wal_retained)} removed={len(wal_remove)} "
-    f"retained_bytes={wal_retained_bytes} removed_bytes={wal_removed_bytes}"
-)
-total_retained_entries += len(wal_retained)
-total_removed_entries += len(wal_remove)
-total_removed_bytes += wal_removed_bytes
+    wal_entries.append((mtime, name, path))
+
+wal_dir_candidate = wal_dir_arg
+if not wal_dir_candidate:
+    default_wal_dir = os.path.join(root_real, "wal-archive")
+    if os.path.lexists(default_wal_dir):
+        wal_dir_candidate = default_wal_dir
+if wal_dir_candidate:
+    if os.path.islink(wal_dir_candidate):
+        print(
+            f"refusing symlinked WAL directory: {wal_dir_candidate}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not os.path.exists(wal_dir_candidate):
+        print(f"WAL directory not found: {wal_dir_candidate}", file=sys.stderr)
+        sys.exit(1)
+    if not os.path.isdir(wal_dir_candidate):
+        print(
+            f"WAL path is not a directory: {wal_dir_candidate}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    wal_dir_real = os.path.realpath(wal_dir_candidate)
+    if wal_dir_real != root_real and not inside_root(wal_dir_real):
+        print(
+            f"refusing WAL directory outside backup root: {wal_dir_candidate}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    wal_dir_display = wal_dir_real
+    if wal_dir_real != root_real:
+        for name in sorted(os.listdir(wal_dir_real)):
+            if not wal_pattern.fullmatch(name):
+                continue
+            path = os.path.join(wal_dir_real, name)
+            if os.path.islink(path):
+                print(f"refusing symlinked WAL entry: {path}", file=sys.stderr)
+                sys.exit(1)
+            if not os.path.isfile(path) or not inside_root(path):
+                continue
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            wal_entries.append((mtime, name, path))
+print(f"wal_dir={wal_dir_display or 'none'}")
+
+wal_retained = []
+wal_remove = []
+if not wal_entries and wal_dir_display is None:
+    print(
+        'kind=wal status=no_wal_at_root '
+        'hint="set --wal-dir or MA_BACKUP_WAL_DIR"'
+    )
+else:
+    oldest_retained_basebackup = (
+        min(created for created, _name, _path in retained_basebackups)
+        if retained_basebackups
+        else None
+    )
+    basebackup_segments = [
+        segment
+        for segment in (
+            basebackup_manifest_start_segment(path)
+            for _created, _name, path in retained_basebackups
+        )
+        if segment is not None
+    ]
+    wal_floor_segment = min(basebackup_segments) if basebackup_segments else None
+    wal_entries.sort(key=lambda item: (item[1], item[2]))
+    for mtime, name, path in wal_entries:
+        protected = False
+        if (
+            oldest_retained_basebackup is not None
+            and mtime >= oldest_retained_basebackup
+        ):
+            protected = True
+        if not protected and wal_floor_segment is not None:
+            segment = wal_segment_number(name)
+            if segment is not None and segment >= wal_floor_segment:
+                protected = True
+        if (
+            not protected
+            and wal_cutoff is not None
+            and mtime < wal_cutoff
+        ):
+            wal_remove.append((mtime, name, path))
+        else:
+            wal_retained.append((mtime, name, path))
+    wal_removed_bytes = 0
+    wal_retained_bytes = sum(entry_size(path) for _m, _n, path in wal_retained)
+    for _mtime, name, path in wal_remove:
+        size = entry_size(path)
+        action = "would_remove" if dry_run else "remove"
+        print(f"kind=wal action={action} entry={name} bytes={size}")
+        if not dry_run:
+            try:
+                os.unlink(path)
+            except OSError as exc:
+                print(f"failed to prune {path}: {exc}", file=sys.stderr)
+                sys.exit(1)
+        wal_removed_bytes += size
+    print(
+        f"kind=wal retained={len(wal_retained)} removed={len(wal_remove)} "
+        f"retained_bytes={wal_retained_bytes} removed_bytes={wal_removed_bytes}"
+    )
+    total_retained_entries += len(wal_retained)
+    total_removed_entries += len(wal_remove)
+    total_removed_bytes += wal_removed_bytes
 
 dump_candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
 dump_retained = []

@@ -132,7 +132,7 @@ async fn admin_limits_rate_limit_quota_prices_and_metrics() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_ops_http").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let router = router_for(&store);
         let (ws_a, key_a) = bootstrap_workspace(&store, true).await?;
@@ -189,29 +189,17 @@ async fn admin_limits_rate_limit_quota_prices_and_metrics() {
         {
             return Err(format!("unexpected limits update: {status} {limits}"));
         }
-        for _ in 0..2 {
-            let (status, body) = send(
-                &router,
-                "GET",
-                "/v1/runtide/admin/limits",
-                Auth::ApiKey(&key_a),
-                None,
-                &[],
-            )
-            .await;
-            if status != StatusCode::OK {
-                return Err(format!("request should be allowed: {status} {body}"));
+        for (path, allowed) in [("/v1/runtide/admin/limits", 3), ("/v1/files", 2)] {
+            for _ in 0..allowed {
+                let (status, body) =
+                    send(&router, "GET", path, Auth::ApiKey(&key_a), None, &[]).await;
+                if status != StatusCode::OK {
+                    return Err(format!("{path} should be allowed: {status} {body}"));
+                }
             }
         }
-        let (status, headers, body) = send_with_headers(
-            &router,
-            "GET",
-            "/v1/runtide/admin/limits",
-            Auth::ApiKey(&key_a),
-            None,
-            &[],
-        )
-        .await;
+        let (status, headers, body) =
+            send_with_headers(&router, "GET", "/v1/files", Auth::ApiKey(&key_a), None, &[]).await;
         if status != StatusCode::TOO_MANY_REQUESTS
             || body["error"]["type"] != "rate_limit_error"
             || headers.get("retry-after").is_none()
@@ -227,6 +215,18 @@ async fn admin_limits_rate_limit_quota_prices_and_metrics() {
             .map_err(|error| error.to_string())?;
         if !(1..=60).contains(&retry_after) {
             return Err(format!("unexpected Retry-After {retry_after}"));
+        }
+        let (status, body) = send(
+            &router,
+            "GET",
+            "/v1/runtide/admin/limits",
+            Auth::ApiKey(&key_a),
+            None,
+            &[],
+        )
+        .await;
+        if status != StatusCode::OK {
+            return Err(format!("admin limits blocked: {status} {body}"));
         }
 
         // Workspace B is unaffected by workspace A's limits.
@@ -543,7 +543,7 @@ async fn admin_limits_rate_limit_quota_prices_and_metrics() {
             }
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("admin limits/rate/quota/prices/metrics");
@@ -554,7 +554,7 @@ async fn harness_usage_ledger_cost_report_and_budget_enforcement() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_ops_usage").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let router = router_for(&store);
         let (ws_a, key_a) = bootstrap_workspace(&store, true).await?;
@@ -799,7 +799,7 @@ async fn harness_usage_ledger_cost_report_and_budget_enforcement() {
             ));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("harness usage/cost/budget");

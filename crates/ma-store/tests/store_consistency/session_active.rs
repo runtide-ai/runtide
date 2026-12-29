@@ -235,7 +235,7 @@ async fn stale_future_and_negative_active_values_are_clamped() {
 }
 
 #[tokio::test]
-async fn archive_closes_running_interval_without_changing_status_and_is_idempotent() {
+async fn archive_terminates_running_session_and_is_idempotent() {
     let store = setup().await;
     let (workspace_id, session_id, _env_id) = idle_session(&store).await;
     store
@@ -283,8 +283,18 @@ async fn archive_closes_running_interval_without_changing_status_and_is_idempote
         .authorized_archive_session(&access.as_access(), &session_id)
         .await
         .expect("archive running session");
-    assert_eq!(archived.status, "running");
+    assert_eq!(archived.status, "terminated");
     let archived_at = archived.archived_at.expect("archived_at");
+    let terminated_event: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM session_events \
+         WHERE workspace_id = $1 AND session_id = $2 AND type = 'session.status_terminated'",
+    )
+    .bind(&workspace_id)
+    .bind(&session_id)
+    .fetch_one(store.pool())
+    .await
+    .expect("terminated event count");
+    assert_eq!(terminated_event, 1);
     assert!(archived.active_since.is_none());
     assert!(
         archived.active_seconds >= 6.0 && archived.active_seconds < 14.0,

@@ -141,7 +141,7 @@ async fn work_retention_prunes_only_expired_auxiliary_and_terminal_rows() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_work_retention").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace_id = unique("ws_work_retention");
         store
@@ -399,7 +399,7 @@ async fn work_retention_prunes_only_expired_auxiliary_and_terminal_rows() {
             return Err(format!("repeat sweep must be idempotent: {repeat:?}"));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("work retention pruning");
@@ -410,7 +410,7 @@ async fn work_retention_token_cleanup_skips_ineligible_rows_without_starvation()
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_work_retention_starve").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace_id = unique("ws_work_starve");
         store
@@ -523,7 +523,7 @@ async fn work_retention_token_cleanup_skips_ineligible_rows_without_starvation()
             return Err(format!("steady-state sweep must stay idle: {steady:?}"));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("token cleanup starvation regression");
@@ -534,7 +534,7 @@ async fn work_retention_enforces_batch_limit_and_workspace_policies() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_work_retention_batch").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace_a = unique("ws_work_batch_a");
         let workspace_b = unique("ws_work_batch_b");
@@ -793,7 +793,7 @@ async fn work_retention_enforces_batch_limit_and_workspace_policies() {
             return Err("workspace B override leaked into workspace A defaults".to_owned());
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("work retention batch and policy overrides");

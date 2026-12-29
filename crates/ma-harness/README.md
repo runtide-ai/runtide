@@ -35,7 +35,7 @@ MCP client, or the ACP schema crate. A host declares it as:
 
 ```toml
 [dependencies]
-ma-harness = { version = "0.1.0", default-features = false, features = ["local-runner"] }
+ma-harness = { version = "0.3.0", default-features = false, features = ["local-runner"] }
 ```
 
 ```sh
@@ -157,13 +157,17 @@ Confirmed `always_ask` calls revalidate the tool's permission and binding agains
 before the executor runs. The snapshot is owned by the driver call and immutable for the whole
 `run`/`resume`, so this re-derivation is defense in depth rather than a live reaction to external
 snapshot updates; if a snapshot ever differs from the planning snapshot, the call fails closed. A
-`Failed` run closes any open attempt with a failed
-`span.model_request_end` and settles idle with
-`stop_reason` `retries_exhausted`, retaining the provider error message on `RunOutcome::Failed`
-without appending `session.error`; `MaxTurnsExceeded` settles idle with `end_turn`. This is embedded
-local-runner behavior only and does not change server harness failure semantics. Tool executors run
-in your process with your privileges — there is no sandbox here; isolated execution is `ma-worker`'s
-job. Use `with_max_turns`, `with_step_timeout`, and `InMemoryHost::cancel_token` to bound a run.
+`Failed` run closes any open attempt with a failed `span.model_request_end`, appends `session.error`
+with `retry_status` `exhausted` or `terminal`, and settles idle with `stop_reason` `retries_exhausted`
+when the retry budget was exhausted or `terminated` on a non-exhausted terminal failure; a
+terminated session rejects later `run`/`resume` calls with `RunnerError::SessionTerminated`.
+`Interrupted` runs close an open attempt or open run and settle idle with `end_turn`;
+`MaxTurnsExceeded` settles idle with `end_turn`. Before driving, `run`/`resume` close dangling
+`span.model_request_start` events from a crashed snapshot with an error end and zero usage, and
+settle orphaned tool calls. This is embedded local-runner behavior only and does not change server
+harness failure semantics. Tool executors run in your process with your privileges — there is no
+sandbox here; isolated execution is `ma-worker`'s job. Use `with_max_turns`, `with_step_timeout`,
+and `InMemoryHost::cancel_token` to bound a run.
 
 ## Examples
 

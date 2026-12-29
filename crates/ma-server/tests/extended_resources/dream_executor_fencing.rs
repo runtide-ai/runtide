@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use ma_api::ids::{IdPrefix, new_id};
 use ma_domain::authorization::IsolationProfile;
+use ma_runtime::isolation::{IsolationGuard, IsolationObservation};
 use ma_server::dream_executor::{DreamExecutionOutcome, DreamExecutor, DreamExecutorSummary};
-use ma_server::isolation::{IsolationGuard, IsolationObservation};
 use ma_store::StoreError;
 use ma_store::dream_execution::{DreamOutputIds, MAX_DREAM_CLAIM_ATTEMPTS};
 use ma_store::dreams::NewDream;

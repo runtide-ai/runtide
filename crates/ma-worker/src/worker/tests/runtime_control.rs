@@ -13,7 +13,7 @@ use tokio::sync::Notify;
 use crate::client::tests::mock_server::{Reply, route};
 use crate::sandbox::Sandbox;
 
-use super::super::attachment::{AttachmentState, SessionEnd};
+use super::super::attachment::{AttachmentState, MAX_CLEANUP_ATTEMPTS, SessionEnd};
 use super::harness::{
     SESSION_ID, SESSION_TOKEN, WORK_ID, empty_session, frame, terminated, tool_use, work_item,
 };
@@ -61,6 +61,65 @@ async fn cleanup_failure_retains_capacity_and_retries_with_backoff() {
     let snapshot = runtime.manager.snapshot();
     assert_eq!(snapshot.attachments, 0);
     assert_eq!(snapshot.cleanup_failed, 0);
+}
+
+#[tokio::test]
+async fn permanent_cleanup_failure_abandons_at_attempt_cap_and_reopens_poll_gate() {
+    let mut routes = claim_routes();
+    routes.extend(session_routes(
+        SESSION_ID,
+        empty_session(),
+        Reply::Stream(vec![terminated(1)]),
+    ));
+    let runtime = fixture(routes, 1, Some(1), |_| {}).await;
+    runtime.factory.fail_cleanup_times(usize::MAX);
+    let (_id, done) = claim(&runtime.manager, work_item()).await;
+    let failed = wait_snapshot(&runtime.manager, |snapshot| snapshot.cleanup_failed == 1).await;
+    assert_eq!(failed.attachments, 1);
+    assert!(
+        runtime.manager.try_begin_poll().is_none(),
+        "cleanup-failed attachment still holds the only capacity slot"
+    );
+    let outcome = tokio::time::timeout(Duration::from_secs(30), done)
+        .await
+        .expect("attachment outcome timeout")
+        .expect("attachment outcome channel");
+    assert_eq!(outcome.end, SessionEnd::Terminated);
+    assert!(outcome.error.is_none());
+    let attempts = MAX_CLEANUP_ATTEMPTS as usize;
+    assert_eq!(
+        runtime
+            .factory
+            .container_cleanup_calls
+            .load(Ordering::SeqCst),
+        attempts
+    );
+    assert_eq!(runtime.factory.cleanup_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        runtime.metrics.cleanup_failures(),
+        u64::from(MAX_CLEANUP_ATTEMPTS)
+    );
+    assert_eq!(runtime.metrics.attachments(), 0);
+    assert_eq!(runtime.metrics.cleanup_failed_attachments(), 0);
+    assert_eq!(runtime.metrics.stopping_attachments(), 0);
+    assert_eq!(
+        runtime.server.count("POST", "*/work/work_1/stop"),
+        1,
+        "the accepted work stop is confirmed once across cleanup attempts"
+    );
+    let snapshot = runtime.manager.snapshot();
+    assert_eq!(snapshot.attachments, 0);
+    assert_eq!(snapshot.cleanup_failed, 0);
+    assert!(snapshot.entries.is_empty());
+    runtime
+        .manager
+        .check_invariants()
+        .expect("capacity invariants");
+    let reservation = runtime
+        .manager
+        .try_begin_poll()
+        .expect("poll gate reopened after cleanup abandonment");
+    drop(reservation);
 }
 
 #[tokio::test]

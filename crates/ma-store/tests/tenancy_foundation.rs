@@ -31,7 +31,7 @@ async fn fresh_database_applies_tenancy_foundation_schema_and_defaults() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_fresh").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = support::db::connect_migrated(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -178,7 +178,7 @@ async fn fresh_database_applies_tenancy_foundation_schema_and_defaults() {
             }
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("fresh tenancy foundation migration");
@@ -189,7 +189,7 @@ async fn migration_0013_backfills_existing_workspaces_keys_and_api_keys() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_upgrade").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = Store::connect(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -341,7 +341,7 @@ async fn migration_0013_backfills_existing_workspaces_keys_and_api_keys() {
             ));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("0013 upgrade backfill");
@@ -420,196 +420,196 @@ async fn seed_workspace_runtime(store: &Store, workspace_id: &str, agent_id: &st
 
 #[tokio::test]
 async fn rewrap_and_rotate_workspace_dek_preserve_and_reencrypt_fields() {
-    let base_url = database_url();
-    let admin = Store::connect(&base_url).await.expect("admin connect");
-    let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_keys").await;
-    let store = support::db::connect_migrated(&fresh_url)
-        .await
-        .expect("connect fresh");
-    let workspace_id = unique("ws_p6_keys");
-    let agent_id = unique("agt_p6");
-    let env_id = unique("env_p6");
-    seed_workspace_runtime(&store, &workspace_id, &agent_id, &env_id).await;
+    support::db::with_temp_database("runtide_p6_keys", |fresh_url| async move {
+        let store = support::db::connect_migrated(&fresh_url)
+            .await
+            .expect("connect fresh");
+        let workspace_id = unique("ws_p6_keys");
+        let agent_id = unique("agt_p6");
+        let env_id = unique("env_p6");
+        seed_workspace_runtime(&store, &workspace_id, &agent_id, &env_id).await;
 
-    let kms = LocalKms::new("p6-foundation-test-secret");
-    let dek = store
-        .get_or_create_dek(&workspace_id, &kms)
-        .await
-        .expect("create dek");
-    let metadata = store
-        .workspace_key_metadata(&workspace_id)
-        .await
-        .expect("metadata")
-        .expect("row");
-    assert_eq!(metadata.encryption_version, 1);
-    assert_eq!(metadata.kek_id, "local");
-    assert_eq!(metadata.kek_version, "v1");
-    assert_eq!(metadata.dek_version, 1);
-    assert_eq!(metadata.status, "active");
-
-    let vault_id = unique("vlt_p6");
-    store
-        .create_vault(&vault_id, &workspace_id, "p6", &json!({}), "test")
-        .await
-        .expect("create vault");
-    let credential_id = unique("crd_p6");
-    store
-        .create_credential(
-            &credential_id,
-            &workspace_id,
-            &vault_id,
-            Some("p6 credential"),
-            &json!({}),
-            "static_bearer",
-            &json!({"mcp_server_url": "https://mcp.example.com"}),
-            &json!({"token": "ghp_p6_secret"}),
-            &kms,
-            "test",
-        )
-        .await
-        .expect("create credential");
-    let credential_before: (Vec<u8>, Vec<u8>) = sqlx::query_as(
-        "SELECT secret_nonce, secret_ciphertext FROM credentials \
-         WHERE workspace_id = $1 AND id = $2",
-    )
-    .bind(&workspace_id)
-    .bind(&credential_id)
-    .fetch_one(store.pool())
-    .await
-    .expect("credential ciphertext");
-
-    let session = store
-        .create_session(
-            &NewSession {
-                id: unique("sesn_p6"),
-                primary_thread_id: unique("thrd_p6"),
-                workspace_id: workspace_id.clone(),
-                agent: AgentSelection {
-                    id: agent_id,
-                    version: None,
-                    overrides: None,
-                },
-                environment_id: env_id,
-                deployment_id: None,
-                title: None,
-                metadata: json!({}),
-                vault_ids: Vec::new(),
-                resources: vec![SessionResourceInput {
-                    kind: "github_repository".to_owned(),
-                    url: Some("https://github.com/acme/p6.git".to_owned()),
-                    authorization_token: Some("ghp_p6_token".to_owned()),
-                    ..SessionResourceInput::default()
-                }],
-                initial_events: Vec::new(),
-            },
-            &kms,
-            "test",
-        )
-        .await
-        .expect("create session");
-    let resources = store
-        .list_all_session_resources(&workspace_id, &session.id)
-        .await
-        .expect("list resources");
-    let github = resources
-        .iter()
-        .find(|resource| resource.kind == "github_repository")
-        .expect("github resource");
-    let token_before = github.token_ciphertext.clone().expect("token ciphertext");
-
-    let versioned = MetadataKms {
-        inner: LocalKms::new("p6-foundation-test-secret"),
-        kek_id: "kek-p6-v2",
-        kek_version: "v2",
-    };
-    let rewrapped = store
-        .rewrap_workspace_dek(&workspace_id, &versioned)
-        .await
-        .expect("rewrap");
-    assert_eq!(rewrapped.kek_id, "kek-p6-v2");
-    assert_eq!(rewrapped.kek_version, "v2");
-    assert_eq!(rewrapped.dek_version, 1);
-    assert_eq!(
-        store
+        let kms = LocalKms::new("p6-foundation-test-secret");
+        let dek = store
             .get_or_create_dek(&workspace_id, &kms)
             .await
-            .expect("unwrap after rewrap"),
-        dek
-    );
-    let credential_after_rewrap: (Vec<u8>, Vec<u8>) = sqlx::query_as(
-        "SELECT secret_nonce, secret_ciphertext FROM credentials \
-         WHERE workspace_id = $1 AND id = $2",
-    )
-    .bind(&workspace_id)
-    .bind(&credential_id)
-    .fetch_one(store.pool())
-    .await
-    .expect("credential after rewrap");
-    assert_eq!(credential_after_rewrap, credential_before);
-    let token_after_rewrap: Vec<u8> =
-        sqlx::query_scalar("SELECT token_ciphertext FROM session_resources WHERE id = $1")
-            .bind(&github.id)
-            .fetch_one(store.pool())
+            .expect("create dek");
+        let metadata = store
+            .workspace_key_metadata(&workspace_id)
             .await
-            .expect("token after rewrap");
-    assert_eq!(token_after_rewrap, token_before);
+            .expect("metadata")
+            .expect("row");
+        assert_eq!(metadata.encryption_version, 1);
+        assert_eq!(metadata.kek_id, "local");
+        assert_eq!(metadata.kek_version, "v1");
+        assert_eq!(metadata.dek_version, 1);
+        assert_eq!(metadata.status, "active");
 
-    let rotated = store
-        .rotate_workspace_dek(&workspace_id, &kms)
+        let vault_id = unique("vlt_p6");
+        store
+            .create_vault(&vault_id, &workspace_id, "p6", &json!({}), "test")
+            .await
+            .expect("create vault");
+        let credential_id = unique("crd_p6");
+        store
+            .create_credential(
+                &credential_id,
+                &workspace_id,
+                &vault_id,
+                Some("p6 credential"),
+                &json!({}),
+                "static_bearer",
+                &json!({"mcp_server_url": "https://mcp.example.com"}),
+                &json!({"token": "ghp_p6_secret"}),
+                &kms,
+                "test",
+            )
+            .await
+            .expect("create credential");
+        let credential_before: (Vec<u8>, Vec<u8>) = sqlx::query_as(
+            "SELECT secret_nonce, secret_ciphertext FROM credentials \
+             WHERE workspace_id = $1 AND id = $2",
+        )
+        .bind(&workspace_id)
+        .bind(&credential_id)
+        .fetch_one(store.pool())
         .await
-        .expect("rotate");
-    assert_eq!(rotated.dek_version, 2);
-    assert_eq!(rotated.kek_id, "local");
-    assert_eq!(rotated.kek_version, "v1");
-    assert_eq!(rotated.status, "active");
-    let new_dek = store
-        .get_or_create_dek(&workspace_id, &kms)
-        .await
-        .expect("new dek");
-    assert_ne!(new_dek, dek);
+        .expect("credential ciphertext");
 
-    let credential_after_rotate: (Vec<u8>, Vec<u8>, i16) = sqlx::query_as(
-        "SELECT secret_nonce, secret_ciphertext, secret_encryption_version \
-         FROM credentials WHERE workspace_id = $1 AND id = $2",
-    )
-    .bind(&workspace_id)
-    .bind(&credential_id)
-    .fetch_one(store.pool())
-    .await
-    .expect("credential after rotate");
-    assert_ne!(credential_after_rotate.1, credential_before.1);
-    assert_eq!(credential_after_rotate.2, 1);
-    let aad = field_aad(&workspace_id, &credential_id, "auth");
-    let plaintext = open(
-        &new_dek,
-        &aad,
-        &credential_after_rotate.0,
-        &credential_after_rotate.1,
-    )
-    .expect("decrypt credential with new DEK");
-    let secret: Value = serde_json::from_slice(&plaintext).expect("credential json");
-    assert_eq!(secret["token"], json!("ghp_p6_secret"));
+        let session = store
+            .create_session(
+                &NewSession {
+                    id: unique("sesn_p6"),
+                    primary_thread_id: unique("thrd_p6"),
+                    workspace_id: workspace_id.clone(),
+                    agent: AgentSelection {
+                        id: agent_id,
+                        version: None,
+                        overrides: None,
+                    },
+                    environment_id: env_id,
+                    deployment_id: None,
+                    title: None,
+                    metadata: json!({}),
+                    vault_ids: Vec::new(),
+                    resources: vec![SessionResourceInput {
+                        kind: "github_repository".to_owned(),
+                        url: Some("https://github.com/acme/p6.git".to_owned()),
+                        authorization_token: Some("ghp_p6_token".to_owned()),
+                        ..SessionResourceInput::default()
+                    }],
+                    initial_events: Vec::new(),
+                },
+                &kms,
+                "test",
+            )
+            .await
+            .expect("create session");
+        let resources = store
+            .list_all_session_resources(&workspace_id, &session.id)
+            .await
+            .expect("list resources");
+        let github = resources
+            .iter()
+            .find(|resource| resource.kind == "github_repository")
+            .expect("github resource");
+        let token_before = github.token_ciphertext.clone().expect("token ciphertext");
 
-    let token_after_rotate: (Vec<u8>, i16) = sqlx::query_as(
-        "SELECT token_ciphertext, token_encryption_version \
-         FROM session_resources WHERE workspace_id = $1 AND id = $2",
-    )
-    .bind(&workspace_id)
-    .bind(&github.id)
-    .fetch_one(store.pool())
-    .await
-    .expect("token after rotate");
-    assert_ne!(token_after_rotate.0, token_before);
-    assert_eq!(token_after_rotate.1, 1);
-    let resolved = store
-        .get_active_github_resource_token(&workspace_id, &session.id, &github.id, &kms)
+        let versioned = MetadataKms {
+            inner: LocalKms::new("p6-foundation-test-secret"),
+            kek_id: "kek-p6-v2",
+            kek_version: "v2",
+        };
+        let rewrapped = store
+            .rewrap_workspace_dek(&workspace_id, &versioned)
+            .await
+            .expect("rewrap");
+        assert_eq!(rewrapped.kek_id, "kek-p6-v2");
+        assert_eq!(rewrapped.kek_version, "v2");
+        assert_eq!(rewrapped.dek_version, 1);
+        assert_eq!(
+            store
+                .get_or_create_dek(&workspace_id, &kms)
+                .await
+                .expect("unwrap after rewrap"),
+            dek
+        );
+        let credential_after_rewrap: (Vec<u8>, Vec<u8>) = sqlx::query_as(
+            "SELECT secret_nonce, secret_ciphertext FROM credentials \
+             WHERE workspace_id = $1 AND id = $2",
+        )
+        .bind(&workspace_id)
+        .bind(&credential_id)
+        .fetch_one(store.pool())
         .await
-        .expect("resolve rotated token");
-    assert_eq!(resolved.as_deref(), Some("ghp_p6_token"));
+        .expect("credential after rewrap");
+        assert_eq!(credential_after_rewrap, credential_before);
+        let token_after_rewrap: Vec<u8> =
+            sqlx::query_scalar("SELECT token_ciphertext FROM session_resources WHERE id = $1")
+                .bind(&github.id)
+                .fetch_one(store.pool())
+                .await
+                .expect("token after rewrap");
+        assert_eq!(token_after_rewrap, token_before);
 
-    let _ = store
-        .rewrap_workspace_dek("ws_missing_p6", &kms)
+        let rotated = store
+            .rotate_workspace_dek(&workspace_id, &kms)
+            .await
+            .expect("rotate");
+        assert_eq!(rotated.dek_version, 2);
+        assert_eq!(rotated.kek_id, "local");
+        assert_eq!(rotated.kek_version, "v1");
+        assert_eq!(rotated.status, "active");
+        let new_dek = store
+            .get_or_create_dek(&workspace_id, &kms)
+            .await
+            .expect("new dek");
+        assert_ne!(new_dek, dek);
+
+        let credential_after_rotate: (Vec<u8>, Vec<u8>, i16) = sqlx::query_as(
+            "SELECT secret_nonce, secret_ciphertext, secret_encryption_version \
+             FROM credentials WHERE workspace_id = $1 AND id = $2",
+        )
+        .bind(&workspace_id)
+        .bind(&credential_id)
+        .fetch_one(store.pool())
         .await
-        .expect_err("missing workspace key");
-    drop_temp_database(&admin, &db_name).await;
+        .expect("credential after rotate");
+        assert_ne!(credential_after_rotate.1, credential_before.1);
+        assert_eq!(credential_after_rotate.2, 1);
+        let aad = field_aad(&workspace_id, &credential_id, "auth");
+        let plaintext = open(
+            &new_dek,
+            &aad,
+            &credential_after_rotate.0,
+            &credential_after_rotate.1,
+        )
+        .expect("decrypt credential with new DEK");
+        let secret: Value = serde_json::from_slice(&plaintext).expect("credential json");
+        assert_eq!(secret["token"], json!("ghp_p6_secret"));
+
+        let token_after_rotate: (Vec<u8>, i16) = sqlx::query_as(
+            "SELECT token_ciphertext, token_encryption_version \
+             FROM session_resources WHERE workspace_id = $1 AND id = $2",
+        )
+        .bind(&workspace_id)
+        .bind(&github.id)
+        .fetch_one(store.pool())
+        .await
+        .expect("token after rotate");
+        assert_ne!(token_after_rotate.0, token_before);
+        assert_eq!(token_after_rotate.1, 1);
+        let resolved = store
+            .get_active_github_resource_token(&workspace_id, &session.id, &github.id, &kms)
+            .await
+            .expect("resolve rotated token");
+        assert_eq!(resolved.as_deref(), Some("ghp_p6_token"));
+
+        let _ = store
+            .rewrap_workspace_dek("ws_missing_p6", &kms)
+            .await
+            .expect_err("missing workspace key");
+        Ok::<(), String>(())
+    })
+    .await;
 }

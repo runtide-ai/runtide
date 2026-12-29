@@ -51,6 +51,8 @@ pub(super) async fn seed_workspace(store: &Store, workspace_id: &str) -> Result<
         .execute(store.pool())
         .await
         .map_err(|error| format!("workspace: {error}"))?;
+    seed_agent(store, workspace_id, "agent_x", json!({})).await?;
+    seed_environment(store, workspace_id, "env_x", false).await?;
     Ok(())
 }
 
@@ -304,6 +306,10 @@ fn deployment_error_type_strings_and_secret_input_debug_are_stable() {
             DeploymentErrorType::SessionCreationRejected,
             "session_creation_rejected_error",
         ),
+        (
+            DeploymentErrorType::SessionCreationTransient,
+            "session_creation_transient_error",
+        ),
         (DeploymentErrorType::Unknown, "unknown_error"),
         (
             DeploymentErrorType::SelfHostedResourcesUnsupported,
@@ -331,7 +337,7 @@ fn deployment_error_type_strings_and_secret_input_debug_are_stable() {
 async fn deployment_runs_support_lookup_finalize_and_auto_pause_outcomes() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_depl_runs").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_depl_runs");
         seed_workspace(&store, &workspace).await?;
@@ -437,8 +443,250 @@ async fn deployment_runs_support_lookup_finalize_and_auto_pause_outcomes() {
             .map_err(|error| format!("auto pause stale revision: {error}"))?;
         assert!(!paused);
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("deployment run lifecycle scenarios");
+}
+
+async fn wait_for_lock_waiter(store: &Store) -> Result<bool, String> {
+    for _ in 0..5_000 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid() \
+               AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .map_err(|error| error.to_string())?;
+        if waiting > 0 {
+            return Ok(true);
+        }
+        tokio::task::yield_now().await;
+    }
+    Ok(false)
+}
+
+#[tokio::test]
+async fn scheduled_claim_guards_cursor_against_concurrent_schedule_update() {
+    let base_admin = Store::connect(&database_url()).await.expect("base admin");
+    let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_depl_claim_race").await;
+    let outcome = crate::support::db::guard::<(), String, _>(async {
+        let store = connect_migrated(&fresh_url).await?;
+        let workspace = unique("ws_depl_claim");
+        seed_workspace(&store, &workspace).await?;
+        seed_principal(&store, &workspace, "prin_alice").await?;
+        let kms = LocalKms::new("depl-claim-race");
+        let deployment_id = unique("depl");
+        let mut input = new_deployment("agent_x", "env_x", Vec::new(), json!([]), Vec::new());
+        input.schedule = Some(("* * * * *".to_owned(), "UTC".to_owned()));
+        store
+            .create_deployment(
+                &deployment_id,
+                &workspace,
+                &input,
+                &kms,
+                attribution("prin_alice"),
+            )
+            .await
+            .map_err(|error| format!("create deployment: {error}"))?;
+        let deployment = store
+            .get_deployment(&workspace, &deployment_id)
+            .await
+            .map_err(|error| format!("get deployment: {error}"))?;
+        assert_eq!(deployment.revision, 1);
+
+        let occurrence = time::OffsetDateTime::now_utc();
+        let claim_now = occurrence + time::Duration::seconds(10);
+        let replacement_anchor = claim_now + time::Duration::seconds(5);
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let store_holder = store.clone();
+        let ws_holder = workspace.clone();
+        let dep_holder = deployment_id.clone();
+        let holder = tokio::spawn(async move {
+            let mut tx = store_holder
+                .begin_scoped_tx(&ws_holder)
+                .await
+                .map_err(|error| error.to_string())?;
+            sqlx::query(
+                "SELECT id FROM deployments WHERE workspace_id = $1 AND id = $2 FOR UPDATE",
+            )
+            .bind(&ws_holder)
+            .bind(&dep_holder)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?;
+            locked_tx
+                .send(())
+                .map_err(|_| "lock observer dropped".to_owned())?;
+            release_rx
+                .await
+                .map_err(|_| "replacement dropped early".to_owned())?;
+            sqlx::query(
+                "UPDATE deployments SET schedule_last_run_at = NULL, \
+                 schedule_anchor_at = $3, revision = revision + 1, updated_at = $3 \
+                 WHERE workspace_id = $1 AND id = $2",
+            )
+            .bind(&ws_holder)
+            .bind(&dep_holder)
+            .bind(replacement_anchor)
+            .execute(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?;
+            tx.commit().await.map_err(|error| error.to_string())
+        });
+        locked_rx
+            .await
+            .map_err(|_| "holder never acquired the deployment lock".to_owned())?;
+
+        let run_id = unique("drun");
+        let store_claim = store.clone();
+        let ws_claim = workspace.clone();
+        let dep_claim = deployment_id.clone();
+        let claim = tokio::spawn(async move {
+            store_claim
+                .claim_scheduled_deployment_run(
+                    &ws_claim, &dep_claim, &run_id, 1, occurrence, claim_now,
+                )
+                .await
+        });
+        if !wait_for_lock_waiter(&store).await? {
+            let _ = release_tx.send(());
+            return Err("scheduled claim never queued behind the deployment row lock".to_owned());
+        }
+        release_tx
+            .send(())
+            .map_err(|_| "lock holder dropped before release".to_owned())?;
+        holder
+            .await
+            .map_err(|error| format!("holder task: {error}"))??;
+        let claimed = tokio::time::timeout(std::time::Duration::from_secs(10), claim)
+            .await
+            .map_err(|_| "scheduled claim timed out".to_owned())?
+            .map_err(|error| format!("claim task: {error}"))?
+            .map_err(|error| format!("claim result: {error}"))?;
+        assert!(claimed.is_none(), "stale-revision claim must be rejected");
+
+        let after = store
+            .get_deployment(&workspace, &deployment_id)
+            .await
+            .map_err(|error| format!("get deployment after race: {error}"))?;
+        assert_eq!(after.revision, 2);
+        assert_eq!(
+            after.schedule_last_run_at, None,
+            "old claim cursor must not overwrite the replacement schedule"
+        );
+        let anchor = after.schedule_anchor_at.expect("replacement anchor");
+        assert!(
+            (anchor - replacement_anchor).whole_milliseconds().abs() <= 1,
+            "replacement anchor was overwritten: {anchor} vs {replacement_anchor}"
+        );
+        let runs = store
+            .list_deployment_runs(
+                &workspace,
+                &DeploymentRunListFilters {
+                    deployment_id: Some(deployment_id.clone()),
+                    ..DeploymentRunListFilters::default()
+                },
+                10,
+            )
+            .await
+            .map_err(|error| format!("list deployment runs: {error}"))?;
+        assert!(
+            runs.is_empty(),
+            "stale-revision claim must not insert a run"
+        );
+        Ok(())
+    })
+    .await;
+    drop_temp_database(&base_admin, &db_name).await;
+    outcome.expect("scheduled claim schedule-update race");
+}
+
+#[tokio::test]
+async fn swept_deployment_run_links_success_session_once() {
+    let base_admin = Store::connect(&database_url()).await.expect("base admin");
+    let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_depl_sweep_link").await;
+    let outcome = crate::support::db::guard::<(), String, _>(async {
+        let store = connect_migrated(&fresh_url).await?;
+        let workspace = unique("ws_depl_sweep");
+        seed_workspace(&store, &workspace).await?;
+        seed_principal(&store, &workspace, "prin_alice").await?;
+        let kms = LocalKms::new("depl-sweep-link");
+        let deployment_id = unique("depl");
+        let mut input = new_deployment("agent_x", "env_x", Vec::new(), json!([]), Vec::new());
+        input.schedule = Some(("* * * * *".to_owned(), "UTC".to_owned()));
+        store
+            .create_deployment(
+                &deployment_id,
+                &workspace,
+                &input,
+                &kms,
+                attribution("prin_alice"),
+            )
+            .await
+            .map_err(|error| format!("create deployment: {error}"))?;
+        let deployment = store
+            .get_deployment(&workspace, &deployment_id)
+            .await
+            .map_err(|error| format!("get deployment: {error}"))?;
+        let occurrence = time::OffsetDateTime::now_utc();
+        let claim_now = occurrence + time::Duration::seconds(10);
+        let run_id = unique("drun");
+        let run = store
+            .claim_scheduled_deployment_run(
+                &workspace,
+                &deployment_id,
+                &run_id,
+                deployment.revision,
+                occurrence,
+                claim_now,
+            )
+            .await
+            .map_err(|error| format!("claim run: {error}"))?
+            .ok_or_else(|| "claim run returned none".to_owned())?;
+        assert_eq!(run.revision, 1);
+
+        let swept = store
+            .sweep_stale_deployment_runs(&workspace, claim_now + time::Duration::seconds(1))
+            .await
+            .map_err(|error| format!("sweep stale runs: {error}"))?;
+        assert_eq!(swept, 1);
+        let swept_run = store
+            .get_deployment_run(&workspace, &run_id)
+            .await
+            .map_err(|error| format!("get swept run: {error}"))?;
+        assert_eq!(
+            swept_run
+                .error
+                .as_ref()
+                .and_then(|error| error["type"].as_str()),
+            Some("unknown_error")
+        );
+        assert_eq!(swept_run.revision, 2);
+
+        let linked = store
+            .link_swept_deployment_run_session(&workspace, &run_id, "sesn_linked", "actor")
+            .await
+            .map_err(|error| format!("link swept run session: {error}"))?;
+        assert_eq!(linked.session_id.as_deref(), Some("sesn_linked"));
+        assert!(linked.error.is_none());
+        assert_eq!(linked.revision, 3);
+        match store
+            .link_swept_deployment_run_session(&workspace, &run_id, "sesn_other", "actor")
+            .await
+        {
+            Err(StoreError::Conflict(message)) => {
+                assert!(message.contains("changed concurrently"), "{message}");
+            }
+            other => {
+                return Err(format!("second sweep link must conflict, got {other:?}"));
+            }
+        }
+        Ok(())
+    })
+    .await;
+    drop_temp_database(&base_admin, &db_name).await;
+    outcome.expect("swept deployment run session link");
 }

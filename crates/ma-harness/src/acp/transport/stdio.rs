@@ -12,7 +12,8 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 
 use super::io::{
     CLOSE_TIMEOUT, SpawnedAcpChild, decode_line, open_via_session, read_bounded_line,
-    response_result, shutdown_child, spawn_acp_child, stderr_suffix, write_line,
+    read_bounded_line_into, response_result, shutdown_child, spawn_acp_child, stderr_suffix,
+    write_line,
 };
 use super::{
     AbortOnDrop, AcpOpenRequest, AcpStepEvent, AcpStepStream, AcpTransport, AcpTransportError,
@@ -187,18 +188,22 @@ impl AcpTransport for StdioAcpTransport {
                 return Err(open_timeout_error());
             }
         };
-        let prompt_frame =
-            match build_prompt_request(prompt_id.clone(), &session_id, request.replay_prompt) {
-                Ok(frame) => frame,
-                Err(error) => {
-                    spawned.shutdown().await;
-                    return Err(AcpTransportError::from_protocol(error));
-                }
-            };
+        let prompt_frame = match build_prompt_request(
+            prompt_id.clone(),
+            &session_id,
+            request.replay_prompt.as_slice(),
+        ) {
+            Ok(frame) => frame,
+            Err(error) => {
+                spawned.shutdown().await;
+                return Err(AcpTransportError::from_protocol(error));
+            }
+        };
         Ok(Box::new(StdioAcpStream {
             child: spawned.child,
             stdin: Some(spawned.stdin),
             stdout: spawned.stdout,
+            partial_line: Vec::new(),
             session_id,
             prompt_id,
             prompt_frame: Some(prompt_frame),
@@ -267,6 +272,7 @@ struct StdioAcpStream {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
+    partial_line: Vec<u8>,
     session_id: SessionId,
     prompt_id: RequestId,
     prompt_frame: Option<JsonRpcFrame>,
@@ -281,15 +287,21 @@ struct StdioAcpStream {
 impl AcpStepStream for StdioAcpStream {
     async fn next_event(&mut self) -> Result<Option<AcpStepEvent>, AcpTransportError> {
         loop {
-            let Some(line) =
-                read_bounded_line(&mut self.stdout, super::io::MAX_STDIO_FRAME_BYTES).await?
+            let Some(()) = read_bounded_line_into(
+                &mut self.stdout,
+                &mut self.partial_line,
+                super::io::MAX_STDIO_FRAME_BYTES,
+            )
+            .await?
             else {
                 let suffix = stderr_suffix(&self.stderr, &self.env_values);
                 return Err(AcpTransportError::terminal(format!(
                     "ACP subprocess closed stdout before prompt response{suffix}"
                 )));
             };
-            let frame = decode_line(&line)?;
+            let decoded = decode_line(&self.partial_line);
+            self.partial_line.clear();
+            let frame = decoded?;
             match frame {
                 JsonRpcFrame::Notification { method, params } => {
                     if method == "session/update" {

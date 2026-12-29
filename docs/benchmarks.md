@@ -283,7 +283,8 @@ This report covers only the runs above. The following are not measured or not cl
   active values (for example 25 at 100, 64 at 500, 6 at 1,000) are point-in-time snapshots, not
   maxima of every query. The local PostgreSQL server also served other databases during the runs.
   `/metrics` pool gauges were sampled after each run completed, which shows idle connections
-  returned, not peak in-use pool depth; no pool-wait histogram is exposed.
+  returned, not peak in-use pool depth; the runs predate the
+  `runtide_db_pool_acquire_wait_seconds` histogram and recorded no pool-wait data.
 - **Single run per configuration** with no repeated trials or confidence intervals. The HTTP
   append/SSE runs shared one server process sequentially (RSS includes retained allocations from
   earlier runs); each harness scale used a fresh process. `sse` delivery latency is measured from

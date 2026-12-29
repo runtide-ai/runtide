@@ -268,7 +268,6 @@ pub(super) async fn issue_credential(
             launcher_id,
             launch_request_id,
             lease_token,
-            rotate: true,
         })
         .await
 }

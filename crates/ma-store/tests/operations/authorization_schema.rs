@@ -68,7 +68,7 @@ async fn fresh_authorization_schema_has_columns_indexes_rls_and_role_grants() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     ensure_runtime_roles(&base_admin).await;
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_schema").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
 
         for table in PRIVACY_TABLES {
@@ -256,7 +256,7 @@ async fn fresh_authorization_schema_has_columns_indexes_rls_and_role_grants() {
             }
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("fresh authorization schema checks");
@@ -266,7 +266,7 @@ async fn fresh_authorization_schema_has_columns_indexes_rls_and_role_grants() {
 async fn migration_0061_expands_data_bearing_schema_without_backfill() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_legacy").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = Store::connect(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -435,7 +435,7 @@ async fn migration_0061_expands_data_bearing_schema_without_backfill() {
         .await
         .map_err(|error| format!("grant insert after upgrade: {error}"))?;
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("migration 0061 legacy data upgrade");
@@ -445,7 +445,7 @@ async fn migration_0061_expands_data_bearing_schema_without_backfill() {
 async fn resource_grants_constraints_and_marker_checks_work() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_checks").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_authz_chk");
         sqlx::query("INSERT INTO workspaces (id, name) VALUES ($1, $1)")
@@ -550,7 +550,7 @@ async fn resource_grants_constraints_and_marker_checks_work() {
         .await
         .map_err(|error| format!("marker update: {error}"))?;
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("resource_grants constraints and marker checks");

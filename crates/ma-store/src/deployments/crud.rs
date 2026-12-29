@@ -13,7 +13,7 @@ use super::{
     NewDeployment,
 };
 use crate::attribution::{ResourceAttribution, resolve_privacy_attribution};
-use crate::dek::ActiveDek;
+use crate::dek::{ActiveDek, dek_version_unusable};
 use crate::kms::{Kms, field_aad, seal};
 use crate::{Store, StoreError, map_unique_conflict, merge_metadata};
 
@@ -125,6 +125,13 @@ impl Store {
         dek: Option<&ActiveDek>,
         attribution: &ResourceAttribution,
     ) -> Result<DeploymentRow, StoreError> {
+        if let Some(active) = dek
+            && !self
+                .fence_dek_version_tx(tx, workspace_id, active.version)
+                .await?
+        {
+            return Err(dek_version_unusable(active.version));
+        }
         let sealed = Self::seal_deployment_secrets(workspace_id, id, &input.resource_secrets, dek)?;
         let now = OffsetDateTime::now_utc();
         let schedule_anchor = input.schedule.as_ref().map(|_| now);
@@ -235,6 +242,13 @@ impl Store {
             return Err(StoreError::Conflict(
                 "deployment is archived and read-only".to_owned(),
             ));
+        }
+        if let Some(active) = dek
+            && !self
+                .fence_dek_version_tx(tx, workspace_id, active.version)
+                .await?
+        {
+            return Err(dek_version_unusable(active.version));
         }
         let name = update.name.as_deref().unwrap_or(&current.name);
         let description = match &update.description {

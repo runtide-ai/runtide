@@ -322,7 +322,7 @@ async fn audit_rows(
 async fn dream_creator_recheck_fails_closed_when_access_is_revoked() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_drm_recheck").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = seed_workspace(&store).await?;
         let peer_store = insert_input_store(&store, &workspace, Some(PEER)).await?;
@@ -462,7 +462,7 @@ async fn dream_creator_recheck_fails_closed_when_access_is_revoked() {
             Some(format!("owned_input_without_creator:{peer_store}"))
         );
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("dream creator re-check");
@@ -472,7 +472,7 @@ async fn dream_creator_recheck_fails_closed_when_access_is_revoked() {
 async fn dream_execution_writes_inherit_dream_ownership() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_drm_output").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = seed_workspace(&store).await?;
         let peer_store = insert_input_store(&store, &workspace, Some(PEER)).await?;
@@ -565,7 +565,7 @@ async fn dream_execution_writes_inherit_dream_ownership() {
             )
         );
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("dream execution ownership");
@@ -575,7 +575,7 @@ async fn dream_execution_writes_inherit_dream_ownership() {
 async fn revoked_creator_failure_is_fenced_and_audited() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_drm_denial").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = seed_workspace(&store).await?;
         let peer_store = insert_input_store(&store, &workspace, Some(PEER)).await?;
@@ -667,7 +667,7 @@ async fn revoked_creator_failure_is_fenced_and_audited() {
         );
         assert!(row.request_id.is_some(), "audit rows carry a request id");
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("revoked creator failure");

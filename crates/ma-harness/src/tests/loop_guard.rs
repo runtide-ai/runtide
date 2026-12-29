@@ -467,10 +467,12 @@ fn step_input(events: Vec<StoredEvent>) -> DriverStepInput {
         thread_id: "thread_1".to_owned(),
         session_status: "idle".to_owned(),
         idle_requires_action: false,
-        agent_snapshot: json!({"model": "mock-model", "system": "", "tools": [{"type": "agent_toolset_20260401"}]}),
-        events: Arc::from(events.into_boxed_slice()),
-        attempts: HashMap::new(),
-        discovered_mcp: BTreeMap::new(),
+        agent_snapshot: Arc::new(
+            json!({"model": "mock-model", "system": "", "tools": [{"type": "agent_toolset_20260401"}]}),
+        ),
+        events: Arc::new(events),
+        attempts: Arc::new(HashMap::new()),
+        discovered_mcp: Arc::new(BTreeMap::new()),
         mcp_exposure: crate::policy::McpExposurePlan::default(),
         memory_stores: Vec::new(),
         skills: Vec::new(),
@@ -541,7 +543,7 @@ async fn soft_hint_is_injected_into_the_projected_request() {
 
 #[tokio::test]
 async fn context_overflow_fails_before_begin_attempt() {
-    let route = CapturingRoute::new("claude-sonnet-4-6");
+    let route = CapturingRoute::new("claude-haiku-4-5");
     let host = MockHost::new(Arc::clone(&route) as Arc<dyn ModelProviderRoute>);
     let events = vec![
         event(
@@ -564,11 +566,11 @@ async fn context_overflow_fails_before_begin_attempt() {
     ];
     let mut input = step_input(events);
     let catalog = crate::policy::ToolCatalog::from_snapshot(&input.agent_snapshot);
-    input.attempts.insert(
+    Arc::make_mut(&mut input.attempts).insert(
         "s1".to_owned(),
         AttemptState {
             provider_id: "mock".to_owned(),
-            wire_model: "claude-sonnet-4-6".to_owned(),
+            wire_model: "claude-haiku-4-5".to_owned(),
             message: None,
             manifest: Some(AttemptManifest {
                 system_sha256: Some(crate::manifest::system_sha256("")),
