@@ -6,7 +6,7 @@
 use ma_domain::{LauncherReportEvent, WorkerLaunchState};
 use time::OffsetDateTime;
 
-use super::types::{ManagedLaunch, ManagedPhase};
+use super::types::{ManagedLaunch, ManagedPhase, presence_is_fresh};
 use super::{ReconcileEngine, work_root};
 use crate::client::{ClientError, ReportResponse};
 use crate::provider::ProviderStatus;
@@ -251,6 +251,17 @@ impl ReconcileEngine {
         }
     }
 
+    /// Whether the lease loss is an online handoff: the worker already polled
+    /// (observed online, snapshot online, or fresh presence), so the server
+    /// cleared the launch lease and presence now owns liveness.
+    pub(super) fn lease_handed_off(&self, entry: &ManagedLaunch, now: OffsetDateTime) -> bool {
+        entry.observed_online
+            || self
+                .last_snapshot
+                .get(&entry.launch_request_id)
+                .is_some_and(|row| presence_is_fresh(row, now))
+    }
+
     pub(super) async fn handle_renew_error(
         &mut self,
         mut entry: ManagedLaunch,
@@ -258,12 +269,14 @@ impl ReconcileEngine {
         now: OffsetDateTime,
     ) -> Option<ManagedLaunch> {
         if error.is_lease_lost() {
+            let handed_off = entry.adopted || self.lease_handed_off(&entry, now);
             tracing::warn!(
                 launch_request_id = %entry.launch_request_id,
                 %error,
+                handed_off,
                 "launcher lost the lease"
             );
-            if !entry.adopted {
+            if !handed_off {
                 self.stop_entry_provider(&entry).await;
                 work_root::remove_launch_credential(&self.work_root, &entry.launch_request_id)
                     .await;

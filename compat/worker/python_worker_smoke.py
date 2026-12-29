@@ -4,8 +4,10 @@
 
 import asyncio
 import contextlib
+import json
 import os
 import pathlib
+import shutil
 import sys
 import tempfile
 import time
@@ -26,6 +28,10 @@ HEADERS = {
     "anthropic-version": "2023-06-01",
     "anthropic-beta": "managed-agents-2026-04-01",
 }
+MARKER_NAME = "official-worker-marker.txt"
+MARKER_CONTENT = "official-worker-ok"
+FINAL_TEXT = "official-worker-done"
+PROBE_TOOLS = ("send_to_agent", "web_search")
 
 
 def assert_true(condition, message):
@@ -41,22 +47,65 @@ def create_environment_key(env_id):
         timeout=15.0,
     )
     response.raise_for_status()
-    key = response.json().get("key")
+    payload = response.json()
+    key = payload.get("key")
+    key_id = payload.get("id")
     assert_true(isinstance(key, str) and key.startswith("ma_env_"), "missing env key")
-    return key
+    assert_true(isinstance(key_id, str) and key_id, "missing env key id")
+    return key, key_id
 
 
-def session_has_final(admin, session_id):
-    events = admin.beta.sessions.events.list(session_id, limit=100, order="asc").data
-    saw_tool_result = False
-    saw_final = False
-    for event in events:
-        text = event.model_dump_json()
-        if event.type == "user.tool_result":
-            saw_tool_result = True
-        if event.type == "agent.message" and "official-worker-done" in text:
-            saw_final = True
-    return saw_tool_result, saw_final
+def revoke_environment_key(env_id, key_id):
+    response = httpx.delete(
+        f"{BASE_URL}/v1/runtide/admin/environments/{env_id}/keys/{key_id}",
+        headers=HEADERS,
+        timeout=5.0,
+    )
+    response.raise_for_status()
+
+
+def session_progress(admin, session_id):
+    progress = {
+        "saw_tool_result": False,
+        "saw_final": False,
+        "saw_idle": False,
+        "probe_uses": {},
+        "probe_results": {},
+    }
+    for event in admin.beta.sessions.events.list(session_id, limit=100, order="asc"):
+        raw = event.model_dump_json()
+        payload = json.loads(raw)
+        event_type = payload.get("type")
+        if event_type == "user.tool_result":
+            progress["saw_tool_result"] = True
+        if event_type == "session.status_idle":
+            progress["saw_idle"] = True
+        if event_type == "agent.message" and FINAL_TEXT in raw:
+            progress["saw_final"] = True
+        if event_type == "agent.tool_use" and payload.get("name") in PROBE_TOOLS:
+            tool_use_id = payload.get("id")
+            if isinstance(tool_use_id, str):
+                progress["probe_uses"][tool_use_id] = payload.get("name")
+        if event_type in ("agent.tool_result", "user.tool_result"):
+            tool_use_id = payload.get("tool_use_id")
+            if isinstance(tool_use_id, str):
+                progress["probe_results"].setdefault(tool_use_id, []).append(
+                    payload.get("is_error") is True
+                )
+    return progress
+
+
+def assert_probe_results(progress):
+    seen_names = set(progress["probe_uses"].values())
+    for name in PROBE_TOOLS:
+        assert_true(name in seen_names, f"session events missing probe tool_use {name}")
+    for tool_use_id, name in progress["probe_uses"].items():
+        results = progress["probe_results"].get(tool_use_id) or []
+        assert_true(bool(results), f"probe tool_use {name} missing tool result")
+        assert_true(
+            all(results),
+            f"probe tool_use {name} was reported as a successful tool result",
+        )
 
 
 async def run():
@@ -72,12 +121,14 @@ async def run():
         name=f"official-worker-env-{STAMP}",
         config={"type": "self_hosted"},
     )
+    env_key_id = None
     agent = None
     session = None
     worker_task = None
     worker_client = None
+    workdir = None
     try:
-        env_key = create_environment_key(env.id)
+        env_key, env_key_id = create_environment_key(env.id)
         agent = admin.beta.agents.create(
             name=f"official-worker-agent-{STAMP}",
             model="claude-sonnet-4-6",
@@ -89,7 +140,7 @@ async def run():
             title=f"official-worker-{STAMP}",
         )
         workdir = pathlib.Path(tempfile.mkdtemp(prefix="runtide-official-worker-"))
-        marker = workdir / "official-worker-marker.txt"
+        marker = workdir / MARKER_NAME
 
         worker_client = anthropic.AsyncAnthropic(
             api_key="unused",
@@ -119,20 +170,27 @@ async def run():
         )
 
         deadline = time.monotonic() + TIMEOUT_S
-        saw_tool_result = False
-        saw_final = False
+        progress = None
         while time.monotonic() < deadline:
-            if marker.exists() and marker.read_text() == "official-worker-ok":
-                saw_tool_result, saw_final = session_has_final(admin, session.id)
-                if saw_tool_result and saw_final:
+            if marker.exists() and marker.read_text() == MARKER_CONTENT:
+                progress = session_progress(admin, session.id)
+                if (
+                    progress["saw_tool_result"]
+                    and progress["saw_final"]
+                    and progress["saw_idle"]
+                ):
                     break
             await asyncio.sleep(0.2)
         assert_true(
-            marker.exists() and marker.read_text() == "official-worker-ok",
+            marker.exists() and marker.read_text() == MARKER_CONTENT,
             "official worker did not execute the bash tool",
         )
-        assert_true(saw_tool_result, "session events missing user.tool_result")
-        assert_true(saw_final, "session events missing final agent.message")
+        if progress is None:
+            progress = session_progress(admin, session.id)
+        assert_true(progress["saw_tool_result"], "session events missing user.tool_result")
+        assert_true(progress["saw_final"], "session events missing final agent.message")
+        assert_true(progress["saw_idle"], "session events missing session.status_idle")
+        assert_probe_results(progress)
         print("Python EnvironmentWorker smoke passed")
     finally:
         if worker_task is not None:
@@ -149,7 +207,12 @@ async def run():
             if agent is not None:
                 admin.beta.agents.archive(agent.id)
         with contextlib.suppress(Exception):
+            if env_key_id is not None:
+                revoke_environment_key(env.id, env_key_id)
+        with contextlib.suppress(Exception):
             admin.beta.environments.delete(env.id)
+        if workdir is not None:
+            shutil.rmtree(workdir, ignore_errors=True)
         admin.close()
 
 

@@ -76,6 +76,10 @@ pub trait ModelProviderRoute: Send + Sync {
     fn route(&self) -> &str;
     /// Wire model id.
     fn wire_model(&self) -> &str;
+    /// Resolved model context window in tokens, when the provider exposes limits.
+    fn context_window(&self) -> Option<u64> {
+        None
+    }
     /// Starts a streaming request; returned stream produces provider-neutral events.
     async fn stream(&self, request: Arc<ModelRequest>)
     -> Result<ModelEventStream, ProviderFailure>;

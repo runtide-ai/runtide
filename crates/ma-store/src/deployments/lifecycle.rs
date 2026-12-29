@@ -3,6 +3,7 @@
 //! Deployment archive, pause, and unpause transaction operations.
 
 use sqlx::{Postgres, Transaction};
+use time::OffsetDateTime;
 
 use super::readiness;
 use super::{DEPLOYMENT_COLUMNS, DeploymentRow};
@@ -139,15 +140,21 @@ impl Store {
                 error.as_str()
             )));
         }
+        // Bind the application clock used by create/update and the scheduler so one
+        // `schedule_anchor_at` column never mixes database and process time sources.
+        let now = OffsetDateTime::now_utc();
         let row = sqlx::query_as::<_, DeploymentRow>(&format!(
             "UPDATE deployments SET status = 'active', paused_reason = NULL, \
-             schedule_anchor_at = CASE WHEN schedule_expression IS NOT NULL THEN now() \
+             schedule_anchor_at = CASE WHEN schedule_expression IS NOT NULL THEN $3 \
                                        ELSE schedule_anchor_at END, \
-             revision = revision + 1, updated_at = now() \
+             schedule_last_run_at = CASE WHEN schedule_expression IS NOT NULL THEN NULL \
+                                         ELSE schedule_last_run_at END, \
+             revision = revision + 1, updated_at = $3 \
              WHERE workspace_id = $1 AND id = $2 RETURNING {DEPLOYMENT_COLUMNS}"
         ))
         .bind(workspace_id)
         .bind(id)
+        .bind(now)
         .fetch_one(&mut **tx)
         .await?;
         self.append_audit(

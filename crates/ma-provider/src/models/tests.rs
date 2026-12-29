@@ -18,8 +18,14 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
+#[path = "tests/catalog_behavior.rs"]
+mod catalog_behavior;
 #[path = "tests/coverage.rs"]
 mod coverage;
+#[path = "tests/cursor.rs"]
+mod cursor;
+#[path = "tests/etag_sequence.rs"]
+mod etag_sequence;
 
 #[derive(Debug, Clone)]
 struct Recorded {
@@ -123,6 +129,21 @@ fn client(addr: SocketAddr) -> ModelsClient {
         Some("provider-secret-key".to_owned()),
         Some(format!("http://{addr}")),
     ))
+}
+
+fn seed_catalog(
+    client: &ModelsClient,
+    catalog: Vec<crate::models::normalize::NormalizedModel>,
+    etag: &str,
+    past: Instant,
+) {
+    client.cache.lock().expect("cache lock").insert(
+        "openai",
+        catalog,
+        Some(etag.to_owned()),
+        None,
+        past,
+    );
 }
 
 fn list_fixture() -> Value {
@@ -245,15 +266,15 @@ async fn maps_upstream_statuses_to_provider_errors() {
         ),
         (
             StatusCode::TOO_MANY_REQUESTS,
-            ModelsError::RateLimit("model provider rate limit exceeded".to_owned()),
+            ModelsError::RateLimit("model provider rate limit exceeded".to_owned(), None),
         ),
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            ModelsError::Api("model provider returned an error".to_owned()),
+            ModelsError::Unavailable("model provider is unavailable".to_owned(), None),
         ),
         (
             StatusCode::from_u16(529).expect("529"),
-            ModelsError::Overloaded("model provider is overloaded".to_owned()),
+            ModelsError::Overloaded("model provider is overloaded".to_owned(), None),
         ),
     ] {
         let (addr, _recorded, server) = start_mock(status, json!({"error": "secret detail"})).await;
@@ -315,7 +336,7 @@ async fn maps_network_failure_without_leaking_configuration() {
             .expect_err("network failure");
         assert_eq!(
             error,
-            ModelsError::Unavailable("model provider is unavailable".to_owned())
+            ModelsError::Unavailable("model provider is unavailable".to_owned(), None)
         );
         assert!(!error.to_string().contains("provider-secret-key"));
         assert!(!error.to_string().contains("127.0.0.1"));
@@ -420,7 +441,7 @@ async fn list_and_get_time_out_and_map_to_unavailable() {
         .expect_err("list timeout");
     assert_eq!(
         list,
-        ModelsError::Unavailable("model provider is unavailable".to_owned())
+        ModelsError::Unavailable("model provider is unavailable".to_owned(), None)
     );
     let get = client
         .get_model("gpt-5", false)
@@ -428,7 +449,7 @@ async fn list_and_get_time_out_and_map_to_unavailable() {
         .expect_err("get timeout");
     assert_eq!(
         get,
-        ModelsError::Unavailable("model provider is unavailable".to_owned())
+        ModelsError::Unavailable("model provider is unavailable".to_owned(), None)
     );
     server.abort();
 }
@@ -462,12 +483,7 @@ async fn failed_refresh_does_not_overwrite_existing_cache_entries() {
         created_at: "1970-01-01T00:00:00Z".to_owned(),
     }];
     let past = Instant::now() - Duration::from_secs(400);
-    client.cache.lock().expect("cache lock").insert(
-        "openai",
-        old_catalog.clone(),
-        Some("v1".to_owned()),
-        past,
-    );
+    seed_catalog(&client, old_catalog.clone(), "v1", past);
     let error = client
         .list_models(&ModelListQuery::default())
         .await
@@ -497,7 +513,7 @@ fn catalog_cache_expires_and_failures_do_not_replace_entries() {
         display_name: "cached-model".to_owned(),
         created_at: "1970-01-01T00:00:00Z".to_owned(),
     }];
-    cache.insert("openai", cached.clone(), Some("v1".to_owned()), now);
+    cache.insert("openai", cached.clone(), Some("v1".to_owned()), None, now);
     assert_eq!(
         cache.get("openai", now + Duration::from_secs(60)),
         Some(cached.clone())
@@ -509,13 +525,19 @@ fn catalog_cache_expires_and_failures_do_not_replace_entries() {
     assert!(cache.get("openai", now).is_some());
     assert!(cache.last_good("openai").is_some());
     // An empty catalog never overwrites the last-good entry.
-    cache.insert("openai", Vec::new(), None, now + Duration::from_secs(500));
+    cache.insert(
+        "openai",
+        Vec::new(),
+        None,
+        None,
+        now + Duration::from_secs(500),
+    );
     assert_eq!(
         cache.last_good("openai").map(|stored| stored.models),
         Some(cached)
     );
     // A 304 touch refreshes the TTL without changing models or the ETag.
-    cache.touch("openai", now + Duration::from_secs(500));
+    cache.touch("openai", None, None, now + Duration::from_secs(500));
     assert!(
         cache
             .get("openai", now + Duration::from_secs(700))
@@ -552,12 +574,7 @@ async fn etag_revalidation_refreshes_last_good_on_not_modified() {
         created_at: "1970-01-01T00:00:00Z".to_owned(),
     }];
     let past = Instant::now() - Duration::from_secs(400);
-    client.cache.lock().expect("cache lock").insert(
-        "openai",
-        old_catalog.clone(),
-        Some("\"v1\"".to_owned()),
-        past,
-    );
+    seed_catalog(&client, old_catalog.clone(), "\"v1\"", past);
 
     let response = client
         .list_models(&ModelListQuery::default())
@@ -603,12 +620,7 @@ async fn empty_catalog_serves_last_good_without_overwriting_it() {
         created_at: "1970-01-01T00:00:00Z".to_owned(),
     }];
     let past = Instant::now() - Duration::from_secs(400);
-    client.cache.lock().expect("cache lock").insert(
-        "openai",
-        old_catalog.clone(),
-        Some("v1".to_owned()),
-        past,
-    );
+    seed_catalog(&client, old_catalog.clone(), "v1", past);
 
     let response = client
         .list_models(&ModelListQuery::default())
@@ -638,7 +650,7 @@ fn unsupported_marker_expires_preserves_last_good_and_is_bounded() {
         display_name: "cached-model".to_owned(),
         created_at: "1970-01-01T00:00:00Z".to_owned(),
     }];
-    cache.insert("openai", cached.clone(), Some("v1".to_owned()), now);
+    cache.insert("openai", cached.clone(), Some("v1".to_owned()), None, now);
     cache.mark_unsupported("openai", now);
     assert!(cache.is_unsupported("openai", now));
     assert!(cache.is_unsupported("openai", now + Duration::from_secs(4)));
@@ -652,6 +664,7 @@ fn unsupported_marker_expires_preserves_last_good_and_is_bounded() {
         "openai",
         cached.clone(),
         Some("v2".to_owned()),
+        None,
         now + Duration::from_secs(6),
     );
     assert!(!cache.is_unsupported("openai", now + Duration::from_secs(6)));
@@ -724,12 +737,7 @@ async fn unsupported_fallback_preserves_discovered_last_good() {
         created_at: "1970-01-01T00:00:00Z".to_owned(),
     }];
     let past = Instant::now() - Duration::from_secs(400);
-    client.cache.lock().expect("cache lock").insert(
-        "openai",
-        old.clone(),
-        Some("v1".to_owned()),
-        past,
-    );
+    seed_catalog(&client, old.clone(), "v1", past);
     let body = client
         .list_models(&ModelListQuery::default())
         .await

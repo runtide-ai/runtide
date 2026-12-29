@@ -3,6 +3,7 @@
 //! Worker heartbeats, lease extension, and work stop transitions.
 
 use ma_domain::WorkState;
+use sqlx::{Postgres, Transaction};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
 
@@ -10,6 +11,17 @@ use super::WORK_COLUMNS;
 use super::fence::{heartbeat_lease_live, lock_environment_work_row};
 use super::types::{EnvironmentWorkRow, SessionFence, WorkHeartbeat};
 use crate::{Store, StoreError};
+
+/// Minimum accepted heartbeat lease TTL in seconds.
+pub(super) const MIN_HEARTBEAT_TTL_SECONDS: i32 = 5;
+/// Maximum accepted heartbeat lease TTL in seconds.
+pub(super) const MAX_HEARTBEAT_TTL_SECONDS: i32 = 300;
+
+/// Clamps a client-requested heartbeat TTL into the server-owned lease range.
+#[must_use]
+pub(super) fn clamp_heartbeat_ttl(ttl_seconds: i32) -> i32 {
+    ttl_seconds.clamp(MIN_HEARTBEAT_TTL_SECONDS, MAX_HEARTBEAT_TTL_SECONDS)
+}
 
 fn format_timestamp_ms(timestamp: OffsetDateTime) -> String {
     let utc = timestamp.to_offset(UtcOffset::UTC);
@@ -25,27 +37,37 @@ fn format_timestamp_ms(timestamp: OffsetDateTime) -> String {
     )
 }
 
-impl Store {
-    async fn validate_heartbeat_ttl(
-        &self,
-        workspace_id: &str,
-        environment_id: &str,
-        desired_ttl_seconds: Option<i32>,
-    ) -> Result<(), StoreError> {
-        if let Some(ttl) = desired_ttl_seconds
-            && ttl <= 0
-        {
-            // Preserve error precedence: an archived or missing environment is
-            // NotFound before an invalid TTL is rejected.
-            self.ensure_environment_active(workspace_id, environment_id)
-                .await?;
-            return Err(StoreError::Invalid(
-                "desired_ttl_seconds must be positive".to_owned(),
-            ));
-        }
-        Ok(())
+async fn validate_heartbeat_ttl_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    workspace_id: &str,
+    environment_id: &str,
+    desired_ttl_seconds: Option<i32>,
+) -> Result<(), StoreError> {
+    let Some(ttl) = desired_ttl_seconds else {
+        return Ok(());
+    };
+    if ttl > 0 {
+        return Ok(());
     }
+    // Preserve error precedence: an archived or missing environment is
+    // NotFound before an invalid TTL is rejected.
+    let environment_active: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM environments \
+         WHERE workspace_id = $1 AND id = $2 AND archived_at IS NULL)",
+    )
+    .bind(workspace_id)
+    .bind(environment_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !environment_active {
+        return Err(StoreError::NotFound);
+    }
+    Err(StoreError::Invalid(
+        "desired_ttl_seconds must be positive".to_owned(),
+    ))
+}
 
+impl Store {
     /// Processes a worker heartbeat with expected-heartbeat and lease checks.
     pub async fn heartbeat_environment_work(
         &self,
@@ -56,10 +78,10 @@ impl Store {
         desired_ttl_seconds: Option<i32>,
         fence: Option<&SessionFence>,
     ) -> Result<WorkHeartbeat, StoreError> {
-        self.validate_heartbeat_ttl(workspace_id, environment_id, desired_ttl_seconds)
-            .await?;
         let now = OffsetDateTime::now_utc();
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        validate_heartbeat_ttl_tx(&mut tx, workspace_id, environment_id, desired_ttl_seconds)
+            .await?;
         let locked = lock_environment_work_row(
             &mut tx,
             workspace_id,
@@ -117,11 +139,11 @@ impl Store {
                 last_heartbeat: row.latest_heartbeat_at.or(row.claimed_at).unwrap_or(now),
                 lease_extended: false,
                 state: WorkState::Stopped.as_str(),
-                ttl_seconds: row.heartbeat_ttl_seconds,
+                ttl_seconds: clamp_heartbeat_ttl(row.heartbeat_ttl_seconds),
             });
         }
         if row.state == WorkState::Stopping.as_str() {
-            let ttl = desired_ttl_seconds.unwrap_or(row.heartbeat_ttl_seconds);
+            let ttl = clamp_heartbeat_ttl(desired_ttl_seconds.unwrap_or(row.heartbeat_ttl_seconds));
             sqlx::query(
                 "UPDATE environment_work \
                  SET latest_heartbeat_at = $4, heartbeat_ttl_seconds = $5, \
@@ -159,7 +181,7 @@ impl Store {
                 "heartbeat lease has expired".to_owned(),
             ));
         }
-        let ttl = desired_ttl_seconds.unwrap_or(row.heartbeat_ttl_seconds);
+        let ttl = clamp_heartbeat_ttl(desired_ttl_seconds.unwrap_or(row.heartbeat_ttl_seconds));
         let new_state = if row.state == WorkState::Starting.as_str() {
             WorkState::Active.as_str()
         } else {

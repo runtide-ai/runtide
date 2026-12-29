@@ -247,7 +247,7 @@ async fn core_tables_enforce_workspace_rls_under_application_role() {
     rls::require_role_capability(&base_admin).await;
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_core_rls").await;
     let (role_name, role_password) = rls::role_identity("runtide_core_rls_app");
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let temp_admin = connect_migrated(&fresh_url).await?;
         rls::create_role(
             &temp_admin,
@@ -587,7 +587,7 @@ async fn core_tables_enforce_workspace_rls_under_application_role() {
             return Err("session token auth returned wrong workspace/session".to_owned());
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     rls::drop_role(&base_admin, &role_name).await;

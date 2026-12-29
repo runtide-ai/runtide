@@ -60,6 +60,7 @@ func run() error {
 		option.WithAPIKey(apiKey),
 		option.WithBaseURL(baseURL),
 		option.WithHeader("anthropic-beta", "managed-agents-2026-04-01"),
+		option.WithMaxRetries(0),
 	)
 
 	stamp := fmt.Sprintf("%d", time.Now().UnixNano())
@@ -83,10 +84,13 @@ func run() error {
 		return err
 	})
 
-	envKey, err := createEnvironmentKey(baseURL, apiKey, env.ID)
+	envKey, envKeyID, err := createEnvironmentKey(baseURL, apiKey, env.ID)
 	if err != nil {
 		return err
 	}
+	pushCleanup(func(ctx context.Context) error {
+		return revokeEnvironmentKey(ctx, baseURL, apiKey, env.ID, envKeyID)
+	})
 
 	agentCtx, agentCancel := callCtx()
 	agent, err := client.Beta.Agents.New(agentCtx, anthropic.BetaAgentNewParams{
@@ -138,6 +142,7 @@ func run() error {
 	workerClient := anthropic.NewClient(
 		option.WithAPIKey("unused"),
 		option.WithBaseURL(baseURL),
+		option.WithMaxRetries(0),
 	)
 	maxIdle := 500 * time.Millisecond
 	worker := environments.NewEnvironmentWorker(workerClient, environments.EnvironmentWorkerOptions{
@@ -181,18 +186,17 @@ func run() error {
 
 	deadline := time.Now().Add(timeout)
 	sawMarker := false
-	sawToolResult := false
-	sawFinal := false
+	var scan sessionScan
 	for {
 		if markerMatches(markerPath) {
 			sawMarker = true
 			eventsCtx, eventsCancel := context.WithTimeout(context.Background(), 15*time.Second)
-			sawToolResult, sawFinal, err = sessionHasFinal(eventsCtx, client, session.ID)
+			scan, err = sessionProgress(eventsCtx, client, session.ID)
 			eventsCancel()
 			if err != nil {
 				return err
 			}
-			if sawToolResult && sawFinal {
+			if scan.sawToolResult && scan.sawFinal && scan.sawIdle {
 				break
 			}
 		}
@@ -212,11 +216,17 @@ func run() error {
 	if !sawMarker {
 		return errors.New("official worker did not execute the bash tool")
 	}
-	if !sawToolResult {
+	if !scan.sawToolResult {
 		return errors.New("session events missing user.tool_result")
 	}
-	if !sawFinal {
+	if !scan.sawFinal {
 		return errors.New("session events missing final agent.message")
+	}
+	if !scan.sawIdle {
+		return errors.New("session events missing session.status_idle")
+	}
+	if err := assertProbeResults(scan); err != nil {
+		return err
 	}
 	return nil
 }
@@ -229,37 +239,96 @@ func markerMatches(path string) bool {
 	return strings.TrimSpace(string(content)) == "official-worker-ok"
 }
 
-func sessionHasFinal(ctx context.Context, client anthropic.Client, sessionID string) (bool, bool, error) {
-	events, err := client.Beta.Sessions.Events.List(ctx, sessionID, anthropic.BetaSessionEventListParams{
+type sessionScan struct {
+	sawToolResult bool
+	sawFinal      bool
+	sawIdle       bool
+	probeUses     map[string]string
+	probeResults  map[string][]bool
+}
+
+var probeTools = []string{"send_to_agent", "web_search"}
+
+func sessionProgress(ctx context.Context, client anthropic.Client, sessionID string) (sessionScan, error) {
+	scan := sessionScan{
+		probeUses:    make(map[string]string),
+		probeResults: make(map[string][]bool),
+	}
+	pager := client.Beta.Sessions.Events.ListAutoPaging(ctx, sessionID, anthropic.BetaSessionEventListParams{
 		Limit: anthropic.Int(100),
 		Order: anthropic.BetaSessionEventListParamsOrderAsc,
 	})
-	if err != nil {
-		return false, false, fmt.Errorf("session events list: %w", err)
-	}
-	sawToolResult := false
-	sawFinal := false
-	for _, event := range events.Data {
+	for pager.Next() {
+		event := pager.Current()
 		if event.Type == "user.tool_result" {
-			sawToolResult = true
+			scan.sawToolResult = true
+		}
+		if event.Type == "session.status_idle" {
+			scan.sawIdle = true
 		}
 		if event.Type == "agent.message" {
 			raw, err := json.Marshal(event)
 			if err != nil {
-				return false, false, fmt.Errorf("marshal session event: %w", err)
+				return scan, fmt.Errorf("marshal session event: %w", err)
 			}
 			if strings.Contains(string(raw), "official-worker-done") {
-				sawFinal = true
+				scan.sawFinal = true
+			}
+		}
+		if event.Type == "agent.tool_use" && isProbeTool(event.Name) {
+			if event.ID != "" {
+				scan.probeUses[event.ID] = event.Name
+			}
+		}
+		if event.Type == "agent.tool_result" || event.Type == "user.tool_result" {
+			if event.ToolUseID != "" {
+				scan.probeResults[event.ToolUseID] = append(scan.probeResults[event.ToolUseID], event.IsError)
 			}
 		}
 	}
-	return sawToolResult, sawFinal, nil
+	if err := pager.Err(); err != nil {
+		return scan, fmt.Errorf("session events list: %w", err)
+	}
+	return scan, nil
 }
 
-func createEnvironmentKey(baseURL, adminKey, envID string) (string, error) {
+func isProbeTool(name string) bool {
+	for _, probe := range probeTools {
+		if name == probe {
+			return true
+		}
+	}
+	return false
+}
+
+func assertProbeResults(scan sessionScan) error {
+	seenNames := map[string]bool{}
+	for _, name := range scan.probeUses {
+		seenNames[name] = true
+	}
+	for _, name := range probeTools {
+		if !seenNames[name] {
+			return fmt.Errorf("session events missing probe tool_use %s", name)
+		}
+	}
+	for toolUseID, name := range scan.probeUses {
+		results := scan.probeResults[toolUseID]
+		if len(results) == 0 {
+			return fmt.Errorf("probe tool_use %s missing tool result", name)
+		}
+		for _, isError := range results {
+			if !isError {
+				return fmt.Errorf("probe tool_use %s was reported as a successful tool result", name)
+			}
+		}
+	}
+	return nil
+}
+
+func createEnvironmentKey(baseURL, adminKey, envID string) (string, string, error) {
 	body, err := json.Marshal(map[string]any{})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	req, err := http.NewRequest(
 		http.MethodPost,
@@ -267,7 +336,7 @@ func createEnvironmentKey(baseURL, adminKey, envID string) (string, error) {
 		bytes.NewReader(body),
 	)
 	if err != nil {
-		return "", fmt.Errorf("environment key request: %w", err)
+		return "", "", fmt.Errorf("environment key request: %w", err)
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("x-api-key", adminKey)
@@ -277,26 +346,65 @@ func createEnvironmentKey(baseURL, adminKey, envID string) (string, error) {
 	httpClient := &http.Client{Timeout: 15 * time.Second}
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("environment key issue: %w", err)
+		return "", "", fmt.Errorf("environment key issue: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", fmt.Errorf("environment key response: %w", err)
+		return "", "", fmt.Errorf("environment key response: %w", err)
 	}
 	if resp.StatusCode >= 400 {
-		return "", fmt.Errorf("environment key issue: status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return "", "", fmt.Errorf("environment key issue: status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
 	var payload struct {
+		ID  string `json:"id"`
 		Key string `json:"key"`
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return "", fmt.Errorf("environment key decode: %w", err)
+		return "", "", fmt.Errorf("environment key decode: %w", err)
 	}
 	if !strings.HasPrefix(payload.Key, "ma_env_") {
-		return "", errors.New("environment key response missing ma_env_ key")
+		return "", "", errors.New("environment key response missing ma_env_ key")
 	}
-	return payload.Key, nil
+	if payload.ID == "" {
+		return "", "", errors.New("environment key response missing id")
+	}
+	return payload.Key, payload.ID, nil
+}
+
+func revokeEnvironmentKey(ctx context.Context, baseURL, adminKey, envID, keyID string) error {
+	req, err := http.NewRequestWithContext(
+		ctx,
+		http.MethodDelete,
+		fmt.Sprintf(
+			"%s/v1/runtide/admin/environments/%s/keys/%s",
+			strings.TrimRight(baseURL, "/"),
+			envID,
+			keyID,
+		),
+		nil,
+	)
+	if err != nil {
+		return fmt.Errorf("environment key revoke request: %w", err)
+	}
+	req.Header.Set("x-api-key", adminKey)
+	req.Header.Set("anthropic-version", "2023-06-01")
+	req.Header.Set("anthropic-beta", "managed-agents-2026-04-01")
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("environment key revoke: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf(
+			"environment key revoke: status %d: %s",
+			resp.StatusCode,
+			strings.TrimSpace(string(raw)),
+		)
+	}
+	return nil
 }
 
 type exitCodeError struct {

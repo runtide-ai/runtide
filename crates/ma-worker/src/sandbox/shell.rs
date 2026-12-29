@@ -145,6 +145,40 @@ impl<R: ShellKillRuntime + ?Sized + 'static> ShellKiller for RuntimeShellKiller<
 pub(crate) trait ShellSpawner: Send + Sync {
     /// Starts one fresh persistent shell at the backend's original workdir and environment.
     async fn spawn_shell(&self) -> Result<ShellSpawned, String>;
+
+    /// Marks one in-flight bash execution on the backend session container/Pod until dropped.
+    ///
+    /// Providers without persistent session containers return an inert guard.
+    fn begin_exec(&self) -> ShellUseGuard {
+        ShellUseGuard::inert()
+    }
+}
+
+/// Releases an active bash execution lease when dropped, including cancellation and future drop.
+pub(crate) struct ShellUseGuard {
+    release: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ShellUseGuard {
+    /// Creates an inert guard that releases nothing.
+    pub(crate) fn inert() -> Self {
+        Self { release: None }
+    }
+
+    /// Creates a guard that runs `release` once on drop.
+    pub(crate) fn new(release: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            release: Some(Box::new(release)),
+        }
+    }
+}
+
+impl Drop for ShellUseGuard {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
 }
 
 pub(super) struct BashRequest {

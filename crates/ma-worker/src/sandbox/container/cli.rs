@@ -27,7 +27,8 @@ use crate::sandbox::runtime::{
 use crate::sandbox::session::{ObservedContainer, ObservedNetwork};
 
 const RUNTIME_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
-const PULL_TIMEOUT: Duration = Duration::from_secs(120);
+const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const IMAGE_INSPECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// CLI backend invoking the configured container runtime binary.
 #[derive(Debug, Clone)]
@@ -89,9 +90,18 @@ impl CliBackend {
         }
     }
 
+    async fn ensure_image(&self, image: &str) -> Result<(), RuntimeError> {
+        let args = vec!["image".to_owned(), "inspect".to_owned(), image.to_owned()];
+        let output = self.run(&args, Some(IMAGE_INSPECT_TIMEOUT)).await?;
+        if output.status.success() {
+            return Ok(());
+        }
+        self.pull_image(image).await
+    }
+
     async fn pull_image(&self, image: &str) -> Result<(), RuntimeError> {
         let args = vec!["pull".to_owned(), image.to_owned()];
-        let output = self.run(&args, Some(PULL_TIMEOUT)).await?;
+        let output = self.run(&args, Some(IMAGE_PULL_TIMEOUT)).await?;
         if output.status.success() {
             return Ok(());
         }
@@ -371,6 +381,10 @@ impl ContainerRuntime for CliBackend {
                 ContainerRuntimeUnavailableReason::ConnectionFailed,
             ),
         }
+    }
+
+    async fn ensure_image(&self, image: &str) -> Result<(), RuntimeError> {
+        CliBackend::ensure_image(self, image).await
     }
 
     async fn create_and_start(&self, spec: &ContainerSpec) -> Result<(), RuntimeError> {

@@ -32,6 +32,23 @@ pub(super) fn repo_name(url: &str) -> String {
     slugify(name)
 }
 
+/// Canonical mount key shared with worker sandbox normalization: strip `/workspace`, trim
+/// slashes, and case-fold so overlap checks match the sandbox filesystem view.
+pub(super) fn canonical_mount_key(mount_path: &str) -> String {
+    let stripped = if mount_path == "/workspace" || mount_path.starts_with("/workspace/") {
+        mount_path.strip_prefix("/workspace").unwrap_or(mount_path)
+    } else {
+        mount_path
+    };
+    stripped.trim_matches('/').to_lowercase()
+}
+
+fn is_reserved_mount_root(key: &str) -> bool {
+    key.split('/').next().is_some_and(|segment| {
+        segment.eq_ignore_ascii_case("skills") || segment.eq_ignore_ascii_case(".tmp")
+    })
+}
+
 /// Validates a resource mount path with the same rules as the API boundary.
 pub(super) fn validate_mount_path(mount_path: &str) -> Result<(), StoreError> {
     if mount_path.is_empty() || mount_path.chars().count() > 4096 {
@@ -53,6 +70,17 @@ pub(super) fn validate_mount_path(mount_path: &str) -> Result<(), StoreError> {
                 .to_owned(),
         ));
     }
+    let key = canonical_mount_key(mount_path);
+    if key.is_empty() {
+        return Err(StoreError::Invalid(
+            "mount_path must not resolve to the workspace root".to_owned(),
+        ));
+    }
+    if is_reserved_mount_root(&key) {
+        return Err(StoreError::Invalid(
+            "mount_path must not use a reserved internal directory".to_owned(),
+        ));
+    }
     Ok(())
 }
 
@@ -70,9 +98,9 @@ pub(super) fn normalize_mount_path(path: &str) -> String {
 }
 
 pub(super) fn mount_paths_overlap(left: &str, right: &str) -> bool {
-    let left = normalize_mount_path(left);
-    let right = normalize_mount_path(right);
-    if left == "/" || right == "/" {
+    let left = canonical_mount_key(left);
+    let right = canonical_mount_key(right);
+    if left.is_empty() || right.is_empty() {
         return true;
     }
     left == right

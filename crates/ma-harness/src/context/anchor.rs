@@ -17,6 +17,9 @@ use super::AttemptState;
 /// A mismatched or missing manifest discards the anchor so budgeting falls back to the full local
 /// prompt estimate instead of under-counting a changed prompt. Anchors that started before the
 /// checkpoint floor are also discarded because their usage counted the summarized prefix.
+///
+/// Also returns the exposed tool-catalog digest when it had to be hashed, so the caller can reuse
+/// it for the attempt manifest instead of hashing the catalog a second time.
 pub(super) fn select_usage_anchor(
     slice: &[StoredEvent],
     thread_id: &str,
@@ -24,22 +27,31 @@ pub(super) fn select_usage_anchor(
     anchor_floor_seq: Option<i64>,
     system: &str,
     tools: &[ToolEntry],
-) -> Option<UsageAnchorSource> {
-    let source = latest_usage_anchor_for_thread(slice, thread_id)?;
+) -> (Option<UsageAnchorSource>, Option<String>) {
+    let Some(source) = latest_usage_anchor_for_thread(slice, thread_id) else {
+        return (None, None);
+    };
     if let Some(floor) = anchor_floor_seq {
         let post_checkpoint = slice
             .get(source.start_event_index)
             .is_some_and(|event| event.seq > floor);
         if !post_checkpoint {
-            return None;
+            return (None, None);
         }
     }
-    let start_event = slice.get(source.start_event_index)?;
-    let manifest = attempts.get(&start_event.id)?.manifest.as_ref()?;
+    let Some(start_event) = slice.get(source.start_event_index) else {
+        return (None, None);
+    };
+    let Some(manifest) = attempts
+        .get(&start_event.id)
+        .and_then(|state| state.manifest.as_ref())
+    else {
+        return (None, None);
+    };
     let current_system = system_sha256(system);
     let current_tools = tools_sha256(tools);
     if !manifest.matches(&current_system, tools.len(), &current_tools) {
-        return None;
+        return (None, Some(current_tools));
     }
-    Some(source)
+    (Some(source), Some(current_tools))
 }

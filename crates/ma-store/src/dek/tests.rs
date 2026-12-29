@@ -57,6 +57,25 @@ fn dek_cache_zero_ttl_disables_caching() {
 }
 
 #[test]
+fn dek_cache_clamps_huge_ttl_and_never_panics() {
+    let cache = DekCache::new(Duration::MAX, 4);
+    assert_eq!(
+        cache.ttl(),
+        Duration::from_secs(crate::MAX_DEK_CACHE_TTL_SECONDS)
+    );
+    cache.insert_active("scope_a", "ws_huge", 1, Zeroizing::new([7u8; 32]));
+    let active = cache
+        .get_active("scope_a", "ws_huge")
+        .expect("clamped active entry");
+    assert_eq!(active.version, 1);
+    cache.insert_version("scope_a", "ws_huge_b", 2, Zeroizing::new([8u8; 32]));
+    assert_eq!(
+        cache.get_version("scope_a", "ws_huge_b", 2),
+        Some(Zeroizing::new([8u8; 32]))
+    );
+}
+
+#[test]
 fn active_dek_debug_redacts_key_material() {
     let active = ActiveDek {
         version: 4,

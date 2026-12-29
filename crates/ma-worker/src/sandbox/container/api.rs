@@ -17,6 +17,10 @@ use bollard::query_parameters::{
 };
 use futures_util::StreamExt;
 
+const IMAGE_PULL_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const REMOVE_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
+const REMOVE_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
 use super::backend::{
     ContainerInspect, ContainerRuntime, ContainerSpec, ExecChunk, ExecProcess, ExecSpec,
     ExitFuture, OutputStream, RuntimeError,
@@ -43,15 +47,27 @@ impl DockerApiBackend {
         if let Some(tag) = tag {
             builder = builder.tag(tag);
         }
-        let mut stream = self.docker.create_image(Some(builder.build()), None, None);
-        while let Some(event) = stream.next().await {
-            if let Err(error) = event {
-                return Err(RuntimeError::Message(format!(
-                    "container image {image} unavailable: {error}"
-                )));
-            }
+        let stream = self.docker.create_image(Some(builder.build()), None, None);
+        consume_image_pull(image, stream, IMAGE_PULL_IDLE_TIMEOUT).await
+    }
+
+    async fn ensure_image(&self, image: &str) -> Result<(), RuntimeError> {
+        match self
+            .docker
+            .inspect_image(
+                image,
+                None::<bollard::query_parameters::InspectImageOptions>,
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(DockerError::DockerResponseServerError {
+                status_code: 404, ..
+            }) => self.pull_image(image).await,
+            Err(error) => Err(RuntimeError::Message(format!(
+                "container image {image} inspect failed: {error}"
+            ))),
         }
-        Ok(())
     }
 
     async fn create_and_start(&self, spec: &ContainerSpec) -> Result<(), RuntimeError> {
@@ -335,18 +351,62 @@ impl DockerApiBackend {
                 status_code: 409, ..
             }) => {
                 // Auto-removal or another cleanup already started removing the container;
-                // wait until Docker reports it gone before returning.
+                // wait until Docker reports it gone before returning. Only a 404 proves the
+                // container is gone; transient inspect failures are retried until the bound.
+                let deadline = tokio::time::Instant::now() + REMOVE_CONFIRM_TIMEOUT;
                 loop {
                     match self.docker.inspect_container(name, None).await {
                         Ok(_) => {}
-                        Err(_) => return Ok(()),
+                        Err(DockerError::DockerResponseServerError {
+                            status_code: 404, ..
+                        }) => return Ok(()),
+                        Err(error) => {
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(RuntimeError::TimedOut(format!(
+                                    "container removal for {name} could not be confirmed: {error}"
+                                )));
+                            }
+                        }
                     }
-                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(RuntimeError::TimedOut(format!(
+                            "container removal for {name} timed out waiting for the container to disappear"
+                        )));
+                    }
+                    tokio::time::sleep(REMOVE_POLL_INTERVAL).await;
                 }
             }
             Err(error) => Err(RuntimeError::Message(format!(
                 "container force removal failed: {error}"
             ))),
+        }
+    }
+}
+
+/// Drains an image pull stream, renewing the deadline on every progress event.
+pub(super) async fn consume_image_pull<S>(
+    image: &str,
+    stream: S,
+    idle_timeout: Duration,
+) -> Result<(), RuntimeError>
+where
+    S: futures_util::Stream<Item = Result<bollard::models::CreateImageInfo, DockerError>>,
+{
+    let mut stream = Box::pin(stream);
+    loop {
+        match tokio::time::timeout(idle_timeout, stream.next()).await {
+            Ok(None) => return Ok(()),
+            Ok(Some(Ok(_event))) => {}
+            Ok(Some(Err(error))) => {
+                return Err(RuntimeError::Message(format!(
+                    "container image {image} unavailable: {error}"
+                )));
+            }
+            Err(_) => {
+                return Err(RuntimeError::TimedOut(format!(
+                    "container image {image} pull stalled without progress"
+                )));
+            }
         }
     }
 }
@@ -368,6 +428,10 @@ impl ContainerRuntime for DockerApiBackend {
                 crate::sandbox::runtime::ContainerRuntimeUnavailableReason::TimedOut,
             ),
         }
+    }
+
+    async fn ensure_image(&self, image: &str) -> Result<(), RuntimeError> {
+        DockerApiBackend::ensure_image(self, image).await
     }
 
     async fn create_and_start(&self, spec: &ContainerSpec) -> Result<(), RuntimeError> {

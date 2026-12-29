@@ -37,7 +37,7 @@ fn open_request(replay_prompt: Vec<ContentBlock>) -> AcpOpenRequest {
         workspace_id: "ws_1".to_owned(),
         session_id: "sesn_1".to_owned(),
         model: None,
-        replay_prompt,
+        replay_prompt: Arc::new(replay_prompt),
         incremental_prompt: None,
     }
 }

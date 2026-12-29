@@ -37,15 +37,15 @@ echo "quickstart: starting Postgres"
 docker compose --profile app up -d --build --wait postgres
 
 echo "quickstart: applying database migrations"
-docker compose --profile app run --rm --no-deps migrate >/dev/null
+docker compose --profile app run --rm --no-deps -T migrate >/dev/null
 
 echo "quickstart: initializing launcher credential"
-docker compose --profile app run --rm --no-deps launcher-credential-init >/dev/null
+docker compose --profile app run --rm --no-deps -T launcher-credential-init >/dev/null
 
 echo "quickstart: bootstrapping workspace '$workspace_name'"
-bootstrap_output=$(docker compose --profile app run --rm --no-deps server \
+bootstrap_output=$(docker compose --profile app run --rm --no-deps -T server \
   bootstrap --workspace-name "$workspace_name" --admin)
-api_key=$(printf '%s\n' "$bootstrap_output" | sed -n 's/^api_key=//p')
+api_key=$(printf '%s\n' "$bootstrap_output" | sed -n 's/^api_key=//p' | tr -d '\r')
 if [ -z "$api_key" ]; then
   echo "quickstart: bootstrap did not return an api_key" >&2
   exit 1
@@ -72,9 +72,10 @@ common_headers=(
   -H "content-type: application/json"
 )
 
+environment_body=$(python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1] + "-environment", "config": {"type": "self_hosted"}}))' "$workspace_name")
 environment_json=$(curl -fsS -X POST "$base_url/v1/environments" \
   "${common_headers[@]}" \
-  -d "{\"name\":\"${workspace_name}-environment\",\"config\":{\"type\":\"self_hosted\"}}")
+  -d "$environment_body")
 environment_id=$(printf '%s' "$environment_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 
 echo "quickstart: starting ma-worker-launcher and requesting auto worker"

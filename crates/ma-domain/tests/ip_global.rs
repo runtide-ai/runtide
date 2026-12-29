@@ -131,3 +131,22 @@ fn outcome_feedback_message_requires_single_valid_text_block() {
         assert!(!is_outcome_feedback_message(&invalid), "{invalid}");
     }
 }
+
+#[test]
+fn skill_directories_are_sanitized_consistently() {
+    use ma_domain::sanitize_skill_directory;
+
+    assert_eq!(sanitize_skill_directory("my-skill"), "my-skill");
+    assert_eq!(sanitize_skill_directory("A.b_c-1"), "A.b_c-1");
+    assert_eq!(sanitize_skill_directory(""), "skill");
+    assert_eq!(sanitize_skill_directory("."), "skill");
+    assert_eq!(sanitize_skill_directory(".."), "skill");
+    let sanitized = sanitize_skill_directory("My Skill!");
+    assert!(sanitized.starts_with("My_Skill_-"), "{sanitized}");
+    assert!(!sanitized.contains(' '), "{sanitized}");
+    assert_ne!(
+        sanitize_skill_directory("a b"),
+        sanitize_skill_directory("a?b"),
+        "distinct raw directories must not collide after sanitization"
+    );
+}

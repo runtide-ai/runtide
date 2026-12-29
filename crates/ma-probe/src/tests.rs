@@ -163,6 +163,31 @@ async fn returns_request_timeout_for_incomplete_headers() {
 }
 
 #[tokio::test]
+async fn serves_request_terminator_split_across_reads() {
+    let (addr, task) = spawn_server(ProbeSettings::default()).await;
+    let mut stream = TcpStream::connect(addr)
+        .await
+        .expect("connect probe server");
+    stream
+        .write_all(b"GET /ok HTTP/1.1\r\nHost: loc")
+        .await
+        .expect("write first chunk");
+    stream
+        .write_all(b"alhost\r\n\r\n")
+        .await
+        .expect("write terminator chunk");
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .await
+        .expect("read response");
+    assert_eq!(status_line(&response), "HTTP/1.1 200 OK");
+    assert_eq!(response_body(&response), "ok\n");
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
 async fn drops_connections_above_the_connection_limit() {
     let settings = ProbeSettings {
         max_connections: 1,

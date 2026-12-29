@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
 
 use super::*;
@@ -241,6 +241,23 @@ fn multiple_anthropic_profiles_route_by_configured_prefix() {
 }
 
 #[test]
+fn resolved_routes_expose_model_catalog_context_windows() {
+    let router = ProviderRouter::new(ProviderConfig::new(None, Some("test-key".to_owned()), None));
+    let extended = router
+        .resolve(&json!("claude-sonnet-4-6"))
+        .expect("extended route");
+    assert_eq!(extended.context_window(), Some(1_000_000));
+    let legacy = router
+        .resolve(&json!("anthropic/claude-haiku-4-5"))
+        .expect("legacy route");
+    assert_eq!(legacy.context_window(), Some(200_000));
+    let unknown = router
+        .resolve(&json!("mystery-model"))
+        .expect("unknown route");
+    assert_eq!(unknown.context_window(), None);
+}
+
+#[test]
 fn provider_config_debug_redacts_api_key() {
     let config = ProviderConfig::new(
         None,
@@ -413,6 +430,61 @@ async fn provider_does_not_forward_api_key_across_redirects() {
 }
 
 #[test]
+fn catalog_key_inheritance_is_same_origin_only() {
+    let mut profile = ModelProviderProfile {
+        id: "gateway".to_owned(),
+        protocol: ProviderProtocol::Anthropic,
+        base_url: "https://Gateway.Example.Test/anthropic".to_owned(),
+        api_key: Some(SecretString::from("profile-secret")),
+        list_models: true,
+        models: Vec::new(),
+        catalog: Some(CatalogConfig {
+            protocol: ProviderProtocol::OpenAiCompatible,
+            base_url: "https://gateway.example.test:443/v1".to_owned(),
+            api_key: None,
+            list_models: true,
+            path: None,
+        }),
+    };
+    assert_eq!(
+        profile.catalog_api_key().map(|key| key.expose_secret()),
+        Some("profile-secret")
+    );
+    profile
+        .validate()
+        .expect("same-origin inheritance is valid");
+
+    let catalog = profile.catalog.as_mut().expect("catalog");
+    catalog.base_url = "https://catalog.example.test/v1".to_owned();
+    assert!(profile.catalog_api_key().is_none());
+    let error = profile
+        .validate()
+        .expect_err("cross-origin catalog requires explicit key");
+    assert!(error.contains("catalog.api_key"), "{error}");
+    assert!(error.contains("catalog.api_key_env"), "{error}");
+
+    profile.catalog.as_mut().expect("catalog").api_key = Some(SecretString::from("catalog-secret"));
+    assert_eq!(
+        profile.catalog_api_key().map(|key| key.expose_secret()),
+        Some("catalog-secret")
+    );
+    profile.validate().expect("explicit catalog key is valid");
+
+    assert!(urls_share_origin(
+        "https://EXAMPLE.test:443/a",
+        "https://example.test/b"
+    ));
+    assert!(!urls_share_origin(
+        "https://example.test:443/a",
+        "https://example.test:8443/b"
+    ));
+    assert!(!urls_share_origin(
+        "http://127.0.0.1:8080",
+        "https://127.0.0.1:8080"
+    ));
+}
+
+#[test]
 fn protocol_profile_and_disabled_router_edges_are_validated() {
     assert_eq!(ProviderProtocol::Anthropic.as_str(), "anthropic");
     assert_eq!(
@@ -472,4 +544,41 @@ fn protocol_profile_and_disabled_router_edges_are_validated() {
         .expect("disabled provider");
     assert!(!error.retryable);
     assert!(error.message.contains("only anthropic is supported"));
+}
+
+#[tokio::test]
+async fn provider_client_read_timeout_guards_stalled_response_body() {
+    use std::time::Duration;
+
+    use super::transport::build_http_client_with_timeouts;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut request = [0u8; 1024];
+        let _ = socket.read(&mut request).await.expect("read request");
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\n")
+            .await
+            .expect("headers");
+        std::future::pending::<()>().await;
+    });
+    let client =
+        build_http_client_with_timeouts(Duration::from_secs(1), Duration::from_millis(100))
+            .expect("client");
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let response = client
+            .get(format!("http://{addr}/stream"))
+            .send()
+            .await
+            .expect("headers");
+        response.text().await
+    })
+    .await
+    .expect("read timeout must fire before the outer timeout");
+    assert!(result.is_err(), "stalled response body must fail");
+    server.abort();
 }

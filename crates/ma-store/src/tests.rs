@@ -704,3 +704,49 @@ fn created_at_bounds_skip_absent_filters_without_reordering_binds() {
     push_created_at_bounds(&mut builder, "created_at", None, None, None, None);
     assert_eq!(builder.sql(), "WHERE TRUE");
 }
+
+#[test]
+fn pool_acquire_tracker_buckets_observations_and_counts_overflows() {
+    let tracker = crate::pool_acquire::PoolAcquireTracker::default();
+    tracker.observe(Duration::from_micros(750));
+    tracker.observe(Duration::from_secs(10));
+    let stats = tracker.snapshot();
+    assert_eq!(stats.count, 2);
+    assert_eq!(stats.total_micros, 10_000_750);
+    assert_eq!(stats.buckets[1], 1);
+    let other_total: u64 = stats
+        .buckets
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != 1)
+        .map(|(_, count)| *count)
+        .sum();
+    assert_eq!(other_total, 0);
+}
+
+#[test]
+fn request_hash_is_stable_and_query_order_independent() {
+    let first =
+        crate::idempotency::request_hash("POST", "/v1/agents", "b=2&a=1", b"{\"name\":\"x\"}");
+    let second =
+        crate::idempotency::request_hash("POST", "/v1/agents", "a=1&b=2", b"{\"name\":\"x\"}");
+    assert_eq!(first, second);
+    assert_eq!(first.len(), 32);
+}
+
+#[test]
+fn request_hash_distinguishes_method_path_and_body() {
+    let base = crate::idempotency::request_hash("POST", "/v1/agents", "", b"{}");
+    assert_ne!(
+        base,
+        crate::idempotency::request_hash("PUT", "/v1/agents", "", b"{}")
+    );
+    assert_ne!(
+        base,
+        crate::idempotency::request_hash("POST", "/v1/environments", "", b"{}")
+    );
+    assert_ne!(
+        base,
+        crate::idempotency::request_hash("POST", "/v1/agents", "", b"{\"a\":1}")
+    );
+}

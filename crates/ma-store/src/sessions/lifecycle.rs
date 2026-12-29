@@ -4,18 +4,18 @@
 
 use std::collections::HashMap;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 
 use super::{
     NewSession, NewSessionEvent, SESSION_COLUMNS, SessionRow, SessionStatusWrite, SessionThreadRow,
-    StoreError, THREAD_COLUMNS, archive_session_row_tx, format_rfc3339, parse_domain_status,
-    resolve_session_agent, resource_id_for, resource_targets::ResourceTargetAuth,
-    transition_session_status_tx,
+    StoreError, THREAD_COLUMNS, archive_session_row_tx, parse_domain_status, resolve_session_agent,
+    resource_id_for, resource_targets::ResourceTargetAuth, transition_session_status_tx,
 };
 use crate::attribution::{ResourceAttribution, resolve_privacy_attribution};
 use crate::kms::Kms;
+use crate::notifications::session_notification_payload_if;
 use crate::resource_access::ResourceAccess;
 use crate::{Store, map_session_write_error};
 
@@ -87,6 +87,13 @@ impl Store {
             None
         };
         let mut tx = self.begin_scoped_tx(&input.workspace_id).await?;
+        if let Some(active) = dek.as_ref()
+            && !self
+                .fence_dek_version_tx(&mut tx, &input.workspace_id, active.version)
+                .await?
+        {
+            return Err(crate::dek::dek_version_unusable(active.version));
+        }
         crate::mutation_guard::lock_workspace_for_new_work(&mut tx, &input.workspace_id).await?;
         let resolved_attribution =
             resolve_privacy_attribution(&mut tx, &input.workspace_id, &attribution).await?;
@@ -105,14 +112,16 @@ impl Store {
                     "workspace active session limit reached".to_owned(),
                 ));
             }
-            let active: i64 = sqlx::query_scalar(
-                "SELECT count(*)::bigint FROM sessions \
-                 WHERE workspace_id = $1 AND archived_at IS NULL AND status <> 'terminated'",
+            let limit_exceeded: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM sessions \
+                 WHERE workspace_id = $1 AND archived_at IS NULL AND status <> 'terminated' \
+                 LIMIT 1 OFFSET $2)",
             )
             .bind(&input.workspace_id)
+            .bind(i64::from(limit) - 1)
             .fetch_one(&mut *tx)
             .await?;
-            if active >= i64::from(limit) {
+            if limit_exceeded {
                 return Err(StoreError::RateLimited(
                     "workspace active session limit reached".to_owned(),
                 ));
@@ -272,20 +281,21 @@ impl Store {
         }
         let extra_revision = i64::try_from(resource_count + new_count).unwrap_or(0);
         if extra_revision > 0 || !outcomes.is_empty() {
+            let notification =
+                session_notification_payload_if(new_count > 0, &input.workspace_id, &input.id);
             session = sqlx::query_as::<_, SessionRow>(&format!(
                 "UPDATE sessions SET outcome_evaluations = $3, revision = revision + $4, \
                  updated_at = now() WHERE workspace_id = $1 AND id = $2 \
-                 RETURNING {SESSION_COLUMNS}"
+                 RETURNING {SESSION_COLUMNS}, CASE WHEN $5::text IS NOT NULL \
+                   THEN pg_notify('session_events', $5::text) END AS _notify"
             ))
             .bind(&input.workspace_id)
             .bind(&input.id)
             .bind(Value::Array(outcomes))
             .bind(extra_revision)
+            .bind(notification.as_deref())
             .fetch_one(&mut *tx)
             .await?;
-            if new_count > 0 {
-                Self::notify_session(&mut tx, &input.workspace_id, &input.id).await?;
-            }
         }
         if new_actionable {
             Self::ensure_session_work_in_tx(
@@ -384,10 +394,47 @@ impl Store {
         revoked_by_principal_id: Option<&str>,
     ) -> Result<SessionRow, StoreError> {
         let now = OffsetDateTime::now_utc();
-        let row = archive_session_row_tx(tx, workspace_id, session_id, now)
+        let current = sqlx::query_as::<_, SessionRow>(&format!(
+            "SELECT {SESSION_COLUMNS} FROM sessions \
+             WHERE workspace_id = $1 AND id = $2 FOR UPDATE"
+        ))
+        .bind(workspace_id)
+        .bind(session_id)
+        .fetch_optional(&mut **tx)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+        let terminate_running = current.status == ma_domain::SessionStatus::Running.as_str();
+        let mut row = archive_session_row_tx(tx, workspace_id, session_id, now)
             .await?
             .ok_or(StoreError::NotFound)?;
+        if terminate_running {
+            row = transition_session_status_tx(
+                tx,
+                workspace_id,
+                session_id,
+                &SessionStatusWrite {
+                    status: ma_domain::SessionStatus::Terminated.as_str(),
+                    stop_reason: None,
+                    usage: None,
+                    outcome_evaluations: None,
+                    at: now,
+                },
+            )
+            .await?
+            .ok_or(StoreError::NotFound)?;
+        }
         Self::stop_session_work_and_revoke_tokens(tx, workspace_id, session_id, now).await?;
+        if terminate_running {
+            super::status_event::append_status_event_tx(
+                tx,
+                workspace_id,
+                session_id,
+                ma_domain::SessionStatus::Terminated,
+                None,
+                now,
+            )
+            .await?;
+        }
         crate::resource_access::revoke_resource_grants_tx(
             tx,
             workspace_id,
@@ -443,18 +490,18 @@ impl Store {
         .fetch_one(&mut **tx)
         .await?;
         sqlx::query(
-            "INSERT INTO session_deleted_events \
+            "WITH inserted AS (INSERT INTO session_deleted_events \
              (workspace_id, session_id, seq, id, processed_at) \
-             VALUES ($1, $2, $3, $4, $5)",
+             VALUES ($1, $2, $3, $4, $5) RETURNING id) SELECT pg_notify('session_events', $6) FROM inserted",
         )
         .bind(workspace_id)
         .bind(session_id)
         .bind(next_seq)
         .bind(&event.id)
         .bind(processed_at)
+        .bind(crate::notifications::session_notification_payload(workspace_id, session_id, None))
         .execute(&mut **tx)
         .await?;
-        Self::notify_session(tx, workspace_id, session_id).await?;
         crate::resource_access::revoke_resource_grants_tx(
             tx,
             workspace_id,
@@ -563,56 +610,15 @@ impl Store {
             Self::stop_session_work_and_revoke_tokens(&mut tx, workspace_id, session_id, now)
                 .await?;
         }
-        let primary = Self::primary_thread_id(&mut tx, session_id).await?;
-        let next_seq: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM session_events WHERE session_id = $1",
-        )
-        .bind(session_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        let event_id = format!("sevt_{}", uuid::Uuid::now_v7().simple());
-        let event_type = match next_status {
-            ma_domain::SessionStatus::Rescheduling => "session.status_rescheduled",
-            ma_domain::SessionStatus::Running => "session.status_running",
-            ma_domain::SessionStatus::Idle => "session.status_idle",
-            ma_domain::SessionStatus::Terminated => "session.status_terminated",
-        };
-        let mut payload = Map::new();
-        payload.insert("type".to_owned(), Value::String(event_type.to_owned()));
-        payload.insert("id".to_owned(), Value::String(event_id.clone()));
-        payload.insert(
-            "processed_at".to_owned(),
-            Value::String(format_rfc3339(now)),
-        );
-        if next_status == ma_domain::SessionStatus::Idle {
-            payload.insert(
-                "stop_reason".to_owned(),
-                stop.clone().unwrap_or_else(|| json!({"type": "end_turn"})),
-            );
-        }
-        sqlx::query(
-            "INSERT INTO session_events (workspace_id, session_id, seq, id, thread_id, type, data) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-        )
-        .bind(workspace_id)
-        .bind(session_id)
-        .bind(next_seq)
-        .bind(&event_id)
-        .bind(&primary)
-        .bind(event_type)
-        .bind(Value::Object(payload))
-        .execute(&mut *tx)
-        .await?;
-        crate::outbox::enqueue_event_outbox_tx(
+        super::status_event::append_status_event_tx(
             &mut tx,
             workspace_id,
             session_id,
-            &event_id,
-            next_seq,
-            event_type,
+            next_status,
+            stop.as_ref(),
+            now,
         )
         .await?;
-        Self::notify_session(&mut tx, workspace_id, session_id).await?;
         self.append_audit(
             &mut tx,
             workspace_id,

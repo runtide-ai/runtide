@@ -38,7 +38,7 @@ fn attempt_start(
     DriverAttemptStart {
         provider_id: provider_id.to_owned(),
         wire_model: wire_model.to_owned(),
-        system_prompt: String::new(),
+        system_prompt: Arc::from(""),
         message_count,
         tool_count,
         tools_sha256: ma_harness::manifest::tools_sha256(&[]),

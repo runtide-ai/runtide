@@ -16,6 +16,10 @@ use ma_store::Store;
 #[path = "../../../tests/support/mod.rs"]
 mod support;
 
+#[path = "postgres/idempotency.rs"]
+mod idempotency;
+#[path = "postgres/multiagent_cleanup.rs"]
+mod multiagent_cleanup;
 #[path = "postgres/pool_timeouts.rs"]
 mod pool_timeouts;
 

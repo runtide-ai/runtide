@@ -20,7 +20,7 @@ async fn work_retention_runs_under_forced_rls_application_role() {
     let (db_name, fresh_url) =
         create_temp_database(&base_admin, "runtide_work_retention_rls").await;
     let (role_name, role_password) = rls::role_identity("runtide_work_retention_app");
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let temp_admin = connect_migrated(&fresh_url).await?;
         rls::create_role(
             &temp_admin,
@@ -182,7 +182,7 @@ async fn work_retention_runs_under_forced_rls_application_role() {
             }
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     rls::drop_role(&base_admin, &role_name).await;

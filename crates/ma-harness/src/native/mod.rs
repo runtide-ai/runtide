@@ -25,14 +25,13 @@ use crate::loop_guard::LoopGuardConfig;
 use crate::model::ModelUsage;
 use crate::provider::ProviderFailure;
 use crate::registry::{NATIVE_HARNESS_ID, NATIVE_HARNESS_VERSION};
-use crate::retry::retry_delay;
+use crate::retry::{retry_delay, wait_for_retry};
 
 use self::step::{
     OverflowRecovery, StepSetup, failed_before_attempt, prepare_step, recover_context_overflow,
 };
 use self::stream::{NativeStreamOutcome, stream_model_output};
 
-const RETRY_SLEEP_STEP: Duration = Duration::from_millis(100);
 /// Minimum remaining step budget required to wait out a retry delay and start another attempt.
 const MIN_RETRY_ATTEMPT_BUDGET: Duration = Duration::from_millis(1);
 
@@ -78,7 +77,7 @@ async fn schedule_retry(
         usage,
     })
     .await?;
-    if wait_for_retry(host, delay).await? {
+    if wait_for_retry(host, delay, "while waiting to retry model").await? {
         return Ok(Some(DriverStepOutcome::InterruptedBeforeAttempt));
     }
     Ok(None)
@@ -154,6 +153,7 @@ impl HarnessDriver for NativeHarnessDriver {
         };
         let context_window = host
             .context_window_override(route.provider_id(), route.wire_model())
+            .or_else(|| route.context_window())
             .or_else(|| crate::budget::known_context_window(route.wire_model()));
         let resolved_files = resolve_media_files(host, input).await?;
         let StepSetup {
@@ -185,7 +185,7 @@ impl HarnessDriver for NativeHarnessDriver {
                 .begin_attempt(DriverAttemptStart {
                     provider_id: route.provider_id().to_owned(),
                     wire_model: route.wire_model().to_owned(),
-                    system_prompt: prepared.request.system.clone(),
+                    system_prompt: Arc::clone(&prepared.system_prompt),
                     message_count: prepared.message_count,
                     tool_count: prepared.tool_count,
                     tools_sha256: prepared.tools_sha256.clone(),
@@ -296,32 +296,4 @@ async fn resolve_media_files(
         }
     }
     Ok(resolved)
-}
-
-async fn wait_for_retry(host: &dyn HarnessHost, delay: Duration) -> Result<bool, DriverError> {
-    let deadline = tokio::time::Instant::now() + delay;
-    let mut lease_renew = tokio::time::interval(host.lease_renew_interval());
-    lease_renew.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    lease_renew.tick().await;
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return Ok(false);
-        }
-        tokio::select! {
-            _ = tokio::time::sleep(remaining.min(RETRY_SLEEP_STEP)) => {}
-            _ = lease_renew.tick() => {
-                if !host.renew_lease().await? {
-                    return Err(DriverError::LeaseLost {
-                        stage: "while waiting to retry model",
-                        usage: None,
-                    });
-                }
-                continue;
-            }
-        }
-        if host.check_interrupt().await? {
-            return Ok(true);
-        }
-    }
 }

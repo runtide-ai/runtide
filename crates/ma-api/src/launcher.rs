@@ -69,12 +69,6 @@ pub struct ReportRequestBody {
 pub struct CredentialRequestBody {
     /// Plaintext lease token returned by `/claims`.
     pub lease_token: String,
-    /// Optional worker identifier.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker_id: Option<String>,
-    /// Whether this request rotates an existing active credential.
-    #[serde(default)]
-    pub rotate: Option<bool>,
 }
 
 /// Query parameters for `GET /internal/launcher/snapshot`.
@@ -280,8 +274,6 @@ impl fmt::Debug for CredentialRequestBody {
         formatter
             .debug_struct("CredentialRequestBody")
             .field("lease_token", &"<redacted>")
-            .field("worker_id", &self.worker_id)
-            .field("rotate", &self.rotate)
             .finish()
     }
 }

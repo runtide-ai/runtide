@@ -2,6 +2,8 @@
 
 use serde_json::json;
 
+use crate::error::ApiError;
+
 use super::resource_params::validate_github_url;
 use super::*;
 
@@ -38,6 +40,32 @@ fn event_batch_enforces_system_message_rules() {
         ],
     };
     assert!(parse_send_events(&bad).is_err());
+}
+
+#[test]
+fn send_events_batch_size_is_bounded() {
+    let accepted = SendEventsRequest {
+        events: vec![json!({"type": "user.interrupt"}); MAX_SEND_EVENTS],
+    };
+    assert_eq!(
+        parse_send_events(&accepted)
+            .expect("boundary batch accepted")
+            .len(),
+        MAX_SEND_EVENTS
+    );
+    let rejected = SendEventsRequest {
+        events: vec![json!({"type": "user.interrupt"}); MAX_SEND_EVENTS + 1],
+    };
+    match parse_send_events(&rejected) {
+        Err(error @ ApiError::InvalidRequest(_)) => {
+            assert_eq!(error.status_code(), 400);
+            assert_eq!(
+                error.message(),
+                format!("events must contain at most {MAX_SEND_EVENTS} events")
+            );
+        }
+        other => panic!("expected invalid_request_error, got {other:?}"),
+    }
 }
 
 #[test]
@@ -174,7 +202,17 @@ fn resource_validation_is_discriminated() {
     }))
     .expect("shape");
     assert!(bad.validate().is_err());
-    for mount_path in [".", "..", "/workspace/repo.", "/workspace/..."] {
+    for mount_path in [
+        ".",
+        "..",
+        "/workspace/repo.",
+        "/workspace/...",
+        "/workspace",
+        "/skills/notes",
+        "/SKILLS/demo",
+        "/.tmp/cache",
+        "/workspace/.TMP/cache",
+    ] {
         let resource = serde_json::from_value::<SessionResourceParams>(json!({
             "type": "file",
             "file_id": "file_1",
@@ -182,6 +220,15 @@ fn resource_validation_is_discriminated() {
         }))
         .expect("shape");
         assert!(resource.validate().is_err(), "{mount_path}");
+    }
+    for mount_path in ["/workspace/repo", "/data", "/mnt/memory/notes"] {
+        let resource = serde_json::from_value::<SessionResourceParams>(json!({
+            "type": "file",
+            "file_id": "file_1",
+            "mount_path": mount_path
+        }))
+        .expect("shape");
+        assert!(resource.validate().is_ok(), "{mount_path}");
     }
 }
 

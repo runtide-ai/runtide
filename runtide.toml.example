@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# ma-server configuration file example.
+#
+# Copy to runtide.toml (or pass --config <path> / set MA_CONFIG_FILE).
+# Precedence: built-in defaults < this file < MA_* environment variables < CLI flags.
+# The file is a flat TOML subset: top-level `key = value` entries only; table headers
+# and arrays are rejected. Keys map one-to-one to MA_* variables (see docs/architecture.md).
+# Keep the file mode 0600 because it may contain secrets.
+#
+# Production checklist (replace the local development defaults below):
+#   deployment_profile = "production"
+#   database_url / database_background_url / database_migrate_url = the three production roles
+#   server_base_url = "https://..."
+#   kms_provider = "vault" plus vault_addr, vault_transit_key, vault_token
+#   blob_backend = "s3" plus s3_endpoint, s3_bucket, s3_region, s3_access_key_id, s3_secret_access_key
+#   model provider credentials (anthropic_api_key or model_providers_json)
+#   oidc_issuer / oidc_audience / oidc_jwks_uri (all set, or all omitted)
+#   metrics_token = a bearer token protecting /metrics
+#
+# Worker settings (MA_WORKER_*, MA_SANDBOX_*) are not read from this file; configure them
+# through ma-worker flags/environment. The launcher uses runtide-launcher.toml.
+
+# ----- Core required: server profile, database, public URL -----
+deployment_profile = "development"
+isolation_profile = "workspace_shared"
+database_url = "postgres://runtide:runtide@localhost:5432/runtide"
+database_background_url = "postgres://runtide:runtide@localhost:5432/runtide"
+database_migrate_url = "postgres://runtide:runtide@localhost:5432/runtide"
+database_pool_mode = "direct"
+auto_migrate = false
+bind_addr = "127.0.0.1:8080"
+server_base_url = "http://127.0.0.1:8080"
+enrollment_base_url = ""
+
+# ----- Core required: KMS and blob storage -----
+kms_provider = "local"
+kms_master_key = "local-dev-only-master-key"
+vault_addr = ""
+vault_transit_key = "runtide"
+vault_token = ""
+blob_backend = "local"
+blob_dir = "./data/blobs"
+s3_endpoint = "http://localhost:9000"
+s3_bucket = "runtide"
+s3_region = "us-east-1"
+s3_access_key_id = ""
+s3_secret_access_key = ""
+
+# ----- Core required: model provider -----
+model_provider = "anthropic"
+anthropic_api_key = ""
+anthropic_base_url = "https://api.anthropic.com"
+# JSON array string; table headers and TOML arrays are not supported in this file format.
+model_providers_json = ""
+
+# ----- Core required: OIDC (leave all three empty to disable) and metrics -----
+oidc_issuer = ""
+oidc_audience = ""
+oidc_jwks_uri = ""
+oidc_workspace_claim = "workspace_id"
+oidc_roles_claim = "roles"
+oidc_subject_claim = "sub"
+metrics_token = ""
+
+# ----- Common operational tuning: database pools, retention, HTTP bounds -----
+max_connections = 10
+database_acquire_timeout_ms = 5000
+database_statement_timeout_ms = 120000
+database_idle_in_transaction_session_timeout_ms = 300000
+database_max_lifetime_ms = 1800000
+lock_connections = 4
+retention_interval_seconds = 300
+max_body_bytes = 10485760
+http_max_connections = 1024
+http_header_read_timeout_seconds = 10
+http_request_body_timeout_seconds = 60
+auth_rate_limit_per_minute = 600
+auth_max_concurrent = 128
+
+# ----- Common operational tuning: harness, multiagent, web, MCP -----
+harness_lease_ttl_seconds = 30
+harness_max_model_attempts = 3
+harness_model_timeout_seconds = 300
+harness_concurrency = 4
+multiagent_max_concurrent_threads = 8
+multiagent_max_threads_per_session = 64
+web_timeout_seconds = 30
+web_fetch_max_bytes = 1048576
+web_fetch_max_redirects = 3
+mcp_discovery_timeout_seconds = 30
+mcp_max_list_pages = 64
+mcp_max_tools = 2048
+mcp_load_mode = "auto"
+
+# ----- Advanced/internal: extensions, worker auto-launch, logging -----
+tunnels_enabled = false
+acp_allow_stdio_in_production = false
+worker_launch_enabled = false
+worker_launch_default_profile = "default"
+worker_launch_max_active_per_workspace = 8
+worker_launch_global_cap = 32
+worker_launch_queue_cap = 128
+worker_launch_failure_threshold = 5
+worker_launch_lease_seconds = 60
+worker_launch_presence_timeout_seconds = 30
+worker_launch_sweep_seconds = 15
+worker_launch_sweep_batch = 200
+log_format = "text"

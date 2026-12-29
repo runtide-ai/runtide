@@ -463,7 +463,7 @@ pub(super) async fn check_action(
 async fn grant_state_matrix_point_and_list_agree_across_profiles() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_matrix").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = seed_fixture(&store).await?;
         let context = context();
@@ -536,7 +536,7 @@ async fn grant_state_matrix_point_and_list_agree_across_profiles() {
             }
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("grant state matrix");
@@ -546,7 +546,7 @@ async fn grant_state_matrix_point_and_list_agree_across_profiles() {
 async fn list_audit_details_are_profile_gated_and_preserve_payload() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_matrix_det").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = seed_fixture(&store).await?;
         let request_context = context();
@@ -627,7 +627,7 @@ async fn list_audit_details_are_profile_gated_and_preserve_payload() {
             }
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("list audit details profile gating");
@@ -637,7 +637,7 @@ async fn list_audit_details_are_profile_gated_and_preserve_payload() {
 async fn active_grant_audits_match_point_and_list_predicates() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_matrix_aud").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = seed_fixture(&store).await?;
         let context = context();
@@ -746,7 +746,7 @@ async fn active_grant_audits_match_point_and_list_predicates() {
             }
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("active grant audit matrix");

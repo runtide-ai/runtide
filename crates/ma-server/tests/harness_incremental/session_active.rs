@@ -79,7 +79,7 @@ async fn session_stats_active_seconds_reports_live_and_freezes_on_archive() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{archived}");
-    assert_eq!(archived["status"], "running");
+    assert_eq!(archived["status"], "terminated");
     assert!(archived["archived_at"].is_string());
     let archived_active = archived["stats"]["active_seconds"]
         .as_f64()

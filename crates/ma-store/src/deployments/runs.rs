@@ -10,6 +10,8 @@ use super::queries;
 use super::{DEPLOYMENT_RUN_COLUMNS, DeploymentRunListFilters, DeploymentRunRow};
 use crate::{Store, StoreError};
 
+const STALE_RUN_ERROR_MESSAGE: &str = "deployment run did not complete";
+
 impl Store {
     /// Finalizes a pending run with exactly one of `session_id` or `error`.
     #[allow(clippy::too_many_arguments)]
@@ -152,6 +154,60 @@ impl Store {
         Ok(true)
     }
 
+    /// Links a successfully created session to a run that a concurrent stale-run sweep
+    /// already marked `unknown_error`, preserving the true successful outcome.
+    pub async fn link_swept_deployment_run_session(
+        &self,
+        workspace_id: &str,
+        run_id: &str,
+        session_id: &str,
+        actor: &str,
+    ) -> Result<DeploymentRunRow, StoreError> {
+        let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        let updated = sqlx::query_as::<_, DeploymentRunRow>(&format!(
+            "UPDATE deployment_runs SET session_id = $3, error = NULL, \
+             revision = revision + 1, updated_at = now() \
+             WHERE workspace_id = $1 AND id = $2 AND session_id IS NULL \
+               AND error->>'type' = 'unknown_error' AND error->>'message' = $4 \
+             RETURNING {DEPLOYMENT_RUN_COLUMNS}"
+        ))
+        .bind(workspace_id)
+        .bind(run_id)
+        .bind(session_id)
+        .bind(STALE_RUN_ERROR_MESSAGE)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = updated else {
+            let exists: Option<String> = sqlx::query_scalar(
+                "SELECT id FROM deployment_runs WHERE workspace_id = $1 AND id = $2",
+            )
+            .bind(workspace_id)
+            .bind(run_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            return if exists.is_some() {
+                Err(StoreError::Conflict(
+                    "deployment run changed concurrently".to_owned(),
+                ))
+            } else {
+                Err(StoreError::NotFound)
+            };
+        };
+        self.append_audit(
+            &mut tx,
+            workspace_id,
+            actor,
+            "deployment.run",
+            Some("deployment"),
+            Some(&row.deployment_id),
+            "success",
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
     /// Resolves abandoned pending runs older than `older_than` to `unknown_error`.
     pub async fn sweep_stale_deployment_runs(
         &self,
@@ -160,7 +216,7 @@ impl Store {
     ) -> Result<u64, StoreError> {
         let error = json!({
             "type": "unknown_error",
-            "message": "deployment run did not complete",
+            "message": STALE_RUN_ERROR_MESSAGE,
         });
         let mut conn = self.scoped_conn(workspace_id).await?;
         let result = sqlx::query(

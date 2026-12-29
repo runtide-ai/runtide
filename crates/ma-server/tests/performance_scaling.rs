@@ -62,6 +62,7 @@ async fn connect_replicas() -> Replicas {
         blob: Arc::new(LocalBlobStore::new(blob_dir_a.clone())),
         kms: Arc::new(LocalKms::new(KMS_KEY)),
         max_body_bytes: 4 * 1024 * 1024,
+        request_body_timeout: Duration::from_secs(60),
         enrollment_base_url: "http://127.0.0.1:8080".to_owned(),
         session_fanout: Arc::new(SessionEventFanout::new(store_a.clone())),
         models: ma_server::default_models_client(),
@@ -70,14 +71,16 @@ async fn connect_replicas() -> Replicas {
         oauth_runtime: ma_server::mcp_oauth::OAuthRuntimeConfig::default(),
         harnesses: Arc::new(ma_harness::registry::HarnessRegistry::new()),
         runtime_settings_defaults: ma_server::runtime_settings::RuntimeSettings::default(),
-        isolation_guard: Arc::new(ma_server::isolation::IsolationGuard::default()),
+        isolation_guard: Arc::new(ma_runtime::isolation::IsolationGuard::default()),
         worker_launch: ma_server::config::WorkerLaunchConfig::default(),
+        extensions: ma_server::config::ExtensionsConfig::default(),
     };
     let state_b = AppState {
         store: store_b.clone(),
         blob: Arc::new(LocalBlobStore::new(blob_dir_b.clone())),
         kms: Arc::new(LocalKms::new(KMS_KEY)),
         max_body_bytes: 4 * 1024 * 1024,
+        request_body_timeout: Duration::from_secs(60),
         enrollment_base_url: "http://127.0.0.1:8080".to_owned(),
         session_fanout: Arc::new(SessionEventFanout::new(store_b.clone())),
         models: ma_server::default_models_client(),
@@ -86,8 +89,9 @@ async fn connect_replicas() -> Replicas {
         oauth_runtime: ma_server::mcp_oauth::OAuthRuntimeConfig::default(),
         harnesses: Arc::new(ma_harness::registry::HarnessRegistry::new()),
         runtime_settings_defaults: ma_server::runtime_settings::RuntimeSettings::default(),
-        isolation_guard: Arc::new(ma_server::isolation::IsolationGuard::default()),
+        isolation_guard: Arc::new(ma_runtime::isolation::IsolationGuard::default()),
         worker_launch: ma_server::config::WorkerLaunchConfig::default(),
+        extensions: ma_server::config::ExtensionsConfig::default(),
     };
     Replicas {
         router_a: build_router(state_a),
@@ -182,7 +186,7 @@ async fn open_stream(
     headers: &[(&str, &str)],
 ) -> (
     impl tokio_stream::Stream<Item = Result<Bytes, axum::Error>> + Unpin + use<>,
-    String,
+    Vec<u8>,
 ) {
     let uri = if query.is_empty() {
         format!("/v1/sessions/{session_id}/events/stream")
@@ -192,7 +196,7 @@ async fn open_stream(
     let response = common::raw_send(router, "GET", &uri, Auth::ApiKey(key), None, headers).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "text/event-stream");
-    (response.into_body().into_data_stream(), String::new())
+    (response.into_body().into_data_stream(), Vec::new())
 }
 
 #[derive(Debug)]
@@ -205,12 +209,12 @@ struct SseFrame {
 
 async fn read_sse_frame(
     stream: &mut (impl tokio_stream::Stream<Item = Result<Bytes, axum::Error>> + Unpin),
-    buffer: &mut String,
+    buffer: &mut Vec<u8>,
 ) -> SseFrame {
     let deadline = tokio::time::Instant::now() + FRAME_TIMEOUT;
     loop {
-        if let Some(position) = buffer.find("\n\n") {
-            let raw = buffer[..position].to_owned();
+        if let Some(position) = buffer.windows(2).position(|window| window == b"\n\n") {
+            let raw = String::from_utf8(buffer[..position].to_vec()).expect("utf8 frame");
             buffer.drain(..position + 2);
             let mut event = None;
             let mut id = None;
@@ -240,13 +244,13 @@ async fn read_sse_frame(
             .expect("sse chunk timeout")
             .expect("sse stream ended")
             .expect("sse chunk");
-        buffer.push_str(std::str::from_utf8(&chunk).expect("utf8"));
+        buffer.extend_from_slice(&chunk);
     }
 }
 
 async fn assert_no_extra_frame(
     stream: &mut (impl tokio_stream::Stream<Item = Result<Bytes, axum::Error>> + Unpin),
-    buffer: &mut String,
+    buffer: &mut Vec<u8>,
     subscriber: &str,
 ) {
     if let Ok(frame) = tokio::time::timeout(ABSENCE_TIMEOUT, read_sse_frame(stream, buffer)).await {
@@ -270,6 +274,48 @@ fn assert_canonical_frame(frame: &SseFrame, seq: i64, event_id: &str, text: &str
     assert_eq!(frame.data["id"], event_id, "{frame:?}");
     assert_eq!(frame.data["type"], "user.message", "{frame:?}");
     assert_eq!(frame.data["content"][0]["text"], text, "{frame:?}");
+}
+
+/// Regression gate for the hot append → fan-out path: 100 events through HTTP and SSE must
+/// complete within a seconds-level budget. The budget is intentionally loose to catch
+/// catastrophic regressions without becoming a timing-flake gate; full-scale benchmarks live in
+/// `scripts/performance-benchmark.py`.
+#[tokio::test]
+async fn hotpath_microbench_append_and_fanout_within_seconds_budget() {
+    let replicas = connect_replicas().await;
+    let key = replicas.context.admin_key.clone();
+    let session_id = create_session(&replicas.router_a, &key).await;
+    let (mut stream, mut buffer) =
+        open_stream(&replicas.router_b, &key, &session_id, "", &[]).await;
+
+    let ids: Vec<String> = (0..100).map(|i| format!("sevt_microbench_{i}")).collect();
+    let texts: Vec<String> = (0..100)
+        .map(|i| format!("microbench event payload number {i}"))
+        .collect();
+    let events: Vec<(&str, &str)> = ids
+        .iter()
+        .zip(texts.iter())
+        .map(|(id, text)| (id.as_str(), text.as_str()))
+        .collect();
+
+    let started = std::time::Instant::now();
+    for chunk in events.chunks(25) {
+        append_events(&replicas.router_b, &key, &session_id, chunk).await;
+    }
+    for (index, (event_id, text)) in events.iter().enumerate() {
+        let seq = i64::try_from(index + 1).expect("seq");
+        let frame = read_sse_frame(&mut stream, &mut buffer).await;
+        assert_canonical_frame(&frame, seq, event_id, text);
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed <= Duration::from_secs(5),
+        "append+fanout microbenchmark exceeded 5s budget: {elapsed:?}"
+    );
+
+    drop(stream);
+    drop(buffer);
+    replicas.cleanup().await;
 }
 
 #[tokio::test]

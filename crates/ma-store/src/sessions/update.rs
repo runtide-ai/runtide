@@ -60,16 +60,24 @@ impl Store {
             .execute(&mut **tx)
             .await?;
         }
+        let notification = crate::notifications::session_notification_payload_if(
+            prepared.changed(),
+            workspace_id,
+            session_id,
+        );
         let row = sqlx::query_as::<_, SessionRow>(&format!(
             "UPDATE sessions SET title = $3, metadata = $4, agent_snapshot = $5, \
              revision = revision + 1, updated_at = now() \
-             WHERE workspace_id = $1 AND id = $2 RETURNING {SESSION_COLUMNS}"
+             WHERE workspace_id = $1 AND id = $2 \
+             RETURNING {SESSION_COLUMNS}, CASE WHEN $6::text IS NOT NULL \
+               THEN pg_notify('session_events', $6::text) END AS _notify"
         ))
         .bind(workspace_id)
         .bind(session_id)
         .bind(&prepared.title)
         .bind(&prepared.metadata)
         .bind(&prepared.agent_snapshot)
+        .bind(notification.as_deref())
         .fetch_one(&mut **tx)
         .await?;
         append_updated_event(tx, workspace_id, session_id, &prepared).await?;
@@ -239,6 +247,5 @@ async fn append_updated_event(
         event_type,
     )
     .await?;
-    Store::notify_session(tx, workspace_id, session_id).await?;
     Ok(())
 }

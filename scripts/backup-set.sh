@@ -10,11 +10,16 @@
 #   scripts/backup-set.sh --output-dir DIR --kms-reference REF
 #       (--blob-dir DIR | --blobs-archive FILE | --blobs-reference REF)
 #       [--url DATABASE_URL] [--commit SHA]
+#       [--blobs-archive-max-age-minutes N]
 #       [--offsite-dir DIR] [--encryption-key-file FILE] [--metrics-dir DIR]
 #
 # Environment:
 #   MA_DATABASE_URL       Source database URL when --url is not supplied.
 #   MA_BLOB_DIR           Local blob directory when --blob-dir is not supplied.
+#   MA_BACKUP_BLOB_EXPORT_MAX_AGE_MINUTES
+#                         Maximum age in minutes of the --blobs-archive source
+#                         file when --blobs-archive-max-age-minutes is not
+#                         supplied; stale exports fail closed.
 #   PG_DOCKER_CONTAINER   Optional Docker container used with `docker exec`
 #                         when local pg_dump/psql are unavailable.
 #   RUNTIDE_COMMIT        Commit identity used when --commit is not supplied
@@ -41,7 +46,7 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$script_dir/backup-lib.sh"
 
 usage() {
-  sed -n '2,34p' "$0"
+  sed -n '2,39p' "$0"
 }
 
 url="${MA_DATABASE_URL:-}"
@@ -49,6 +54,8 @@ output_dir=""
 blob_dir="${MA_BLOB_DIR:-}"
 blob_dir_explicit=false
 blobs_archive=""
+blobs_archive_max_age_minutes="${MA_BACKUP_BLOB_EXPORT_MAX_AGE_MINUTES:-}"
+blobs_archive_max_age_explicit=false
 blobs_reference=""
 kms_reference=""
 commit=""
@@ -76,6 +83,12 @@ while [ "$#" -gt 0 ]; do
     --blobs-archive)
       [ "$#" -ge 2 ] || { echo "--blobs-archive requires a value" >&2; exit 2; }
       blobs_archive="$2"
+      shift 2
+      ;;
+    --blobs-archive-max-age-minutes)
+      [ "$#" -ge 2 ] || { echo "--blobs-archive-max-age-minutes requires a value" >&2; exit 2; }
+      blobs_archive_max_age_minutes="$2"
+      blobs_archive_max_age_explicit=true
       shift 2
       ;;
     --blobs-reference)
@@ -194,6 +207,37 @@ if [ -n "$blobs_archive" ] && { [ ! -f "$blobs_archive" ] || [ ! -s "$blobs_arch
   echo "blob archive not found or empty: $blobs_archive" >&2
   exit 2
 fi
+if [ "$blobs_archive_max_age_explicit" = true ] && [ -z "$blobs_archive" ]; then
+  echo "--blobs-archive-max-age-minutes requires --blobs-archive" >&2
+  exit 2
+fi
+if [ -n "$blobs_archive_max_age_minutes" ]; then
+  if [[ ! "$blobs_archive_max_age_minutes" =~ ^[1-9][0-9]*$ ]]; then
+    echo "blob archive max age must be a positive integer number of minutes" >&2
+    exit 2
+  fi
+fi
+if [ -n "$blobs_archive" ] && [ -n "$blobs_archive_max_age_minutes" ]; then
+  python3 - "$blobs_archive" "$blobs_archive_max_age_minutes" <<'PY'
+import os
+import sys
+import time
+
+path, raw_limit = sys.argv[1], sys.argv[2]
+limit = int(raw_limit) * 60
+age = time.time() - os.stat(path).st_mtime
+if age > limit:
+    print(
+        f"blob archive is stale: {path} was last modified {age / 60:.1f} minutes ago "
+        f"(max {raw_limit} minutes)",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+if age < -300:
+    print(f"blob archive modification time is in the future: {path}", file=sys.stderr)
+    sys.exit(1)
+PY
+fi
 backup_validate_offsite_options "$offsite_dir" "$encryption_key_file" || exit $?
 
 # Resolution order: --commit, then RUNTIDE_COMMIT baked into the job image,
@@ -254,11 +298,13 @@ blob_size=""
 blob_files=""
 blob_content_bytes=""
 blob_source_reference=""
+blob_exported_at_epoch=""
 if [ -n "$blobs_reference" ]; then
   blob_mode="external_reference"
   blob_source_reference="$blobs_reference"
 elif [ -n "$blobs_archive" ]; then
   blob_mode="archive"
+  blob_exported_at_epoch="$(backup_file_mtime_epoch "$blobs_archive")"
   cp "$blobs_archive" "$staging/blobs.tar"
   blob_file="blobs.tar"
   blob_sha="$(pg_sha256_file "$staging/blobs.tar")"
@@ -287,6 +333,11 @@ PY
 fi
 
 created_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+if [ -n "$encryption_key_file" ]; then
+  encryption_enabled=true
+else
+  encryption_enabled=false
+fi
 BS_FORMAT="runtide.backup-set.v1" \
 BS_CREATED_AT="$created_at" \
 BS_COMMIT="$commit" \
@@ -305,12 +356,24 @@ BS_BLOB_SIZE="$blob_size" \
 BS_BLOB_FILES="$blob_files" \
 BS_BLOB_CONTENT_BYTES="$blob_content_bytes" \
 BS_BLOB_REFERENCE="$blob_source_reference" \
+BS_BLOB_EXPORTED_AT_EPOCH="$blob_exported_at_epoch" \
+BS_ENCRYPTION_ENABLED="$encryption_enabled" \
+BS_ENCRYPTION_ITERATIONS="$BACKUP_KDF_ITERATIONS" \
 python3 - "$staging/manifest.json" <<'PY'
 import json, os, sys
 
 def optional_int(name):
     value = os.environ.get(name, "")
     return int(value) if value != "" else None
+
+encryption = None
+if os.environ["BS_ENCRYPTION_ENABLED"] == "true":
+    encryption = {
+        "offsite_archive": True,
+        "cipher": "aes-256-cbc",
+        "kdf": "pbkdf2-hmac-sha256",
+        "iterations": int(os.environ["BS_ENCRYPTION_ITERATIONS"]),
+    }
 
 manifest = {
     "format": os.environ["BS_FORMAT"],
@@ -338,11 +401,13 @@ manifest = {
         "content_bytes": optional_int("BS_BLOB_CONTENT_BYTES"),
         "reference": os.environ["BS_BLOB_REFERENCE"] or None,
         "content_included": os.environ["BS_BLOB_MODE"] != "external_reference",
+        "exported_at_epoch": optional_int("BS_BLOB_EXPORTED_AT_EPOCH"),
     },
     "kms": {
         "reference": os.environ["BS_KMS_REFERENCE"],
         "material_included": False,
     },
+    "encryption": encryption,
     "notes": [
         "KMS key material is never stored in a backup set; restore the referenced key configuration separately before serving.",
         "Deletion tombstones contained in the dump are replayed by restore-postgres.sh; post-snapshot deletions require PITR or an operator tombstone ledger.",
@@ -353,11 +418,16 @@ with open(sys.argv[1], "w", encoding="utf-8") as handle:
     handle.write("\n")
 PY
 
-if [ -e "$output_dir" ]; then
-  echo "refusing to overwrite existing backup set: $output_dir" >&2
+publish_status=0
+backup_publish_dir_no_replace "$staging" "$output_dir" || publish_status=$?
+if [ "$publish_status" -ne 0 ]; then
+  if [ "$publish_status" -eq 10 ]; then
+    echo "refusing to overwrite existing backup set: $output_dir" >&2
+  else
+    echo "failed to publish backup set: $output_dir" >&2
+  fi
   exit 1
 fi
-mv "$staging" "$output_dir"
 staging=""
 metrics_path="$output_dir"
 metrics_bytes="$(backup_path_size_bytes "$output_dir")"
@@ -367,6 +437,11 @@ offsite_encrypted=false
 if [ -n "$offsite_dir" ]; then
   if [ -n "$encryption_key_file" ]; then
     offsite_dest="$(backup_publish_offsite_archive sets "$output_dir" "$offsite_dir" "$encryption_key_file")" || exit 1
+    if ! backup_verify_published_checksum "$offsite_dest" "${offsite_dest}.sha256"; then
+      rm -f "$offsite_dest" "${offsite_dest}.sha256"
+      echo "offsite encrypted backup set verification failed: $offsite_dest" >&2
+      exit 1
+    fi
     offsite_encrypted=true
   else
     offsite_dest="$(backup_publish_offsite_dir sets "$output_dir" "$offsite_dir")" || exit 1

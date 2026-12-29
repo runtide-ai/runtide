@@ -7,11 +7,131 @@ use std::sync::Arc;
 use tracing::{debug, warn};
 
 use super::super::super::contract::{ReapedSandbox, SandboxError};
-use super::super::super::session::{ObservedContainer, plan_orphan_cleanup};
+use super::super::super::session::{
+    ObservedContainer, SessionContainerLabels, plan_orphan_cleanup,
+};
+use super::super::super::shell::ShellUseGuard;
 use super::super::provision::{ProvisionCleanup, cleanup_provision};
-use super::{ClaimKey, Instant, RuntimeError, SessionContainerManager};
+use super::{
+    CREATE_CANCEL_GRACE, ClaimKey, Instant, RuntimeError, SessionContainerManager, key_for,
+    labels_equal,
+};
 
 impl SessionContainerManager {
+    /// Removes a container whose create was cancelled by timeout, then verifies it is gone.
+    ///
+    /// The daemon may still finish a create that raced the cancelled request, so removal is
+    /// retried and confirmed with an inspect; bounded to two attempts.
+    pub(super) async fn remove_after_timed_out_create(&self, name: &str) {
+        tokio::time::sleep(CREATE_CANCEL_GRACE).await;
+        for _ in 0..2 {
+            if let Err(error) = self.force_remove(name).await {
+                debug!(container = %name, error = %error, "failed to remove timed out session container");
+            }
+            match self.runtime.inspect(name).await {
+                Ok(None) => return,
+                Ok(Some(_)) => {}
+                Err(error) => {
+                    debug!(container = %name, error = %error, "failed to verify removal of timed out session container");
+                    return;
+                }
+            }
+        }
+        warn!(container = %name, "session container may still exist after create timeout cleanup");
+    }
+
+    pub(super) async fn remove_stale_entry(&self, key: &ClaimKey) {
+        let removed = {
+            let mut state = self.lock_state();
+            state.containers.remove(key)
+        };
+        let Some(entry) = removed else {
+            return;
+        };
+        if let Err(error) = self.force_remove(&entry.name).await {
+            debug!(container = %entry.name, error = %error, "failed to remove stale session container");
+        }
+        if let Some(cleanup) = entry.cleanup {
+            cleanup_provision(
+                self.runtime.as_ref(),
+                cleanup,
+                self.lifecycle.cleanup_timeout,
+            )
+            .await;
+        }
+    }
+
+    pub(super) async fn force_remove(&self, name: &str) -> Result<(), RuntimeError> {
+        match tokio::time::timeout(
+            self.lifecycle.cleanup_timeout,
+            self.runtime.remove_force(name),
+        )
+        .await
+        {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(RuntimeError::TimedOut(format!(
+                "container removal for {name} timed out"
+            ))),
+        }
+    }
+    /// Marks one in-flight bash execution and refreshes the container's last-used time.
+    pub(crate) fn begin_exec(self: Arc<Self>, labels: &SessionContainerLabels) -> ShellUseGuard {
+        let key = key_for(labels);
+        let name = {
+            let mut state = self.lock_state();
+            let Some(entry) = state.containers.get_mut(&key) else {
+                return ShellUseGuard::inert();
+            };
+            entry.active_execs = entry.active_execs.saturating_add(1);
+            entry.last_used = Instant::now();
+            entry.name.clone()
+        };
+        ShellUseGuard::new(move || self.end_exec(&key, &name))
+    }
+
+    fn end_exec(&self, key: &ClaimKey, name: &str) {
+        let mut state = self.lock_state();
+        if let Some(entry) = state.containers.get_mut(key)
+            && entry.name == name
+        {
+            entry.active_execs = entry.active_execs.saturating_sub(1);
+            entry.last_used = Instant::now();
+        }
+    }
+    /// Removes the container only when inspect proves it is gone, stopped, or no longer ours.
+    ///
+    /// A transient exec transport failure against a healthy running container keeps the
+    /// container and its tracking entry so the next bash call retries exec against it.
+    pub(crate) async fn mark_broken_if_unhealthy(&self, name: &str) -> bool {
+        let labels = {
+            let state = self.lock_state();
+            state
+                .containers
+                .values()
+                .find(|entry| entry.name == name)
+                .map(|entry| entry.labels.clone())
+        };
+        let Some(labels) = labels else {
+            return false;
+        };
+        match self.runtime.inspect(name).await {
+            Ok(Some(info)) if info.running && labels_equal(&info.labels, &labels) => false,
+            Ok(Some(_)) | Ok(None) => {
+                self.mark_broken(name).await;
+                true
+            }
+            Err(error) => {
+                debug!(
+                    container = %name,
+                    error = %error,
+                    "container inspect after exec start failure failed; keeping container"
+                );
+                false
+            }
+        }
+    }
+
     /// Drops tracking and removes a container that failed mid-exec so the next call recreates it.
     pub(crate) async fn mark_broken(&self, name: &str) {
         let removed = {
@@ -28,7 +148,12 @@ impl SessionContainerManager {
                 debug!(container = name, error = %error, "failed to remove broken session container");
             }
             if let Some(cleanup) = entry.cleanup {
-                cleanup_provision(self.runtime.as_ref(), cleanup).await;
+                cleanup_provision(
+                    self.runtime.as_ref(),
+                    cleanup,
+                    self.lifecycle.cleanup_timeout,
+                )
+                .await;
             }
         }
     }
@@ -76,7 +201,12 @@ impl SessionContainerManager {
                         instance_identity: entry.identity.clone(),
                     });
                     if let Some(cleanup) = entry.cleanup.take() {
-                        cleanup_provision(self.runtime.as_ref(), cleanup).await;
+                        cleanup_provision(
+                            self.runtime.as_ref(),
+                            cleanup,
+                            self.lifecycle.cleanup_timeout,
+                        )
+                        .await;
                     }
                 }
                 Err(error) => {
@@ -193,7 +323,12 @@ impl SessionContainerManager {
         }
         for (_, cleanup) in entries {
             if let Some(cleanup) = cleanup {
-                cleanup_provision(self.runtime.as_ref(), cleanup).await;
+                cleanup_provision(
+                    self.runtime.as_ref(),
+                    cleanup,
+                    self.lifecycle.cleanup_timeout,
+                )
+                .await;
             }
         }
         match failure {

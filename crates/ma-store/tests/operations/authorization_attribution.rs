@@ -111,7 +111,7 @@ fn request_contexts_resolve_audit_actor_and_principal() {
 async fn creates_record_privacy_ownership_and_creator_attribution() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_attr").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_authz_attr");
         sqlx::query("INSERT INTO workspaces (id, name) VALUES ($1, $1)")
@@ -397,7 +397,7 @@ async fn creates_record_privacy_ownership_and_creator_attribution() {
             Some("prin_service".to_owned())
         );
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("privacy and config attribution");

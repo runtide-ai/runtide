@@ -55,7 +55,7 @@ async fn retention_sweep_batch_limit_bounds_are_enforced() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_retention_bounds").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
 
         for invalid in [0, -1] {
@@ -357,7 +357,7 @@ async fn retention_sweep_batch_limit_bounds_are_enforced() {
             ));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("retention sweep batch limits");
@@ -368,7 +368,7 @@ async fn replay_deletion_tombstones_removes_sentinels_and_resurrected_sessions()
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_replay_sentinel").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace_id = unique("ws_replay_sentinel");
         store
@@ -436,7 +436,7 @@ async fn replay_deletion_tombstones_removes_sentinels_and_resurrected_sessions()
             ));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("replay deletion tombstones sentinel cleanup");
@@ -447,7 +447,7 @@ async fn empty_workspaces_are_skipped_without_side_effects() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_retention_empty").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let empty_a = unique("ws_retention_empty_a");
         let empty_b = unique("ws_retention_empty_b");
@@ -549,7 +549,7 @@ async fn empty_workspaces_are_skipped_without_side_effects() {
             ));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("empty workspaces skip");
@@ -560,7 +560,7 @@ async fn tombstone_processing_bounds_event_deletes_oldest_first_and_completes() 
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_tombstone_batch").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace_id = unique("ws_tombstone_batch");
         store
@@ -732,8 +732,14 @@ async fn tombstone_processing_bounds_event_deletes_oldest_first_and_completes() 
             ));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("bounded tombstone event deletion");
 }
+
+#[path = "retention_sweep/failure_revival.rs"]
+mod failure_revival;
+
+#[path = "retention_sweep/isolation.rs"]
+mod isolation;

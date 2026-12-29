@@ -12,11 +12,20 @@ metadata:
     app.kubernetes.io/component: backup
 data:
   MA_BACKUP_KMS_REFERENCE: "vault:transit/runtide"
+  # Maximum age in minutes of /backups/blob-export/runtide-blobs.tar before
+  # the backup-set CronJob fails closed. Keep this slightly above the 6-hour
+  # backup interval so an export refreshed on each cycle is accepted.
+  MA_BACKUP_BLOB_EXPORT_MAX_AGE_MINUTES: "480"
   MA_BACKUP_METRICS_DIR: "/backups/metrics"
   MA_BACKUP_KEEP_SETS: "14"
   MA_BACKUP_KEEP_BASEBACKUPS: "7"
   MA_BACKUP_KEEP_EVIDENCE: "30"
   MA_BACKUP_KEEP_DAYS: "30"
+  # Archived WAL mirror on the shared backup PVC, pruned by the backup-prune
+  # CronJob. WAL age retention defaults to MA_BACKUP_KEEP_DAYS and never
+  # removes segments needed by retained base backups.
+  MA_BACKUP_WAL_DIR: "/backups/wal-archive"
+  MA_BACKUP_KEEP_WAL_DAYS: "30"
   # Optional mounted offsite/object-storage staging directory. Leave empty to
   # keep local staging only. Set MA_BACKUP_ENCRYPTION_KEY_FILE to a mounted
   # 0600 key file path (for example from a Secret volume) to encrypt offsite

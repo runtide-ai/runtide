@@ -11,7 +11,7 @@
     clippy::unwrap_used
 )]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::Router;
@@ -31,6 +31,61 @@ use tokio_stream::StreamExt;
 use tower::ServiceExt;
 
 pub const KMS_KEY: &str = "integration-test-master-key";
+
+/// Interpreter location used when `PATH` carries no `python3`.
+const FALLBACK_PYTHON: &str = "/usr/bin/python3";
+
+/// Absolute path of the `python3` interpreter that runs test stdio mocks: the first `python3`
+/// executable on `PATH`, otherwise [`FALLBACK_PYTHON`].
+///
+/// # Panics
+/// When neither location holds an interpreter, leaving nothing to exercise stdio-backed tests.
+pub fn python3() -> String {
+    std::env::var_os("PATH")
+        .iter()
+        .flat_map(|entries| std::env::split_paths(entries))
+        .map(|dir| dir.join("python3"))
+        .chain(std::iter::once(PathBuf::from(FALLBACK_PYTHON)))
+        .find(|candidate| candidate.is_absolute() && candidate.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "no python3 interpreter found on PATH or at {FALLBACK_PYTHON}; \
+                 the ACP stdio mocks need a python 3 runtime"
+            )
+        })
+        .display()
+        .to_string()
+}
+
+/// Returns the per-workspace blob directory path under the system temp directory.
+fn temp_blob_path(workspace_id: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("runtide-test-{workspace_id}"))
+}
+
+/// Per-test blob root that removes itself on drop so failed tests do not leak directories.
+pub struct TempBlobDir {
+    path: PathBuf,
+}
+
+impl TempBlobDir {
+    /// Creates the per-workspace directory path under the system temp directory.
+    pub fn new(workspace_id: &str) -> Self {
+        Self {
+            path: temp_blob_path(workspace_id),
+        }
+    }
+
+    /// The directory path passed to `LocalBlobStore`.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempBlobDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 /// Creates a human member (global user, identity mapping, active workspace
 /// principal, role, and membership) for OIDC workspace-selected route tests.
@@ -145,7 +200,7 @@ pub struct TestContext {
     pub store: Store,
     pub workspace_id: String,
     pub admin_key: String,
-    blob_dir: PathBuf,
+    pub blob_dir: TempBlobDir,
     max_body_bytes: usize,
 }
 
@@ -172,7 +227,7 @@ impl TestContext {
             )
             .await
             .expect("bootstrap");
-        let blob_dir = std::env::temp_dir().join(format!("runtide-test-{}", workspace.id));
+        let blob_dir = TempBlobDir::new(&workspace.id);
         Self {
             store,
             workspace_id: workspace.id,
@@ -194,9 +249,10 @@ impl TestContext {
         configure(&mut runtime_settings_defaults);
         AppState {
             store: self.store.clone(),
-            blob: Arc::new(LocalBlobStore::new(self.blob_dir.clone())),
+            blob: Arc::new(LocalBlobStore::new(self.blob_dir.path().to_path_buf())),
             kms: Arc::new(LocalKms::new(KMS_KEY)),
             max_body_bytes: self.max_body_bytes,
+            request_body_timeout: std::time::Duration::from_secs(60),
             enrollment_base_url: "http://127.0.0.1:8080".to_owned(),
             session_fanout: Arc::new(SessionEventFanout::new(self.store.clone())),
             models: ma_server::default_models_client(),
@@ -205,8 +261,13 @@ impl TestContext {
             oauth_runtime: ma_server::mcp_oauth::OAuthRuntimeConfig::default(),
             harnesses: Arc::new(ma_harness::registry::HarnessRegistry::new()),
             runtime_settings_defaults,
-            isolation_guard: Arc::new(ma_server::isolation::IsolationGuard::default()),
+            isolation_guard: Arc::new(ma_runtime::isolation::IsolationGuard::default()),
             worker_launch: ma_server::config::WorkerLaunchConfig::default(),
+            // Existing integration suites exercise tunnel endpoints as an opt-in extension;
+            // default-off behavior is covered by the dedicated tunnels permission test.
+            extensions: ma_server::config::ExtensionsConfig {
+                tunnels_enabled: true,
+            },
         }
     }
 
@@ -226,6 +287,7 @@ pub struct TestServer {
     pub store: Store,
     pub workspace_id: String,
     pub admin_key: String,
+    pub blob_dir: TempBlobDir,
 }
 
 impl TestServer {
@@ -237,6 +299,7 @@ impl TestServer {
             store: context.store,
             workspace_id: context.workspace_id,
             admin_key: context.admin_key,
+            blob_dir: context.blob_dir,
         }
     }
 }
@@ -249,6 +312,7 @@ pub struct ServedTestServer {
     pub admin_key: String,
     pub base_url: String,
     pub task: JoinHandle<()>,
+    pub blob_dir: TempBlobDir,
 }
 
 impl ServedTestServer {
@@ -267,6 +331,7 @@ impl ServedTestServer {
             admin_key: server.admin_key,
             base_url: format!("http://{addr}"),
             task,
+            blob_dir: server.blob_dir,
         }
     }
 
@@ -569,6 +634,7 @@ pub struct SseFrame {
 pub struct SseReader {
     stream: BodyDataStream,
     buffer: String,
+    pending: Vec<u8>,
     frame_timeout: std::time::Duration,
 }
 
@@ -577,6 +643,7 @@ impl SseReader {
         Self {
             stream: response.into_body().into_data_stream(),
             buffer: String::new(),
+            pending: Vec::new(),
             frame_timeout,
         }
     }
@@ -589,8 +656,21 @@ impl SseReader {
     async fn fill(&mut self) -> bool {
         match self.stream.next().await {
             Some(Ok(chunk)) => {
-                self.buffer
-                    .push_str(std::str::from_utf8(&chunk).expect("utf8"));
+                self.pending.extend_from_slice(&chunk);
+                match std::str::from_utf8(&self.pending) {
+                    Ok(text) => {
+                        self.buffer.push_str(text);
+                        self.pending.clear();
+                    }
+                    Err(error) => {
+                        let valid = error.valid_up_to();
+                        self.buffer.push_str(
+                            std::str::from_utf8(&self.pending[..valid]).expect("valid utf8 prefix"),
+                        );
+                        assert!(error.error_len().is_none(), "sse chunk is not valid utf8");
+                        self.pending.drain(..valid);
+                    }
+                }
                 true
             }
             Some(Err(error)) => panic!("sse chunk failed: {error}"),

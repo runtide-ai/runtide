@@ -37,6 +37,7 @@ mod notifications;
 pub mod outbox;
 mod outbox_lock;
 mod pagination;
+mod pool_acquire;
 mod pool_config;
 mod previews;
 pub mod principal;
@@ -49,6 +50,7 @@ pub mod rls;
 mod schema;
 pub mod sessions;
 pub mod sharing;
+mod skill_directory;
 pub mod skills;
 mod store_error;
 pub mod tunnels;
@@ -59,13 +61,16 @@ pub mod work;
 pub mod worker_launch;
 mod workspace_limits_cache;
 
+pub use pool_acquire::{ACQUIRE_WAIT_BUCKETS_SECONDS, PoolAcquireWaitStats};
+
 pub use workspace_limits_cache::{
     DEFAULT_WORKSPACE_LIMITS_CACHE_MAX_ENTRIES, DEFAULT_WORKSPACE_LIMITS_CACHE_TTL_SECONDS,
 };
 
 pub use dek::{
     ActiveDek, DEFAULT_DEK_CACHE_MAX_ENTRIES, DEFAULT_DEK_CACHE_TTL_SECONDS,
-    DEFAULT_REENCRYPT_BATCH_SIZE, DekReencryptionBatchReport, WorkspaceKeyVersionMetadata,
+    DEFAULT_REENCRYPT_BATCH_SIZE, DekReencryptionBatchReport, MAX_DEK_CACHE_TTL_SECONDS,
+    WorkspaceKeyVersionMetadata,
 };
 pub use notifications::SessionEventNotice;
 pub use pool_config::{
@@ -252,6 +257,8 @@ impl fmt::Debug for Store {
 pub struct Store {
     pool: PgPool,
     lock_pool: PgPool,
+    pool_acquire: Arc<pool_acquire::PoolAcquireTracker>,
+    lock_pool_acquire: Arc<pool_acquire::PoolAcquireTracker>,
     listen_database_url: String,
     pool_mode: DatabasePoolMode,
     rls_pool_hooks: bool,
@@ -261,7 +268,7 @@ pub struct Store {
 }
 
 /// Snapshot of a connection pool's utilization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolStats {
     /// Current number of pool connections.
     pub size: u32,
@@ -269,6 +276,8 @@ pub struct PoolStats {
     pub idle: u32,
     /// Configured maximum number of pool connections.
     pub max: u32,
+    /// Acquire-wait histogram snapshot.
+    pub acquire_wait: PoolAcquireWaitStats,
 }
 
 /// Versioned metadata for a workspace data encryption key.
@@ -316,6 +325,8 @@ impl Store {
         Ok(Self {
             pool,
             lock_pool,
+            pool_acquire: Arc::new(pool_acquire::PoolAcquireTracker::default()),
+            lock_pool_acquire: Arc::new(pool_acquire::PoolAcquireTracker::default()),
             listen_database_url,
             pool_mode: config.pool_mode,
             rls_pool_hooks: effective_rls_hooks,
@@ -359,6 +370,8 @@ impl Store {
         Ok(Self {
             pool,
             lock_pool,
+            pool_acquire: Arc::new(pool_acquire::PoolAcquireTracker::default()),
+            lock_pool_acquire: Arc::new(pool_acquire::PoolAcquireTracker::default()),
             listen_database_url,
             pool_mode: config.pool_mode,
             rls_pool_hooks: effective_rls_hooks,
@@ -376,7 +389,8 @@ impl Store {
 
     /// Verifies that the database answers a trivial query.
     pub async fn ping(&self) -> Result<(), StoreError> {
-        sqlx::query("SELECT 1").execute(&self.pool).await?;
+        let mut conn = self.acquire_primary_conn().await?;
+        sqlx::query("SELECT 1").execute(&mut *conn).await?;
         Ok(())
     }
 
@@ -405,7 +419,7 @@ impl Store {
         &self,
         workspace_id: &str,
     ) -> Result<Transaction<'static, Postgres>, StoreError> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_primary_tx().await?;
         let context_already_applied = self.pool_mode == DatabasePoolMode::Direct
             && self.rls_pool_hooks
             && rls::current_workspace_context().as_deref() == Some(workspace_id);
@@ -426,7 +440,7 @@ impl Store {
             && (!self.rls_pool_hooks
                 || rls::current_workspace_context().as_deref() == Some(workspace_id));
         if direct_ready {
-            Ok(ScopedConn::Direct(self.pool.acquire().await?))
+            Ok(ScopedConn::Direct(self.acquire_primary_conn().await?))
         } else {
             Ok(ScopedConn::Transaction(
                 self.begin_scoped_tx(workspace_id).await?,
@@ -442,24 +456,6 @@ impl Store {
     /// Borrows the idempotency lock pool.
     pub fn lock_pool(&self) -> &PgPool {
         &self.lock_pool
-    }
-
-    /// Snapshot of the handler pool's connection utilization.
-    pub fn pool_stats(&self) -> PoolStats {
-        pool_stats(&self.pool)
-    }
-
-    /// Snapshot of the idempotency lock pool's connection utilization.
-    pub fn lock_pool_stats(&self) -> PoolStats {
-        pool_stats(&self.lock_pool)
-    }
-}
-
-fn pool_stats(pool: &PgPool) -> PoolStats {
-    PoolStats {
-        size: pool.size(),
-        idle: u32::try_from(pool.num_idle()).unwrap_or(u32::MAX),
-        max: pool.options().get_max_connections(),
     }
 }
 

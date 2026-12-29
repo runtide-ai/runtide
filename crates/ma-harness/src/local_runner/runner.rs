@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::driver::{
-    DriverError, DriverStepFailure, DriverStepInput, DriverStepOutcome, DriverStepOutput,
-    HarnessCapabilities, HarnessDriver, HarnessHost,
+    DriverError, DriverStepInput, DriverStepOutcome, DriverStepOutput, HarnessCapabilities,
+    HarnessDriver, HarnessHost,
 };
 use crate::events;
 use crate::mcp_types::McpDiscoveredTool;
@@ -102,6 +102,9 @@ pub enum RunnerError {
     /// Context projection or tool catalog derivation failed.
     #[error(transparent)]
     Harness(#[from] HarnessError),
+    /// The session failed terminally and accepts no further turns.
+    #[error("local session is terminated")]
+    SessionTerminated,
 }
 
 /// Terminal outcome of a local run.
@@ -128,7 +131,7 @@ pub struct AgentRunner {
     host: Arc<InMemoryHost>,
     executor: Arc<dyn ToolExecutor>,
     confirmation: Option<Arc<dyn ConfirmationHandler>>,
-    discovered_mcp: BTreeMap<String, Vec<McpDiscoveredTool>>,
+    discovered_mcp: Arc<BTreeMap<String, Vec<McpDiscoveredTool>>>,
     driver: NativeHarnessDriver,
     max_turns: usize,
     max_attempts: u32,
@@ -154,7 +157,7 @@ impl AgentRunner {
             host,
             executor,
             confirmation: None,
-            discovered_mcp: BTreeMap::new(),
+            discovered_mcp: Arc::new(BTreeMap::new()),
             driver: NativeHarnessDriver::default(),
             max_turns: 32,
             max_attempts: 3,
@@ -175,7 +178,7 @@ impl AgentRunner {
         mut self,
         discovered_mcp: BTreeMap<String, Vec<McpDiscoveredTool>>,
     ) -> Self {
-        self.discovered_mcp = discovered_mcp;
+        self.discovered_mcp = Arc::new(discovered_mcp);
         self
     }
 
@@ -200,6 +203,7 @@ impl AgentRunner {
         thread_id: &str,
         prompt: &str,
     ) -> Result<RunOutcome, RunnerError> {
+        self.ensure_session_open()?;
         let timestamp = events::now_timestamp();
         let draft = events::user_message(&[prompt.to_owned()], &timestamp);
         self.host.append_draft(draft);
@@ -212,7 +216,15 @@ impl AgentRunner {
         agent_snapshot: Value,
         thread_id: &str,
     ) -> Result<RunOutcome, RunnerError> {
+        self.ensure_session_open()?;
         self.drive(agent_snapshot, thread_id).await
+    }
+
+    fn ensure_session_open(&self) -> Result<(), RunnerError> {
+        if self.host.is_terminated() {
+            return Err(RunnerError::SessionTerminated);
+        }
+        Ok(())
     }
 
     async fn drive(
@@ -220,21 +232,22 @@ impl AgentRunner {
         agent_snapshot: Value,
         thread_id: &str,
     ) -> Result<RunOutcome, RunnerError> {
+        super::recovery::close_dangling_model_spans(&self.host, thread_id);
         super::recovery::settle_orphan_tool_uses(&self.host, thread_id);
+        let agent_snapshot = Arc::new(agent_snapshot);
         let catalog = HarnessCapabilities::native_v1()
             .authoritative_tool_catalog(&agent_snapshot, &self.discovered_mcp)?;
         for _turn in 0..self.max_turns {
-            let events = self.host.events();
             let input = DriverStepInput {
                 workspace_id: "local".to_owned(),
                 session_id: "local-session".to_owned(),
                 thread_id: thread_id.to_owned(),
                 session_status: "running".to_owned(),
                 idle_requires_action: false,
-                agent_snapshot: agent_snapshot.clone(),
-                events: Arc::from(events.into_boxed_slice()),
+                agent_snapshot: Arc::clone(&agent_snapshot),
+                events: self.host.events(),
                 attempts: self.host.attempts(),
-                discovered_mcp: self.discovered_mcp.clone(),
+                discovered_mcp: Arc::clone(&self.discovered_mcp),
                 mcp_exposure: crate::policy::McpExposurePlan::default(),
                 memory_stores: Vec::new(),
                 skills: Vec::new(),
@@ -242,6 +255,7 @@ impl AgentRunner {
                 step_timeout: self.step_timeout,
             };
             let outcome = self.driver.execute_step(self.host.as_ref(), &input).await?;
+            drop(input);
             match outcome {
                 DriverStepOutcome::Completed(step) => {
                     if let Some(outcome) = self
@@ -252,6 +266,8 @@ impl AgentRunner {
                     }
                 }
                 DriverStepOutcome::InterruptedBeforeAttempt => {
+                    let ts = events::now_timestamp();
+                    self.host.close_open_run_if_needed(&ts);
                     return Ok(RunOutcome::Interrupted);
                 }
                 DriverStepOutcome::InterruptedAttempt(interrupted) => {
@@ -263,7 +279,14 @@ impl AgentRunner {
                     return Ok(RunOutcome::Interrupted);
                 }
                 DriverStepOutcome::Failed(failed) => {
-                    self.close_failed_run(&failed);
+                    let ts = events::now_timestamp();
+                    self.host.close_failed_run(
+                        failed.attempt.as_ref(),
+                        failed.usage.as_ref(),
+                        &failed.failure,
+                        failed.exhausted,
+                        &ts,
+                    );
                     return Ok(RunOutcome::Failed {
                         message: failed.failure.message,
                     });
@@ -272,15 +295,6 @@ impl AgentRunner {
         }
         self.close_max_turns();
         Ok(RunOutcome::MaxTurnsExceeded)
-    }
-
-    fn close_failed_run(&self, failed: &DriverStepFailure) {
-        let ts = events::now_timestamp();
-        if let Some(attempt) = &failed.attempt {
-            self.host.close_attempt(attempt, failed.usage.as_ref(), &ts);
-        }
-        let idle = events::status_idle(events::stop_reason("retries_exhausted"), &ts);
-        self.host.append_draft(idle);
     }
 
     fn close_max_turns(&self) {

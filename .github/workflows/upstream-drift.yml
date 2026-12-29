@@ -28,14 +28,23 @@ jobs:
         env:
           RUNTIDE_UPSTREAM_OPENAPI_URL: ${{ vars.RUNTIDE_UPSTREAM_OPENAPI_URL }}
           RUNTIDE_UPSTREAM_OPENAPI_TOKEN: ${{ secrets.RUNTIDE_UPSTREAM_OPENAPI_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -o pipefail
+          set +e
           if [ -n "${RUNTIDE_UPSTREAM_OPENAPI_URL:-}" ]; then
             python3 scripts/check-upstream-drift.py | tee drift-report.txt
+            status=$?
           else
             echo "RUNTIDE_UPSTREAM_OPENAPI_URL is not configured; running SDK-only upstream drift check." | tee drift-report.txt
             python3 scripts/check-upstream-drift.py --skip-openapi | tee -a drift-report.txt
+            status=$?
           fi
+          if [ "$status" -eq 2 ]; then
+            echo "::warning title=Upstream drift unavailable::One or more upstream sources could not be fetched; see the drift report."
+            exit 0
+          fi
+          exit "$status"
       - name: Publish drift report to job summary
         if: always()
         run: |

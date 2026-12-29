@@ -168,6 +168,67 @@ async fn lease_lost_drops_local_lease_without_stopping_adopted_worker() {
 }
 
 #[tokio::test]
+async fn lease_lost_after_worker_online_drops_local_lease_without_stopping_worker() {
+    let t0 = utc("2026-01-01T00:00:00Z");
+    let mut h = Harness::new("lease-lost-handoff");
+    start_one(&mut h, t0).await;
+    let mut row = sample_snapshot_row("launch_abcdef123456", WorkerLaunchState::Online);
+    row.worker_id = Some("ma-worker-launcher-abcdef123456".to_owned());
+    row.provider_ref = Some("fake-ref".to_owned());
+    row.presence_last_seen_at = Some(t0 + time::Duration::seconds(5));
+    h.api.push_snapshot(Ok(sample_snapshot(vec![row], None)));
+    h.engine()
+        .reconcile_once(t0 + time::Duration::seconds(5))
+        .await;
+    h.api
+        .push_report(Err(api_error(409, "conflict_error", "launch_lease_lost")));
+    h.engine()
+        .reconcile_once(t0 + time::Duration::seconds(20))
+        .await;
+    assert_eq!(
+        h.api.reports().last().expect("progress").1,
+        LauncherReportEvent::Progress
+    );
+    assert_eq!(h.engine().managed_len(), 0);
+    assert_eq!(h.provider.stops().len(), 0);
+}
+
+#[tokio::test]
+async fn lease_lost_after_worker_started_online_handoff_keeps_worker() {
+    let t0 = utc("2026-01-01T00:00:00Z");
+    let mut h = Harness::new("started-handoff");
+    let mut claim = sample_claim("launch_abcdef123456", "default");
+    claim.state = WorkerLaunchState::Online;
+    h.api.push_claims(Ok(claim_batch(vec![claim])));
+    h.api
+        .push_credential(Ok(sample_credential("launch_abcdef123456")));
+    h.api
+        .push_report(Err(api_error(409, "conflict_error", "launch_lease_lost")));
+    h.startup(t0).await;
+    h.engine().reconcile_once(t0).await;
+    assert_eq!(
+        h.api.reports().last().expect("started").1,
+        LauncherReportEvent::WorkerStarted
+    );
+    assert_eq!(h.engine().managed_len(), 0);
+    assert_eq!(h.provider.stops().len(), 0);
+}
+
+#[tokio::test]
+async fn lease_lost_without_online_handoff_stops_started_worker() {
+    let t0 = utc("2026-01-01T00:00:00Z");
+    let mut h = Harness::new("lease-lost-stop");
+    start_one(&mut h, t0).await;
+    h.api
+        .push_report(Err(api_error(409, "conflict_error", "launch_lease_lost")));
+    h.engine()
+        .reconcile_once(t0 + time::Duration::seconds(20))
+        .await;
+    assert_eq!(h.engine().managed_len(), 0);
+    assert_eq!(h.provider.stops().len(), 1);
+}
+
+#[tokio::test]
 async fn report_request_debug_and_metrics_do_not_leak_secrets() {
     let t0 = utc("2026-01-01T00:00:00Z");
     let mut h = Harness::new("secrets");

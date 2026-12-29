@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use ma_api::ids::{IdPrefix, new_id};
-use ma_api::resources::sanitize_skill_directory;
+use ma_domain::sanitize_skill_directory;
 use ma_harness::model::ModelEventStream as EventStream;
 use ma_harness::provider::{ModelProviderRoute, ModelRequest, ModelRouteResolver, ProviderFailure};
 use ma_server::harness::HarnessRuntime;

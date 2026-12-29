@@ -11,8 +11,44 @@ use super::{
     CREDENTIAL_COLUMNS, CREDENTIAL_COLUMNS_C, CredentialRow, CredentialUpdate,
     update_supersedes_refresh_lease,
 };
+use crate::dek::{MAX_DEK_FENCE_RETRIES, dek_version_unusable};
 use crate::kms::{Kms, field_aad, open, seal};
 use crate::{Store, StoreError};
+
+fn clear_refresh_lease(
+    current: &CredentialRow,
+    auth_update: Option<&Value>,
+) -> Result<bool, StoreError> {
+    let Some(auth_update) = auth_update else {
+        return Ok(false);
+    };
+    if current.auth_type != "mcp_oauth" || !lease_is_live(current) {
+        return Ok(false);
+    }
+    if update_supersedes_refresh_lease(auth_update) {
+        Ok(true)
+    } else {
+        Err(StoreError::Conflict(
+            "credential is being refreshed; retry after the in-flight refresh completes".to_owned(),
+        ))
+    }
+}
+
+fn merge_credential_metadata(
+    current: &Value,
+    patch: Option<&serde_json::Map<String, Value>>,
+) -> Result<Value, StoreError> {
+    let Some(patch) = patch else {
+        return Ok(current.clone());
+    };
+    let merged = crate::merge_metadata(current, patch);
+    if merged.as_object().is_some_and(|object| object.len() > 16) {
+        return Err(StoreError::Invalid(
+            "metadata must contain at most 16 pairs".to_owned(),
+        ));
+    }
+    Ok(merged)
+}
 
 impl Store {
     /// Creates a credential with an encrypted secret payload.
@@ -35,48 +71,62 @@ impl Store {
                 "metadata must contain at most 16 pairs".to_owned(),
             ));
         }
-        let active = self.get_or_create_active_dek(workspace_id, kms).await?;
         let secret_bytes = Zeroizing::new(
             serde_json::to_vec(secret_plaintext)
                 .map_err(|error| StoreError::Invalid(error.to_string()))?,
         );
         let aad = field_aad(workspace_id, id, "auth");
-        let (nonce, ciphertext) = seal(&active.key, &aad, &secret_bytes)?;
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        self.ensure_vault_active(&mut tx, workspace_id, vault_id)
+        let mut fence_attempts = 0usize;
+        loop {
+            let active = self.get_or_create_active_dek(workspace_id, kms).await?;
+            let (nonce, ciphertext) = seal(&active.key, &aad, &secret_bytes)?;
+            let mut tx = self.begin_scoped_tx(workspace_id).await?;
+            if !self
+                .fence_dek_version_tx(&mut tx, workspace_id, active.version)
+                .await?
+            {
+                tx.rollback().await?;
+                fence_attempts += 1;
+                if fence_attempts >= MAX_DEK_FENCE_RETRIES {
+                    return Err(dek_version_unusable(active.version));
+                }
+                continue;
+            }
+            self.ensure_vault_active(&mut tx, workspace_id, vault_id)
+                .await?;
+            let row = sqlx::query_as::<_, CredentialRow>(&format!(
+                "INSERT INTO credentials \
+                 (id, workspace_id, vault_id, display_name, metadata, auth_type, auth_public, \
+                  secret_nonce, secret_ciphertext, secret_dek_version) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+                 RETURNING {CREDENTIAL_COLUMNS}"
+            ))
+            .bind(id)
+            .bind(workspace_id)
+            .bind(vault_id)
+            .bind(display_name)
+            .bind(metadata)
+            .bind(auth_type)
+            .bind(auth_public)
+            .bind(&nonce)
+            .bind(&ciphertext)
+            .bind(active.version)
+            .fetch_one(&mut *tx)
             .await?;
-        let row = sqlx::query_as::<_, CredentialRow>(&format!(
-            "INSERT INTO credentials \
-             (id, workspace_id, vault_id, display_name, metadata, auth_type, auth_public, \
-              secret_nonce, secret_ciphertext, secret_dek_version) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-             RETURNING {CREDENTIAL_COLUMNS}"
-        ))
-        .bind(id)
-        .bind(workspace_id)
-        .bind(vault_id)
-        .bind(display_name)
-        .bind(metadata)
-        .bind(auth_type)
-        .bind(auth_public)
-        .bind(&nonce)
-        .bind(&ciphertext)
-        .bind(active.version)
-        .fetch_one(&mut *tx)
-        .await?;
-        self.append_audit(
-            &mut tx,
-            workspace_id,
-            actor,
-            "credential.create",
-            Some("credential"),
-            Some(id),
-            "success",
-            None,
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(row)
+            self.append_audit(
+                &mut tx,
+                workspace_id,
+                actor,
+                "credential.create",
+                Some("credential"),
+                Some(id),
+                "success",
+                None,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(row);
+        }
     }
 
     /// Fetches a credential.
@@ -140,14 +190,28 @@ impl Store {
         kms: &dyn Kms,
         actor: &str,
     ) -> Result<CredentialRow, StoreError> {
-        let active_dek = if update.auth.is_some() {
+        let mut active_dek = if update.auth.is_some() {
             Some(self.get_or_create_active_dek(workspace_id, kms).await?)
         } else {
             None
         };
         let mut prefetched_old_dek: Option<(i32, Zeroizing<[u8; 32]>)> = None;
+        let mut fence_attempts = 0usize;
         loop {
             let mut tx = self.begin_scoped_tx(workspace_id).await?;
+            if let Some(active) = active_dek.as_ref()
+                && !self
+                    .fence_dek_version_tx(&mut tx, workspace_id, active.version)
+                    .await?
+            {
+                tx.rollback().await?;
+                fence_attempts += 1;
+                if fence_attempts >= MAX_DEK_FENCE_RETRIES {
+                    return Err(dek_version_unusable(active.version));
+                }
+                active_dek = Some(self.get_or_create_active_dek(workspace_id, kms).await?);
+                continue;
+            }
             self.ensure_vault_active(&mut tx, workspace_id, vault_id)
                 .await?;
             let current = sqlx::query_as::<_, CredentialRow>(&format!(
@@ -164,22 +228,7 @@ impl Store {
             if current.archived_at.is_some() {
                 return Err(StoreError::Conflict("credential is archived".to_owned()));
             }
-            let clear_lease = if let Some(auth_update) = &update.auth {
-                if current.auth_type == "mcp_oauth" && lease_is_live(&current) {
-                    if update_supersedes_refresh_lease(auth_update) {
-                        true
-                    } else {
-                        return Err(StoreError::Conflict(
-                            "credential is being refreshed; retry after the in-flight refresh completes"
-                                .to_owned(),
-                        ));
-                    }
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
+            let clear_lease = clear_refresh_lease(&current, update.auth.as_ref())?;
 
             let mut public = current.auth_public.as_object().cloned().unwrap_or_default();
             let aad = field_aad(workspace_id, credential_id, "auth");
@@ -234,18 +283,7 @@ impl Store {
                     current.secret_dek_version,
                 )
             };
-            let metadata = match &update.metadata {
-                Some(patch) => {
-                    let merged = crate::merge_metadata(&current.metadata, patch);
-                    if merged.as_object().is_some_and(|object| object.len() > 16) {
-                        return Err(StoreError::Invalid(
-                            "metadata must contain at most 16 pairs".to_owned(),
-                        ));
-                    }
-                    merged
-                }
-                None => current.metadata.clone(),
-            };
+            let metadata = merge_credential_metadata(&current.metadata, update.metadata.as_ref())?;
             let row = sqlx::query_as::<_, CredentialRow>(&format!(
                 "UPDATE credentials \
                  SET display_name = $4, metadata = $5, auth_public = $6, \

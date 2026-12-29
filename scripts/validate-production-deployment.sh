@@ -1328,8 +1328,9 @@ check_http() {
     'check database connectivity and migration state' \
     "server URL" || return 0
 
-  local metrics_token
+  local metrics_token anonymous_code
   metrics_token="$(cfg_get MA_METRICS_TOKEN)"
+  anonymous_code="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$base_url/metrics" 2>/dev/null || true)"
   if [ -n "$metrics_token" ]; then
     local metrics_code
     printf 'header = "Authorization: Bearer %s"\n' "$metrics_token" >"$tmpdir/curlrc"
@@ -1340,9 +1341,47 @@ check_http() {
     else
       record_fail "http" "GET /metrics with MA_METRICS_TOKEN failed (HTTP ${metrics_code:-000})"
     fi
+    case "${anonymous_code:-000}" in
+      401|403)
+        record_pass "http" "unauthenticated GET /metrics rejected (HTTP $anonymous_code)"
+        ;;
+      200)
+        record_fail "http" "unauthenticated GET /metrics is readable (HTTP 200) despite MA_METRICS_TOKEN"
+        ;;
+      *)
+        record_fail "http" "unauthenticated GET /metrics did not return 401/403 (HTTP ${anonymous_code:-000})"
+        ;;
+    esac
   else
-    record_skip "http" "MA_METRICS_TOKEN not set; skipping authenticated /metrics check"
+    case "${anonymous_code:-000}" in
+      401|403|404)
+        record_pass "http" "unauthenticated GET /metrics not exposed (HTTP $anonymous_code; MA_METRICS_TOKEN not set)"
+        ;;
+      200)
+        record_fail "http" "unauthenticated GET /metrics is readable (HTTP 200) and MA_METRICS_TOKEN is not set"
+        ;;
+      *)
+        record_fail "http" "could not verify /metrics exposure without MA_METRICS_TOKEN (HTTP ${anonymous_code:-000})"
+        ;;
+    esac
   fi
+
+  local launcher_code
+  launcher_code="$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' "$base_url/internal/launcher/snapshot?limit=1" 2>/dev/null || true)"
+  case "${launcher_code:-000}" in
+    403|404)
+      record_pass "http" "GET /internal/launcher/snapshot rejected at the base URL (HTTP $launcher_code)"
+      ;;
+    200)
+      record_fail "http" "GET /internal/launcher/snapshot returned 200 (internal launcher API is exposed at the base URL)"
+      ;;
+    401)
+      record_fail "http" "GET /internal/launcher/snapshot returned 401 (launcher route is reachable at the base URL; it must not be routed through the public edge)"
+      ;;
+    *)
+      record_fail "http" "could not verify /internal/launcher exposure (HTTP ${launcher_code:-000})"
+      ;;
+  esac
 }
 
 # ---------------------------- Worker probe checks ---------------------------

@@ -216,6 +216,39 @@ async fn resolve_entries_tx(
     entries: &[PredefinedAgentInput],
     locked: &HashMap<String, LockedAgent>,
 ) -> Result<Vec<ResolvedAgentRef>, StoreError> {
+    let mut needed_configs: Vec<(String, i32)> = Vec::new();
+    let mut seen_configs = HashSet::new();
+    for entry in entries {
+        if let PredefinedAgentInput::Agent { id, version } = entry
+            && let Some(row) = locked.get(id)
+            && row.archived_at.is_none()
+        {
+            let pinned = version.unwrap_or(row.latest_version);
+            if seen_configs.insert((id.clone(), pinned)) {
+                needed_configs.push((id.clone(), pinned));
+            }
+        }
+    }
+    let mut configs: HashMap<(String, i32), Value> = HashMap::new();
+    if !needed_configs.is_empty() {
+        let agent_ids: Vec<String> = needed_configs.iter().map(|(id, _)| id.clone()).collect();
+        let versions: Vec<i32> = needed_configs.iter().map(|(_, version)| *version).collect();
+        let rows: Vec<(String, i32, Value)> = sqlx::query_as(
+            "SELECT v.agent_id, v.version, v.config \
+             FROM unnest($2::text[], $3::integer[]) AS kv(agent_id, version) \
+             JOIN agent_versions v \
+               ON v.workspace_id = $1 AND v.agent_id = kv.agent_id \
+              AND v.version = kv.version",
+        )
+        .bind(workspace_id)
+        .bind(&agent_ids)
+        .bind(&versions)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (agent_id, version, config) in rows {
+            configs.insert((agent_id, version), config);
+        }
+    }
     let mut resolved = Vec::with_capacity(entries.len());
     let mut seen_ids = HashSet::with_capacity(entries.len());
     for entry in entries {
@@ -233,20 +266,14 @@ async fn resolve_entries_tx(
                     )));
                 }
                 let pinned = version.unwrap_or(row.latest_version);
-                let snapshot: Option<Value> = sqlx::query_scalar(
-                    "SELECT config FROM agent_versions \
-                     WHERE workspace_id = $1 AND agent_id = $2 AND version = $3",
-                )
-                .bind(workspace_id)
-                .bind(id)
-                .bind(pinned)
-                .fetch_optional(&mut **tx)
-                .await?;
-                let snapshot = snapshot.ok_or_else(|| {
-                    StoreError::Invalid(format!(
-                        "multiagent predefined_agents references missing agent version {id:?}@{pinned}"
-                    ))
-                })?;
+                let snapshot = configs
+                    .get(&(id.clone(), pinned))
+                    .cloned()
+                    .ok_or_else(|| {
+                        StoreError::Invalid(format!(
+                            "multiagent predefined_agents references missing agent version {id:?}@{pinned}"
+                        ))
+                    })?;
                 if snapshot
                     .get("multiagent")
                     .is_some_and(|value| !value.is_null())

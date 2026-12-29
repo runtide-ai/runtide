@@ -411,7 +411,7 @@ async fn complete_usage_ledger_estimates_budget_and_idempotency() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_complete_usage").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = Store::connect(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -762,7 +762,7 @@ async fn complete_usage_ledger_estimates_budget_and_idempotency() {
 
         mock_server.abort();
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("complete usage ledger/budget");

@@ -129,7 +129,7 @@ impl Store {
             ));
         }
         let now = OffsetDateTime::now_utc();
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.begin_primary_tx().await?;
         let candidates =
             select_stale_presence_candidates(&mut tx, presence_timeout_seconds, batch_limit)
                 .await?;

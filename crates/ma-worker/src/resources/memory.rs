@@ -23,7 +23,6 @@ pub(super) struct MemoryMount {
     store_id: String,
     relative_root: String,
     baselines: BTreeMap<String, MemoryBaseline>,
-    blocked: bool,
     suppressed_errors: BTreeMap<String, String>,
     pending: BTreeMap<String, PendingMemoryWrite>,
 }
@@ -65,7 +64,6 @@ struct LocalMemoryFile {
 
 #[derive(Debug)]
 enum SyncAbort {
-    Conflict(String),
     Fatal(String),
     Cancelled,
 }
@@ -73,8 +71,8 @@ enum SyncAbort {
 impl HydratedResources {
     /// Reconciles local `read_write` memory changes with the memory API.
     ///
-    /// A conflict blocks further replication for that mount; the mounted files
-    /// remain untouched and the conflict is returned to the caller.
+    /// A conflict is reported for the conflicting path only; server content is never
+    /// overwritten, unrelated paths keep syncing, and later syncs retry the conflicting path.
     pub(crate) async fn sync_memory(
         &mut self,
         client: &WorkerClient,
@@ -85,9 +83,6 @@ impl HydratedResources {
     ) -> Result<(), String> {
         let mut errors = Vec::new();
         for mount in &mut self.memory_mounts {
-            if mount.blocked {
-                continue;
-            }
             if is_cancelled(cancel) {
                 return Err("memory sync cancelled".to_owned());
             }
@@ -103,10 +98,6 @@ impl HydratedResources {
             .await
             {
                 Ok(()) => {}
-                Err(SyncAbort::Conflict(message)) => {
-                    mount.blocked = true;
-                    errors.push(message);
-                }
                 Err(SyncAbort::Fatal(message)) => return Err(message),
                 Err(SyncAbort::Cancelled) => return Err("memory sync cancelled".to_owned()),
             }
@@ -132,8 +123,10 @@ async fn sync_memory_mount(
     if is_cancelled(cancel) {
         return Err(SyncAbort::Cancelled);
     }
+    // Prepare the mount root idempotently: a sandbox command may have removed it, which means
+    // an empty local snapshot whose stale server entries are deleted below.
     let (root, _) = sandbox
-        .resolve_mount_root(&mount.relative_root)
+        .ensure_mount_root(&mount.relative_root)
         .await
         .map_err(|error| {
             SyncAbort::Fatal(format!(
@@ -284,9 +277,9 @@ async fn sync_memory_mount(
                         clear_mount_failure(mount, &path);
                     }
                     ConflictResolution::Conflict => {
-                        return Err(SyncAbort::Conflict(format!(
+                        errors.push(format!(
                             "memory conflict on {path}; server content was not overwritten"
-                        )));
+                        ));
                     }
                 }
             }
@@ -363,9 +356,10 @@ async fn sync_memory_mount(
                             continue;
                         }
                         ConflictResolution::Conflict => {
-                            return Err(SyncAbort::Conflict(format!(
+                            errors.push(format!(
                                 "memory conflict on {relative}; server content was not overwritten"
-                            )));
+                            ));
+                            continue;
                         }
                     }
                 }
@@ -435,9 +429,9 @@ async fn sync_memory_mount(
                         clear_mount_failure(mount, relative);
                     }
                     ConflictResolution::Conflict => {
-                        return Err(SyncAbort::Conflict(format!(
+                        errors.push(format!(
                             "memory conflict on {relative}; server content was not overwritten"
-                        )));
+                        ));
                     }
                 }
             }
@@ -904,14 +898,21 @@ pub(super) async fn hydrate_memory_store(
     hydrated: &mut HydratedResources,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Result<(), WorkerError> {
-    let store_id = resource
+    let Some(store_id) = resource
         .get("memory_store_id")
         .and_then(Value::as_str)
-        .ok_or_else(|| {
-            WorkerError::InvalidResponse(
-                "memory_store resource is missing memory_store_id; the attached store may have been deleted".to_owned(),
-            )
-        })?;
+        .filter(|store_id| !store_id.is_empty())
+    else {
+        let resource_id = resource
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("<missing>");
+        tracing::warn!(
+            resource_id,
+            "skipping memory_store resource whose attached store was deleted"
+        );
+        return Ok(());
+    };
     let mount_path = resource
         .get("mount_path")
         .and_then(Value::as_str)
@@ -1013,7 +1014,6 @@ pub(super) async fn hydrate_memory_store(
             store_id: store_id.to_owned(),
             relative_root,
             baselines,
-            blocked: false,
             suppressed_errors: BTreeMap::new(),
             pending: BTreeMap::new(),
         });

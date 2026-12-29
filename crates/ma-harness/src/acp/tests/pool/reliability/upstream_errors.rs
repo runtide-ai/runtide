@@ -17,7 +17,10 @@ async fn initialize_error_reaps_process_and_next_open_respawns() {
         open_request("ws_1", "sesn_1", &["first-turn"], None),
     )
     .await;
-    assert!(!error.retryable, "an initialize error is terminal: {error}");
+    assert!(
+        error.retryable,
+        "a -32603 initialize error is transient and retryable: {error}"
+    );
     assert!(error.message.contains("-32603"), "code missing: {error}");
     assert!(
         error.message.contains("agent failed to start"),
@@ -68,8 +71,8 @@ async fn session_new_error_fails_step_but_keeps_process_ready_and_releases_slot(
     )
     .await;
     assert!(
-        !error.retryable,
-        "a session/new error is terminal for the step: {error}"
+        error.retryable,
+        "a -32603 session/new error is transient and retryable: {error}"
     );
     assert!(error.message.contains("-32603"), "code missing: {error}");
     assert!(

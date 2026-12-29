@@ -42,6 +42,112 @@ fn base_request(messages: Vec<Message>) -> ModelRequest {
     }
 }
 
+fn model_with_input_modalities(input: &[&str]) -> opencode_ai::Model {
+    let provider = opencode_ai::Provider::builder("test")
+        .base_url("https://example.test")
+        .api(opencode_ai::apis::messages())
+        .build()
+        .expect("provider");
+    let mut definition = opencode_ai::ModelDefinition::default();
+    definition.modalities = Some(opencode_ai::ModelModalities {
+        input: input.iter().map(|kind| (*kind).to_owned()).collect(),
+        output: Vec::new(),
+    });
+    provider
+        .try_model_with("test-model", definition)
+        .expect("model")
+}
+
+#[test]
+fn media_capabilities_match_catalog_mime_modalities_and_fail_open_on_unknown() {
+    use crate::convert::media::MediaCapabilities;
+
+    let capabilities =
+        |input: &[&str]| MediaCapabilities::from_model(&model_with_input_modalities(input));
+
+    let anthropic = capabilities(&[
+        "text",
+        "image/jpeg",
+        "image/png",
+        "image/gif",
+        "image/webp",
+        "application/pdf",
+    ]);
+    assert!(anthropic.image, "image/* modality enables images");
+    assert!(
+        anthropic.document,
+        "application/pdf modality enables documents"
+    );
+
+    let text_only = capabilities(&["text"]);
+    assert!(!text_only.image);
+    assert!(!text_only.document);
+
+    let image_only = capabilities(&["text", "image/jpeg"]);
+    assert!(image_only.image);
+    assert!(!image_only.document);
+
+    let document_tokens = capabilities(&["document", "file", "pdf"]);
+    assert!(!document_tokens.image);
+    assert!(document_tokens.document);
+
+    let media_other = capabilities(&["text", "video/mp4", "audio/mpeg"]);
+    assert!(!media_other.image);
+    assert!(!media_other.document);
+
+    let unknown = capabilities(&["text", "application/x-future-media"]);
+    assert!(unknown.image, "unrecognized modality vocabulary fails open");
+    assert!(
+        unknown.document,
+        "unrecognized modality vocabulary fails open"
+    );
+
+    let empty = capabilities(&[]);
+    assert!(!empty.image);
+    assert!(!empty.document);
+}
+
+#[test]
+fn catalog_backed_model_keeps_image_and_document_conversion() {
+    let model = model_with_input_modalities(&[
+        "text",
+        "image/jpeg",
+        "image/png",
+        "image/gif",
+        "image/webp",
+        "application/pdf",
+    ]);
+    let converted = crate::convert::to_oc_messages_for_model(
+        vec![Message::User(UserMessage {
+            content: vec![
+                UserContentPart::Image(ImagePart::new(MediaSource::Base64 {
+                    data: "aGk=".to_owned(),
+                    media_type: "image/png".to_owned(),
+                })),
+                UserContentPart::Document(DocumentPart::new(MediaSource::Base64 {
+                    data: "JVBERi0=".to_owned(),
+                    media_type: "application/pdf".to_owned(),
+                })),
+            ],
+        })],
+        None,
+        &model,
+    );
+    match &converted[0] {
+        opencode_ai::schema::messages::Message::User(user) => {
+            assert!(matches!(
+                user.content[0],
+                opencode_ai::schema::messages::UserContentPart::Media(_)
+            ));
+            assert!(matches!(
+                user.content[1],
+                opencode_ai::schema::messages::UserContentPart::Media(_)
+            ));
+        }
+        other => panic!("unexpected message variant: {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn anthropic_wire_converts_user_media_and_document_metadata() {
     let mut document = DocumentPart::new(MediaSource::Base64 {

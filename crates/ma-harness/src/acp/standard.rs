@@ -8,7 +8,7 @@ use agent_client_protocol_schema::ProtocolVersion;
 use agent_client_protocol_schema::v1::{
     CancelNotification, ClientCapabilities, ContentBlock, Implementation, InitializeRequest,
     InitializeResponse, NewSessionRequest, PermissionOption, PermissionOptionId,
-    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification,
     SessionUpdate, TextContent, ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
 };
@@ -20,6 +20,7 @@ use crate::model::{AssistantContentPart, Message, ToolResultValue};
 
 use super::protocol::{AcpProtocolError, JsonRpcFrame, JsonRpcRequest, RequestId};
 
+mod budget;
 mod incremental;
 mod model;
 mod prompt;
@@ -96,17 +97,25 @@ pub fn build_new_session_request(
     Ok(request_frame(id, "session/new", params))
 }
 
+/// Borrowed `session/prompt` request params so a shared prompt need not be cloned to encode it.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PromptRequestRef<'a> {
+    session_id: &'a SessionId,
+    prompt: &'a [ContentBlock],
+}
+
 /// Builds standard ACP `session/prompt` request with camelCase `sessionId` and content blocks.
 pub fn build_prompt_request(
     id: RequestId,
     session_id: &SessionId,
-    prompt: Vec<ContentBlock>,
+    prompt: &[ContentBlock],
 ) -> Result<JsonRpcFrame, AcpProtocolError> {
     if session_id.0.trim().is_empty() {
         return Err(protocol_error("ACP prompt sessionId must not be empty"));
     }
-    let request = PromptRequest::new(session_id.clone(), prompt);
-    let params = serde_json::to_value(request)
+    let request = PromptRequestRef { session_id, prompt };
+    let params = serde_json::to_value(&request)
         .map_err(|error| protocol_error(format!("encode ACP session/prompt: {error}")))?;
     Ok(request_frame(id, "session/prompt", params))
 }
@@ -128,81 +137,85 @@ pub fn render_acp_prompt(input: &DriverStepInput) -> Result<Vec<ContentBlock>, A
     if context.system.is_empty()
         && let [Message::User(user)] = context.messages.as_slice()
     {
-        let text = user_text(user);
+        let text = budget::bounded_prompt_text(&user_text(user));
         return Ok(vec![ContentBlock::Text(TextContent::new(text))]);
     }
+    let system = (!context.system.is_empty()).then(|| format!("System:\n{}\n\n", context.system));
+    let sections = context
+        .messages
+        .iter()
+        .map(render_message_section)
+        .collect();
+    let text = budget::assemble_prompt(system.as_deref(), sections);
+    Ok(vec![ContentBlock::Text(TextContent::new(text))])
+}
+
+fn render_message_section(message: &Message) -> String {
     let mut text = String::new();
-    if !context.system.is_empty() {
-        text.push_str("System:\n");
-        text.push_str(&context.system);
-        text.push_str("\n\n");
-    }
-    for message in &context.messages {
-        match message {
-            Message::System(system) => {
-                text.push_str("System:\n");
-                text.push_str(&system.content);
-                text.push('\n');
-            }
-            Message::User(user) => {
-                text.push_str("User:\n");
-                text.push_str(&user_text(user));
-                text.push('\n');
-            }
-            Message::Assistant(assistant) => {
-                text.push_str("Assistant:\n");
-                for part in &assistant.content {
-                    match part {
-                        AssistantContentPart::Text(part) => {
+    match message {
+        Message::System(system) => {
+            text.push_str("System:\n");
+            text.push_str(&system.content);
+            text.push('\n');
+        }
+        Message::User(user) => {
+            text.push_str("User:\n");
+            text.push_str(&user_text(user));
+            text.push('\n');
+        }
+        Message::Assistant(assistant) => {
+            text.push_str("Assistant:\n");
+            for part in &assistant.content {
+                match part {
+                    AssistantContentPart::Text(part) => {
+                        text.push_str(&part.text);
+                        text.push('\n');
+                    }
+                    AssistantContentPart::Reasoning(part) => {
+                        if !part.text.is_empty() {
+                            text.push_str("[thinking] ");
                             text.push_str(&part.text);
                             text.push('\n');
                         }
-                        AssistantContentPart::Reasoning(part) => {
-                            if !part.text.is_empty() {
-                                text.push_str("[thinking] ");
-                                text.push_str(&part.text);
-                                text.push('\n');
-                            }
-                        }
-                        AssistantContentPart::ToolCall(call) => {
-                            text.push_str("[tool call ");
-                            text.push_str(&call.name);
-                            text.push_str("] ");
-                            text.push_str(&call.input.to_string());
-                            text.push('\n');
-                        }
-                        AssistantContentPart::Other => {}
                     }
-                }
-            }
-            Message::Tool(tool) => {
-                text.push_str("Tool results:\n");
-                for result in &tool.content {
-                    text.push_str("- ");
-                    text.push_str(&result.name);
-                    text.push_str(": ");
-                    match &result.value {
-                        ToolResultValue::Text { text: value } => text.push_str(value),
-                        ToolResultValue::Error { text: value } => {
-                            text.push_str("[error] ");
-                            text.push_str(value);
-                        }
-                        ToolResultValue::Content { content } => {
-                            for (index, part) in content.iter().enumerate() {
-                                if index > 0 {
-                                    text.push('\n');
-                                }
-                                text.push_str(&crate::content::render_part_text(part));
-                            }
-                        }
+                    AssistantContentPart::ToolCall(call) => {
+                        text.push_str("[tool call ");
+                        text.push_str(&call.name);
+                        text.push_str("] ");
+                        text.push_str(&call.input.to_string());
+                        text.push('\n');
                     }
-                    text.push('\n');
+                    AssistantContentPart::Other => {}
                 }
             }
         }
-        text.push('\n');
+        Message::Tool(tool) => {
+            text.push_str("Tool results:\n");
+            for result in &tool.content {
+                text.push_str("- ");
+                text.push_str(&result.name);
+                text.push_str(": ");
+                match &result.value {
+                    ToolResultValue::Text { text: value } => text.push_str(value),
+                    ToolResultValue::Error { text: value } => {
+                        text.push_str("[error] ");
+                        text.push_str(value);
+                    }
+                    ToolResultValue::Content { content } => {
+                        for (index, part) in content.iter().enumerate() {
+                            if index > 0 {
+                                text.push('\n');
+                            }
+                            text.push_str(&crate::content::render_part_text(part));
+                        }
+                    }
+                }
+                text.push('\n');
+            }
+        }
     }
-    Ok(vec![ContentBlock::Text(TextContent::new(text))])
+    text.push('\n');
+    text
 }
 
 fn user_text(user: &crate::model::UserMessage) -> String {

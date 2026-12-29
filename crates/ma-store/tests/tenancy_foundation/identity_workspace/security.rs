@@ -81,7 +81,7 @@ async fn application_and_background_roles_have_no_global_identity_table_dml() {
         }
     }
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_identity_app_role").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = Store::connect(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -213,7 +213,7 @@ async fn application_and_background_roles_have_no_global_identity_table_dml() {
             }
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     for role in created_roles {
@@ -240,7 +240,7 @@ async fn migration_0054_non_bypass_owner_succeeds_and_restores_force_rls() {
     rls::require_role_capability(&base_admin).await;
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_0054_owner").await;
     let (role_name, role_password) = rls::role_identity("runtide_0054_owner");
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let admin_fresh = Store::connect(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -387,7 +387,7 @@ async fn migration_0054_non_bypass_owner_succeeds_and_restores_force_rls() {
         owner.pool().close().await;
         owner.lock_pool().close().await;
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     rls::drop_role(&base_admin, &role_name).await;
@@ -402,7 +402,7 @@ async fn migration_0055_non_bypass_role_fails_guard_and_rolls_back() {
     rls::require_role_capability(&base_admin).await;
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_0055_guard").await;
     let (role_name, role_password) = rls::role_identity("runtide_0055_guard");
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let admin_fresh = Store::connect(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -440,7 +440,7 @@ async fn migration_0055_non_bypass_role_fails_guard_and_rolls_back() {
             return Err("failed 0055 guard must roll back new functions".to_owned());
         }
         Ok::<(), String>(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     rls::drop_role(&base_admin, &role_name).await;
@@ -455,7 +455,7 @@ async fn migration_0054_non_owner_role_fails_guard_and_rolls_back() {
     rls::require_role_capability(&base_admin).await;
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_0054_guard").await;
     let (role_name, role_password) = rls::role_identity("runtide_0054_guard");
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let admin_fresh = Store::connect(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -507,7 +507,7 @@ async fn migration_0054_non_owner_role_fails_guard_and_rolls_back() {
         verify.pool().close().await;
         verify.lock_pool().close().await;
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     rls::drop_role(&base_admin, &role_name).await;
@@ -522,7 +522,7 @@ async fn migration_0056_non_owner_role_fails_guard_and_rolls_back() {
     rls::require_role_capability(&base_admin).await;
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_0056_guard").await;
     let (role_name, role_password) = rls::role_identity("runtide_0056_guard");
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let admin_fresh = Store::connect(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -560,7 +560,7 @@ async fn migration_0056_non_owner_role_fails_guard_and_rolls_back() {
             return Err("failed 0056 guard must roll back the JIT drop".to_owned());
         }
         Ok::<(), String>(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     rls::drop_role(&base_admin, &role_name).await;

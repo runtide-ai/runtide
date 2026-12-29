@@ -170,3 +170,23 @@ async fn skills_list_source_filter_contracts() {
         "{other_anthropic}"
     );
 }
+
+#[tokio::test]
+async fn environments_and_skill_version_lists_honor_the_pinned_limit_maximum() {
+    let (router, _workspace, key) = setup().await;
+    let skill = upload_skill(&router, &key, "limitboundary", "limit-skill").await;
+    let skill_id = skill["id"].as_str().expect("skill id").to_owned();
+    for base in [
+        "/v1/environments".to_owned(),
+        format!("/v1/skills/{skill_id}/versions"),
+    ] {
+        for query in ["limit=0", "limit=1001"] {
+            let (status, body) =
+                key_send(&router, "GET", &format!("{base}?{query}"), &key, None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{base}?{query}: {body}");
+        }
+        let (status, body) =
+            key_send(&router, "GET", &format!("{base}?limit=1000"), &key, None).await;
+        assert_eq!(status, StatusCode::OK, "{base}?limit=1000: {body}");
+    }
+}

@@ -274,6 +274,63 @@ fn evidence_whitelists_redacts_and_marks_failures() {
 }
 
 #[test]
+fn evidence_includes_client_executed_tool_results() {
+    let success_events = vec![
+        event(
+            1,
+            "sevt_tool",
+            "agent.tool_use",
+            json!({"type": "agent.tool_use", "tool_use_id": "toolu_1", "name": "bash"}),
+        ),
+        event(
+            2,
+            "sevt_result",
+            "user.tool_result",
+            json!({
+                "type": "user.tool_result",
+                "tool_use_id": "toolu_1",
+                "content": [{"type": "text", "text": "ok"}],
+                "is_error": false
+            }),
+        ),
+    ];
+    let success = build_canonical_evidence(&success_events, "thr_primary");
+    assert!(!success.incomplete);
+    assert!(!success.failed);
+    assert!(success.text.contains("\"type\":\"user.tool_result\""));
+    assert!(success.text.contains("\"is_error\":false"));
+
+    let error_events = vec![
+        event(
+            1,
+            "sevt_tool",
+            "agent.custom_tool_use",
+            json!({
+                "type": "agent.custom_tool_use",
+                "custom_tool_use_id": "ctoolu_1",
+                "name": "deploy"
+            }),
+        ),
+        event(
+            2,
+            "sevt_result",
+            "user.custom_tool_result",
+            json!({
+                "type": "user.custom_tool_result",
+                "custom_tool_use_id": "ctoolu_1",
+                "content": [{"type": "text", "text": "failed"}],
+                "is_error": true
+            }),
+        ),
+    ];
+    let error = build_canonical_evidence(&error_events, "thr_primary");
+    assert!(!error.incomplete);
+    assert!(error.failed);
+    assert!(error.text.contains("\"type\":\"user.custom_tool_result\""));
+    assert!(error.text.contains("\"is_error\":true"));
+}
+
+#[test]
 fn evidence_redacts_secret_tokens_in_the_middle_of_text() {
     let events = vec![
         event(

@@ -388,6 +388,89 @@ async fn archived_workspace_poll_returns_null_and_inflight_claim_settles() {
 }
 
 #[tokio::test]
+async fn archived_workspace_inflight_ack_accepts_session_token_after_key_revocation() {
+    let (router, store, workspace, admin_key) = setup().await;
+    let agent_id = create_agent(&router, &admin_key, vec![]).await;
+    let env_id = create_environment(&router, &admin_key, true).await;
+    let (env_key, env_key_id) = create_env_key(&router, &admin_key, &env_id).await;
+    let (status, session) = create_session(
+        &router,
+        &admin_key,
+        json!({
+            "agent": agent_id,
+            "environment_id": env_id,
+            "initial_events": [{
+                "type": "user.message",
+                "content": [{"type": "text", "text": "hello"}]
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{session}");
+    let (status, claimed) = send(
+        &router,
+        "GET",
+        &format!("/v1/environments/{env_id}/work/poll"),
+        Auth::Bearer(&env_key),
+        None,
+        &[("anthropic-worker-id", "session-ack-worker")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    let work_id = claimed["id"].as_str().expect("work id").to_owned();
+    let token = parsed_secret_token(&claimed);
+
+    let (status, archived) = send(
+        &router,
+        "POST",
+        "/v1/runtide/admin/workspaces/archive",
+        Auth::ApiKey(&admin_key),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{archived}");
+    store
+        .revoke_environment_key(&workspace, &env_id, &env_key_id, "test:revoke")
+        .await
+        .expect("revoke environment key");
+
+    let (status, _) = send(
+        &router,
+        "POST",
+        &format!("/v1/environments/{env_id}/work/{work_id}/ack"),
+        Auth::Bearer(&env_key),
+        None,
+        &[("anthropic-worker-id", "session-ack-worker")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, acked) = send(
+        &router,
+        "POST",
+        &format!("/v1/environments/{env_id}/work/{work_id}/ack"),
+        Auth::Bearer(&token),
+        None,
+        &[("anthropic-worker-id", "session-ack-worker")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{acked}");
+    assert_eq!(acked["state"], "starting");
+    let (status, heartbeat) = send(
+        &router,
+        "POST",
+        &format!("/v1/environments/{env_id}/work/{work_id}/heartbeat"),
+        Auth::Bearer(&token),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{heartbeat}");
+    assert_eq!(heartbeat["state"], "active");
+}
+
+#[tokio::test]
 async fn archived_workspace_stopping_reaper_completes_graceful_stop() {
     let (router, store, workspace, admin_key) = setup().await;
     let agent_id = create_agent(&router, &admin_key, vec![]).await;

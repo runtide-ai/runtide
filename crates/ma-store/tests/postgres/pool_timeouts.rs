@@ -146,3 +146,64 @@ async fn statement_timeout_cancels_runaway_queries_on_both_pools() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn with_temp_database_drops_database_when_scenario_panics() {
+    let admin = super::support::db::connect_admin().await;
+    let name = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let captured = name.clone();
+    let outcome = super::support::db::catch_unwind(async {
+        with_temp_database::<(), String, _, _>("runtide_panic_cleanup", |url| async move {
+            let database = url
+                .rsplit('/')
+                .next()
+                .and_then(|rest| rest.split('?').next())
+                .expect("database name in url")
+                .to_owned();
+            *captured.lock().expect("lock") = database;
+            panic!("simulated scenario failure");
+        })
+        .await
+    })
+    .await;
+    assert!(outcome.is_err(), "scenario panic must propagate");
+    let database = name.lock().expect("lock").clone();
+    assert!(!database.is_empty(), "scenario must capture database name");
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_database WHERE datname = $1")
+        .bind(&database)
+        .fetch_one(admin.pool())
+        .await
+        .expect("count databases");
+    assert_eq!(
+        remaining, 0,
+        "temporary database {database} leaked after panic"
+    );
+}
+
+#[tokio::test]
+async fn guard_runs_cleanup_before_resuming_a_panic() {
+    let admin = super::support::db::connect_admin().await;
+    let (database, _url) =
+        super::support::db::create_temp_database(&admin, "runtide_guard_cleanup").await;
+    let outcome = super::support::db::guard(async {
+        panic!("simulated scenario failure");
+        #[allow(unreachable_code)]
+        Ok::<(), String>(())
+    })
+    .await;
+    super::support::db::drop_temp_database(&admin, &database).await;
+    let resumed = super::support::db::catch_unwind(async move {
+        outcome.expect("guard outcome");
+    })
+    .await;
+    assert!(resumed.is_err(), "captured panic must resume after cleanup");
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_database WHERE datname = $1")
+        .bind(&database)
+        .fetch_one(admin.pool())
+        .await
+        .expect("count databases");
+    assert_eq!(
+        remaining, 0,
+        "temporary database {database} leaked after panic"
+    );
+}

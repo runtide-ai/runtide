@@ -3,7 +3,7 @@
 //! Referenced-resource deletion semantics: deleting a resource that a session
 //! (or another resource) refers to must never cascade session history. Mounted
 //! file and memory-store references are cleared, the mount row itself remains so
-//! hydration can report the missing mount, and credential stores stay addressable
+//! hydration can skip the detached mount, and credential stores stay addressable
 //! by the session that named them.
 
 use super::*;

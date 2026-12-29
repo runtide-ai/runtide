@@ -11,26 +11,6 @@ use super::{STOPPING_ACTIVE_PREDICATE, WORK_COLUMNS};
 use crate::{Store, StoreError};
 
 impl Store {
-    /// Checks that the environment exists in the workspace and is not archived.
-    pub(super) async fn ensure_environment_active(
-        &self,
-        workspace_id: &str,
-        environment_id: &str,
-    ) -> Result<(), StoreError> {
-        let mut conn = self.scoped_conn(workspace_id).await?;
-        let archived_at: Option<Option<OffsetDateTime>> = sqlx::query_scalar(
-            "SELECT archived_at FROM environments WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(workspace_id)
-        .bind(environment_id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        match archived_at {
-            Some(None) => Ok(()),
-            _ => Err(StoreError::NotFound),
-        }
-    }
-
     pub(super) async fn wake_harness_for_session_after_commit(
         &self,
         workspace_id: &str,

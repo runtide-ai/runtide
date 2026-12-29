@@ -84,6 +84,26 @@ impl StreamAccumulator {
         }
     }
 
+    fn ensure_text_slot(&mut self, stream_id: &str, native: Option<Value>) -> (usize, usize) {
+        if let Some(&slot) = self.text_slots.get(stream_id) {
+            if let Some(native) = native
+                && let Some(AssistantContentPart::Text(text)) = self.content.get_mut(slot.0)
+            {
+                text.native = Some(native);
+            }
+            return slot;
+        }
+        let index = self.content.len();
+        let block_index = self.text_block_count;
+        self.text_block_count += 1;
+        let mut part = TextPart::new("");
+        part.native = native;
+        self.content.push(AssistantContentPart::Text(part));
+        self.text_slots
+            .insert(stream_id.to_owned(), (index, block_index));
+        (index, block_index)
+    }
+
     fn ensure_reasoning_slot(&mut self, stream_id: &str, native: Option<Value>) -> usize {
         if let Some(slot) = self.reasoning_slots.get(stream_id) {
             return slot.content_index;
@@ -218,26 +238,44 @@ impl StreamAccumulator {
         event: ModelStreamEvent,
     ) {
         match event {
+            event @ (ModelStreamEvent::TextStart(_)
+            | ModelStreamEvent::TextDelta(_)
+            | ModelStreamEvent::TextEnd(_)) => self.apply_text_event(host, event).await,
+            event @ (ModelStreamEvent::ReasoningStart(_)
+            | ModelStreamEvent::ReasoningDelta(_)
+            | ModelStreamEvent::ReasoningEnd(_)) => {
+                self.apply_reasoning_event(host, event).await;
+            }
+            event @ (ModelStreamEvent::ToolCall(_) | ModelStreamEvent::ToolInputError(_)) => {
+                self.apply_tool_event(event);
+            }
+            ModelStreamEvent::StepFinish(ev) => self.apply_usage_usage(ev.usage),
+            ModelStreamEvent::Finish(ev) => {
+                self.apply_usage_usage(ev.usage);
+                self.finish = Some(ev.finish);
+            }
+            ModelStreamEvent::Other => {}
+        }
+    }
+
+    fn apply_usage_usage(&mut self, usage: Option<ModelUsage>) {
+        if usage.is_some() {
+            self.usage = usage;
+        }
+    }
+
+    async fn apply_text_event<H: PreviewSink + ?Sized>(
+        &mut self,
+        host: &H,
+        event: ModelStreamEvent,
+    ) {
+        match event {
             ModelStreamEvent::TextStart(ev) => {
-                if !self.text_slots.contains_key(&ev.id) {
-                    let index = self.content.len();
-                    let block_index = self.text_block_count;
-                    self.text_block_count += 1;
-                    self.content
-                        .push(AssistantContentPart::Text(TextPart::new("")));
-                    self.text_slots.insert(ev.id, (index, block_index));
-                }
+                self.ensure_text_slot(&ev.id, ev.native);
                 self.ensure_message_started(host).await;
             }
             ModelStreamEvent::TextDelta(ev) => {
-                let (index, block_index) = *self.text_slots.entry(ev.id).or_insert_with(|| {
-                    let index = self.content.len();
-                    let block_index = self.text_block_count;
-                    self.text_block_count += 1;
-                    self.content
-                        .push(AssistantContentPart::Text(TextPart::new("")));
-                    (index, block_index)
-                });
+                let (index, block_index) = self.ensure_text_slot(&ev.id, ev.native);
                 if let Some(AssistantContentPart::Text(text)) = self.content.get_mut(index) {
                     text.text.push_str(&ev.text);
                 }
@@ -257,13 +295,49 @@ impl StreamAccumulator {
                 .await;
             }
             ModelStreamEvent::TextEnd(ev) => {
-                if let Some(full) = ev.text
-                    && let Some(&(index, _)) = self.text_slots.get(&ev.id)
-                    && let Some(AssistantContentPart::Text(text)) = self.content.get_mut(index)
+                let existed = self.text_slots.contains_key(&ev.id);
+                if !existed && ev.text.is_none() && ev.native.is_none() {
+                    return;
+                }
+                let (index, block_index) = self.ensure_text_slot(&ev.id, ev.native);
+                let mut late_text = None;
+                if let Some(AssistantContentPart::Text(text)) = self.content.get_mut(index)
+                    && let Some(full) = ev.text
                 {
                     text.text = full;
+                    if !existed {
+                        late_text = Some(text.text.clone());
+                    }
+                }
+                if let Some(text) = late_text
+                    && !text.is_empty()
+                {
+                    let event_id = self.ensure_message_started(host).await;
+                    host.emit_preview(
+                        "event_delta",
+                        json!({
+                            "type": "event_delta",
+                            "event_id": event_id,
+                            "delta": {
+                                "type": "content_delta",
+                                "index": block_index,
+                                "content": {"type": "text", "text": text},
+                            },
+                        }),
+                    )
+                    .await;
                 }
             }
+            _ => {}
+        }
+    }
+
+    async fn apply_reasoning_event<H: PreviewSink + ?Sized>(
+        &mut self,
+        host: &H,
+        event: ModelStreamEvent,
+    ) {
+        match event {
             ModelStreamEvent::ReasoningStart(ev) => {
                 if let Some(slot) = self.reasoning_slots.get(&ev.id).map(|s| s.content_index) {
                     if let Some(native) = ev.native
@@ -291,6 +365,12 @@ impl StreamAccumulator {
                 self.emit_thinking_chunk(host, &ev.id, &ev.text).await;
             }
             ModelStreamEvent::ReasoningEnd(ev) => {
+                let existed = self.reasoning_slots.contains_key(&ev.id);
+                if !existed && ev.text.is_none() && ev.native.is_none() {
+                    return;
+                }
+                let content_index = self.ensure_reasoning_slot(&ev.id, None);
+                self.ensure_thinking_started(host).await;
                 let preview_started = self
                     .reasoning_slots
                     .get(&ev.id)
@@ -302,9 +382,8 @@ impl StreamAccumulator {
                         *completed = true;
                     }
                 }
-                if let Some(slot) = self.reasoning_slots.get(&ev.id).map(|s| s.content_index)
-                    && let Some(AssistantContentPart::Reasoning(reasoning)) =
-                        self.content.get_mut(slot)
+                if let Some(AssistantContentPart::Reasoning(reasoning)) =
+                    self.content.get_mut(content_index)
                 {
                     if let Some(full) = ev.text {
                         reasoning.text = full.clone();
@@ -320,6 +399,12 @@ impl StreamAccumulator {
                     self.emit_thinking_chunk(host, &ev.id, &text).await;
                 }
             }
+            _ => {}
+        }
+    }
+
+    fn apply_tool_event(&mut self, event: ModelStreamEvent) {
+        match event {
             ModelStreamEvent::ToolCall(ev) => {
                 self.invalid_tool_inputs.remove(&ev.id);
                 self.upsert_tool_call(ToolCallPart {
@@ -347,18 +432,7 @@ impl StreamAccumulator {
                     native: None,
                 });
             }
-            ModelStreamEvent::StepFinish(ev) => {
-                if ev.usage.is_some() {
-                    self.usage = ev.usage;
-                }
-            }
-            ModelStreamEvent::Finish(ev) => {
-                if ev.usage.is_some() {
-                    self.usage = ev.usage;
-                }
-                self.finish = Some(ev.finish);
-            }
-            ModelStreamEvent::Other => {}
+            _ => {}
         }
     }
 }

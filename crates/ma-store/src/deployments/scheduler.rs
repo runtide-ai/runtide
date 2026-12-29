@@ -47,7 +47,7 @@ impl Store {
     /// Lists workspace IDs for background scheduler iteration.
     pub async fn list_workspace_ids(&self) -> Result<Vec<String>, StoreError> {
         sqlx::query_scalar("SELECT id FROM workspaces ORDER BY id")
-            .fetch_all(self.pool())
+            .fetch_all(&mut *self.acquire_primary_conn().await?)
             .await
             .map_err(Into::into)
     }

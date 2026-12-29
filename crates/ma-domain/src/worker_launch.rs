@@ -334,14 +334,23 @@ pub fn is_valid_profile_name(profile: &str) -> bool {
 }
 
 /// Derives the stable label-safe worker id for a launch request:
-/// `ma-worker-launcher-<first 12 hex characters of launch_request_id>`.
+/// `ma-worker-launcher-<last 12 characters of launch_request_id>`.
+///
+/// The trailing characters are used because time-ordered identifiers
+/// (UUIDv7) carry their creation timestamp in the leading characters;
+/// truncating the front would give every launch created in the same
+/// millisecond the same worker id.
 #[must_use]
 pub fn derived_worker_id(launch_request_id: &str) -> String {
     let suffix = launch_request_id
         .strip_prefix("launch_")
         .unwrap_or(launch_request_id);
-    let short: String = suffix.chars().take(12).collect();
-    format!("ma-worker-launcher-{short}")
+    let start = suffix
+        .char_indices()
+        .rev()
+        .nth(11)
+        .map_or(0, |(index, _)| index);
+    format!("ma-worker-launcher-{}", &suffix[start..])
 }
 
 /// Whether a value matches the shared launcher label/id bound:

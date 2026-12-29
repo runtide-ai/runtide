@@ -365,6 +365,9 @@ CREATE INDEX {SESSION_EVENTS_PART}_workspace_session_thread_seq_idx
 CREATE INDEX {SESSION_EVENTS_PART}_primary_visible_idx
     ON {SESSION_EVENTS_PART} (workspace_id, session_id, seq)
     WHERE primary_visible;
+CREATE INDEX {SESSION_EVENTS_PART}_allow_confirmation_idx
+    ON {SESSION_EVENTS_PART} (workspace_id, session_id, (data->>'tool_use_id'))
+    WHERE type = 'user.tool_confirmation' AND data->>'result' = 'allow';
 ALTER TABLE {SESSION_EVENTS_PART}
     ADD CONSTRAINT {SESSION_EVENTS_PART}_workspace_fk
     FOREIGN KEY (workspace_id) REFERENCES workspaces (id) ON DELETE CASCADE;
@@ -1118,6 +1121,8 @@ def cutover_statements(partitions: int) -> list[str]:
         "RENAME TO session_events_workspace_session_thread_seq_idx;",
         f"ALTER INDEX {SESSION_EVENTS_PART}_primary_visible_idx "
         "RENAME TO session_events_primary_visible_idx;",
+        f"ALTER INDEX {SESSION_EVENTS_PART}_allow_confirmation_idx "
+        "RENAME TO session_events_allow_confirmation_idx;",
         f"ALTER TABLE {SESSION_EVENTS} RENAME CONSTRAINT "
         f"{SESSION_EVENTS_PART}_workspace_fk TO session_events_workspace_fk;",
         f"ALTER TABLE {SESSION_EVENTS} RENAME CONSTRAINT "
@@ -1323,6 +1328,9 @@ CREATE INDEX session_events_restored_workspace_session_thread_seq_idx
 CREATE INDEX session_events_restored_primary_visible_idx
   ON session_events_restored (workspace_id, session_id, seq)
   WHERE primary_visible;
+CREATE INDEX session_events_restored_allow_confirmation_idx
+  ON session_events_restored (workspace_id, session_id, (data->>'tool_use_id'))
+  WHERE type = 'user.tool_confirmation' AND data->>'result' = 'allow';
 
 CREATE TABLE usage_ledger_restored (
     id bigserial,
@@ -1376,6 +1384,8 @@ ALTER INDEX session_events_restored_workspace_session_thread_seq_idx
   RENAME TO session_events_workspace_session_thread_seq_idx;
 ALTER INDEX session_events_restored_primary_visible_idx
   RENAME TO session_events_primary_visible_idx;
+ALTER INDEX session_events_restored_allow_confirmation_idx
+  RENAME TO session_events_allow_confirmation_idx;
 ALTER TABLE session_events ADD CONSTRAINT session_events_workspace_fk
   FOREIGN KEY (workspace_id) REFERENCES workspaces (id) ON DELETE CASCADE NOT VALID;
 ALTER TABLE session_events ADD CONSTRAINT session_events_workspace_session_fk

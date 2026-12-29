@@ -4,6 +4,7 @@
 //! confirmation, cancellation, durable replay, and compaction checkpoints.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -12,8 +13,8 @@ use super::support::{OnEmpty, RouteIdentity, ScriptedReply, ScriptedRoute};
 use crate::StoredEvent;
 use crate::driver::{CompactionTrigger, DriverCompaction, HarnessHost};
 use crate::local_runner::{
-    AgentRunner, ConfirmationDecision, ConfirmationHandler, InMemoryHost, RunOutcome,
-    ToolConfirmationRequest, ToolExecutionResult, ToolExecutor, UsageKind,
+    AgentRunner, CancelToken, ConfirmationDecision, ConfirmationHandler, InMemoryHost, RunOutcome,
+    RunnerError, ToolConfirmationRequest, ToolExecutionResult, ToolExecutor, UsageKind,
 };
 use crate::model::ModelUsage;
 use crate::provider::{ModelProviderRoute, ProviderFailure, ToolCallOutput};
@@ -78,6 +79,19 @@ impl ToolExecutor for RecordingExecutor {
             .expect("calls lock")
             .push(call.name.clone());
         ToolExecutionResult::success(format!("{} executed", call.name))
+    }
+}
+
+/// Executor that cancels the shared token as soon as a tool call settles.
+struct CancellingExecutor {
+    cancel: CancelToken,
+}
+
+#[async_trait]
+impl ToolExecutor for CancellingExecutor {
+    async fn execute(&self, _call: &ToolCallOutput) -> ToolExecutionResult {
+        self.cancel.cancel();
+        ToolExecutionResult::success("cancelled after tool")
     }
 }
 
@@ -297,7 +311,7 @@ async fn cancellation_before_run_and_resume_interrupts_the_loop() {
     let persisted = host.events();
 
     let resumed_host = Arc::new(InMemoryHost::with_events(
-        persisted,
+        persisted.as_ref().clone(),
         Arc::clone(&route) as Arc<dyn ModelProviderRoute>,
     ));
     resumed_host.cancel_token().cancel();
@@ -312,7 +326,7 @@ async fn cancellation_before_run_and_resume_interrupts_the_loop() {
 }
 
 #[tokio::test]
-async fn failed_run_closes_the_event_state_machine_and_resume_continues() {
+async fn terminal_failure_records_session_error_and_terminates_the_session() {
     let failure = ProviderFailure {
         message: "provider rejected the request".to_owned(),
         retryable: false,
@@ -320,10 +334,7 @@ async fn failed_run_closes_the_event_state_machine_and_resume_continues() {
         error_type: "model_request_failed_error".to_owned(),
         context_overflow: false,
     };
-    let route = scripted_route(vec![
-        ScriptedReply::Fail(failure.clone()),
-        text("recovered after failure"),
-    ]);
+    let route = scripted_route(vec![ScriptedReply::Fail(failure.clone())]);
     let host = Arc::new(InMemoryHost::new(
         Arc::clone(&route) as Arc<dyn ModelProviderRoute>
     ));
@@ -352,7 +363,8 @@ async fn failed_run_closes_the_event_state_machine_and_resume_continues() {
             "session.status_running".to_owned(),
             "span.model_request_start".to_owned(),
             "span.model_request_end".to_owned(),
-            "session.status_idle".to_owned(),
+            "session.error".to_owned(),
+            "session.status_terminated".to_owned(),
         ]
     );
     let start = only(&events, "span.model_request_start");
@@ -360,6 +372,90 @@ async fn failed_run_closes_the_event_state_machine_and_resume_continues() {
     assert_eq!(end.data["is_error"], true);
     assert_eq!(end.data["model_request_start_id"], start.id.as_str());
     assert_eq!(end.data["model_usage"]["input_tokens"], 0);
+    let error = only(&events, "session.error");
+    assert_eq!(error.data["error"]["type"], "model_request_failed_error");
+    assert_eq!(error.data["error"]["message"], failure.message);
+    assert_eq!(error.data["error"]["retry_status"]["type"], "terminal");
+    assert_eq!(route.calls(), 1);
+
+    let resumed = runner.resume(snapshot.clone(), THREAD).await;
+    assert!(
+        matches!(resumed, Err(RunnerError::SessionTerminated)),
+        "{resumed:?}"
+    );
+    let rerun = runner.run(snapshot, THREAD, "Try again").await;
+    assert!(
+        matches!(rerun, Err(RunnerError::SessionTerminated)),
+        "{rerun:?}"
+    );
+    assert_eq!(route.calls(), 1);
+    assert_eq!(host.events().len(), events.len());
+
+    let restored_host = Arc::new(InMemoryHost::with_events(
+        events.as_ref().clone(),
+        Arc::clone(&route) as Arc<dyn ModelProviderRoute>,
+    ));
+    let restored = AgentRunner::new(
+        restored_host,
+        Arc::clone(&executor) as Arc<dyn ToolExecutor>,
+    )
+    .resume(snapshot_with(Vec::new()), THREAD)
+    .await;
+    assert!(
+        matches!(restored, Err(RunnerError::SessionTerminated)),
+        "{restored:?}"
+    );
+    assert_eq!(route.calls(), 1);
+}
+
+#[tokio::test]
+async fn exhausted_retry_budget_records_exhausted_error_and_stays_resumable() {
+    let failure = ProviderFailure {
+        message: "upstream unavailable".to_owned(),
+        retryable: true,
+        retry_after: Some(Duration::from_millis(1)),
+        error_type: "model_rate_limited_error".to_owned(),
+        context_overflow: false,
+    };
+    let route = scripted_route(vec![
+        ScriptedReply::Fail(failure.clone()),
+        ScriptedReply::Fail(failure.clone()),
+        ScriptedReply::Fail(failure.clone()),
+        text("recovered after retries"),
+    ]);
+    let host = Arc::new(InMemoryHost::new(
+        Arc::clone(&route) as Arc<dyn ModelProviderRoute>
+    ));
+    let executor = RecordingExecutor::new();
+    let runner = AgentRunner::new(
+        Arc::clone(&host),
+        Arc::clone(&executor) as Arc<dyn ToolExecutor>,
+    );
+    let snapshot = snapshot_with(Vec::new());
+
+    let outcome = runner
+        .run(snapshot.clone(), THREAD, "Say something")
+        .await
+        .expect("run");
+    assert_eq!(
+        outcome,
+        RunOutcome::Failed {
+            message: failure.message.clone(),
+        }
+    );
+    let events = host.events();
+    assert_eq!(count_type(&events, "session.status_terminated"), 0);
+    assert_eq!(route.calls(), 3);
+    let last_error = events
+        .iter()
+        .rev()
+        .find(|event| event.event_type == "session.error")
+        .expect("terminal session.error");
+    assert_eq!(
+        last_error.data["error"]["retry_status"]["type"],
+        "exhausted"
+    );
+    assert_eq!(last_error.data["error"]["type"], "model_rate_limited_error");
     assert_eq!(
         only(&events, "session.status_idle").data["stop_reason"]["type"],
         "retries_exhausted"
@@ -369,9 +465,32 @@ async fn failed_run_closes_the_event_state_machine_and_resume_continues() {
     assert_eq!(
         outcome,
         RunOutcome::Completed {
-            final_message: Some("recovered after failure".to_owned()),
+            final_message: Some("recovered after retries".to_owned()),
         }
     );
+    assert_eq!(route.calls(), 4);
+}
+
+#[tokio::test]
+async fn interrupt_observed_between_turns_closes_the_open_run_for_the_next_run() {
+    let route = scripted_route(vec![
+        tool("read", json!({"file_path": "a"})),
+        text("second run answer"),
+    ]);
+    let host = Arc::new(InMemoryHost::new(
+        Arc::clone(&route) as Arc<dyn ModelProviderRoute>
+    ));
+    let executor: Arc<dyn ToolExecutor> = Arc::new(CancellingExecutor {
+        cancel: host.cancel_token(),
+    });
+    let runner = AgentRunner::new(Arc::clone(&host), executor);
+    let snapshot = snapshot_with(Vec::new());
+
+    let outcome = runner
+        .run(snapshot.clone(), THREAD, "Read a")
+        .await
+        .expect("run");
+    assert_eq!(outcome, RunOutcome::Interrupted);
     let events = host.events();
     assert_eq!(
         event_types(&events),
@@ -379,27 +498,32 @@ async fn failed_run_closes_the_event_state_machine_and_resume_continues() {
             "user.message".to_owned(),
             "session.status_running".to_owned(),
             "span.model_request_start".to_owned(),
+            "agent.tool_use".to_owned(),
             "span.model_request_end".to_owned(),
-            "session.status_idle".to_owned(),
-            "session.status_running".to_owned(),
-            "span.model_request_start".to_owned(),
-            "agent.message".to_owned(),
-            "span.model_request_end".to_owned(),
+            "agent.tool_result".to_owned(),
             "session.status_idle".to_owned(),
         ]
     );
-    let ends: Vec<&StoredEvent> = events
-        .iter()
-        .filter(|event| event.event_type == "span.model_request_end")
-        .collect();
-    assert_eq!(ends[0].data["is_error"], true);
-    assert_eq!(ends[1].data["is_error"], false);
-    let idles: Vec<&StoredEvent> = events
-        .iter()
-        .filter(|event| event.event_type == "session.status_idle")
-        .collect();
-    assert_eq!(idles[0].data["stop_reason"]["type"], "retries_exhausted");
-    assert_eq!(idles[1].data["stop_reason"]["type"], "end_turn");
+    assert_eq!(
+        only(&events, "session.status_idle").data["stop_reason"]["type"],
+        "end_turn"
+    );
+    assert_eq!(route.calls(), 1);
+
+    host.cancel_token().reset();
+    let outcome = runner
+        .run(snapshot, THREAD, "Continue")
+        .await
+        .expect("second run");
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            final_message: Some("second run answer".to_owned()),
+        }
+    );
+    let events = host.events();
+    assert_eq!(count_type(&events, "session.status_running"), 2);
+    assert_eq!(count_type(&events, "session.status_idle"), 2);
     assert_eq!(route.calls(), 2);
 }
 
@@ -469,7 +593,7 @@ async fn durable_replay_resumes_from_the_persisted_event_log() {
     // A fresh host over the restored log finishes without repeating the tool call.
     let second_route = scripted_route(vec![text("notes.txt read complete")]);
     let second_host = Arc::new(InMemoryHost::with_events(
-        persisted.clone(),
+        persisted.as_ref().clone(),
         Arc::clone(&second_route) as Arc<dyn ModelProviderRoute>,
     ));
     let outcome = AgentRunner::new(

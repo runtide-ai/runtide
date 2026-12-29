@@ -255,8 +255,8 @@ pub struct DriverAttemptStart {
     pub provider_id: String,
     /// Wire model id (or external target id).
     pub wire_model: String,
-    /// Rendered system prompt (hashed by host into `request_manifest`).
-    pub system_prompt: String,
+    /// Shared rendered system prompt (hashed by host into `request_manifest`).
+    pub system_prompt: Arc<str>,
     /// Number of projected messages in this step.
     pub message_count: usize,
     /// Number of exposed tools in this step.

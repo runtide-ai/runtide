@@ -45,8 +45,8 @@ fn open_request(session_id: &str, replay: &str, incremental: Option<&str>) -> Ac
         workspace_id: "ws_1".to_owned(),
         session_id: session_id.to_owned(),
         model: None,
-        replay_prompt: vec![text(replay)],
-        incremental_prompt: incremental.map(|prompt| vec![text(prompt)]),
+        replay_prompt: Arc::new(vec![text(replay)]),
+        incremental_prompt: incremental.map(|prompt| Arc::new(vec![text(prompt)])),
     }
 }
 

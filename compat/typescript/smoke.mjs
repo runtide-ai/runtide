@@ -11,7 +11,7 @@ if (!apiKey) {
   console.error("RUNTIDE_API_KEY is required");
   process.exit(2);
 }
-const client = new Anthropic({ apiKey, baseURL });
+const client = new Anthropic({ apiKey, baseURL, maxRetries: 0 });
 const stamp = `${Date.now()}`;
 const created = [];
 
@@ -153,12 +153,16 @@ try {
     content: "first",
     view: "full",
   });
-  created.push(() =>
-    client.beta.memoryStores.memories.delete(memory.id, {
+  let memoryDeleted = false;
+  let currentMemorySha = memory.content_sha256;
+  created.push(async () => {
+    if (memoryDeleted) return;
+    await client.beta.memoryStores.memories.delete(memory.id, {
       memory_store_id: store.id,
-      expected_content_sha256: memory.content_sha256,
-    }),
-  );
+      expected_content_sha256: currentMemorySha,
+    });
+    memoryDeleted = true;
+  });
   assert(memory.content === "first", "memory create content mismatch");
   const memorySha = createHash("sha256").update("second").digest("hex");
   const memoryUpdated = await client.beta.memoryStores.memories.update(memory.id, {
@@ -168,14 +172,29 @@ try {
   });
   assert(memoryUpdated.content === "second", "memory update content mismatch");
   assert(memoryUpdated.content_sha256 === memorySha, "memory update hash mismatch");
+  currentMemorySha = memoryUpdated.content_sha256;
   const memories = await client.beta.memoryStores.memories
     .list(store.id, { limit: 10 })
     .then((page) => page.data);
   assert(memories.some((item) => item.id === memory.id), "memory list missing item");
+  await expectStatus(
+    client.beta.memoryStores.memories.delete(memory.id, {
+      memory_store_id: store.id,
+      expected_content_sha256: memory.content_sha256,
+    }),
+    409,
+    "memory delete precondition",
+  );
+  const deletedMemory = await client.beta.memoryStores.memories.delete(memory.id, {
+    memory_store_id: store.id,
+    expected_content_sha256: memoryUpdated.content_sha256,
+  });
+  assert(deletedMemory.id === memory.id, "memory delete id mismatch");
+  memoryDeleted = true;
   const memoryVersions = await client.beta.memoryStores.memoryVersions
     .list(store.id, { limit: 10 })
     .then((page) => page.data);
-  assert(memoryVersions.length >= 2, "memory versions should include create and update");
+  assert(memoryVersions.length >= 3, "memory versions should include create, update, and delete");
 
   // Skill creation, version listing/content, and retrieval.
   const skillManifest = `---\nname: sdk-smoke-${stamp}\ndescription: sdk smoke\n---\n# Smoke\n`;

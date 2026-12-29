@@ -243,7 +243,7 @@ async fn workspace_create_and_accept_scope_writes_under_application_role() {
     rls::require_role_capability(&base_admin).await;
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_identity_ws_app").await;
     let (role_name, role_password) = rls::role_identity("runtide_identity_ws_app");
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let admin = connect_migrated(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -332,7 +332,7 @@ async fn workspace_create_and_accept_scope_writes_under_application_role() {
             }
         }
         Ok::<(), String>(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     rls::drop_role(&base_admin, &role_name).await;

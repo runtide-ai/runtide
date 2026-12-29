@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use super::super::contract::ToolExecution;
 use super::super::shell::{
     RuntimeShellKiller, ShellChunk, ShellExitFuture, ShellKillRuntime, ShellOutput, ShellProcess,
-    ShellSpawned, ShellSpawner, kill_failed_shell_exec,
+    ShellSpawned, ShellSpawner, ShellUseGuard, kill_failed_shell_exec,
 };
 use super::ContainerSandbox;
 use super::backend::{ContainerRuntime, ExecChunk, ExecProcess, ExecSpec};
@@ -40,6 +40,10 @@ impl ShellKillRuntime for dyn ContainerRuntime {
 
 #[async_trait]
 impl ShellSpawner for ContainerSandbox {
+    fn begin_exec(&self) -> ShellUseGuard {
+        Arc::clone(&self.manager).begin_exec(&self.labels)
+    }
+
     async fn spawn_shell(&self) -> Result<ShellSpawned, String> {
         let name = self
             .ensure_session_container()
@@ -59,8 +63,9 @@ impl ShellSpawner for ContainerSandbox {
             Ok(process) => process,
             Err(error) => {
                 kill_failed_shell_exec(&runtime, &name, &pid_file, cleanup_timeout).await;
-                self.manager.mark_broken(&name).await;
-                self.clear_container_if(&name);
+                if self.manager.mark_broken_if_unhealthy(&name).await {
+                    self.clear_container_if(&name);
+                }
                 return Err(format!("container exec failed: {error}"));
             }
         };
@@ -71,8 +76,9 @@ impl ShellSpawner for ContainerSandbox {
         } = process;
         let Some(stdin) = stdin else {
             kill_failed_shell_exec(&runtime, &name, &pid_file, cleanup_timeout).await;
-            self.manager.mark_broken(&name).await;
-            self.clear_container_if(&name);
+            if self.manager.mark_broken_if_unhealthy(&name).await {
+                self.clear_container_if(&name);
+            }
             return Err("container exec did not attach stdin".to_owned());
         };
         let output: ShellOutput = Box::pin(output.filter_map(|item| async move {

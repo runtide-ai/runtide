@@ -46,7 +46,7 @@ fn openai_catalog(protocol: ProviderProtocol, base_url: &str) -> CatalogConfig {
     CatalogConfig {
         protocol,
         base_url: base_url.to_owned(),
-        api_key: None,
+        api_key: Some(SecretString::from("catalog-secret")),
         list_models: true,
         path: None,
     }
@@ -105,7 +105,7 @@ async fn anthropic_profile_uses_openai_catalog_override_without_changing_inferen
     assert_eq!(requests[0].api_key, None);
     assert_eq!(
         requests[0].authorization.as_deref(),
-        Some("Bearer profile-secret")
+        Some("Bearer catalog-secret")
     );
 
     let found = client
@@ -474,7 +474,8 @@ async fn provider_failures_never_set_negative_catalog_cache() {
                 error,
                 ModelsError::Authentication(_)
                     | ModelsError::Permission(_)
-                    | ModelsError::RateLimit(_)
+                    | ModelsError::RateLimit(_, _)
+                    | ModelsError::Unavailable(_, _)
                     | ModelsError::Api(_)
             ),
             "{status}: {error:?}"
@@ -514,7 +515,7 @@ async fn unsupported_candidate_followed_by_failure_does_not_set_negative_cache()
         .expect_err("second candidate failed");
     assert_eq!(
         error,
-        ModelsError::Api("model provider returned an error".to_owned())
+        ModelsError::Unavailable("model provider is unavailable".to_owned(), None)
     );
     let body = client
         .list_models(&query(None))

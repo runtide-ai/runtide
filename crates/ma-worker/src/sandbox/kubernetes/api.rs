@@ -25,8 +25,8 @@ use super::runtime::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const CREATE_TIMEOUT: Duration = Duration::from_secs(120);
-const DELETE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const CREATE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const DELETE_WAIT_TIMEOUT: Duration = Duration::from_secs(6);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const MANAGED_SELECTOR: &str = "runtide.managed=true";
 
@@ -139,12 +139,26 @@ impl KubernetesApiRuntime {
         .map_err(|_| PodRuntimeError::Message("invalid kubernetes Pod URL".to_owned()))
     }
 
-    fn network_policy_url(&self, name: &str) -> Result<Url, PodRuntimeError> {
-        Url::parse(&format!(
-            "{}/apis/networking.k8s.io/v1/namespaces/{}/networkpolicies/{}",
-            self.base_url, self.namespace, name
+    fn network_policies_url(&self, selector: Option<&str>) -> Result<Url, PodRuntimeError> {
+        let mut url = Url::parse(&format!(
+            "{}/apis/networking.k8s.io/v1/namespaces/{}/networkpolicies",
+            self.base_url, self.namespace
         ))
-        .map_err(|_| PodRuntimeError::Message("invalid kubernetes NetworkPolicy URL".to_owned()))
+        .map_err(|_| PodRuntimeError::Message("invalid kubernetes NetworkPolicy URL".to_owned()))?;
+        if let Some(selector) = selector {
+            url.query_pairs_mut().append_pair("labelSelector", selector);
+        }
+        Ok(url)
+    }
+
+    fn network_policy_url(&self, name: &str) -> Result<Url, PodRuntimeError> {
+        let mut url = self.network_policies_url(None)?;
+        url.path_segments_mut()
+            .map_err(|()| {
+                PodRuntimeError::Message("invalid kubernetes NetworkPolicy URL".to_owned())
+            })?
+            .push(name);
+        Ok(url)
     }
 
     async fn send(
@@ -236,6 +250,9 @@ impl KubernetesApiRuntime {
 
 #[async_trait]
 impl PodRuntime for KubernetesApiRuntime {
+    fn create_timeout(&self) -> Duration {
+        CREATE_TIMEOUT + Duration::from_secs(30)
+    }
     async fn probe(&self) -> ContainerRuntimeAvailability {
         let operation = async {
             let url = self.pods_url(Some(MANAGED_SELECTOR))?;
@@ -257,11 +274,7 @@ impl PodRuntime for KubernetesApiRuntime {
         let policy =
             render_network_policy(&self.namespace, spec).map_err(PodRuntimeError::Message)?;
         let pod = render_pod(&self.namespace, spec).map_err(PodRuntimeError::Message)?;
-        let policy_url = Url::parse(&format!(
-            "{}/apis/networking.k8s.io/v1/namespaces/{}/networkpolicies",
-            self.base_url, self.namespace
-        ))
-        .map_err(|_| PodRuntimeError::Message("invalid kubernetes NetworkPolicy URL".to_owned()))?;
+        let policy_url = self.network_policies_url(None)?;
         let (status, _) = self
             .send(Method::POST, policy_url, Some(&policy), REQUEST_TIMEOUT)
             .await?;
@@ -317,28 +330,20 @@ impl PodRuntime for KubernetesApiRuntime {
         let url = self.pods_url(Some(MANAGED_SELECTOR))?;
         let (status, body) = self.send(Method::GET, url, None, REQUEST_TIMEOUT).await?;
         ensure_success(status, "list kubernetes Pods")?;
-        let value = parse_json(&body)?;
-        let mut pods: Vec<ObservedContainer> = value
-            .get("items")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        let name = item
-                            .pointer("/metadata/name")
-                            .and_then(Value::as_str)?
-                            .to_owned();
-                        Some(ObservedContainer {
-                            name,
-                            labels: parse_labels(item),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        pods.sort_by(|left, right| left.name.cmp(&right.name));
-        Ok(pods)
+        Ok(parse_observed_items(&parse_json(&body)?))
+    }
+
+    async fn list_managed_network_policies(
+        &self,
+    ) -> Result<Vec<ObservedContainer>, PodRuntimeError> {
+        let url = self.network_policies_url(Some(MANAGED_SELECTOR))?;
+        let (status, body) = self.send(Method::GET, url, None, REQUEST_TIMEOUT).await?;
+        ensure_success(status, "list kubernetes NetworkPolicies")?;
+        Ok(parse_observed_items(&parse_json(&body)?))
+    }
+
+    async fn remove_network_policy(&self, name: &str) -> Result<(), PodRuntimeError> {
+        self.delete_network_policy(name).await
     }
 
     async fn start_exec(&self, spec: &PodExecSpec) -> Result<PodExecProcess, PodRuntimeError> {
@@ -379,10 +384,25 @@ impl PodRuntime for KubernetesApiRuntime {
         if !status.is_success() && status != StatusCode::NOT_FOUND {
             return Err(status_error(status, "delete kubernetes sandbox Pod"));
         }
-        if status != StatusCode::NOT_FOUND {
-            self.wait_for_gone(name).await?;
+        let wait_result = if status == StatusCode::NOT_FOUND {
+            Ok(())
+        } else {
+            self.wait_for_gone(name).await
+        };
+        let policy_result = self.delete_network_policy(name).await;
+        match wait_result {
+            Ok(()) => policy_result,
+            Err(error) => {
+                if let Err(policy_error) = policy_result {
+                    tracing::debug!(
+                        pod = %name,
+                        error = %policy_error,
+                        "failed to delete sandbox NetworkPolicy after Pod removal error"
+                    );
+                }
+                Err(error)
+            }
         }
-        self.delete_network_policy(name).await
     }
 }
 
@@ -404,6 +424,30 @@ fn status_error(status: StatusCode, context: &str) -> PodRuntimeError {
 fn parse_json(body: &[u8]) -> Result<Value, PodRuntimeError> {
     serde_json::from_slice(body)
         .map_err(|_| PodRuntimeError::Message("kubernetes API response was not JSON".to_owned()))
+}
+
+fn parse_observed_items(value: &Value) -> Vec<ObservedContainer> {
+    let mut items: Vec<ObservedContainer> = value
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let name = item
+                        .pointer("/metadata/name")
+                        .and_then(Value::as_str)?
+                        .to_owned();
+                    Some(ObservedContainer {
+                        name,
+                        labels: parse_labels(item),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    items.sort_by(|left, right| left.name.cmp(&right.name));
+    items
 }
 
 fn parse_labels(value: &Value) -> std::collections::BTreeMap<String, String> {

@@ -6,7 +6,7 @@ use std::error::Error;
 
 use ma_store::StoreError;
 use ma_store::kms::LocalKms;
-use ma_store::vaults::CredentialUpdate;
+use ma_store::vaults::{CommitRotatedOutcome, CredentialUpdate, RotatedOAuthToken};
 use serde_json::json;
 use time::OffsetDateTime;
 
@@ -22,6 +22,83 @@ macro_rules! ensure {
             return Err(Box::<dyn Error>::from(format!($($arg)*)));
         }
     };
+}
+
+#[tokio::test]
+async fn rotation_omitting_expires_in_drops_an_expired_stored_expiry() {
+    with_temp_database("runtide_vaults_expired_expiry", |url| async move {
+        let store = support::db::connect_migrated(&url).await?;
+        let workspace_id = seed_workspace(&store).await?;
+        let kms = LocalKms::new("vaults-oauth-expiry-key");
+        let vault_id = unique("vlt_oauth_expiry");
+        store
+            .create_vault(&vault_id, &workspace_id, "oauth", &json!({}), "test")
+            .await?;
+        let credential_id = unique("vcrd_oauth_expiry");
+        let secret = json!({
+            "access_token": "old-access-token",
+            "mcp_server_url": "https://mcp.example.com/mcp",
+            "expires_at": "2020-01-01T00:00:00Z",
+            "refresh": refresh_config("old-refresh-token"),
+        });
+        create_oauth_credential(
+            &store,
+            &workspace_id,
+            &vault_id,
+            &credential_id,
+            &kms,
+            &secret,
+        )
+        .await?;
+        let row = store
+            .get_credential(&workspace_id, &vault_id, &credential_id)
+            .await?;
+        let claimed = store
+            .claim_credential_refresh_lease(
+                &workspace_id,
+                &vault_id,
+                &credential_id,
+                &row.secret_nonce,
+                &row.secret_ciphertext,
+                "owner-a",
+                std::time::Duration::from_secs(30),
+            )
+            .await?
+            .ok_or("claim")?;
+        let committed = store
+            .commit_rotated_oauth_token(
+                &workspace_id,
+                &vault_id,
+                &credential_id,
+                &claimed.secret_nonce,
+                &claimed.secret_ciphertext,
+                "owner-a",
+                &RotatedOAuthToken {
+                    access_token: "new-access-token".to_owned(),
+                    refresh_token: None,
+                    expires_at: None,
+                },
+                &kms,
+                "system:mcp_oauth",
+            )
+            .await?;
+        let CommitRotatedOutcome::Committed(new_row) = committed else {
+            return Err("commit should succeed".into());
+        };
+        ensure!(
+            new_row.auth_public.get("expires_at").is_none(),
+            "expired expiry must be cleared when expires_in is omitted"
+        );
+        let secret = store
+            .decrypt_credential_secret(&workspace_id, &new_row, &kms)
+            .await?;
+        ensure!(
+            secret.get("expires_at").is_none(),
+            "expired expiry must not survive in the secret"
+        );
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

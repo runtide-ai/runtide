@@ -388,6 +388,7 @@ async fn handle_connection(
     }
     let (status, response) = match (method.as_str(), path.as_str()) {
         ("POST", POLICY_PATH) => (201, "{}".to_owned()),
+        ("GET", POLICY_PATH) => (200, json!({ "items": [] }).to_string()),
         ("POST", POD_PATH) => {
             let value: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let mut guard = state.lock().expect("state lock");

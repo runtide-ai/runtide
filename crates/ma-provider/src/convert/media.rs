@@ -41,17 +41,30 @@ impl MediaCapabilities {
         let Some(modalities) = model.modalities() else {
             return Self::default();
         };
-        let has = |needles: &[&str]| {
-            modalities.input.iter().any(|kind| {
-                needles
-                    .iter()
-                    .any(|needle| kind.eq_ignore_ascii_case(needle))
-            })
-        };
-        Self {
-            image: has(&["image"]),
-            document: has(&["document", "file", "pdf"]),
+        let mut image = false;
+        let mut document = false;
+        for kind in &modalities.input {
+            let essence = media_type_essence(kind);
+            if essence == "image" || essence.starts_with("image/") {
+                image = true;
+            } else if essence == "document"
+                || essence == "file"
+                || essence == "pdf"
+                || essence == "application/pdf"
+                || essence.ends_with("/pdf")
+            {
+                document = true;
+            } else if !(essence == "text"
+                || essence.starts_with("text/")
+                || essence == "audio"
+                || essence.starts_with("audio/")
+                || essence == "video"
+                || essence.starts_with("video/"))
+            {
+                return Self::default();
+            }
         }
+        Self { image, document }
     }
 }
 

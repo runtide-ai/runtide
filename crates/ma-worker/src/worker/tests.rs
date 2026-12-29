@@ -19,6 +19,7 @@ mod sse_codec;
 mod stream_reconnect;
 mod tool_results;
 mod work_loop;
+mod work_sweep;
 
 use std::sync::Arc;
 
@@ -71,9 +72,11 @@ fn tool_state_waits_for_confirmation_and_tracks_results() {
 fn tool_output_normalization_handles_empty_and_oversized() {
     assert_eq!(normalize_tool_output("", 1024), "(no output)");
     assert_eq!(normalize_tool_output("ok", 1024), "ok");
-    let truncated = normalize_tool_output("abcdef", 3);
-    assert!(truncated.ends_with("[output truncated]"));
-    assert!(truncated.starts_with("abc"));
+    let tiny = normalize_tool_output("abcdef", 3);
+    assert_eq!(tiny, "abc");
+    let truncated = normalize_tool_output(&"x".repeat(64), 40);
+    assert!(truncated.ends_with("\n[output truncated]"));
+    assert!(truncated.len() <= 40, "{}", truncated.len());
 }
 
 #[test]

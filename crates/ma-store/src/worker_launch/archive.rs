@@ -9,7 +9,9 @@ use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 
 use super::transitions::{load_current_launch_tx, parse_launch_state, stop_or_supersede_launch_tx};
-use super::{audit_launch_action, revoke_launch_credentials, revoke_workspace_launch_credentials};
+use super::{
+    audit_launch_action, revoke_environment_credentials, revoke_workspace_environment_credentials,
+};
 use crate::{Store, StoreError};
 
 pub(crate) async fn archive_environment_worker_state_tx(
@@ -30,35 +32,34 @@ pub(crate) async fn archive_environment_worker_state_tx(
     .bind(now)
     .execute(&mut **tx)
     .await?;
-    let Some(current) = load_current_launch_tx(tx, workspace_id, environment_id).await? else {
-        return Ok(());
-    };
-    let state = parse_launch_state(&current)?;
-    if !state.is_terminal() {
-        stop_or_supersede_launch_tx(
-            tx,
-            &current,
-            LaunchTerminalReason::EnvironmentArchived,
-            true,
-            now,
-        )
-        .await?;
-        audit_launch_action(
-            store,
-            &mut *tx,
-            workspace_id,
-            actor,
-            "worker_launch.stopped",
-            &current.id,
-            Some(&json!({"terminal_reason": "environment_archived"})),
-        )
-        .await?;
+    if let Some(current) = load_current_launch_tx(tx, workspace_id, environment_id).await? {
+        let state = parse_launch_state(&current)?;
+        if !state.is_terminal() {
+            stop_or_supersede_launch_tx(
+                tx,
+                &current,
+                LaunchTerminalReason::EnvironmentArchived,
+                true,
+                now,
+            )
+            .await?;
+            audit_launch_action(
+                store,
+                &mut *tx,
+                workspace_id,
+                actor,
+                "worker_launch.stopped",
+                &current.id,
+                Some(&json!({"terminal_reason": "environment_archived"})),
+            )
+            .await?;
+        }
     }
-    revoke_launch_credentials(
+    revoke_environment_credentials(
         store,
         &mut *tx,
         workspace_id,
-        &current.id,
+        environment_id,
         CredentialRevocationReason::EnvironmentArchived.as_str(),
         actor,
         now,
@@ -98,7 +99,7 @@ pub(crate) async fn archive_workspace_worker_state_tx(
     .bind(now)
     .fetch_all(&mut **tx)
     .await?;
-    revoke_workspace_launch_credentials(
+    revoke_workspace_environment_credentials(
         store,
         &mut *tx,
         workspace_id,

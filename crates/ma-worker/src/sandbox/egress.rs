@@ -30,7 +30,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
 
-use async_trait::async_trait;
 use ma_domain::net::is_global_ip;
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
@@ -327,15 +326,6 @@ impl EgressPolicy {
             credential: self.credentials.get(&entry).cloned(),
         }
     }
-}
-
-/// Host-side gateway seam for the credential-injecting egress proxy.
-#[async_trait]
-pub trait EgressGateway: Send + Sync {
-    /// Reports whether the proxy can enforce policy; unavailable fails closed.
-    async fn state(&self) -> EgressGatewayState;
-    /// Returns the policy enforced for every proxied request.
-    fn policy(&self) -> &EgressPolicy;
 }
 
 /// Error resolving a credential binding on the host side.

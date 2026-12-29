@@ -21,10 +21,13 @@ use crate::state::AppState;
 use crate::wiring::{build_app_state, build_harness_runtime, build_oidc_verifier};
 
 use super::error::ServeRuntimeError;
+use super::http_listener::{HttpTransportSettings, spawn_http_server};
 use super::isolation;
 use super::supervisor::RunningServer;
 use super::tasks::BackgroundTasks;
-use super::workers::{spawn_harness_support_workers, spawn_maintenance_workers};
+use super::workers::{
+    spawn_harness_support_workers, spawn_maintenance_workers, spawn_worker_launch_presence_sweep,
+};
 
 /// Prepared server components awaiting listener bind and background task start.
 ///
@@ -117,6 +120,11 @@ impl ServerAssembly {
             retention_interval,
             &shutdown_rx,
         );
+        spawn_worker_launch_presence_sweep(
+            &mut background_tasks,
+            &background_store,
+            &config.worker_launch,
+        );
         background_tasks.spawn(
             "dream_executor",
             crate::dream_executor::run_worker(
@@ -147,30 +155,13 @@ impl ServerAssembly {
         );
 
         let router = build_router_with_shutdown_and_oidc(state, shutdown_rx.clone(), oidc);
-        let server = spawn_http_server(listener, router, shutdown_rx);
+        let transport = HttpTransportSettings {
+            max_connections: usize::try_from(config.http.max_connections).unwrap_or(usize::MAX),
+            header_read_timeout: Duration::from_secs(config.http.header_read_timeout_seconds),
+        };
+        let server = spawn_http_server(listener, router, shutdown_rx, transport);
         RunningServer::new(server, background_tasks, shutdown_tx, dispatcher, registry)
     }
-}
-
-fn spawn_http_server(
-    listener: TcpListener,
-    router: axum::Router,
-    mut server_shutdown: watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<std::io::Result<()>> {
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .with_graceful_shutdown(async move {
-            while server_shutdown.changed().await.is_ok() {
-                if *server_shutdown.borrow() {
-                    return;
-                }
-            }
-        })
-        .await
-    })
 }
 
 fn log_concurrency_settings(config: &Config) {
@@ -182,6 +173,12 @@ fn log_concurrency_settings(config: &Config) {
         background_pool_max_connections = background_max_connections,
         lease_ttl_seconds = config.harness.lease_ttl_seconds,
         "harness concurrency configuration"
+    );
+    tracing::info!(
+        max_connections = config.http.max_connections,
+        header_read_timeout_seconds = config.http.header_read_timeout_seconds,
+        request_body_timeout_seconds = config.http.request_body_timeout_seconds,
+        "http transport configuration"
     );
     if config.harness.concurrency > background_max_connections {
         tracing::warn!(

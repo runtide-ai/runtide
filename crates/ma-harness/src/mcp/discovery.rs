@@ -201,6 +201,7 @@ async fn discover_pages(
     let mut catalog_bytes = 0usize;
     let mut pages = 0usize;
     let mut cursor: Option<String> = None;
+    let mut scratch = Vec::new();
     loop {
         if pages >= limits.max_list_pages {
             return Err(limit_error(
@@ -244,8 +245,8 @@ async fn discover_pages(
                     format!("tool name is {} bytes", name.len()),
                 ));
             }
-            let input_schema = Value::Object((*tool.input_schema).clone());
-            let schema_bytes = compact_len(&input_schema)?;
+            let input_schema = Value::Object(std::sync::Arc::unwrap_or_clone(tool.input_schema));
+            let schema_bytes = compact_len(&input_schema, &mut scratch)?;
             if schema_bytes > limits.max_tool_schema_bytes {
                 return Err(limit_error(
                     "MA_MCP_MAX_TOOL_SCHEMA_BYTES",
@@ -257,8 +258,8 @@ async fn discover_pages(
                 tool.description.as_deref().unwrap_or(""),
                 limits.max_description_chars,
             );
-            let tool_bytes = compact_len(&name)?
-                .saturating_add(compact_len(&description)?)
+            let tool_bytes = compact_len(&name, &mut scratch)?
+                .saturating_add(compact_len(&description, &mut scratch)?)
                 .saturating_add(schema_bytes);
             let observed_catalog = catalog_bytes.saturating_add(tool_bytes);
             if observed_catalog > limits.max_catalog_bytes {
@@ -283,12 +284,12 @@ async fn discover_pages(
     Ok(tools)
 }
 
-fn compact_len(value: &impl serde::Serialize) -> Result<usize, McpError> {
-    serde_json::to_vec(value)
-        .map(|bytes| bytes.len())
-        .map_err(|_| {
-            McpError::permanent_connection("MCP tool discovery could not serialize tool metadata")
-        })
+fn compact_len(value: &impl serde::Serialize, scratch: &mut Vec<u8>) -> Result<usize, McpError> {
+    scratch.clear();
+    serde_json::to_writer(&mut *scratch, value).map_err(|_| {
+        McpError::permanent_connection("MCP tool discovery could not serialize tool metadata")
+    })?;
+    Ok(scratch.len())
 }
 
 fn limit_error(limit: &'static str, cap: usize, observed: impl AsRef<str>) -> McpError {
@@ -316,7 +317,7 @@ fn timeout_error(timeout: Duration) -> McpError {
 }
 
 fn sanitize_description(raw: &str, max_chars: usize) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(raw.len().min(max_chars));
     let mut count = 0usize;
     let mut pending_space = false;
     for ch in raw.chars() {

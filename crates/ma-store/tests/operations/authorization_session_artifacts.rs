@@ -70,7 +70,7 @@ fn new_session(workspace_id: &str, agent_id: &str, env_id: &str) -> NewSession {
 async fn session_artifacts_inherit_session_owner_and_never_worker_identity() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_session_artifacts").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_session_artifacts");
         sqlx::query("INSERT INTO workspaces (id, name) VALUES ($1, $1)")
@@ -348,7 +348,7 @@ async fn session_artifacts_inherit_session_owner_and_never_worker_identity() {
             "shared store writes must not re-own the store"
         );
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("session artifact ownership");

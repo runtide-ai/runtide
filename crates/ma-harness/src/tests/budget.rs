@@ -10,7 +10,7 @@ use super::event;
 use crate::StoredEvent;
 use crate::budget::{
     KNOWN_CLAUDE_CONTEXT_WINDOW, MIN_FITTED_OUTPUT_TOKENS, OutputBudget, UsageAnchor,
-    fit_output_tokens, known_context_window, latest_usage_anchor,
+    fit_output_tokens, latest_usage_anchor,
 };
 use crate::compaction::compaction_pressure;
 use crate::context::{
@@ -21,6 +21,9 @@ use crate::manifest::AttemptManifest;
 use crate::mcp_types::McpDiscoveredTool;
 use crate::model::{Message, ToolDefinition, ToolEntry};
 use crate::policy::McpExposurePlan;
+
+mod context_window;
+mod estimates;
 
 fn model_end(id: &str, start_id: &str, usage: Option<Value>, is_error: bool) -> StoredEvent {
     let mut data = json!({
@@ -310,16 +313,6 @@ fn unknown_windows_pass_requested_caps_through() {
             context_window: 0,
         }
     );
-}
-
-#[test]
-fn known_context_windows_cover_claude_families_only() {
-    for model in ["claude-sonnet-4-6", "claude-opus-4-5", "claude-haiku-4-5"] {
-        assert_eq!(known_context_window(model), Some(200_000), "{model}");
-    }
-    for model in ["gpt-5", "mystery"] {
-        assert_eq!(known_context_window(model), None, "{model}");
-    }
 }
 
 #[test]

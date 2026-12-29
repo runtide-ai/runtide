@@ -332,7 +332,7 @@ async fn drain(
 async fn grant_create_interleaves_with_session_delete_and_archive() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_lk1").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = Arc::new(connect_migrated(&fresh_url).await?);
         let workspace = unique("ws_lk1");
         let owner = "prin_share_owner";
@@ -402,7 +402,7 @@ async fn grant_create_interleaves_with_session_delete_and_archive() {
         assert!(created <= 2, "one grant per racing creation: {created}");
         assert!(revoked <= created, "revocations never outnumber creations");
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("grant create vs resource teardown");
@@ -414,7 +414,7 @@ async fn grant_create_interleaves_with_session_delete_and_archive() {
 async fn grant_create_interleaves_with_member_removal() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_lk2").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = Arc::new(connect_migrated(&fresh_url).await?);
         let workspace = unique("ws_lk2");
         let owner = "prin_share_owner";
@@ -469,7 +469,7 @@ async fn grant_create_interleaves_with_member_removal() {
             "audit rows: {created}/{revoked}"
         );
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("grant create vs member removal");
@@ -482,7 +482,7 @@ async fn grant_create_interleaves_with_member_removal() {
 async fn transfer_contends_with_event_appends_on_the_workspace_lock() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_lk3").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = Arc::new(connect_migrated(&fresh_url).await?);
         let workspace = unique("ws_lk3");
         let owner = "prin_share_owner";
@@ -609,7 +609,7 @@ async fn transfer_contends_with_event_appends_on_the_workspace_lock() {
         .map_err(|error| error.to_string())?;
         assert!(owner_now.is_some(), "the resource keeps a recorded owner");
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("transfer vs event appends");
@@ -621,7 +621,7 @@ async fn transfer_contends_with_event_appends_on_the_workspace_lock() {
 async fn role_change_interleaves_with_revoke() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_lk4").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = Arc::new(connect_migrated(&fresh_url).await?);
         let workspace = unique("ws_lk4");
         let owner = "prin_share_owner";
@@ -670,7 +670,7 @@ async fn role_change_interleaves_with_revoke() {
         assert_eq!(audit_count(&store, &workspace, "grant.created").await?, 2);
         assert_eq!(audit_count(&store, &workspace, "grant.revoked").await?, 1);
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("role change vs revoke");
@@ -682,7 +682,7 @@ async fn role_change_interleaves_with_revoke() {
 async fn regrant_of_expired_grant_interleaves_with_revoke() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_lk5").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = Arc::new(connect_migrated(&fresh_url).await?);
         let workspace = unique("ws_lk5");
         let owner = "prin_share_owner";
@@ -752,7 +752,7 @@ async fn regrant_of_expired_grant_interleaves_with_revoke() {
         assert_eq!(audit_count(&store, &workspace, "grant.created").await?, 1);
         assert_eq!(audit_count(&store, &workspace, "grant.revoked").await?, 1);
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("re-grant vs revoke");
@@ -762,7 +762,7 @@ async fn regrant_of_expired_grant_interleaves_with_revoke() {
 async fn authorized_point_gate_locks_workspace_before_resource() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_gate_lock").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = Arc::new(connect_migrated(&fresh_url).await?);
         let workspace = unique("ws_gate_lock");
         seed(&store, &workspace, "prin_share_owner", 0, 1).await?;
@@ -791,7 +791,7 @@ async fn authorized_point_gate_locks_workspace_before_resource() {
             );
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("authorized point gate workspace-before-resource lock order");

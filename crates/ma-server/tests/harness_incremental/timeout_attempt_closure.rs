@@ -52,7 +52,7 @@ impl HarnessDriver for StallingAttemptDriver {
             .begin_attempt(DriverAttemptStart {
                 provider_id: "stalling-attempt".to_owned(),
                 wire_model: "stalling-attempt-v1".to_owned(),
-                system_prompt: String::new(),
+                system_prompt: Arc::from(""),
                 message_count: input.events.len(),
                 tool_count: 0,
                 tools_sha256: ma_harness::manifest::tools_sha256(&[]),

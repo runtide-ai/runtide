@@ -104,13 +104,26 @@ async fn seed_workspace_and_vault(store: &Store, workspace_id: &str, vault_id: &
         .await;
 }
 
+async fn backdate_dek_version_updated_at(store: &Store, workspace_id: &str, dek_version: i32) {
+    sqlx::query(
+        "UPDATE workspace_data_key_versions \
+         SET updated_at = now() - interval '1 hour' \
+         WHERE workspace_id = $1 AND dek_version = $2",
+    )
+    .bind(workspace_id)
+    .bind(dek_version)
+    .execute(store.pool())
+    .await
+    .expect("backdate dek version updated_at");
+}
+
 #[tokio::test]
 async fn multiversion_dek_keeps_v1_writes_decryptable_and_enforces_safe_retirement() {
     let admin = Store::connect(&database_url())
         .await
         .expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_dek_multiversion").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = support::db::connect_migrated(&fresh_url)
             .await
             .map_err(|e| e.to_string())?;
@@ -295,7 +308,17 @@ async fn multiversion_dek_keeps_v1_writes_decryptable_and_enforces_safe_retireme
                     return Err(format!("unexpected batch 2 report: {batch2:?}"));
                 }
 
-                // Phase 3: explicit retirement succeeds once remaining_rows == 0.
+                // Phase 3: retirement is rejected during the cross-replica cache
+                // drain window, then succeeds once the demotion has drained.
+                match store.retire_workspace_dek_version(&workspace_id, 1).await {
+                    Err(StoreError::Conflict(message)) if message.contains("drain") => {}
+                    other => {
+                        return Err(format!(
+                            "expected drain Conflict retiring v1, got {other:?}"
+                        ));
+                    }
+                }
+                backdate_dek_version_updated_at(&store, &workspace_id, 1).await;
                 let retired = store
                     .retire_workspace_dek_version(&workspace_id, 1)
                     .await
@@ -352,12 +375,10 @@ async fn multiversion_dek_keeps_v1_writes_decryptable_and_enforces_safe_retireme
                 Ok(())
             })
             .await
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
-    if let Err(message) = outcome {
-        panic!("{message}");
-    }
+    outcome.expect("dek multiversion behavior");
 }
 
 #[tokio::test]
@@ -366,7 +387,7 @@ async fn batch_reencryption_skips_live_oauth_refresh_lease_and_prevents_lost_upd
         .await
         .expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_dek_oauth_race").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = support::db::connect_migrated(&fresh_url)
             .await
             .map_err(|e| e.to_string())?;
@@ -484,7 +505,9 @@ async fn batch_reencryption_skips_live_oauth_refresh_lease_and_prevents_lost_upd
                     return Err(format!("lost refreshed oauth tokens: {secret}"));
                 }
 
-                // Now zero rows reference v1, so retirement succeeds.
+                // Now zero rows reference v1; after the cache drain window the
+                // retirement succeeds.
+                backdate_dek_version_updated_at(&store, &workspace_id, 1).await;
                 let retired = store
                     .retire_workspace_dek_version(&workspace_id, 1)
                     .await
@@ -496,12 +519,10 @@ async fn batch_reencryption_skips_live_oauth_refresh_lease_and_prevents_lost_upd
                 Ok(())
             })
             .await
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
-    if let Err(message) = outcome {
-        panic!("{message}");
-    }
+    outcome.expect("dek multiversion behavior");
 }
 
 #[tokio::test]
@@ -510,7 +531,7 @@ async fn dek_cache_eliminates_repeated_kms_unwraps_and_metadata_update_skips_kms
         .await
         .expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_dek_cache").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = support::db::connect_migrated(&fresh_url)
             .await
             .map_err(|e| e.to_string())?;
@@ -609,10 +630,131 @@ async fn dek_cache_eliminates_repeated_kms_unwraps_and_metadata_update_skips_kms
                 Ok(())
             })
             .await
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
-    if let Err(message) = outcome {
-        panic!("{message}");
-    }
+    outcome.expect("dek multiversion behavior");
+}
+
+#[tokio::test]
+async fn stale_replica_active_cache_cannot_seal_under_retired_dek_version() {
+    let admin = Store::connect(&database_url())
+        .await
+        .expect("admin connect");
+    let (db_name, fresh_url) = create_temp_database(&admin, "runtide_dek_retire_race").await;
+    let outcome = support::db::guard::<(), String, _>(async {
+        let store_a = support::db::connect_migrated(&fresh_url)
+            .await
+            .map_err(|e| e.to_string())?;
+        let store_b = support::db::connect_migrated(&fresh_url)
+            .await
+            .map_err(|e| e.to_string())?;
+        let workspace_id = unique("ws_race_dek");
+        let vault_id = unique("vlt_race_dek");
+        seed_workspace_and_vault(&store_a, &workspace_id, &vault_id).await;
+        let kms = LocalKms::new("retire-race-dek-secret");
+
+        store_a
+            .with_workspace_context(workspace_id.as_str(), async {
+                let cred_v1 = unique("crd_race_v1");
+                let created_v1 = store_a
+                    .create_credential(
+                        &cred_v1,
+                        &workspace_id,
+                        &vault_id,
+                        Some("race v1"),
+                        &json!({}),
+                        "static_bearer",
+                        &json!({"mcp_server_url": "https://mcp.example.com"}),
+                        &json!({"token": "tok_v1"}),
+                        &kms,
+                        "test",
+                    )
+                    .await
+                    .map_err(|e| format!("create v1 cred: {e}"))?;
+                if created_v1.secret_dek_version != 1 {
+                    return Err(format!(
+                        "expected v1, got {}",
+                        created_v1.secret_dek_version
+                    ));
+                }
+
+                // Replica B warms its active cache with v1 and never sees
+                // replica A's rotation/retirement invalidations.
+                let warm = store_b
+                    .get_or_create_active_dek(&workspace_id, &kms)
+                    .await
+                    .map_err(|e| format!("warm replica B cache: {e}"))?;
+                if warm.version != 1 {
+                    return Err(format!("expected cached v1, got {}", warm.version));
+                }
+
+                let rotated = store_a
+                    .rotate_workspace_dek(&workspace_id, &kms)
+                    .await
+                    .map_err(|e| format!("rotate on replica A: {e}"))?;
+                if rotated.dek_version != 2 {
+                    return Err(format!("expected active v2, got {}", rotated.dek_version));
+                }
+
+                backdate_dek_version_updated_at(&store_a, &workspace_id, 1).await;
+                let retired = store_a
+                    .retire_workspace_dek_version(&workspace_id, 1)
+                    .await
+                    .map_err(|e| format!("retire v1 on replica A: {e}"))?;
+                if retired.status != "retired" {
+                    return Err(format!("expected v1 retired, got {}", retired.status));
+                }
+
+                // Replica B's cache still holds v1. The write must fence the
+                // retired version, refresh to active v2, and never commit v1.
+                let cred_after = unique("crd_race_after");
+                let created_after = store_b
+                    .create_credential(
+                        &cred_after,
+                        &workspace_id,
+                        &vault_id,
+                        Some("race after retire"),
+                        &json!({}),
+                        "static_bearer",
+                        &json!({"mcp_server_url": "https://mcp.example.com"}),
+                        &json!({"token": "tok_after"}),
+                        &kms,
+                        "test",
+                    )
+                    .await
+                    .map_err(|e| format!("write after retire on replica B: {e}"))?;
+                if created_after.secret_dek_version != 2 {
+                    return Err(format!(
+                        "stale replica sealed under DEK version {}",
+                        created_after.secret_dek_version
+                    ));
+                }
+                let stale_refs: i64 = sqlx::query_scalar(
+                    "SELECT count(*)::bigint FROM credentials \
+                     WHERE workspace_id = $1 AND secret_dek_version = 1",
+                )
+                .bind(&workspace_id)
+                .fetch_one(store_b.pool())
+                .await
+                .map_err(|e| format!("count stale refs: {e}"))?;
+                if stale_refs != 0 {
+                    return Err(format!("found {stale_refs} rows referencing retired v1"));
+                }
+                store_b.invalidate_dek_cache(&workspace_id);
+                let secret = store_b
+                    .decrypt_credential_secret(&workspace_id, &created_after, &kms)
+                    .await
+                    .map_err(|e| format!("decrypt post-retire write: {e}"))?;
+                if secret["token"] != json!("tok_after") {
+                    return Err(format!("unexpected post-retire secret: {secret}"));
+                }
+
+                Ok(())
+            })
+            .await
+    })
+    .await;
+    drop_temp_database(&admin, &db_name).await;
+    outcome.expect("dek multiversion behavior");
 }

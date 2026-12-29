@@ -15,7 +15,7 @@ async fn workspace_runtime_settings_override_replace_audits_and_isolates() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_runtime_settings").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let ws_a = unique("ws_runtime_a");
         let ws_b = unique("ws_runtime_b");
@@ -135,7 +135,7 @@ async fn workspace_runtime_settings_override_replace_audits_and_isolates() {
             return Err(format!("unexpected audit records: {audit:?}"));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("workspace runtime settings overrides");

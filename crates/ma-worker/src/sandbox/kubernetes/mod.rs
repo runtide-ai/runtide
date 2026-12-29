@@ -7,7 +7,8 @@
 //! Pods carry the ADR 0040 claim labels, run hardened under a dedicated sandbox namespace with
 //! a deny-all NetworkPolicy, mount only their own workdir and sealed read-only mirrors by
 //! `subPath`, and are removed with bounded retry on completion, stop, lease loss, idle
-//! reclamation, and shutdown. Startup reconciliation removes only this worker's stale Pods.
+//! reclamation, and shutdown. Startup reconciliation removes only this worker's stale Pods and
+//! orphaned NetworkPolicies.
 
 pub(in crate::sandbox) mod api;
 pub(in crate::sandbox) mod exec_transport;

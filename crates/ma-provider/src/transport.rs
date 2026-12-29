@@ -8,7 +8,7 @@ use std::time::Duration;
 use opencode_ai::Client;
 use url::{Host, Url};
 
-use crate::{PROVIDER_CONNECT_TIMEOUT, PROVIDER_REQUEST_TIMEOUT};
+use crate::{PROVIDER_CONNECT_TIMEOUT, PROVIDER_READ_TIMEOUT};
 
 pub(crate) fn tls_client_config() -> Result<rustls::ClientConfig, String> {
     #[allow(deprecated)]
@@ -32,13 +32,23 @@ pub(crate) fn tls_client_config() -> Result<rustls::ClientConfig, String> {
 /// The client is constructed once per router/models client, reuses pooled keep-alive
 /// connections, and negotiates HTTP/2 (ALPN h2) for TLS endpoints so concurrent streams
 /// multiplex over one connection instead of exhausting ephemeral ports with HTTP/1.1.
+/// There is no client-level total timeout so long model streams are bounded by the harness
+/// attempt deadline (and the Models API's per-request timeout); the read timeout only guards
+/// stalled connections.
 pub(crate) fn build_http_client() -> Result<reqwest::Client, String> {
+    build_http_client_with_timeouts(PROVIDER_CONNECT_TIMEOUT, PROVIDER_READ_TIMEOUT)
+}
+
+pub(crate) fn build_http_client_with_timeouts(
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<reqwest::Client, String> {
     let tls = tls_client_config()?;
     reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(PROVIDER_CONNECT_TIMEOUT)
-        .timeout(PROVIDER_REQUEST_TIMEOUT)
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
         .pool_max_idle_per_host(64)
         .http2_adaptive_window(true)
         .http2_keep_alive_interval(Duration::from_secs(30))

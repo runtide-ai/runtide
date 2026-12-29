@@ -248,6 +248,88 @@ async fn resume_settles_crashed_tool_call_without_rerunning_it() {
 }
 
 #[tokio::test]
+async fn resume_closes_a_dangling_model_request_span_before_projection() {
+    let route = scripted_route(vec![text("after crash"), text("second answer")]);
+    let host = Arc::new(InMemoryHost::new(
+        Arc::clone(&route) as Arc<dyn ModelProviderRoute>
+    ));
+    host.append_draft(events::user_message(&["first question".to_owned()], TS));
+    host.append_draft(events::status_running(TS));
+    let dangling = host.append_draft(events::model_request_start(TS));
+    let persisted = host.events();
+
+    let restored = Arc::new(InMemoryHost::with_events(
+        persisted.as_ref().clone(),
+        Arc::clone(&route) as Arc<dyn ModelProviderRoute>,
+    ));
+    let executor = RecordingExecutor::new();
+    let runner = AgentRunner::new(
+        Arc::clone(&restored),
+        Arc::clone(&executor) as Arc<dyn ToolExecutor>,
+    );
+    let snapshot = snapshot_with(Vec::new());
+    let outcome = runner
+        .resume(snapshot.clone(), THREAD)
+        .await
+        .expect("resume");
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            final_message: Some("after crash".to_owned()),
+        }
+    );
+    let events = restored.events();
+    assert_eq!(events[persisted.len()].event_type, "span.model_request_end");
+    let closed = &events[persisted.len()];
+    assert_eq!(closed.data["model_request_start_id"], dangling.id.as_str());
+    assert_eq!(closed.data["is_error"], true);
+    assert_eq!(closed.data["model_usage"]["input_tokens"], 0);
+
+    let first_request = &route.requests()[0];
+    assert_eq!(
+        first_request.messages.len(),
+        1,
+        "pre-crash user message projects separately, not merged into a dangling span: {:?}",
+        first_request.messages
+    );
+    assert!(matches!(&first_request.messages[0], Message::User(_)));
+
+    let outcome = runner
+        .run(snapshot, THREAD, "second question")
+        .await
+        .expect("second run");
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            final_message: Some("second answer".to_owned()),
+        }
+    );
+    let requests = route.requests();
+    assert_eq!(requests.len(), 2);
+    let messages = &requests[1].messages;
+    assert_eq!(messages.len(), 3, "{messages:?}");
+    assert!(matches!(&messages[0], Message::User(_)));
+    assert!(matches!(&messages[1], Message::Assistant(_)));
+    assert!(matches!(&messages[2], Message::User(_)));
+    let debug = format!("{messages:?}");
+    for expected in ["first question", "after crash", "second question"] {
+        assert!(debug.contains(expected), "missing {expected}: {debug}");
+    }
+    let restored_events = restored.events();
+    assert_eq!(
+        restored_events
+            .iter()
+            .filter(|event| {
+                event.event_type == "span.model_request_end"
+                    && event.data["model_request_start_id"] == dangling.id.as_str()
+            })
+            .count(),
+        1,
+        "dangling span settlement is idempotent across runs"
+    );
+}
+
+#[tokio::test]
 async fn resume_settles_crashed_custom_tool_call_without_rerunning_it() {
     let route = scripted_route(vec![text("recovered after orphan custom tool")]);
     let host = Arc::new(InMemoryHost::new(

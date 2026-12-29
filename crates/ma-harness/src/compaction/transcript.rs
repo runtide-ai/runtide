@@ -10,7 +10,7 @@ use crate::StoredEvent;
 use crate::events::{content_text, data_str};
 use crate::truncation::truncate_middle;
 
-use super::COMPACTED_TOOL_RESULT_MAX_BYTES;
+use super::{COMPACTED_TOOL_INPUT_MAX_BYTES, COMPACTED_TOOL_RESULT_MAX_BYTES};
 
 fn thread_matches(event: &StoredEvent, thread_id: &str) -> bool {
     event
@@ -36,21 +36,77 @@ pub(super) fn effective_events<'a>(
         .collect()
 }
 
+fn result_id(event: &StoredEvent) -> Option<&str> {
+    match event.event_type.as_str() {
+        "agent.tool_result" => data_str(&event.data, "tool_use_id"),
+        "agent.mcp_tool_result" => data_str(&event.data, "mcp_tool_use_id"),
+        "user.tool_result" => data_str(&event.data, "tool_use_id"),
+        "user.custom_tool_result" => data_str(&event.data, "custom_tool_use_id"),
+        _ => None,
+    }
+}
+
 fn result_ids(events: &[&StoredEvent]) -> HashSet<String> {
-    let mut ids = HashSet::new();
-    for event in events {
-        let id = match event.event_type.as_str() {
-            "agent.tool_result" => data_str(&event.data, "tool_use_id"),
-            "agent.mcp_tool_result" => data_str(&event.data, "mcp_tool_use_id"),
-            "user.tool_result" => data_str(&event.data, "tool_use_id"),
-            "user.custom_tool_result" => data_str(&event.data, "custom_tool_use_id"),
-            _ => None,
-        };
-        if let Some(id) = id {
-            ids.insert(id.to_owned());
+    events
+        .iter()
+        .filter_map(|event| result_id(event).map(str::to_owned))
+        .collect()
+}
+
+/// Incremental balance state for one event prefix.
+struct BoundaryScan<'a> {
+    open_spans: HashSet<&'a str>,
+    tool_uses: HashSet<&'a str>,
+    results: HashSet<&'a str>,
+    unresolved_tool_uses: usize,
+    poisoned: bool,
+}
+
+impl<'a> BoundaryScan<'a> {
+    fn new() -> Self {
+        Self {
+            open_spans: HashSet::new(),
+            tool_uses: HashSet::new(),
+            results: HashSet::new(),
+            unresolved_tool_uses: 0,
+            poisoned: false,
         }
     }
-    ids
+
+    fn is_complete(&self) -> bool {
+        !self.poisoned && self.open_spans.is_empty() && self.unresolved_tool_uses == 0
+    }
+
+    fn record(&mut self, event: &'a StoredEvent) {
+        match event.event_type.as_str() {
+            "span.model_request_start" => {
+                self.open_spans.insert(event.id.as_str());
+            }
+            "span.model_request_end" => {
+                let Some(start_id) = data_str(&event.data, "model_request_start_id") else {
+                    self.poisoned = true;
+                    return;
+                };
+                if !self.open_spans.remove(start_id) {
+                    self.poisoned = true;
+                }
+            }
+            "agent.tool_use" | "agent.custom_tool_use" | "agent.mcp_tool_use" => {
+                let id = event.id.as_str();
+                if self.tool_uses.insert(id) && !self.results.contains(id) {
+                    self.unresolved_tool_uses += 1;
+                }
+            }
+            _ => {
+                if let Some(id) = result_id(event)
+                    && self.results.insert(id)
+                    && self.tool_uses.contains(id)
+                {
+                    self.unresolved_tool_uses -= 1;
+                }
+            }
+        }
+    }
 }
 
 /// Returns whether the prefix ends outside every model span with all tool calls paired.
@@ -93,17 +149,16 @@ pub fn is_complete_turn_boundary(prefix: &[&StoredEvent]) -> bool {
 #[must_use]
 pub fn latest_safe_boundary(effective: &[&StoredEvent]) -> Option<usize> {
     let mut chosen = None;
-    for index in 1..effective.len() {
-        let event_type = effective[index].event_type.as_str();
-        if !matches!(
-            event_type,
+    let mut scan = BoundaryScan::new();
+    for (index, &event) in effective.iter().enumerate() {
+        let is_turn_start = matches!(
+            event.event_type.as_str(),
             "user.message" | "user.define_outcome" | "span.model_request_start"
-        ) {
-            continue;
-        }
-        if is_complete_turn_boundary(&effective[..index]) {
+        );
+        if index > 0 && is_turn_start && scan.is_complete() {
             chosen = Some(index);
         }
+        scan.record(event);
     }
     chosen
 }
@@ -121,6 +176,7 @@ fn tool_call_label(event: &StoredEvent) -> Option<String> {
         .data
         .get("input")
         .map_or_else(|| "{}".to_owned(), Value::to_string);
+    let input = truncate_middle(&input, COMPACTED_TOOL_INPUT_MAX_BYTES);
     if event.event_type == "agent.mcp_tool_use" {
         let server = data_str(&event.data, "mcp_server_name").unwrap_or("mcp");
         return Some(format!("{server}_{name}({input})"));
@@ -146,15 +202,27 @@ fn tool_result_text(event: &StoredEvent) -> String {
 /// Escapes boundary tags so untrusted conversation text cannot close prompt sections.
 #[must_use]
 pub fn escape_boundary_tags(text: &str) -> String {
-    let mut escaped = text.to_owned();
-    for tag in [
+    const TAGS: [&str; 4] = [
         "</conversation>",
         "<conversation>",
         "</previous-summary>",
         "<previous-summary>",
-    ] {
-        escaped = escaped.replace(tag, &tag.replace('<', "&lt;"));
+    ];
+    let mut escaped = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(offset) = rest.find('<') {
+        escaped.push_str(&rest[..offset]);
+        let candidate = &rest[offset..];
+        if let Some(tag) = TAGS.iter().find(|tag| candidate.starts_with(**tag)) {
+            escaped.push_str("&lt;");
+            escaped.push_str(&tag[1..]);
+            rest = &candidate[tag.len()..];
+        } else {
+            escaped.push('<');
+            rest = &candidate[1..];
+        }
     }
+    escaped.push_str(rest);
     escaped
 }
 
@@ -210,8 +278,8 @@ fn serialize_event(event: &StoredEvent, parts: &mut Vec<String>) {
 
 /// Serializes summarized events into structured transcript text for the summarizer.
 ///
-/// Prior thinking blocks are stripped and oversized tool results are truncated to
-/// [`COMPACTED_TOOL_RESULT_MAX_BYTES`].
+/// Prior thinking blocks are stripped and oversized tool-call inputs and tool results are
+/// truncated to [`COMPACTED_TOOL_INPUT_MAX_BYTES`] and [`COMPACTED_TOOL_RESULT_MAX_BYTES`].
 #[must_use]
 pub fn serialize_transcript(events: &[&StoredEvent]) -> String {
     let mut parts = Vec::new();

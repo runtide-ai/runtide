@@ -111,6 +111,7 @@ impl PersistentShell {
         if let Some(error) = self.ensure_session(&mut state, spawner).await {
             return ToolExecution::error(error);
         }
+        let _active_exec = spawner.begin_exec();
         let outcome = {
             let Some(SessionSlot::Alive(session)) = state.slot.as_mut() else {
                 return ToolExecution::error(COMMAND_NOT_RUN);
@@ -389,6 +390,8 @@ async fn format_result(
         workdir,
         max_output_bytes,
         combine_streams(&snapshot.stdout, &snapshot.stderr),
+        &snapshot.stdout,
+        &snapshot.stderr,
         total_bytes,
         capture_truncated,
     )

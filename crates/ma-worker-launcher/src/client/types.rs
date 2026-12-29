@@ -238,10 +238,6 @@ impl TryFrom<ReportResponseWire> for ReportResponse {
 pub struct CredentialRequest {
     /// Lease token.
     pub lease_token: SecretString,
-    /// Optional worker id.
-    pub worker_id: Option<String>,
-    /// Whether this request rotates an existing credential.
-    pub rotate: bool,
 }
 
 impl fmt::Debug for CredentialRequest {
@@ -249,8 +245,6 @@ impl fmt::Debug for CredentialRequest {
         formatter
             .debug_struct("CredentialRequest")
             .field("lease_token", &"<redacted>")
-            .field("worker_id", &self.worker_id)
-            .field("rotate", &self.rotate)
             .finish()
     }
 }

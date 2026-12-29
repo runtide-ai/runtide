@@ -90,6 +90,22 @@ async fn seed_plan_data(store: &Store, workspace_id: &str) -> Result<(), String>
     .await
     .map_err(|error| format!("dreams: {error}"))?;
     sqlx::query(
+        "INSERT INTO agents (id, workspace_id, name, latest_version) \
+         VALUES ('agent_plan', $1, 'plan agent', 1)",
+    )
+    .bind(workspace_id)
+    .execute(store.pool())
+    .await
+    .map_err(|error| format!("plan agent: {error}"))?;
+    sqlx::query(
+        "INSERT INTO environments (id, workspace_id, name, config) \
+         VALUES ('env_plan', $1, 'plan environment', '{\"type\":\"self_hosted\"}'::jsonb)",
+    )
+    .bind(workspace_id)
+    .execute(store.pool())
+    .await
+    .map_err(|error| format!("plan environment: {error}"))?;
+    sqlx::query(
         "INSERT INTO deployments \
          (id, workspace_id, name, agent_id, agent_version, environment_id, initial_events, \
           status, revision, created_at, updated_at, owner_subject_type, owner_subject_id) \
@@ -290,12 +306,12 @@ async fn explain_list_plans(store: &Store, workspace: &str) -> Result<(), String
 async fn compiled_memory_dream_deployment_plans_use_expected_indexes() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_mdd_plan").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_mdd_plan");
         seed_plan_data(&store, &workspace).await?;
         explain_list_plans(&store, &workspace).await
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("compiled memory/dream/deployment authorization query plans");
@@ -398,7 +414,7 @@ async fn active_grants(
 async fn authorized_memory_and_deployment_runs_follow_grants_and_revocation() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_mdd_ops").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_mdd_ops");
         sqlx::query("INSERT INTO workspaces (id, name) VALUES ($1, $1)")
@@ -406,6 +422,22 @@ async fn authorized_memory_and_deployment_runs_follow_grants_and_revocation() {
             .execute(store.pool())
             .await
             .map_err(|error| format!("workspace: {error}"))?;
+        sqlx::query(
+            "INSERT INTO agents (id, workspace_id, name, latest_version) \
+             VALUES ('agent_x', $1, 'agent_x', 1)",
+        )
+        .bind(&workspace)
+        .execute(store.pool())
+        .await
+        .map_err(|error| format!("agent: {error}"))?;
+        sqlx::query(
+            "INSERT INTO environments (id, workspace_id, name, config) \
+             VALUES ('env_x', $1, 'env_x', '{\"type\":\"self_hosted\"}'::jsonb)",
+        )
+        .bind(&workspace)
+        .execute(store.pool())
+        .await
+        .map_err(|error| format!("environment: {error}"))?;
         seed_principal(&store, &workspace, "prin_alice").await?;
         seed_principal(&store, &workspace, "prin_peer").await?;
         let attribution = ResourceAttribution {
@@ -714,7 +746,7 @@ async fn authorized_memory_and_deployment_runs_follow_grants_and_revocation() {
             other => return Err(format!("revoked run read must be 404, got {other:?}")),
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("authorized memory and deployment-run operations");

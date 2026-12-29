@@ -912,7 +912,7 @@ async fn non_superuser_role_is_confined_by_rls_and_middleware_context() {
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_p6_rls").await;
     let role_name = format!("runtide_app_{}", uuid::Uuid::now_v7().simple());
     let role_password = format!("pw_{}", uuid::Uuid::now_v7().simple());
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let temp_admin = Store::connect(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -981,9 +981,9 @@ async fn non_superuser_role_is_confined_by_rls_and_middleware_context() {
             return Err("bootstrap workspace id mismatch".to_owned());
         }
 
-        let blob_dir = std::env::temp_dir().join(&ws_a);
+        let blob_dir = common::TempBlobDir::new(&ws_a);
         let mut app_state = AppState::for_tests(app_store.clone());
-        app_state.blob = Arc::new(LocalBlobStore::new(blob_dir));
+        app_state.blob = Arc::new(LocalBlobStore::new(blob_dir.path().to_path_buf()));
         app_state.kms = Arc::new(LocalKms::new(common::KMS_KEY));
         app_state.max_body_bytes = 4 * 1024 * 1024;
         let router = build_router(app_state);
@@ -1211,7 +1211,7 @@ async fn non_superuser_role_is_confined_by_rls_and_middleware_context() {
 
         app_store.pool().close().await;
         Ok(())
-    }
+    })
     .await;
 
     drop_temp_database(&base_admin, &db_name).await;

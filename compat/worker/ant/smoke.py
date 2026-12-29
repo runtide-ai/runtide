@@ -42,6 +42,7 @@ HEADERS = {
 MARKER_NAME = "official-worker-marker.txt"
 MARKER_CONTENT = "official-worker-ok"
 FINAL_TEXT = "official-worker-done"
+PROBE_TOOLS = ("send_to_agent", "web_search")
 
 
 def assert_true(condition, message):
@@ -74,8 +75,10 @@ def create_environment_key(env_id):
         timeout=15.0,
     )
     key = response.get("key")
+    key_id = response.get("id")
     assert_true(isinstance(key, str) and key.startswith("ma_env_"), "missing env key")
-    return key
+    assert_true(isinstance(key_id, str) and key_id, "missing env key id")
+    return key, key_id
 
 
 def event_text(event):
@@ -88,9 +91,14 @@ def event_text(event):
     return "".join(parts)
 
 
-def session_has_final(session_id):
-    saw_tool_result = False
-    saw_final = False
+def session_progress(session_id):
+    progress = {
+        "saw_tool_result": False,
+        "saw_final": False,
+        "saw_idle": False,
+        "probe_uses": {},
+        "probe_results": {},
+    }
     page = None
     while True:
         query = "limit=100&order=asc"
@@ -98,14 +106,40 @@ def session_has_final(session_id):
             query += f"&page={page}"
         response = request("GET", f"/v1/sessions/{session_id}/events?{query}")
         for event in response.get("data") or []:
-            if event.get("type") == "user.tool_result":
-                saw_tool_result = True
-            if event.get("type") == "agent.message" and FINAL_TEXT in event_text(event):
-                saw_final = True
+            event_type = event.get("type")
+            if event_type == "user.tool_result":
+                progress["saw_tool_result"] = True
+            if event_type == "session.status_idle":
+                progress["saw_idle"] = True
+            if event_type == "agent.message" and FINAL_TEXT in event_text(event):
+                progress["saw_final"] = True
+            if event_type == "agent.tool_use" and event.get("name") in PROBE_TOOLS:
+                tool_use_id = event.get("id")
+                if isinstance(tool_use_id, str):
+                    progress["probe_uses"][tool_use_id] = event.get("name")
+            if event_type in ("agent.tool_result", "user.tool_result"):
+                tool_use_id = event.get("tool_use_id")
+                if isinstance(tool_use_id, str):
+                    progress["probe_results"].setdefault(tool_use_id, []).append(
+                        event.get("is_error") is True
+                    )
         page = response.get("next_page")
         if not page:
             break
-    return saw_tool_result, saw_final
+    return progress
+
+
+def assert_probe_results(progress):
+    seen_names = set(progress["probe_uses"].values())
+    for name in PROBE_TOOLS:
+        assert_true(name in seen_names, f"session events missing probe tool_use {name}")
+    for tool_use_id, name in progress["probe_uses"].items():
+        results = progress["probe_results"].get(tool_use_id) or []
+        assert_true(bool(results), f"probe tool_use {name} missing tool result")
+        assert_true(
+            all(results),
+            f"probe tool_use {name} was reported as a successful tool result",
+        )
 
 
 def release_asset():
@@ -281,6 +315,7 @@ def run():
         {"name": f"official-ant-worker-env-{STAMP}", "config": {"type": "self_hosted"}},
     )
     env_id = env["id"]
+    env_key_id = None
     agent = None
     session = None
     process = None
@@ -288,7 +323,7 @@ def run():
     workdir = pathlib.Path(tempfile.mkdtemp(prefix="runtide-official-ant-worker-"))
     marker = workdir / MARKER_NAME
     try:
-        env_key = create_environment_key(env_id)
+        env_key, env_key_id = create_environment_key(env_id)
         agent = request(
             "POST",
             "/v1/agents",
@@ -320,6 +355,7 @@ def run():
             "ANTHROPIC_WORKSPACE_ID",
         ):
             child_env.pop(key, None)
+        child_env["ANTHROPIC_ENVIRONMENT_KEY"] = env_key
         child_env["NO_COLOR"] = "1"
         child_env.setdefault("ANTHROPIC_CUSTOM_HEADERS", "")
 
@@ -331,8 +367,6 @@ def run():
             BASE_URL,
             "--environment-id",
             env_id,
-            "--environment-key",
-            env_key,
             "--workdir",
             str(workdir),
             "--worker-id",
@@ -364,8 +398,7 @@ def run():
         )
 
         deadline = time.monotonic() + TIMEOUT_S
-        saw_tool_result = False
-        saw_final = False
+        progress = None
         while time.monotonic() < deadline:
             if process.poll() is not None:
                 raise AssertionError(
@@ -373,16 +406,24 @@ def run():
                     f"{tail(log_path)}"
                 )
             if marker.exists() and marker.read_text() == MARKER_CONTENT:
-                saw_tool_result, saw_final = session_has_final(session["id"])
-                if saw_tool_result and saw_final:
+                progress = session_progress(session["id"])
+                if (
+                    progress["saw_tool_result"]
+                    and progress["saw_final"]
+                    and progress["saw_idle"]
+                ):
                     break
             time.sleep(0.2)
         assert_true(
             marker.exists() and marker.read_text() == MARKER_CONTENT,
             "official ant worker did not execute the bash tool:\n" + tail(log_path),
         )
-        assert_true(saw_tool_result, "session events missing user.tool_result")
-        assert_true(saw_final, "session events missing final agent.message")
+        if progress is None:
+            progress = session_progress(session["id"])
+        assert_true(progress["saw_tool_result"], "session events missing user.tool_result")
+        assert_true(progress["saw_final"], "session events missing final agent.message")
+        assert_true(progress["saw_idle"], "session events missing session.status_idle")
+        assert_probe_results(progress)
         print(f"ant v{version} EnvironmentWorker smoke passed")
     finally:
         terminate_process(process)
@@ -391,6 +432,12 @@ def run():
         for method, path in (
             ("DELETE", f"/v1/sessions/{session['id']}" if session else None),
             ("POST", f"/v1/agents/{agent['id']}/archive" if agent else None),
+            (
+                "DELETE",
+                f"/v1/runtide/admin/environments/{env_id}/keys/{env_key_id}"
+                if env_key_id
+                else None,
+            ),
             ("DELETE", f"/v1/environments/{env_id}" if env_id else None),
         ):
             if path is None:

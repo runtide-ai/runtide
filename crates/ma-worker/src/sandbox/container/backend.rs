@@ -155,6 +155,8 @@ pub(super) struct ContainerInspect {
 pub(super) trait ContainerRuntime: Send + Sync + Debug {
     /// Probes runtime availability.
     async fn probe(&self) -> ContainerRuntimeAvailability;
+    /// Ensures the container image is available locally, pulling it when necessary.
+    async fn ensure_image(&self, image: &str) -> Result<(), RuntimeError>;
     /// Creates and starts a long-lived container.
     async fn create_and_start(&self, spec: &ContainerSpec) -> Result<(), RuntimeError>;
     /// Inspects a container; `Ok(None)` means it does not exist.

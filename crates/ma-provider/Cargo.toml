@@ -12,7 +12,7 @@ publish = false
 [dependencies]
 async-trait.workspace = true
 futures-util.workspace = true
-ma-harness = { path = "../ma-harness", version = "0.1.0" }
+ma-harness = { path = "../ma-harness", version = "0.3.0" }
 opencode-ai.workspace = true
 reqwest = { workspace = true, features = ["http2"] }
 rustls.workspace = true
@@ -26,7 +26,6 @@ url.workspace = true
 [dev-dependencies]
 axum.workspace = true
 tokio.workspace = true
-tokio-stream.workspace = true
 
 [lints]
 workspace = true

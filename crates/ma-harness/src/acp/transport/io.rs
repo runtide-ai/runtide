@@ -20,7 +20,7 @@ use crate::acp::protocol::{
 
 pub(super) const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const MAX_STDIO_STDERR_BYTES: usize = 8 * 1024;
-pub(super) const MAX_STDIO_FRAME_BYTES: usize = MAX_STEP_FRAME_BYTES;
+pub(crate) const MAX_STDIO_FRAME_BYTES: usize = MAX_STEP_FRAME_BYTES;
 
 /// Collects non-empty configured environment values so stderr diagnostics can redact them.
 pub(super) fn env_values(env: &BTreeMap<String, String>) -> Vec<String> {
@@ -139,7 +139,7 @@ pub(super) async fn write_line(
 }
 
 /// Decodes one line frame with the bounded 4 MiB stdio limit.
-pub(super) fn decode_line(line: &[u8]) -> Result<JsonRpcFrame, AcpTransportError> {
+pub(crate) fn decode_line(line: &[u8]) -> Result<JsonRpcFrame, AcpTransportError> {
     decode_frame(trim_line(line), MAX_STEP_FRAME_BYTES).map_err(AcpTransportError::from_protocol)
 }
 
@@ -164,11 +164,10 @@ pub(super) async fn collect_stderr(
     loop {
         let chunk = match reader.fill_buf().await {
             Ok([]) => break,
-            Ok(chunk) => chunk.to_vec(),
+            Ok(chunk) => chunk,
             Err(_) => break,
         };
         let consumed = chunk.len();
-        reader.consume(consumed);
         let mut guard = match output.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -178,15 +177,19 @@ pub(super) async fn collect_stderr(
             let take = chunk.len().min(remaining);
             guard.push_str(&String::from_utf8_lossy(&chunk[..take]));
         }
+        drop(guard);
+        reader.consume(consumed);
     }
 }
 
-/// Reads one bounded newline-terminated frame from an async buffered reader.
-pub(super) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+/// Reads one bounded newline-terminated frame from an async buffered reader, preserving
+/// partially-read bytes in `line` across cancellation. Callers clear `line` after consuming the
+/// returned frame.
+pub(crate) async fn read_bounded_line_into<R: AsyncBufRead + Unpin>(
     reader: &mut R,
+    line: &mut Vec<u8>,
     max_bytes: usize,
-) -> Result<Option<Vec<u8>>, AcpTransportError> {
-    let mut line = Vec::new();
+) -> Result<Option<()>, AcpTransportError> {
     loop {
         let available = reader.fill_buf().await.map_err(|error| {
             AcpTransportError::retryable(format!("failed to read ACP output: {error}"))
@@ -195,7 +198,7 @@ pub(super) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
             return if line.is_empty() {
                 Ok(None)
             } else {
-                Ok(Some(line))
+                Ok(Some(()))
             };
         }
         if let Some(newline) = available.iter().position(|byte| *byte == b'\n') {
@@ -207,7 +210,7 @@ pub(super) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
             }
             line.extend_from_slice(&available[..take]);
             reader.consume(take);
-            return Ok(Some(line));
+            return Ok(Some(()));
         }
         if line.len().saturating_add(available.len()) > max_bytes {
             return Err(AcpTransportError::terminal(
@@ -220,6 +223,27 @@ pub(super) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     }
 }
 
+/// Reads one bounded newline-terminated frame from an async buffered reader.
+pub(super) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, AcpTransportError> {
+    let mut line = Vec::new();
+    match read_bounded_line_into(reader, &mut line, max_bytes).await? {
+        Some(()) => Ok(Some(line)),
+        None => Ok(None),
+    }
+}
+
+/// Returns whether a setup-phase JSON-RPC error code represents a transient upstream condition.
+///
+/// JSON-RPC `-32603` (internal error) and the implementation-defined server error range
+/// `-32000..=-32099` cover busy/overloaded/unavailable upstreams; protocol-shape codes remain
+/// terminal because retrying cannot fix a mis-implemented agent.
+fn is_transient_setup_code(code: i64) -> bool {
+    code == -32603 || (-32099..=-32000).contains(&code)
+}
+
 /// Extracts the result payload for the expected JSON-RPC request id.
 pub(super) fn response_result(
     frame: &JsonRpcFrame,
@@ -228,9 +252,14 @@ pub(super) fn response_result(
 ) -> Result<serde_json::Value, AcpTransportError> {
     match frame {
         JsonRpcFrame::Response { id, result } if id == expected_id => Ok(result.clone()),
-        JsonRpcFrame::Error { id, error } if id == expected_id => Err(AcpTransportError::terminal(
-            format!("ACP {subject} failed ({}): {}", error.code, error.message),
-        )),
+        JsonRpcFrame::Error { id, error } if id == expected_id => {
+            let message = format!("ACP {subject} failed ({}): {}", error.code, error.message);
+            if is_transient_setup_code(error.code) {
+                Err(AcpTransportError::retryable(message))
+            } else {
+                Err(AcpTransportError::terminal(message))
+            }
+        }
         JsonRpcFrame::Response { id, .. } | JsonRpcFrame::Error { id, .. } => {
             Err(AcpTransportError::terminal(format!(
                 "ACP {subject} response id {id} does not match request id {expected_id}"

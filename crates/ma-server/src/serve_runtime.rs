@@ -4,6 +4,7 @@
 
 mod assembly;
 mod error;
+mod http_listener;
 pub mod isolation;
 mod supervisor;
 mod tasks;

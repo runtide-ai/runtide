@@ -282,6 +282,24 @@ case "$cmd" in
     esac
     exit 0
     ;;
+  image)
+    sub="$1"
+    case "$sub" in
+      inspect)
+        if [ -f "$STATE/fail-once-image-inspect" ]; then
+          rm -f "$STATE/fail-once-image-inspect"
+          echo "Error: No such image" >&2
+          exit 1
+        fi
+        printf '[{"Id":"sha256:fake"}]\n'
+        exit 0
+        ;;
+      *)
+        echo "unsupported image command: $sub" >&2
+        exit 1
+        ;;
+    esac
+    ;;
   network)
     sub="$1"
     shift
@@ -341,6 +359,11 @@ case "$cmd" in
         ;;
       rm)
         name="$1"
+        if [ -f "$STATE/fail-once-network-rm" ]; then
+          rm -f "$STATE/fail-once-network-rm"
+          echo "network is busy" >&2
+          exit 1
+        fi
         if [ -f "$STATE/network-$name.meta" ]; then
           rm -f "$STATE/network-$name.meta" "$STATE/network-$name.labels"
           exit 0
@@ -456,6 +479,11 @@ case "$cmd" in
     shift
     if [ ! -f "$STATE/$name.meta" ]; then
       echo "Error: No such container: $name" >&2
+      exit 1
+    fi
+    if [ -f "$STATE/fail-once-exec" ]; then
+      rm -f "$STATE/fail-once-exec"
+      echo "mock exec failure" >&2
       exit 1
     fi
     if [ -f "$STATE/$name.state" ] && [ ! -f "$STATE/allow-stopped" ]; then :; fi

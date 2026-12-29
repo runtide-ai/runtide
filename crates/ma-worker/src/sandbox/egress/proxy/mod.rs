@@ -9,7 +9,8 @@
 mod connection;
 mod exchange;
 mod http;
-mod io;
+pub(crate) mod io;
+mod listener;
 mod path;
 pub(crate) mod tls;
 
@@ -17,12 +18,12 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use secrecy::SecretString;
 use thiserror::Error;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
 
 use super::ca::{EgressTlsError, EphemeralEgressCa};
 use super::config::{EgressConfig, EgressConfigError};
@@ -33,6 +34,25 @@ use super::{CredentialBinding, EgressAllowEntry, EgressPolicy, EgressPolicyError
 use tls::CertificateCache;
 
 pub(crate) use connection::ProxyLogEvent;
+use listener::run_listener;
+
+const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+/// Classifies a listener accept error as unrecoverable descriptor corruption.
+///
+/// Resource exhaustion (`EMFILE`/`ENFILE`/`ENOBUFS`) and per-connection errors are transient and
+/// retried with backoff; only an invalid listener descriptor stops the accept loop.
+pub(crate) fn accept_error_is_fatal(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(nix::errno::Errno::EBADF as i32)
+    }
+    #[cfg(not(unix))]
+    {
+        matches!(error.kind(), std::io::ErrorKind::InvalidInput)
+    }
+}
 
 /// Identity bound to one per-session proxy listener.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,59 +430,4 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-async fn run_listener(
-    shared: Arc<ProxyShared>,
-    listener: tokio::net::TcpListener,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(shared.config.max_connections));
-    let mut tasks = tokio::task::JoinSet::new();
-    loop {
-        tokio::select! {
-            () = wait_shutdown(&mut shutdown) => break,
-            Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
-                if joined.is_err() {
-                    warn!(work_id = %shared.identity.work_id, "egress proxy connection task failed");
-                }
-            }
-            accepted = listener.accept() => {
-                let Ok((stream, _peer)) = accepted else {
-                    warn!(work_id = %shared.identity.work_id, "egress proxy listener accept failed");
-                    break;
-                };
-                let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
-                    warn!(work_id = %shared.identity.work_id, denial_reason = "connection_limit", "egress request denied");
-                    continue;
-                };
-                let shared = Arc::clone(&shared);
-                let timeout = shared.config.request_timeout;
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    if tokio::time::timeout(timeout, connection::handle_connection(shared, stream))
-                        .await
-                        .is_err()
-                    {
-                        info!(denial_reason = "request_timeout", "egress request timed out");
-                    }
-                });
-            }
-        }
-    }
-    shared.listener_alive.store(false, Ordering::SeqCst);
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
-    drop(listener);
-}
-
-async fn wait_shutdown(shutdown: &mut watch::Receiver<bool>) {
-    loop {
-        if *shutdown.borrow() {
-            return;
-        }
-        if shutdown.changed().await.is_err() {
-            std::future::pending::<()>().await;
-        }
-    }
 }

@@ -356,8 +356,6 @@ async fn report_and_credential_requests_map_fields_and_no_store() {
             "launch_abcdef123456",
             CredentialRequest {
                 lease_token: SecretString::from("ltr_lease_token".to_owned()),
-                worker_id: Some("worker-1".to_owned()),
-                rotate: true,
             },
         )
         .await
@@ -392,8 +390,8 @@ async fn report_and_credential_requests_map_fields_and_no_store() {
     let credential_json: serde_json::Value =
         serde_json::from_str(&requests[1].body).expect("credential json");
     assert_eq!(credential_json["lease_token"], "ltr_lease_token");
-    assert_eq!(credential_json["rotate"], true);
-    assert_eq!(credential_json["worker_id"], "worker-1");
+    assert!(credential_json.get("rotate").is_none());
+    assert!(credential_json.get("worker_id").is_none());
 }
 
 #[tokio::test]

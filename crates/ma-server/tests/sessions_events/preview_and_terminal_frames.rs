@@ -24,7 +24,7 @@ async fn session_sse_immediate_preview_is_received_without_delay() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
     let message_id = "sevt_immediate_preview_1";
     store
         .publish_session_preview(SessionPreview {
@@ -133,7 +133,7 @@ async fn session_sse_preview_frames_use_schema_order_and_filter() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
     let message_id = "sevt_preview_message_1";
     for preview in [
         SessionPreview {
@@ -240,7 +240,7 @@ async fn session_updated_event_streams_live_replays_and_resumes() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
 
     let (status, updated) = key_send(
         &router,
@@ -294,7 +294,7 @@ async fn session_updated_event_streams_live_replays_and_resumes() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut replay_stream = response.into_body().into_data_stream();
-    let mut replay_buffer = String::new();
+    let mut replay_buffer = Vec::new();
     let first = read_sse_frame(&mut replay_stream, &mut replay_buffer).await;
     assert_eq!(first.event.as_deref(), Some("session.updated"));
     assert_eq!(first.data["id"], live_id);
@@ -332,7 +332,7 @@ async fn session_updated_event_streams_live_replays_and_resumes() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut resume_stream = response.into_body().into_data_stream();
-    let mut resume_buffer = String::new();
+    let mut resume_buffer = Vec::new();
     let resumed = read_sse_frame(&mut resume_stream, &mut resume_buffer).await;
     assert_eq!(resumed.event.as_deref(), Some("session.updated"));
     assert_eq!(resumed.data["metadata"], json!({"k": "v"}));
@@ -370,23 +370,22 @@ async fn add_child_thread(store: &Store, workspace_id: &str, session_id: &str) -
 
 async fn assert_stream_eof(
     stream: &mut (impl tokio_stream::Stream<Item = Result<Bytes, axum::Error>> + Unpin),
-    buffer: &mut String,
+    buffer: &mut Vec<u8>,
 ) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         match tokio::time::timeout(remaining, stream.next()).await {
-            Ok(Some(Ok(chunk))) => {
-                buffer.push_str(std::str::from_utf8(&chunk).expect("utf8"));
-            }
+            Ok(Some(Ok(chunk))) => buffer.extend_from_slice(&chunk),
             Ok(Some(Err(error))) => panic!("sse stream failed before EOF: {error}"),
             Ok(None) => break,
             Err(_) => panic!("sse stream did not close after session.deleted"),
         }
     }
+    let tail = String::from_utf8_lossy(buffer);
     assert!(
-        !buffer.contains("event:") && !buffer.contains("data:"),
-        "unexpected frames after session.deleted: {buffer:?}"
+        !tail.contains("event:") && !tail.contains("data:"),
+        "unexpected frames after session.deleted: {tail:?}"
     );
 }
 
@@ -411,12 +410,12 @@ async fn open_stream(
     uri: &str,
 ) -> (
     impl tokio_stream::Stream<Item = Result<Bytes, axum::Error>> + Unpin + use<>,
-    String,
+    Vec<u8>,
 ) {
     let response = key_raw_send(router, "GET", uri, key, None, &[]).await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "text/event-stream");
-    (response.into_body().into_data_stream(), String::new())
+    (response.into_body().into_data_stream(), Vec::new())
 }
 
 #[tokio::test]
@@ -731,7 +730,7 @@ async fn deletion_terminates_stream_through_fallback_poll() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
 
     let (status, deleted) = key_send(
         &router,

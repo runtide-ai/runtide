@@ -9,8 +9,8 @@ use ma_harness::model::{
     TextDeltaEvent, TextEndEvent, TextStartEvent,
 };
 use ma_harness::provider::{ModelProviderRoute, ModelRequest, ModelRouteResolver, ProviderFailure};
+use ma_runtime::isolation::IsolationGuard;
 use ma_server::dream_executor::{DreamExecutor, DreamExecutorSettings};
-use ma_server::isolation::IsolationGuard;
 use tokio::sync::Notify;
 
 use super::*;
@@ -216,6 +216,13 @@ pub(super) fn dream_executor_for_profile(
 }
 
 pub(super) fn successful_events(text: &str) -> Vec<Result<ModelStreamEvent, ProviderFailure>> {
+    events_with_finish(text, FinishReason::Stop)
+}
+
+pub(super) fn events_with_finish(
+    text: &str,
+    reason: FinishReason,
+) -> Vec<Result<ModelStreamEvent, ProviderFailure>> {
     vec![
         Ok(ModelStreamEvent::TextStart(TextStartEvent {
             id: "t1".to_owned(),
@@ -232,7 +239,7 @@ pub(super) fn successful_events(text: &str) -> Vec<Result<ModelStreamEvent, Prov
             native: None,
         })),
         Ok(ModelStreamEvent::Finish(FinishEvent {
-            finish: FinishDetails::new(FinishReason::Stop),
+            finish: FinishDetails::new(reason),
             usage: Some(ModelUsage {
                 input_tokens: Some(12),
                 output_tokens: Some(5),

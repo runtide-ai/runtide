@@ -38,11 +38,6 @@ async fn claim_start_credential_renewal_adoption_and_shutdown() {
     let credentials = h.api.credential_calls();
     assert_eq!(credentials.len(), 1);
     assert_eq!(credentials[0].0, "launch_abcdef123456");
-    assert!(credentials[0].1.rotate);
-    assert_eq!(
-        credentials[0].1.worker_id.as_deref(),
-        Some("ma-worker-launcher-abcdef123456")
-    );
     let starts = h.provider.starts();
     assert_eq!(starts.len(), 1);
     assert_eq!(starts[0].worker_id, "ma-worker-launcher-abcdef123456");

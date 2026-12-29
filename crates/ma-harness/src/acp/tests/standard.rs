@@ -25,7 +25,7 @@ fn standard_parser_handles_all_stop_reasons_and_invalid_payloads() {
     assert!(parse_initialize_response(&json!({})).is_err());
     assert!(parse_new_session_response(&json!({})).is_err());
     let empty_id = SessionId::new("");
-    assert!(build_prompt_request(RequestId::Number(1), &empty_id, Vec::new()).is_err());
+    assert!(build_prompt_request(RequestId::Number(1), &empty_id, &[]).is_err());
 
     for (raw, expected) in [
         ("end_turn", FinishReason::Stop),
@@ -209,10 +209,10 @@ fn mapper_handles_empty_chunks_usage_tool_calls_and_missing_finish() {
 #[test]
 fn render_acp_prompt_covers_fast_path_and_assistant_tool_error_formatting() {
     let mut fast = sample_input();
-    fast.agent_snapshot = json!({"tools": []});
-    fast.discovered_mcp.clear();
+    fast.agent_snapshot = Arc::new(json!({"tools": []}));
+    Arc::make_mut(&mut fast.discovered_mcp).clear();
     fast.memory_stores.clear();
-    fast.events = Arc::from(vec![stored_event(
+    fast.events = Arc::new(vec![stored_event(
         1,
         "evt_user",
         "user.message",
@@ -225,7 +225,7 @@ fn render_acp_prompt_covers_fast_path_and_assistant_tool_error_formatting() {
     assert_eq!(text.text, "hello");
 
     let mut rich = sample_input();
-    rich.events = Arc::from(vec![
+    rich.events = Arc::new(vec![
         stored_event(
             1,
             "u1",
@@ -401,7 +401,7 @@ async fn stdio_spawn_failure_is_classified_as_retryable() {
                 workspace_id: "ws_1".to_owned(),
                 session_id: "sesn_1".to_owned(),
                 model: Some("claude-sonnet-4-6".to_owned()),
-                replay_prompt: Vec::new(),
+                replay_prompt: Arc::new(Vec::new()),
                 incremental_prompt: None,
             },
             Duration::from_secs(1),
@@ -469,7 +469,17 @@ async fn model_event_stream_covers_sparse_end_and_step_usage_edges() {
         .await
         .expect("collected");
     assert_eq!(collected.usage, Some(usage));
-    assert!(collected.message.content.is_empty());
+    assert_eq!(collected.message.content.len(), 2);
+    assert!(matches!(
+        &collected.message.content[0],
+        crate::model::AssistantContentPart::Text(text) if text.text == "ignored"
+    ));
+    assert!(matches!(
+        &collected.message.content[1],
+        crate::model::AssistantContentPart::Reasoning(reasoning)
+            if reasoning.text == "ignored"
+                && reasoning.native == Some(json!({"k": "v"}))
+    ));
 }
 
 #[test]
@@ -736,7 +746,7 @@ fn set_model_request_targets_advertised_model_options_only() {
 #[test]
 fn render_acp_incremental_prompt_requires_trailing_user_messages() {
     let mut input = sample_input();
-    input.events = Arc::from(vec![
+    input.events = Arc::new(vec![
         stored_event(
             1,
             "u1",
@@ -763,7 +773,7 @@ fn render_acp_incremental_prompt_requires_trailing_user_messages() {
     };
     assert_eq!(text.text, "second");
 
-    input.events = Arc::from(vec![
+    input.events = Arc::new(vec![
         stored_event(
             1,
             "u1",
@@ -779,7 +789,7 @@ fn render_acp_incremental_prompt_requires_trailing_user_messages() {
     ]);
     assert!(render_acp_incremental_prompt(&input).is_none());
 
-    input.events = Arc::from(vec![stored_event(
+    input.events = Arc::new(vec![stored_event(
         2,
         "a1",
         "agent.message",

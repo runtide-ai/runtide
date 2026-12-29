@@ -40,6 +40,8 @@ pub const MAX_SESSION_METADATA_KEY: usize = 64;
 pub const MAX_SESSION_METADATA_VALUE: usize = 512;
 /// Maximum initial events on session creation.
 pub const MAX_INITIAL_EVENTS: usize = 50;
+/// Maximum events accepted in one send-events request.
+pub const MAX_SEND_EVENTS: usize = 1000;
 
 fn invalid(message: impl Into<String>) -> ApiError {
     ApiError::InvalidRequest(message.into())

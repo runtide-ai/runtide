@@ -3,6 +3,7 @@
 //! Active and versioned workspace DEK loading, creation, metadata queries, and
 //! cache accessors.
 
+use sqlx::{Postgres, Transaction};
 use zeroize::Zeroizing;
 
 use super::envelope::{
@@ -14,7 +15,61 @@ use super::types::{
 use crate::kms::Kms;
 use crate::{Store, StoreError, WorkspaceKeyMetadata};
 
+/// Maximum number of active-DEK refresh attempts when a write fences a stale version.
+pub(crate) const MAX_DEK_FENCE_RETRIES: usize = 3;
+
+/// Typed conflict returned when a sealed write targets a retired or missing DEK version.
+pub(crate) fn dek_version_unusable(dek_version: i32) -> StoreError {
+    StoreError::Conflict(format!(
+        "workspace DEK version {dek_version} was retired concurrently; retry the request"
+    ))
+}
+
 impl Store {
+    /// Locks the sealed DEK version row inside `tx` (`FOR KEY SHARE`) and verifies
+    /// it is still usable for new ciphertext.
+    ///
+    /// Retirement locks the same row with `FOR UPDATE`, so a sealing write and
+    /// retirement serialize: a write either blocks until retirement commits and
+    /// then observes `retired`, or commits first and is visible to retirement's
+    /// reference check. Returns `Ok(false)` when the version is retired or
+    /// missing and invalidates this process's cache so callers can refresh to the
+    /// current active DEK or return a typed conflict.
+    pub(crate) async fn fence_dek_version_tx(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        workspace_id: &str,
+        dek_version: i32,
+    ) -> Result<bool, StoreError> {
+        let status: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM workspace_data_key_versions \
+             WHERE workspace_id = $1 AND dek_version = $2 FOR KEY SHARE",
+        )
+        .bind(workspace_id)
+        .bind(dek_version)
+        .fetch_optional(&mut **tx)
+        .await?;
+        let usable = match status {
+            Some(status) => status != "retired",
+            None => {
+                let fallback: Option<String> = sqlx::query_scalar(
+                    "SELECT status FROM workspace_data_keys \
+                     WHERE workspace_id = $1 AND dek_version = $2 FOR SHARE",
+                )
+                .bind(workspace_id)
+                .bind(dek_version)
+                .fetch_optional(&mut **tx)
+                .await?;
+                matches!(fallback.as_deref(), Some(status) if status != "retired")
+            }
+        };
+        if !usable {
+            self.dek_cache.invalidate_active(workspace_id);
+            self.dek_cache.evict_version(workspace_id, dek_version);
+        }
+        Ok(usable)
+    }
+
     /// Evicts cached DEK entries for `workspace_id` from this process's cache.
     pub fn invalidate_dek_cache(&self, workspace_id: &str) {
         self.dek_cache.invalidate_workspace(workspace_id);

@@ -23,7 +23,7 @@ use super::support::db::{create_temp_database, database_url, drop_temp_database,
 async fn authorized_gate_commits_deny_audit_uses_db_clock_and_reports_archived_workspace() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_gate").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_gate");
         sqlx::query("INSERT INTO workspaces (id, name) VALUES ($1, $1)")
@@ -31,6 +31,22 @@ async fn authorized_gate_commits_deny_audit_uses_db_clock_and_reports_archived_w
             .execute(store.pool())
             .await
             .map_err(|error| format!("workspace: {error}"))?;
+        sqlx::query(
+            "INSERT INTO agents (id, workspace_id, name, latest_version) \
+             VALUES ('agent_x', $1, 'agent_x', 1)",
+        )
+        .bind(&workspace)
+        .execute(store.pool())
+        .await
+        .map_err(|error| format!("agent: {error}"))?;
+        sqlx::query(
+            "INSERT INTO environments (id, workspace_id, name, config) \
+             VALUES ('env_x', $1, 'env_x', '{\"type\":\"self_hosted\"}'::jsonb)",
+        )
+        .bind(&workspace)
+        .execute(store.pool())
+        .await
+        .map_err(|error| format!("environment: {error}"))?;
         seed_principal(&store, &workspace, "prin_alice").await?;
         seed_principal(&store, &workspace, "prin_peer").await?;
         let attribution = ResourceAttribution {
@@ -170,7 +186,7 @@ async fn authorized_gate_commits_deny_audit_uses_db_clock_and_reports_archived_w
             }
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("authorized gate denial audit, DB clock, and archived workspace error");

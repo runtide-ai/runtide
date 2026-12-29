@@ -88,8 +88,8 @@ pub struct RecordedUsage {
 }
 
 pub(crate) struct Inner {
-    events: Vec<StoredEvent>,
-    attempts: HashMap<String, AttemptState>,
+    events: Arc<Vec<StoredEvent>>,
+    attempts: Arc<HashMap<String, AttemptState>>,
     status: String,
 }
 
@@ -124,12 +124,13 @@ impl InMemoryHost {
     #[must_use]
     pub fn with_events(events: Vec<StoredEvent>, route: Arc<dyn ModelProviderRoute>) -> Self {
         let (preview_tx, _) = broadcast::channel(64);
+        let status = derived_status(&events);
         Self {
             route,
             inner: Mutex::new(Inner {
-                events,
-                attempts: HashMap::new(),
-                status: "idle".to_owned(),
+                events: Arc::new(events),
+                attempts: Arc::new(HashMap::new()),
+                status,
             }),
             preview_tx,
             cancel: CancelToken::new(),
@@ -157,16 +158,16 @@ impl InMemoryHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Returns a snapshot of the append-only event log.
+    /// Returns a shared snapshot of the append-only event log.
     #[must_use]
-    pub fn events(&self) -> Vec<StoredEvent> {
-        self.lock_inner().events.clone()
+    pub fn events(&self) -> Arc<Vec<StoredEvent>> {
+        Arc::clone(&self.lock_inner().events)
     }
 
-    /// Returns a snapshot of replayable model attempt states keyed by start event id.
+    /// Returns a shared snapshot of replayable model attempt states keyed by start event id.
     #[must_use]
-    pub fn attempts(&self) -> HashMap<String, AttemptState> {
-        self.lock_inner().attempts.clone()
+    pub fn attempts(&self) -> Arc<HashMap<String, AttemptState>> {
+        Arc::clone(&self.lock_inner().attempts)
     }
 
     /// Subscribes to best-effort preview frames.
@@ -192,23 +193,72 @@ impl InMemoryHost {
         push_draft(&mut self.lock_inner(), draft)
     }
 
+    /// Returns whether the session ended in a terminal failure.
+    #[must_use]
+    pub(crate) fn is_terminated(&self) -> bool {
+        self.lock_inner().status == "terminated"
+    }
+
+    /// Closes an already-open run with `session.status_idle`, leaving fresh hosts untouched.
+    pub(crate) fn close_open_run_if_needed(&self, timestamp: &str) {
+        let mut inner = self.lock_inner();
+        if matches!(inner.status.as_str(), "running" | "rescheduling") {
+            push_draft(
+                &mut inner,
+                events::status_idle(events::stop_reason("end_turn"), timestamp),
+            );
+        }
+    }
+
+    /// Closes a failed run: attempt end when started, `session.error`, and terminal status.
+    pub(crate) fn close_failed_run(
+        &self,
+        attempt: Option<&DriverAttemptRef>,
+        usage: Option<&ModelUsage>,
+        failure: &ProviderFailure,
+        exhausted: bool,
+        timestamp: &str,
+    ) {
+        if let Some(attempt) = attempt {
+            self.close_attempt(attempt, usage, timestamp);
+        }
+        let retry_status = if exhausted { "exhausted" } else { "terminal" };
+        let mut inner = self.lock_inner();
+        let error = events::session_error(
+            &failure.error_type,
+            &failure.message,
+            retry_status,
+            timestamp,
+        );
+        push_draft(&mut inner, error);
+        let status = if exhausted {
+            events::status_idle(events::stop_reason("retries_exhausted"), timestamp)
+        } else {
+            events::status_terminated(timestamp)
+        };
+        push_draft(&mut inner, status);
+    }
+
     /// Records a completed conversation attempt and its usage.
     pub(crate) fn complete_attempt(
         &self,
         attempt: &DriverAttemptRef,
         output: &crate::provider::ModelOutput,
     ) {
-        self.lock_inner().attempts.insert(
-            attempt.start_id.clone(),
-            AttemptState {
-                provider_id: attempt.provider_id.clone(),
-                wire_model: attempt.wire_model.clone(),
-                message: Some(output.provider_message.clone()),
-                manifest: Some(crate::manifest::AttemptManifest::from_value(
-                    &attempt.manifest,
-                )),
-            },
-        );
+        {
+            let mut inner = self.lock_inner();
+            Arc::make_mut(&mut inner.attempts).insert(
+                attempt.start_id.clone(),
+                AttemptState {
+                    provider_id: attempt.provider_id.clone(),
+                    wire_model: attempt.wire_model.clone(),
+                    message: Some(output.provider_message.clone()),
+                    manifest: Some(crate::manifest::AttemptManifest::from_value(
+                        &attempt.manifest,
+                    )),
+                },
+            );
+        }
         self.record_usage(
             attempt.attempt_id.clone(),
             attempt.provider_id.clone(),
@@ -261,6 +311,21 @@ impl InMemoryHost {
     }
 }
 
+fn derived_status(events: &[StoredEvent]) -> String {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match event.event_type.as_str() {
+            "session.status_running" => Some("running"),
+            "session.status_rescheduled" => Some("rescheduling"),
+            "session.status_idle" => Some("idle"),
+            "session.status_terminated" => Some("terminated"),
+            _ => None,
+        })
+        .unwrap_or("idle")
+        .to_owned()
+}
+
 fn push_draft(inner: &mut Inner, draft: EventDraft) -> StoredEvent {
     match draft.event_type.as_str() {
         "session.status_running" => inner.status = "running".to_owned(),
@@ -269,10 +334,8 @@ fn push_draft(inner: &mut Inner, draft: EventDraft) -> StoredEvent {
         "session.status_terminated" => inner.status = "terminated".to_owned(),
         _ => {}
     }
-    let seq = inner
-        .events
-        .last()
-        .map_or(1, |event| event.seq.saturating_add(1));
+    let events = Arc::make_mut(&mut inner.events);
+    let seq = events.last().map_or(1, |event| event.seq.saturating_add(1));
     let stored = StoredEvent {
         seq,
         id: draft.id,
@@ -280,7 +343,7 @@ fn push_draft(inner: &mut Inner, draft: EventDraft) -> StoredEvent {
         event_type: draft.event_type,
         data: draft.payload,
     };
-    inner.events.push(stored.clone());
+    events.push(stored.clone());
     stored
 }
 
@@ -344,7 +407,7 @@ impl HarnessHost for InMemoryHost {
                 push_draft(&mut inner, running);
             }
             push_draft(&mut inner, start_draft);
-            inner.attempts.insert(
+            Arc::make_mut(&mut inner.attempts).insert(
                 start_id.clone(),
                 AttemptState {
                     provider_id: start.provider_id.clone(),
@@ -384,7 +447,7 @@ impl HarnessHost for InMemoryHost {
         for draft in drafts {
             push_draft(&mut inner, draft);
         }
-        if let Some(attempt) = inner.attempts.get_mut(&retry.attempt.start_id) {
+        if let Some(attempt) = Arc::make_mut(&mut inner.attempts).get_mut(&retry.attempt.start_id) {
             attempt.message = None;
         }
         drop(inner);

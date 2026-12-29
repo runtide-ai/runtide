@@ -39,6 +39,16 @@ async fn idempotency_rows(store: &Store, workspace_id: &str, key: &str) -> Vec<(
         .collect()
 }
 
+async fn admin_principal_key(store: &Store, workspace_id: &str) -> String {
+    let principal_id: String =
+        sqlx::query_scalar("SELECT principal_id FROM api_keys WHERE workspace_id = $1 LIMIT 1")
+            .bind(workspace_id)
+            .fetch_one(store.pool())
+            .await
+            .expect("admin principal id");
+    format!("principal:{principal_id}")
+}
+
 async fn count(store: &Store, table: &str, workspace_id: &str) -> i64 {
     sqlx::query_scalar::<_, i64>(&format!(
         "SELECT count(*)::bigint FROM {table} WHERE workspace_id = $1"
@@ -143,12 +153,14 @@ async fn a_server_error_is_not_recorded_so_the_retry_executes_the_request() {
 #[tokio::test]
 async fn expired_in_progress_claim_is_replaced_by_the_next_request() {
     let (router, store, workspace_id, key) = setup_with_store().await;
+    let principal_key = admin_principal_key(&store, &workspace_id).await;
     sqlx::query(
         "INSERT INTO idempotency_keys \
-         (workspace_id, key, method, path, request_hash, status_code, response_body, expires_at) \
-         VALUES ($1, 'expired-in-progress', 'POST', $2, $3, 0, $4, now() - interval '1 second')",
+         (workspace_id, principal_key, key, method, path, request_hash, status_code, response_body, expires_at) \
+         VALUES ($1, $2, 'expired-in-progress', 'POST', $3, $4, 0, $5, now() - interval '1 second')",
     )
     .bind(&workspace_id)
+    .bind(&principal_key)
     .bind(STORE_CLAIM_PATH)
     .bind(b"stale-request-hash".as_slice())
     .bind(json!("stale-claim-token"))
@@ -176,12 +188,14 @@ async fn expired_in_progress_claim_is_replaced_by_the_next_request() {
 #[tokio::test]
 async fn live_in_progress_claim_rejects_a_different_payload() {
     let (router, store, workspace_id, key) = setup_with_store().await;
+    let principal_key = admin_principal_key(&store, &workspace_id).await;
     sqlx::query(
         "INSERT INTO idempotency_keys \
-         (workspace_id, key, method, path, request_hash, status_code, response_body, expires_at) \
-         VALUES ($1, 'live-in-progress', 'POST', $2, $3, 0, $4, now() + interval '60 seconds')",
+         (workspace_id, principal_key, key, method, path, request_hash, status_code, response_body, expires_at) \
+         VALUES ($1, $2, 'live-in-progress', 'POST', $3, $4, 0, $5, now() + interval '60 seconds')",
     )
     .bind(&workspace_id)
+    .bind(&principal_key)
     .bind(STORE_CLAIM_PATH)
     .bind(b"in-flight-request-hash".as_slice())
     .bind(json!("live-claim-token"))
@@ -339,4 +353,115 @@ async fn idempotency_keys_are_scoped_to_their_workspace() {
     assert_eq!(status, StatusCode::OK, "{second}");
     assert_ne!(second["id"], created_ids[0], "{second}");
     assert_eq!(count(&store_a, "memory_stores", &workspace_a).await, 2);
+}
+
+#[tokio::test]
+async fn idempotency_keys_are_scoped_to_their_principal() {
+    let (router, store, workspace_id, admin_key) = setup_with_store().await;
+    let (status, issued) = common::send(
+        &router,
+        "POST",
+        "/v1/runtide/admin/api_keys",
+        Auth::ApiKey(&admin_key),
+        Some(json!({"scopes": ["workspace_read", "workspace_write"]})),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{issued}");
+    let other_key = issued["key"].as_str().expect("issued key").to_owned();
+    let body = json!({"name": "principal-scoped-store"});
+
+    // Same key and byte-identical body from another principal must execute,
+    // not replay the first principal's response.
+    let (status, first) = common::send(
+        &router,
+        "POST",
+        CREATE_STORE_BODY,
+        Auth::ApiKey(&admin_key),
+        Some(body.clone()),
+        &[("idempotency-key", "same-key-across-principals")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, second) = common::send(
+        &router,
+        "POST",
+        CREATE_STORE_BODY,
+        Auth::ApiKey(&other_key),
+        Some(body.clone()),
+        &[("idempotency-key", "same-key-across-principals")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_ne!(
+        first["id"], second["id"],
+        "another principal must not replay the first response"
+    );
+    assert_eq!(
+        count(&store, "memory_stores", &workspace_id).await,
+        2,
+        "each principal creates its own resource"
+    );
+
+    // Same key with a different body from another principal must execute, not
+    // fail with a reuse conflict against the first principal's record.
+    let (status, third) = common::send(
+        &router,
+        "POST",
+        CREATE_STORE_BODY,
+        Auth::ApiKey(&admin_key),
+        Some(json!({"name": "first-principal"})),
+        &[("idempotency-key", "different-body-across-principals")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{third}");
+    let (status, fourth) = common::send(
+        &router,
+        "POST",
+        CREATE_STORE_BODY,
+        Auth::ApiKey(&other_key),
+        Some(json!({"name": "second-principal"})),
+        &[("idempotency-key", "different-body-across-principals")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fourth}");
+    assert_ne!(third["id"], fourth["id"]);
+    assert_eq!(count(&store, "memory_stores", &workspace_id).await, 4);
+
+    // Each principal still replays its own record.
+    for (key, expected) in [(&admin_key, &first), (&other_key, &second)] {
+        let (status, replay) = common::send(
+            &router,
+            "POST",
+            CREATE_STORE_BODY,
+            Auth::ApiKey(key),
+            Some(body.clone()),
+            &[("idempotency-key", "same-key-across-principals")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(
+            replay["id"], expected["id"],
+            "same principal retry must replay its own response"
+        );
+    }
+    assert_eq!(
+        count(&store, "memory_stores", &workspace_id).await,
+        4,
+        "replays must not execute again"
+    );
+    assert_eq!(
+        idempotency_rows(&store, &workspace_id, "same-key-across-principals")
+            .await
+            .len(),
+        2,
+        "one record per principal"
+    );
+    assert_eq!(
+        idempotency_rows(&store, &workspace_id, "different-body-across-principals")
+            .await
+            .len(),
+        2,
+        "one record per principal"
+    );
 }

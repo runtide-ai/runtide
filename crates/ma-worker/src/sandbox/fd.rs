@@ -8,7 +8,7 @@
 //! with a symlink cannot redirect a read, write, edit, search, or removal outside the sandbox.
 
 use std::fs::{File, Metadata, Permissions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
@@ -18,6 +18,8 @@ use nix::errno::Errno;
 use nix::fcntl::{AtFlags, OFlag, openat};
 use nix::sys::stat::{Mode, SFlag, fstatat, mkdirat};
 use nix::unistd::{UnlinkatFlags, unlinkat};
+
+pub(super) mod write_helpers;
 
 /// Failure while resolving or operating on a sandbox-relative path.
 #[derive(Debug)]
@@ -349,6 +351,8 @@ impl SecureRoot {
     }
 
     /// Writes bytes to `parts`, creating parent directories without following symlinks.
+    ///
+    /// Existing files are replaced atomically by renaming a synced temporary file over them.
     pub(super) fn write_file(
         &self,
         parts: &[String],
@@ -360,34 +364,7 @@ impl SecureRoot {
             .split_last()
             .ok_or_else(|| FsError::invalid("path is required"))?;
         let parent = self.open_parent(parent_parts, display, true, read_only, true)?;
-        let fd = openat(
-            parent.as_fd(),
-            name.as_str(),
-            OFlag::O_WRONLY
-                | OFlag::O_CREAT
-                | OFlag::O_NOFOLLOW
-                | OFlag::O_NONBLOCK
-                | OFlag::O_CLOEXEC,
-            Mode::S_IRUSR | Mode::S_IWUSR,
-        )
-        .map_err(|errno| map_file_error(display, errno))?;
-        let mut file = File::from(fd);
-        let metadata = file
-            .metadata()
-            .map_err(|error| FsError::io(display, error))?;
-        if !metadata.is_file() {
-            return Err(FsError::invalid(format!(
-                "path is not a regular file: {display}"
-            )));
-        }
-        file.set_permissions(Permissions::from_mode(0o600))
-            .map_err(|error| FsError::io(display, error))?;
-        file.set_len(0)
-            .map_err(|error| FsError::io(display, error))?;
-        file.write_all(bytes)
-            .map_err(|error| FsError::io(display, error))?;
-        file.flush().map_err(|error| FsError::io(display, error))?;
-        Ok(())
+        write_helpers::write_atomic(parent.as_fd(), name.as_str(), bytes, true, display)
     }
 
     /// Opens an existing regular file for read/write without following symlinks.
@@ -420,23 +397,19 @@ impl SecureRoot {
         Ok(file)
     }
 
-    /// Replaces the contents of an already opened regular file through the same descriptor.
+    /// Atomically replaces the contents of an existing regular file without following symlinks.
     pub(super) fn replace_contents(
         &self,
-        mut file: File,
-        bytes: &[u8],
+        parts: &[String],
         display: &str,
+        bytes: &[u8],
+        read_only: &[DirIdentity],
     ) -> Result<(), FsError> {
-        file.seek(SeekFrom::Start(0))
-            .map_err(|error| FsError::io(display, error))?;
-        file.set_len(0)
-            .map_err(|error| FsError::io(display, error))?;
-        file.write_all(bytes)
-            .map_err(|error| FsError::io(display, error))?;
-        file.flush().map_err(|error| FsError::io(display, error))?;
-        file.set_permissions(Permissions::from_mode(0o600))
-            .map_err(|error| FsError::io(display, error))?;
-        Ok(())
+        let (name, parent_parts) = parts
+            .split_last()
+            .ok_or_else(|| FsError::invalid("path is required"))?;
+        let parent = self.open_parent(parent_parts, display, false, read_only, true)?;
+        write_helpers::write_atomic(parent.as_fd(), name.as_str(), bytes, false, display)
     }
 
     /// Verifies that `parts` does not already exist, creating parent directories as needed.

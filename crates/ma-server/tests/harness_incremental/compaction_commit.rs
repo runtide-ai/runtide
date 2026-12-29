@@ -84,7 +84,7 @@ impl HarnessDriver for CompactingDriver {
             .begin_attempt(DriverAttemptStart {
                 provider_id: "compact-provider".to_owned(),
                 wire_model: "compact-v1".to_owned(),
-                system_prompt: String::new(),
+                system_prompt: Arc::from(""),
                 message_count: input.events.len(),
                 tool_count: 0,
                 tools_sha256: ma_harness::manifest::tools_sha256(&[]),

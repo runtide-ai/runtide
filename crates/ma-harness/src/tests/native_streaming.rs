@@ -28,6 +28,8 @@ use crate::provider::{ModelProviderRoute, ModelRequest, ProviderFailure, ToolCal
 use crate::{EventDraft, stored_event};
 use tokio::sync::broadcast::Receiver;
 
+mod end_only;
+
 const THREAD: &str = "thread_1";
 
 fn draft_event(seq: i64, draft: EventDraft) -> StoredEvent {

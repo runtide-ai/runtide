@@ -17,8 +17,11 @@ This file is for coding agents and contributors. `CLAUDE.md` is a symlink to `AG
 | `crates/ma-domain/`       | Pure domain state machines (session status, work state, identity types). No I/O.                  |
 | `crates/ma-harness/`      | Provider-neutral model and stream types, event/context projection, retry, policy, MCP client.     |
 | `crates/ma-provider/`     | Model provider adapter and routing; the only crate that depends on `opencode-ai`.                  |
-| `crates/ma-store/`        | Postgres pool, RLS scoping, migrations under `migrations/`, and persistence modules.              |
-| `crates/ma-server/`       | axum HTTP server: config, routing, middleware, probes, harness runtime, error mapping.             |
+| `crates/ma-store/`| Postgres pool, RLS scoping, migrations under `migrations/`, and persistence modules. |
+| `crates/ma-runtime/`| Runtime primitives without `axum`: config, harness, isolation, metrics, fan-out, maintenance operations. |
+| `crates/ma-http/`| Axum router, resource handlers, and request-pipeline middleware. |
+| `crates/ma-admin/`| Administrative CLI commands, config-check/doctor entry points, and startup parsing. |
+| `crates/ma-server/`| Composition root and server binary (`main`, `serve`, assembly). |
 | `crates/ma-worker/`       | Reference environment worker: polling, SSE, resource hydration, and sandbox providers.             |
 | `crates/ma-worker-launcher/` | Environment worker auto-launch reconciler: profiles, providers, work root, reaper, probes.      |
 | `docs/`                   | Reference docs describing current behavior.                                                        |
@@ -28,8 +31,11 @@ This file is for coding agents and contributors. `CLAUDE.md` is a symlink to `AG
 
 Dependency direction: `ma-tls`, `ma-api`, `ma-domain`, and `ma-probe` are leaves; `ma-harness`
 depends on `ma-api`, `ma-domain`, `ma-tls`, and `rmcp`; `ma-provider` depends on `ma-harness`;
-`ma-store` depends on `ma-domain` and `ma-tls`; `ma-server` depends on `ma-api`, `ma-domain`,
-`ma-tls`, `ma-store`, `ma-harness`, and `ma-provider`; `ma-worker` depends on `ma-api`,
+`ma-store` depends on `ma-domain` and `ma-tls`; `ma-runtime` depends on `ma-api`, `ma-domain`,
+`ma-store`, `ma-harness`, `ma-provider`, and `ma-tls` (no production `axum`); `ma-http` depends on
+`ma-runtime`, `ma-api`, `ma-domain`, `ma-store`, `ma-harness`, and `ma-provider`; `ma-admin` depends
+on `ma-runtime`, `ma-api`, `ma-domain`, `ma-store`, and `ma-tls`; `ma-server` composes
+`ma-runtime`, `ma-http`, and `ma-admin`; `ma-worker` depends on `ma-api`,
 `ma-domain`, `ma-tls`, and `ma-probe` plus transport/OS crates; `ma-worker-launcher` depends on
 `ma-api`, `ma-domain`, `ma-tls`, and `ma-probe` plus transport/OS crates and does not depend on
 `ma-server`, `ma-store`, `ma-worker`, or provider crates. Never add a dependency that points back
@@ -94,10 +100,11 @@ make run-server   # run ma-server (requires MA_DATABASE_URL)
 
 8. **Validate before review.** Run `make check`; run `make deny` when dependencies change; run
    `make coverage` when adding executable code paths. CI (`.github/workflows/ci.yml`) is the merge
-   gate: `repo-checks`, `build-server`, `sdk-compat-typescript`, `sdk-compat-clients`,
-   `sdk-compat-tier2`, `official-worker-compat`, `s3-integration`,
-   `container-sandbox-docker-api`, `docker-build`, `fmt`, `clippy`, `test`, `docs`, `deny`,
-   `coverage`, `secrets`, and tag-only `release-check` before `release-gate`.
+   gate: PR fast tier runs `repo-checks`, `build-server`, `fmt`, `clippy`, `docs`, `deny`,
+   `secrets`, and no-database `test-unit`; nightly/main/tag full tier runs
+   `sdk-compat-typescript`, `sdk-compat-clients`, `sdk-compat-tier2`, `official-worker-compat`,
+   `s3-integration`, `container-sandbox-docker-api`, `docker-build`, Postgres `test`, and
+   `coverage`; tag-only `release-check` runs before `release-gate`.
 
 9. **Commits are imperative and scope-prefixed.** Subjects take the form
    `<scope>: <description>`, where `<scope>` is a workspace crate (`ma-server: add readiness

@@ -15,6 +15,12 @@ use super::types::ActiveDek;
 /// Default TTL in seconds for the in-process zeroizing DEK cache.
 pub const DEFAULT_DEK_CACHE_TTL_SECONDS: u64 = 120;
 
+/// Maximum allowed TTL in seconds for the in-process zeroizing DEK cache (24 hours).
+pub const MAX_DEK_CACHE_TTL_SECONDS: u64 = 86_400;
+
+/// Multiplier applied to the DEK cache TTL before a demoted version may be retired.
+pub(crate) const DEK_RETIRE_CACHE_DRAIN_FACTOR: u64 = 2;
+
 /// Default maximum number of cached `(scope, workspace_id, dek_version)` entries.
 pub const DEFAULT_DEK_CACHE_MAX_ENTRIES: usize = 4096;
 
@@ -69,14 +75,24 @@ impl fmt::Debug for DekCache {
 impl DekCache {
     pub(crate) fn new(ttl: Duration, max_entries: usize) -> Self {
         Self {
-            ttl,
+            ttl: ttl.min(Duration::from_secs(MAX_DEK_CACHE_TTL_SECONDS)),
             max_entries: max_entries.max(1),
             state: Mutex::new(DekCacheState::default()),
         }
     }
 
+    pub(crate) fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
     fn enabled(&self) -> bool {
         !self.ttl.is_zero()
+    }
+
+    fn expires_at(now: Instant, ttl: Duration) -> Instant {
+        now.checked_add(ttl)
+            .or_else(|| now.checked_add(Duration::from_secs(MAX_DEK_CACHE_TTL_SECONDS)))
+            .unwrap_or(now)
     }
 
     pub(crate) fn get_version(
@@ -157,7 +173,7 @@ impl DekCache {
             return;
         }
         let now = Instant::now();
-        let expires_at = now + self.ttl;
+        let expires_at = Self::expires_at(now, self.ttl);
         let cache_key = VersionCacheKey {
             kms_scope: kms_scope.to_owned(),
             workspace_id: workspace_id.to_owned(),
@@ -200,7 +216,7 @@ impl DekCache {
             return;
         }
         let now = Instant::now();
-        let expires_at = now + self.ttl;
+        let expires_at = Self::expires_at(now, self.ttl);
         let active_key = ActiveCacheKey {
             kms_scope: kms_scope.to_owned(),
             workspace_id: workspace_id.to_owned(),

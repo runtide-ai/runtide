@@ -17,6 +17,7 @@ use super::event;
 use crate::StoredEvent;
 use crate::compaction::{is_complete_turn_boundary, latest_safe_boundary, serialize_transcript};
 use crate::context::CompactionCheckpoint;
+use crate::model::Message;
 use crate::outcome::outcome_feedback_text;
 use crate::stored_event;
 
@@ -587,4 +588,165 @@ fn delegation_prompt_is_projected_before_compaction_too() {
         projected[0].contains("Investigate the flaky test"),
         "{projected:?}"
     );
+}
+
+#[test]
+fn mid_span_input_events_project_after_tool_results_in_order() {
+    let events = vec![
+        user_event(1, "u1", "hello"),
+        event(
+            2,
+            "s1",
+            "span.model_request_start",
+            json!({"type": "span.model_request_start"}),
+        ),
+        event(
+            3,
+            "u_mid",
+            "user.message",
+            json!({"type": "user.message", "content": [{"type": "text", "text": "steer mid-request"}]}),
+        ),
+        event(
+            4,
+            "sys_mid",
+            "system.message",
+            json!({"type": "system.message", "content": [{"type": "text", "text": "system note"}]}),
+        ),
+        outcome_event(
+            5,
+            "o_mid",
+            "outc_mid",
+            "Mid-window outcome",
+            json!({"type": "text", "content": "rubric"}),
+        ),
+        event(
+            6,
+            "recv_child",
+            "agent.thread_message_received",
+            json!({
+                "type": "agent.thread_message_received",
+                "from_session_thread_id": "thr_child",
+                "from_agent_name": "Researcher",
+                "content": [{"type": "text", "text": "child result"}],
+            }),
+        ),
+        event(
+            7,
+            "m1",
+            "agent.message",
+            json!({"type": "agent.message", "content": [{"type": "text", "text": "calling"}]}),
+        ),
+        event(
+            8,
+            "t1",
+            "agent.tool_use",
+            json!({"type": "agent.tool_use", "name": "bash", "input": {"command": "echo hi"}}),
+        ),
+        event(
+            9,
+            "e1",
+            "span.model_request_end",
+            json!({"type": "span.model_request_end", "model_request_start_id": "s1", "is_error": false}),
+        ),
+        event(
+            10,
+            "r1",
+            "agent.tool_result",
+            json!({"type": "agent.tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "ok"}], "is_error": false}),
+        ),
+    ];
+    let context = derive_model_context(
+        &events,
+        &snapshot(),
+        "thread_1",
+        &HashMap::new(),
+        "mock",
+        "model",
+    )
+    .expect("context");
+    let texts = rendered(&context.messages);
+    assert_eq!(context.messages.len(), 6, "{texts:?}");
+    assert!(matches!(context.messages[0], Message::User(_)));
+    assert_eq!(texts[0], "hello");
+    let Message::Assistant(assistant) = &context.messages[1] else {
+        panic!("expected assistant, got {texts:?}");
+    };
+    assert_eq!(assistant.content.len(), 2);
+    assert!(matches!(
+        &assistant.content[1],
+        crate::model::AssistantContentPart::ToolCall(call) if call.id == "t1"
+    ));
+    let Message::Tool(tool) = &context.messages[2] else {
+        panic!("expected tool result, got {texts:?}");
+    };
+    assert_eq!(tool.content[0].id, "t1");
+    assert!(matches!(context.messages[3], Message::User(_)));
+    assert_eq!(texts[3], "steer mid-request");
+    assert!(matches!(context.messages[4], Message::System(_)));
+    assert_eq!(texts[4], "system note");
+    assert!(matches!(context.messages[5], Message::User(_)));
+    assert!(
+        texts[5].contains("<outcome id=\"outc_mid\">") && texts[5].contains("Mid-window outcome"),
+        "{texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("child result")),
+        "{texts:?}"
+    );
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.contains("steer mid-request"))
+            .count(),
+        1,
+        "{texts:?}"
+    );
+}
+
+#[test]
+fn delegated_prompt_appended_mid_span_is_projected_in_child_thread() {
+    let events = vec![
+        child_event(
+            1,
+            "s1",
+            "span.model_request_start",
+            json!({"type": "span.model_request_start"}),
+        ),
+        child_event(
+            2,
+            "delegated",
+            "agent.thread_message_received",
+            json!({
+                "type": "agent.thread_message_received",
+                "from_session_thread_id": "thr_primary",
+                "content": [{"type": "text", "text": "Investigate mid-request"}],
+            }),
+        ),
+        child_event(
+            3,
+            "a1",
+            "agent.message",
+            json!({"type": "agent.message", "content": [{"type": "text", "text": "working"}]}),
+        ),
+        child_event(
+            4,
+            "e1",
+            "span.model_request_end",
+            json!({"type": "span.model_request_end", "model_request_start_id": "s1", "is_error": false}),
+        ),
+    ];
+    let context = derive_model_context(
+        &events,
+        &snapshot(),
+        "thr_child",
+        &HashMap::new(),
+        "mock",
+        "model",
+    )
+    .expect("child context");
+    let texts = rendered(&context.messages);
+    assert_eq!(context.messages.len(), 2, "{texts:?}");
+    assert_eq!(texts[0], "working");
+    assert!(matches!(context.messages[1], Message::User(_)));
+    assert_eq!(texts[1], "Investigate mid-request");
 }

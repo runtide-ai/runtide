@@ -12,8 +12,8 @@ use common::{Auth, TestContext, create_human_member};
 use ma_api::ids::{IdPrefix, new_id};
 use ma_domain::authorization::IsolationProfile;
 use ma_domain::identity::Role;
+use ma_runtime::isolation::IsolationGuard;
 use ma_server::build_router;
-use ma_server::isolation::IsolationGuard;
 use ma_store::authority::ActorAuthority;
 
 async fn deployment_attribution(

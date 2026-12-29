@@ -153,10 +153,35 @@ if [ ! -s "$tmp_file" ]; then
   echo "pg_dump produced an empty archive" >&2
   exit 1
 fi
-mv "$tmp_file" "$output"
+backup_fsync_file "$tmp_file" || exit 1
+publish_status=0
+backup_publish_file_no_replace "$tmp_file" "$output" || publish_status=$?
+if [ "$publish_status" -eq 10 ]; then
+  echo "refusing to overwrite existing backup: $output" >&2
+  exit 1
+fi
+if [ "$publish_status" -ne 0 ]; then
+  echo "failed to publish backup: $output" >&2
+  exit 1
+fi
+rm -f "$tmp_file"
+tmp_file=""
 hash="$(sha256_file "$output")"
 printf '%s  %s\n' "$hash" "$(basename "$output")" >"$tmp_checksum"
-mv "$tmp_checksum" "${output}.sha256"
+backup_fsync_file "$tmp_checksum" || { rm -f "$output"; exit 1; }
+publish_status=0
+backup_publish_file_no_replace "$tmp_checksum" "${output}.sha256" || publish_status=$?
+if [ "$publish_status" -ne 0 ]; then
+  rm -f "$output"
+  if [ "$publish_status" -eq 10 ]; then
+    echo "refusing to overwrite existing backup checksum: ${output}.sha256" >&2
+  else
+    echo "failed to publish backup checksum: ${output}.sha256" >&2
+  fi
+  exit 1
+fi
+rm -f "$tmp_checksum"
+tmp_checksum=""
 actual="$(sha256_file "$output")"
 if [ "$actual" != "$hash" ]; then
   echo "checksum verification failed for $output" >&2

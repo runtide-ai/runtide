@@ -132,7 +132,7 @@ async fn open_pool_session(
         let prompt = request
             .incremental_prompt
             .clone()
-            .unwrap_or_else(|| request.replay_prompt.clone());
+            .unwrap_or_else(|| Arc::clone(&request.replay_prompt));
         let spec = PromptSpec {
             acp_session_id,
             key,

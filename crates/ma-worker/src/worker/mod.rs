@@ -13,16 +13,17 @@ mod sse;
 #[cfg(test)]
 mod tests;
 mod tools;
+mod work_sweep;
 
 mod attachment;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::sync::watch;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::client::WorkerError;
 use crate::config::{ConfigError, DeploymentProfile, SandboxProvider, WorkerConfig};
@@ -164,6 +165,12 @@ impl Worker {
         if *shutdown.borrow() {
             return Ok(());
         }
+        let process_start = SystemTime::now();
+        if let Err(error) =
+            work_sweep::sweep_orphaned_workdirs(&self.config, process_start, &[], true).await
+        {
+            warn!(error = %error, work_root = %self.config.work_root.display(), "startup orphan workdir sweep failed");
+        }
         if let Err(error) = self
             .sandbox_factory
             .reconcile_startup(&self.config.worker_id)
@@ -185,6 +192,8 @@ impl Worker {
             Arc::clone(&self.sandbox_factory),
             shutdown.clone(),
             manager.clone(),
+            self.config.clone(),
+            process_start,
         );
         let result = self.run_poll_loop(&client, manager.clone(), shutdown).await;
         manager.shutdown(SHUTDOWN_ATTACHMENT_DRAIN_TIMEOUT).await;
@@ -241,8 +250,17 @@ fn spawn_idle_reaper(
     factory: Arc<dyn SandboxFactory>,
     shutdown: watch::Receiver<bool>,
     manager: AttachmentManager,
+    config: WorkerConfig,
+    process_start: SystemTime,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let interval = factory.idle_reap_interval()?;
+    let provider_interval = factory.idle_reap_interval();
+    let sweep_enabled = !config.keep_workdirs;
+    let interval = match (provider_interval, sweep_enabled) {
+        (Some(interval), _) => interval,
+        (None, true) => work_sweep::sweep_interval(&config),
+        (None, false) => return None,
+    };
+    let provider_reaps = provider_interval.is_some();
     Some(tokio::spawn(async move {
         let mut stop_wait = shutdown.clone();
         loop {
@@ -254,13 +272,37 @@ fn spawn_idle_reaper(
             if *shutdown.borrow() {
                 break;
             }
-            match factory.reap_idle().await {
-                Ok(reports) => {
-                    if !reports.is_empty() {
-                        manager.handle_reaper_reports(reports).await;
+            if provider_reaps {
+                match factory.reap_idle().await {
+                    Ok(reports) => {
+                        if !reports.is_empty() {
+                            manager.handle_reaper_reports(reports).await;
+                        }
                     }
+                    Err(error) => warn!(error = %error, "idle sandbox reclamation failed"),
                 }
-                Err(error) => warn!(error = %error, "idle sandbox reclamation failed"),
+            }
+            if sweep_enabled {
+                let live_prefixes: Vec<String> = manager
+                    .snapshot()
+                    .entries
+                    .iter()
+                    .map(|entry| work_sweep::work_dir_prefix(&entry.work_id))
+                    .collect();
+                match work_sweep::sweep_orphaned_workdirs(
+                    &config,
+                    process_start,
+                    &live_prefixes,
+                    false,
+                )
+                .await
+                {
+                    Ok(removed) if removed > 0 => {
+                        debug!(removed, "reclaimed orphaned work directories");
+                    }
+                    Ok(_) => {}
+                    Err(error) => warn!(error = %error, "periodic orphan workdir sweep failed"),
+                }
             }
         }
     }))

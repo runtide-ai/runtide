@@ -8,8 +8,8 @@ use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 use super::{
-    RESOURCE_COLUMNS, SessionResourceInput, SessionResourceRow, StoreError, mount_paths_overlap,
-    normalize_mount_path, repo_name, slugify, validate_mount_path,
+    RESOURCE_COLUMNS, SessionResourceInput, SessionResourceRow, StoreError, canonical_mount_key,
+    mount_paths_overlap, normalize_mount_path, repo_name, slugify, validate_mount_path,
 };
 use crate::dek::ActiveDek;
 use crate::kms::{Kms, field_aad, open, seal};
@@ -170,11 +170,12 @@ impl Store {
                 .fetch_all(&mut **tx)
                 .await?;
         let normalized_base = normalize_mount_path(base);
+        let base_key = canonical_mount_key(base);
         let base_parent_overlaps = existing.iter().any(|path| {
-            let normalized = normalize_mount_path(path);
-            normalized == "/"
-                || normalized_base
-                    .strip_prefix(&normalized)
+            let key = canonical_mount_key(path);
+            key.is_empty()
+                || base_key
+                    .strip_prefix(&key)
                     .is_some_and(|rest| rest.starts_with('/'))
         });
         if base_parent_overlaps {
@@ -217,35 +218,15 @@ impl Store {
                 ));
             }
         }
-        let normalized = normalize_mount_path(&resolved.mount_path);
-        let prefix = if normalized == "/" {
-            "/".to_owned()
-        } else {
-            format!("{normalized}/")
-        };
-        let overlapping: Option<String> = sqlx::query_scalar(
-            "WITH existing AS ( \
-                 SELECT id, \
-                        CASE WHEN rtrim(mount_path, '/') = '' THEN '/' \
-                             ELSE rtrim(mount_path, '/') END AS normalized_mount \
-                 FROM session_resources \
-                 WHERE session_id = $1 \
-             ) \
-             SELECT id FROM existing \
-             WHERE normalized_mount = $2 \
-                OR $2 = '/' \
-                OR normalized_mount = '/' \
-                OR starts_with(normalized_mount, $3) \
-                OR starts_with($2, CASE WHEN normalized_mount = '/' THEN '/' \
-                                        ELSE normalized_mount || '/' END) \
-             LIMIT 1",
-        )
-        .bind(session_id)
-        .bind(&normalized)
-        .bind(&prefix)
-        .fetch_optional(&mut **tx)
-        .await?;
-        if overlapping.is_some() {
+        let existing_mounts: Vec<String> =
+            sqlx::query_scalar("SELECT mount_path FROM session_resources WHERE session_id = $1")
+                .bind(session_id)
+                .fetch_all(&mut **tx)
+                .await?;
+        if existing_mounts
+            .iter()
+            .any(|path| mount_paths_overlap(path, &resolved.mount_path))
+        {
             return Err(StoreError::Conflict(
                 "resource mount path overlaps an existing session resource".to_owned(),
             ));

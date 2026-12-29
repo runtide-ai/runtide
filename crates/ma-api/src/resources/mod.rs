@@ -62,7 +62,10 @@ pub use multiagent::{
     MAX_AGENT_ID_CHARS, MAX_PREDEFINED_AGENTS, MULTIAGENT_TYPE_20261001,
     validate_multiagent_create, validate_multiagent_update,
 };
-pub use skills::sanitize_skill_directory;
+pub use skills::{
+    MAX_SKILL_BUNDLE_ENTRIES, MAX_SKILL_DISPLAY_TITLE_CHARS, MAX_SKILL_ENTRY_BYTES,
+    MAX_SKILL_UNCOMPRESSED_BYTES, SkillBundleError, validate_skill_bundle,
+};
 pub use tunnels::{
     CreateTunnelCertificateRequest, CreateTunnelRequest, MAX_TUNNEL_CERTIFICATE_BYTES,
     MAX_TUNNEL_CERTIFICATES, MAX_TUNNEL_DISPLAY_NAME_CHARS, MAX_TUNNEL_ROTATE_REASON_CHARS,

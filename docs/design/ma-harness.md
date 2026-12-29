@@ -272,6 +272,9 @@ public events.
 
 Contract rules:
 
+- Text and reasoning blocks may carry their only content on the terminal `TextEnd`/`ReasoningEnd`
+  event; the native accumulator creates the block from it, previews the final content, and keeps
+  provider-native metadata in attempt replay state.
 - A model call is terminal only on `ModelStreamEvent::Finish` or a terminal `ProviderFailure`; the
   adapter never drops a stream without a terminal outcome. `ModelEventStream::collect_response` and
   the native driver report a stream that ends without a finish event as a retryable
@@ -386,7 +389,8 @@ trait HarnessDriver: Send + Sync {
 keys, Vault secrets, or HTTP contexts):
 
 - resolve a `ModelProviderRoute` from a configured model and report optional context-window
-  overrides;
+  overrides; the harness uses an override first, then the route's model `limits.context`, then
+  its model-family table;
 - check for a pending interrupt, renew the current harness run lease, and report the lease-renewal
   interval;
 - resolve workspace-scoped media files and emit best-effort SSE preview frames;
@@ -772,15 +776,22 @@ Rules:
   post-`allow` catalog re-derivation is therefore a defensive consistency check rather than a live
   reaction to external snapshot updates; if the snapshot does differ, the confirmed call fails
   closed with an error tool result and never reaches the executor.
-- Before the first driver step, the embedded local runner settles persisted tool calls without a
-  canonical result: `AgentRunner::run`/`resume` append an `is_error: true` outcome-unknown result in
+- Before the first driver step, the embedded local runner closes any persisted
+  `span.model_request_start` without a matching `span.model_request_end` with an `is_error: true`
+  end event and zero usage, so a snapshot taken mid-request cannot merge later events into that
+  dangling span. It settles persisted tool calls without a canonical result:
+  `AgentRunner::run`/`resume` append an `is_error: true` outcome-unknown result in
   the matching family (`agent.tool_result`, `user.custom_tool_result`, or `agent.mcp_tool_result`)
   for each `agent.tool_use`, `agent.custom_tool_use`, or `agent.mcp_tool_use` event that lacks one.
   Because the local runner has no persisted tool-start marker, this uses conservative outcome-unknown
   wording: the call may have committed and requires explicit authorization before another attempt.
   Orphaned tools are never re-executed automatically, settlement is idempotent, fully paired logs
   are unchanged, and `HarnessError::MissingToolResult` remains the fail-closed sentinel for any call
-  still missing a result after settlement.
+  still missing a result after settlement. A non-exhausted terminal model failure appends
+  `session.error` with `retry_status: terminal` and transitions to `session.status_terminated`, after
+  which `run`/`resume` fail with `RunnerError::SessionTerminated`; an exhausted retry budget appends
+  `session.error` with `retry_status: exhausted` and settles idle `retries_exhausted`. An interrupt
+  observed before the next attempt closes any open run with `session.status_idle` (`end_turn`).
 - Custom tools emit `agent.custom_tool_use` and wait for `user.custom_tool_result`; the harness
   materializes the canonical `agent.tool_result` event.
 - Built-in `web_fetch` and `web_search` calls use family `web` in `harness_tool_calls`, are
@@ -896,8 +907,8 @@ Rules:
   the revision model turn.
 - The judge uses the primary thread's agent snapshot model through the existing resolver, a
   claims-are-not-proof/untrusted-tool-data prompt, strict `satisfied`/`needs_revision` JSON
-  validation, up to the workspace's effective `harness_max_model_attempts` attempts (default 3)
-  with the effective `harness_model_timeout_seconds` per attempt and merged usage, and failure
+  validation, a fixed 4 attempts (1 initial attempt plus 3 retries, ADR 0047) with the effective
+  `harness_model_timeout_seconds` per attempt and merged usage, and failure
   mapping: exhausted retries → `needs_revision`; construction/route failure → `failed`; interrupt →
   `interrupted`.
 - Evidence is built from the primary-visible canonical projection (including cross-posted child
@@ -972,8 +983,8 @@ Rules:
   budget and an insufficient remaining budget ends the step as `exhausted` without sleeping; a
   context-overflow recovery retry consumes one model attempt toward the per-step budget. Default
   maximum model attempts per step is `3` (`MA_HARNESS_MAX_MODEL_ATTEMPTS`); workspaces may
-  override it (1-10) through runtime settings, and the outcome judge uses the same effective
-  attempt budget.
+  override it (1-10) through runtime settings; the outcome judge uses a fixed 4 attempts
+  independent of that setting.
 - Retryable failure emits `session.error` with the error type and `retry_status: retrying`, plus
   `session.status_rescheduled` while the retry is scheduled. The attempt row and span end event
   record the failed attempt; completed earlier steps remain durable.

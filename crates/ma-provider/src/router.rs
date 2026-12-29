@@ -7,7 +7,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use ma_harness::model::ModelEventStream;
 use ma_harness::provider::{ModelProviderRoute, ModelRequest, ModelRouteResolver, ProviderFailure};
-use opencode_ai::{AuthSource, Client, Model, Provider};
+use opencode_ai::{AuthSource, Client, Model, ModelDefinition, ModelLimits, Provider};
 use secrecy::ExposeSecret;
 
 use crate::config::ProviderConfig;
@@ -48,6 +48,10 @@ impl ModelProviderRoute for ResolvedRoute {
 
     fn wire_model(&self) -> &str {
         &self.wire_model
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        self.model.limits().and_then(|limits| limits.context)
     }
 
     async fn stream(
@@ -169,6 +173,17 @@ impl ProviderRouter {
             .api(opencode_ai::apis::messages());
         if let Some(api_key) = &profile.api_key {
             builder = builder.auth(AuthSource::header("x-api-key", api_key.expose_secret()));
+        }
+        if let Some(context_window) = ma_harness::budget::known_context_window(wire_model) {
+            builder = builder.catalog_model(
+                "messages",
+                wire_model,
+                ModelDefinition::default().limits(ModelLimits {
+                    context: Some(context_window),
+                    input: None,
+                    output: None,
+                }),
+            );
         }
         let provider = builder.build().map_err(convert::map_ai_error)?;
         let model = provider

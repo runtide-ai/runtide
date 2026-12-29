@@ -13,7 +13,7 @@
   [identity/workspace membership design](identity-workspace-membership.md),
   [`docs/admin-api.md`](../admin-api.md),
   [`docs/compatibility.md`](../compatibility.md),
-  `crates/ma-server/src/middleware/auth.rs`.
+  `crates/ma-http/src/middleware/auth.rs`.
 
 ## 1. Request pipeline order
 
@@ -22,7 +22,7 @@ For `/v1/**` routes the request pipeline fixes this order:
 1. Pre-authentication limiter: per-TCP-peer-IP token bucket and global concurrent-authentication
    budget. It runs before credential extraction and remains unchanged. Probes and `/metrics` are
    outside this pipeline.
-2. Header validation (`validate_headers` in `crates/ma-server/src/middleware/auth.rs`):
+2. Header validation (`validate_headers` in `crates/ma-http/src/middleware/auth.rs`):
    `anthropic-beta` and, when present, `anthropic-version`. Invalid headers return
    `400 invalid_request_error` before credential extraction.
 3. Route-family credential dispatch and authentication in `middleware/auth.rs`: credential shape
@@ -41,8 +41,8 @@ Credentials are dispatched by route family and credential prefix, never by handl
 |---|---|---|---|---|---|---|
 | 1 | Probes and metrics | `GET /healthz`, `GET /readyz`, `GET /metrics` | None for probes; `/metrics` optionally requires `Authorization: Bearer <MA_METRICS_TOKEN>` when the token is configured | None | No `anthropic-beta` or `anthropic-version`; no credential dispatch | No idempotency; no `/v1` pre-auth bucket |
 | 2 | Official pinned `/v1/**` workspace-selected routes | Agents, sessions, environments, files, skills, memory stores, vaults, tunnels, dreams, deployments, user profiles, models, complete, and other pinned client routes | Workspace API key (`ma_key_`) or human OIDC (workspace-selected lane). Worker-reachable session routes additionally accept a claim-bound session token per row 4 | Required for human OIDC; fixed for workspace API keys | Route-specific `anthropic-beta` as in §4; `anthropic-version` validated when present | Existing workspace-scoped `Idempotency-Key` protocol; workspace rate limit |
-| 3 | Environment work routes | `/v1/environments/{environment_id}/work` list/poll/stats/ack, `/{work_id}/heartbeat`, `/{work_id}/stop`, `/{work_id}` GET/POST | Environment key (`ma_env_`, Bearer only) on list/poll/stats/ack/heartbeat/stop; claim-bound session token on heartbeat/stop bound to that environment and work id; workspace API key or human OIDC only on work retrieve/update (`/{work_id}` GET/POST) | Environment key and session token are path/binding scoped; workspace API key fixed; human OIDC workspace-selected | Managed Agents beta required; `anthropic-version` validated when present | Existing idempotency and route rate limits; environment/session credentials do not enter the workspace API key lane |
-| 4 | Session-token worker, event, and resource routes | `GET /v1/sessions/{id}`; session/thread event list, stream, and event append; `GET /v1/sessions/{id}/threads*`; attached files metadata/content; declared skills list/content; attached memory stores and versions; own heartbeat/stop from row 3 | Workspace API key or human OIDC (workspace-selected lane) on the route family; claim-bound session token only on routes allowed by `authorize_session_token` (same session, tool-result event appends, declared file/skill/memory access) | Required for human OIDC; fixed for workspace API key; session token bound to session/work claim | Managed Agents beta required; `anthropic-version` validated when present | Existing idempotency semantics per route; workspace or session route rate limits |
+| 3 | Environment work routes | `/v1/environments/{environment_id}/work` list/poll/stats/ack, `/{work_id}/heartbeat`, `/{work_id}/stop`, `/{work_id}` GET/POST | Environment key (`ma_env_`, Bearer only) on list/poll/stats/ack/heartbeat/stop; claim-bound session token on ack/heartbeat/stop bound to that environment and work id; workspace API key or human OIDC only on work retrieve/update (`/{work_id}` GET/POST) | Environment key and session token are path/binding scoped; workspace API key fixed; human OIDC workspace-selected | Managed Agents beta required; `anthropic-version` validated when present | Existing idempotency and route rate limits; environment/session credentials do not enter the workspace API key lane |
+| 4 | Session-token worker, event, and resource routes | `GET /v1/sessions/{id}`; session/thread event list, stream, and event append; `GET /v1/sessions/{id}/threads*`; attached files metadata/content; declared skills list/content; attached memory stores and versions; own ack/heartbeat/stop from row 3 | Workspace API key or human OIDC (workspace-selected lane) on the route family; claim-bound session token only on routes allowed by `authorize_session_token` (same session, tool-result event appends, declared file/skill/memory access) | Required for human OIDC; fixed for workspace API key; session token bound to session/work claim | Managed Agents beta required; `anthropic-version` validated when present | Existing idempotency semantics per route; workspace or session route rate limits |
 | 5 | Worker-only Git credential extension | `POST /v1/runtide/session-resources/{resource_id}/git-credential` | Claim-bound session token (`ma_st_`, Bearer only); workspace API key, environment key, and OIDC are rejected | Session token's work/session/workspace binding only | **Exempt** from `anthropic-beta` and `anthropic-version` | Secret-issuance path: `Idempotency-Key` rejected by the existing message-only `400 invalid_request_error` envelope |
 | 6 | Existing admin routes | `/v1/runtide/admin/**` (workspace, keys, audit log, principals/roles, limits, model prices, usage, harnesses, environment work visibility) | Human OIDC (workspace-selected lane) or workspace API key carrying `WorkspaceAdmin`; existing RBAC/`AssignOwner` matrix in `docs/admin-api.md`. Environment and session tokens rejected | Current Workspace is implicit; human OIDC selection resolved from §5; workspace API key fixed to its Workspace | **Exempt** from `anthropic-beta` and `anthropic-version` | Existing admin workspace-scoped `Idempotency-Key` protocol; existing secret-issuance routes reject `Idempotency-Key` with their current message-only envelope; workspace rate limit |
 | 7 | Existing non-admin Runtide extension routes | `GET/PATCH /v1/runtide/runtime-settings` and future non-admin extension routes | Workspace-selected lane: human OIDC or workspace API key; environment and session tokens rejected unless a route explicitly states otherwise | Required for human OIDC; fixed for workspace API key | Non-admin `/v1/runtide/**` requires `anthropic-beta` containing `managed-agents-2026-04-01`; `anthropic-version` validated when present | Existing workspace-scoped idempotency for keyed writes; workspace rate limit |
@@ -271,7 +271,7 @@ The implemented backend contract is additive without changing existing pinned `/
 - The user-level lane, `GET /v1/runtide/context`, and the user-level and admin routes are
   implemented as new route families and handlers; `AuthContext.workspace_id` remains mandatory.
 - Route-family header behavior is covered by the middleware contract tests in
-  `crates/ma-server/src/middleware/tests/route_contract.rs`; header validation behavior on existing
+  `crates/ma-http/src/middleware/tests/route_contract.rs`; header validation behavior on existing
   routes is unchanged.
 - `docs/admin-api.md`, `docs/compatibility.md`, route-extractor matrices, and migration/deployment
   preflight docs describe the implemented behavior.

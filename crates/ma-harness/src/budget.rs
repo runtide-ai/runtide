@@ -22,8 +22,10 @@ pub const MESSAGE_FRAMING_TOKENS: u64 = 16;
 pub const PROMPT_ESTIMATE_MARGIN_DIVISOR: u64 = 10;
 /// Output cap assumed when the request does not set one (matches the SDK default).
 pub const DEFAULT_OUTPUT_TOKENS: u64 = 32_000;
-/// Context window shared by the known Claude 4 / 4.5 / 4.6 model families.
+/// Context window shared by the Claude 4.5-generation and earlier 4.x model families.
 pub const KNOWN_CLAUDE_CONTEXT_WINDOW: u64 = 200_000;
+/// Context window shared by the Claude 4.6-4.8 and 5-series model families.
+const EXTENDED_CLAUDE_CONTEXT_WINDOW: u64 = 1_000_000;
 /// Fixed token estimate for one projected image part (inline base64 is never counted as text).
 pub const IMAGE_TOKEN_ESTIMATE: u64 = 1_600;
 /// Fixed token estimate for one projected document part.
@@ -169,18 +171,50 @@ fn cache_creation_tokens(usage: &Value) -> u64 {
     field("ephemeral_5m_input_tokens").saturating_add(field("ephemeral_1h_input_tokens"))
 }
 
-/// Returns the context window for known model families, or `None` for unknown models.
+/// Context-window table for Claude model ids and families (`*` matches any suffix).
+///
+/// Ordered most-specific first. The entries cover every model id in the pinned
+/// `spec/anthropic/openapi.json` `Model` enum and the pinned `opencode-ai` Anthropic catalog.
+const CLAUDE_CONTEXT_WINDOWS: &[(&str, u64)] = &[
+    // 5-series families (fable, mythos, opus, sonnet, haiku).
+    ("claude-fable-5*", EXTENDED_CLAUDE_CONTEXT_WINDOW),
+    ("claude-mythos-*", EXTENDED_CLAUDE_CONTEXT_WINDOW),
+    ("claude-opus-5*", EXTENDED_CLAUDE_CONTEXT_WINDOW),
+    ("claude-sonnet-5*", EXTENDED_CLAUDE_CONTEXT_WINDOW),
+    ("claude-haiku-5*", EXTENDED_CLAUDE_CONTEXT_WINDOW),
+    // 4.6-4.8 generations.
+    ("claude-opus-4-8*", EXTENDED_CLAUDE_CONTEXT_WINDOW),
+    ("claude-opus-4-7*", EXTENDED_CLAUDE_CONTEXT_WINDOW),
+    ("claude-opus-4-6*", EXTENDED_CLAUDE_CONTEXT_WINDOW),
+    ("claude-sonnet-4-6*", EXTENDED_CLAUDE_CONTEXT_WINDOW),
+    // 4.5 generation and earlier 4.x families.
+    ("claude-opus-4-5*", KNOWN_CLAUDE_CONTEXT_WINDOW),
+    ("claude-sonnet-4-5*", KNOWN_CLAUDE_CONTEXT_WINDOW),
+    ("claude-haiku-4-5*", KNOWN_CLAUDE_CONTEXT_WINDOW),
+    ("claude-opus-4*", KNOWN_CLAUDE_CONTEXT_WINDOW),
+    ("claude-sonnet-4*", KNOWN_CLAUDE_CONTEXT_WINDOW),
+    ("claude-haiku-4*", KNOWN_CLAUDE_CONTEXT_WINDOW),
+    ("claude-4*", KNOWN_CLAUDE_CONTEXT_WINDOW),
+];
+
+fn matches_model_pattern(pattern: &str, model: &str) -> bool {
+    pattern
+        .strip_suffix('*')
+        .map_or(pattern == model, |prefix| model.starts_with(prefix))
+}
+
+/// Returns the context window for known model ids and families, or `None` for unknown models.
 ///
 /// The harness never guesses a window for unknown model ids; callers can supply an explicit
-/// override through [`crate::driver::HarnessHost::context_window_override`].
+/// override through [`crate::driver::HarnessHost::context_window_override`], and resolved
+/// routes expose catalog limits through [`crate::provider::ModelProviderRoute::context_window`].
 #[must_use]
 pub fn known_context_window(wire_model: &str) -> Option<u64> {
     let model = wire_model.trim().to_ascii_lowercase();
-    let known = model.starts_with("claude-opus-4")
-        || model.starts_with("claude-sonnet-4")
-        || model.starts_with("claude-haiku-4")
-        || model.starts_with("claude-4");
-    known.then_some(KNOWN_CLAUDE_CONTEXT_WINDOW)
+    CLAUDE_CONTEXT_WINDOWS
+        .iter()
+        .find(|(pattern, _)| matches_model_pattern(pattern, &model))
+        .map(|(_, window)| *window)
 }
 
 /// Fits `requested_max_tokens` inside the model context window.
@@ -204,7 +238,23 @@ pub fn fit_output_tokens(
             context_window: 0,
         };
     };
-    let prompt_tokens = count_prompt_tokens(system, tools, messages, anchor);
+    let prompt_tokens = estimate_prompt_tokens(system, tools, messages, anchor);
+    fit_output_tokens_for_prompt(Some(window), prompt_tokens, requested_max_tokens)
+}
+
+/// Fits `requested_max_tokens` using an already-estimated prompt token count.
+pub(crate) fn fit_output_tokens_for_prompt(
+    context_window: Option<u64>,
+    prompt_tokens: u64,
+    requested_max_tokens: Option<u64>,
+) -> OutputBudget {
+    let Some(window) = context_window.filter(|window| *window > 0) else {
+        return OutputBudget::Fit {
+            max_tokens: requested_max_tokens,
+            prompt_tokens: 0,
+            context_window: 0,
+        };
+    };
     let room = window
         .saturating_sub(prompt_tokens)
         .saturating_sub(OUTPUT_FIT_HEADWAY_TOKENS);
@@ -227,7 +277,8 @@ pub fn fit_output_tokens(
     }
 }
 
-fn count_prompt_tokens(
+/// Estimates the prompt token count for one projected request.
+pub(crate) fn estimate_prompt_tokens(
     system: &str,
     tools: &[ToolEntry],
     messages: &[Message],
@@ -245,18 +296,39 @@ fn count_prompt_tokens(
             .saturating_add(with_margin(tail))
             .saturating_add(tail_count.saturating_mul(MESSAGE_FRAMING_TOKENS));
     }
-    let framing = estimate_text_tokens(system)
-        .saturating_add(tools.iter().map(estimate_tool_tokens).sum::<u64>());
+    let mut scratch = Vec::new();
+    let framing = estimate_text_tokens(system).saturating_add(
+        tools
+            .iter()
+            .map(|entry| estimate_tool_tokens(entry, &mut scratch))
+            .sum::<u64>(),
+    );
     let content = framing.saturating_add(messages.iter().map(estimate_message_tokens).sum::<u64>());
     with_margin(content)
         .saturating_add((messages.len() as u64).saturating_mul(MESSAGE_FRAMING_TOKENS))
 }
 
-fn estimate_tool_tokens(entry: &ToolEntry) -> u64 {
+/// Estimates prompt tokens for one system prompt and one single-text user message.
+pub(crate) fn estimate_user_text_prompt_tokens(
+    system: &str,
+    text_bytes: u64,
+    text_chars: u64,
+) -> u64 {
+    let content = estimate_text_tokens(system)
+        .saturating_add(estimate_text_tokens_for_counts(text_bytes, text_chars));
+    with_margin(content).saturating_add(MESSAGE_FRAMING_TOKENS)
+}
+
+fn estimate_tool_tokens(entry: &ToolEntry, scratch: &mut Vec<u8>) -> u64 {
     let ToolEntry::Tool(definition) = entry;
+    scratch.clear();
+    if serde_json::to_writer(&mut *scratch, &definition.input_schema).is_err() {
+        scratch.clear();
+    }
+    let schema_tokens = std::str::from_utf8(scratch).map_or(0, estimate_text_tokens);
     estimate_text_tokens(&definition.name)
         .saturating_add(estimate_text_tokens(&definition.description))
-        .saturating_add(estimate_text_tokens(&definition.input_schema.to_string()))
+        .saturating_add(schema_tokens)
 }
 
 fn estimate_message_tokens(message: &Message) -> u64 {
@@ -312,13 +384,19 @@ fn estimate_user_part_tokens(part: &UserContentPart) -> u64 {
 ///
 /// Uses the same conservative heuristic as harness output budgeting so
 /// auxiliary callers (for example legacy completions) share one estimator.
+/// Pure ASCII text short-circuits the character scan; both paths apply the same heuristic.
 #[must_use]
 pub fn estimate_text_tokens(text: &str) -> u64 {
-    if text.is_empty() {
-        return 0;
+    if text.is_ascii() {
+        return (text.len() as u64).div_ceil(2);
     }
     let bytes = text.len() as u64;
     let chars = text.chars().count() as u64;
+    estimate_text_tokens_for_counts(bytes, chars)
+}
+
+/// Applies the text token heuristic to precomputed byte and character counts.
+pub(crate) fn estimate_text_tokens_for_counts(bytes: u64, chars: u64) -> u64 {
     bytes.div_ceil(4).max(chars.div_ceil(2))
 }
 

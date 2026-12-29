@@ -2,14 +2,22 @@
 
 //! SSE/list/replay/resume strict-schema coverage for outcome evaluation spans.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::http::StatusCode;
+use ma_harness::model::ModelEventStream as EventStream;
+use ma_harness::provider::{ModelProviderRoute, ModelRequest, ModelRouteResolver, ProviderFailure};
+use ma_server::harness::HarnessRuntime;
 use serde_json::{Value, json};
 use tokio_stream::StreamExt;
 
 use super::common::{Auth, raw_send};
-use super::outcomes::{assert_keys, create_outcome_session, define_outcome_event, judge_reply};
+use super::outcomes::{
+    assert_keys, create_outcome_session, define_outcome_event, events_of_type, get_session,
+    judge_reply,
+};
 use super::{
     ScriptedReply, ScriptedRoute, create_agent, create_environment, scripted_runtime, send, setup,
 };
@@ -22,12 +30,12 @@ struct SseFrame {
 
 async fn read_sse_frame(
     stream: &mut (impl tokio_stream::Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin),
-    buffer: &mut String,
+    buffer: &mut Vec<u8>,
 ) -> SseFrame {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        if let Some(position) = buffer.find("\n\n") {
-            let raw = buffer[..position].to_owned();
+        if let Some(position) = buffer.windows(2).position(|window| window == b"\n\n") {
+            let raw = String::from_utf8(buffer[..position].to_vec()).expect("utf8 frame");
             buffer.drain(..position + 2);
             let mut event = None;
             let mut id = None;
@@ -58,7 +66,7 @@ async fn read_sse_frame(
             .expect("sse chunk timeout")
             .expect("sse stream ended")
             .expect("sse chunk");
-        buffer.push_str(std::str::from_utf8(&chunk).expect("utf8"));
+        buffer.extend_from_slice(&chunk);
     }
 }
 
@@ -104,7 +112,7 @@ async fn outcome_spans_stream_over_sse_replay_and_resume() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
     let mut frames = Vec::new();
     for _ in 0..40 {
         let frame = read_sse_frame(&mut stream, &mut buffer).await;
@@ -147,7 +155,7 @@ async fn outcome_spans_stream_over_sse_replay_and_resume() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut resumed_stream = response.into_body().into_data_stream();
-    let mut resumed_buffer = String::new();
+    let mut resumed_buffer = Vec::new();
     let resumed = read_sse_frame(&mut resumed_stream, &mut resumed_buffer).await;
     assert_eq!(resumed.data["type"], "span.outcome_evaluation_ongoing");
 
@@ -175,5 +183,98 @@ async fn outcome_spans_stream_over_sse_replay_and_resume() {
             "usage",
             "outcome_id",
         ],
+    );
+}
+
+struct StallingEstablishRoute {
+    inner: Arc<ScriptedRoute>,
+}
+
+#[async_trait]
+impl ModelProviderRoute for StallingEstablishRoute {
+    fn provider_id(&self) -> &str {
+        "scripted"
+    }
+
+    fn route(&self) -> &str {
+        "scripted://stall-establish"
+    }
+
+    fn wire_model(&self) -> &str {
+        "scripted-model"
+    }
+
+    async fn stream(&self, request: Arc<ModelRequest>) -> Result<EventStream, ProviderFailure> {
+        if request.system.contains("outcome evaluator") {
+            return std::future::pending::<Result<EventStream, ProviderFailure>>().await;
+        }
+        self.inner.stream(request).await
+    }
+}
+
+struct StallingEstablishResolver(Arc<StallingEstablishRoute>);
+
+impl ModelRouteResolver for StallingEstablishResolver {
+    fn resolve(&self, _model: &Value) -> Result<Arc<dyn ModelProviderRoute>, ProviderFailure> {
+        Ok(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn judge_stream_establishment_is_bounded_by_model_timeout() {
+    let (router, store, workspace_id, admin_key) = setup().await;
+    let agent_id = create_agent(&router, &admin_key).await;
+    let env_id = create_environment(&router, &admin_key).await;
+    let session = create_outcome_session(
+        &router,
+        &admin_key,
+        &agent_id,
+        &env_id,
+        json!([define_outcome_event(
+            "Bounded establishment",
+            json!({"type": "text", "content": "Done"}),
+            Some(1),
+        )]),
+    )
+    .await;
+    let session_id = session["id"].as_str().expect("session id").to_owned();
+    let inner = ScriptedRoute::new(
+        &store,
+        &workspace_id,
+        &session_id,
+        vec![ScriptedReply::Text("draft".to_owned())],
+        None,
+    );
+    let route = Arc::new(StallingEstablishRoute { inner });
+    let runtime = HarnessRuntime::new(
+        store.clone(),
+        Arc::new(StallingEstablishResolver(route)),
+        "stall-owner".to_owned(),
+        30,
+        1,
+        10,
+    )
+    .with_model_timeout(Duration::from_millis(50));
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        runtime.run_once(Some(&workspace_id)),
+    )
+    .await
+    .expect("stalled establishment must be bounded")
+    .expect("run");
+
+    let listing = super::events(&router, &admin_key, &session_id).await;
+    let ends = events_of_type(&listing, "span.outcome_evaluation_end");
+    assert_eq!(ends.len(), 1);
+    assert!(
+        ends[0]["explanation"]
+            .as_str()
+            .is_some_and(|text| text.contains("judge request timed out")),
+        "{ends:?}"
+    );
+    let session = get_session(&router, &admin_key, &session_id).await;
+    assert_eq!(
+        session["outcome_evaluations"][0]["result"],
+        "max_iterations_reached"
     );
 }

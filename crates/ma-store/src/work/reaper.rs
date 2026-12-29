@@ -71,7 +71,7 @@ impl Store {
         let cutoff = reaper_cutoff(now);
         let workspace_ids: Vec<String> = sqlx::query_scalar(DISCOVERY_SQL)
             .bind(cutoff)
-            .fetch_all(self.pool())
+            .fetch_all(&mut *self.acquire_primary_conn().await?)
             .await?;
         let mut total = 0u64;
         for workspace_id in workspace_ids {

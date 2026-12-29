@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use super::super::contract::ToolExecution;
 use super::super::shell::{
     RuntimeShellKiller, ShellChunk, ShellExitFuture, ShellKillRuntime, ShellOutput, ShellProcess,
-    ShellSpawned, ShellSpawner, kill_failed_shell_exec,
+    ShellSpawned, ShellSpawner, ShellUseGuard, kill_failed_shell_exec,
 };
 use super::KubernetesPodSandbox;
 use super::POD_WORKDIR;
@@ -41,6 +41,10 @@ impl ShellKillRuntime for dyn PodRuntime {
 
 #[async_trait]
 impl ShellSpawner for KubernetesPodSandbox {
+    fn begin_exec(&self) -> ShellUseGuard {
+        Arc::clone(&self.manager).begin_exec(&self.labels)
+    }
+
     async fn spawn_shell(&self) -> Result<ShellSpawned, String> {
         let name = self
             .ensure_pod()
@@ -58,8 +62,9 @@ impl ShellSpawner for KubernetesPodSandbox {
             Ok(process) => process,
             Err(error) => {
                 kill_failed_shell_exec(&runtime, &name, &pid_file, cleanup_timeout).await;
-                self.manager.mark_broken(&name).await;
-                self.clear_pod_if(&name);
+                if self.manager.mark_broken_if_unhealthy(&name).await {
+                    self.clear_pod_if(&name);
+                }
                 return Err(format!("sandbox exec failed: {error}"));
             }
         };
@@ -70,8 +75,9 @@ impl ShellSpawner for KubernetesPodSandbox {
         } = process;
         let Some(stdin) = stdin else {
             kill_failed_shell_exec(&runtime, &name, &pid_file, cleanup_timeout).await;
-            self.manager.mark_broken(&name).await;
-            self.clear_pod_if(&name);
+            if self.manager.mark_broken_if_unhealthy(&name).await {
+                self.clear_pod_if(&name);
+            }
             return Err("sandbox exec did not attach stdin".to_owned());
         };
         let output: ShellOutput = Box::pin(output.filter_map(|item| async move {

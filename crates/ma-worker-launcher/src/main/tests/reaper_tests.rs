@@ -176,7 +176,7 @@ async fn reaper_pages_complete_snapshot_and_protects_active_launch_on_later_page
     assert!(
         queries
             .iter()
-            .any(|query| query.cursor.as_deref() == Some("cursor-1") && query.limit == 2),
+            .any(|query| query.cursor.as_deref() == Some("cursor-1") && query.limit == 500),
         "{queries:?}"
     );
     let stops: Vec<_> = provider
@@ -191,9 +191,9 @@ async fn reaper_pages_complete_snapshot_and_protects_active_launch_on_later_page
 }
 
 #[tokio::test]
-async fn reaper_skips_stops_when_snapshot_is_incomplete() {
+async fn reaper_pages_beyond_row_budget_and_protects_live_launch_on_later_page() {
     let t0 = utc("2026-01-01T00:00:00Z");
-    let temp = TempDir::new("reaper-incomplete");
+    let temp = TempDir::new("reaper-pages-beyond-budget");
     let mut config = test_config(temp.path());
     config.reaper_batch = 1;
     let api = Arc::new(FakeApi::new());
@@ -222,25 +222,27 @@ async fn reaper_skips_stops_when_snapshot_is_incomplete() {
     history_one.effective_desired_state = WorkerDesiredState::Stopped;
     let mut history_two = sample_snapshot_row("launch_hist0002", WorkerLaunchState::Failed);
     history_two.effective_desired_state = WorkerDesiredState::Stopped;
-    // reaper_batch=1 means the bounded fetch reads at most two rows; the active
-    // launch would only appear on the unread next page.
+    let live_row = sample_snapshot_row("launch_live_later", WorkerLaunchState::Provisioning);
+    // reaper_batch=1 formerly capped the fetch at two rows, so a live launch on
+    // the third row was never seen and the whole reaper pass was skipped.
     api.push_snapshot(Ok(sample_snapshot(
         vec![history_one, history_two],
         Some("cursor-more"),
     )));
+    api.push_snapshot(Ok(sample_snapshot(vec![live_row], None)));
     provider.set_owned(vec![
         owned("launch_live_later", "live-later-ref"),
         owned("launch_hist0001", "hist-ref"),
     ]);
     engine.reconcile_once(t0).await;
-    assert!(provider.stops().is_empty());
+    let stops: Vec<_> = provider
+        .stops()
+        .into_iter()
+        .map(|stop| stop.launch_request_id)
+        .collect();
+    assert_eq!(stops, vec!["launch_hist0001".to_owned()]);
     assert!(temp.path().join("launch_live_later").exists());
-    assert!(temp.path().join("launch_hist0001").exists());
-    let rendered = metrics.render();
-    assert!(
-        !rendered.contains("runtide_launcher_reaped_total{"),
-        "{rendered}"
-    );
+    assert!(!temp.path().join("launch_hist0001").exists());
 }
 
 #[tokio::test]
@@ -382,9 +384,9 @@ async fn startup_snapshot_failure_leaves_work_root_untouched() {
 }
 
 #[tokio::test]
-async fn startup_incomplete_snapshot_defers_recovery_until_complete_snapshot() {
+async fn startup_pages_beyond_row_budget_and_runs_recovery() {
     let t0 = utc("2026-01-01T00:00:00Z");
-    let temp = TempDir::new("recovery-incomplete");
+    let temp = TempDir::new("recovery-pages-beyond-budget");
     let mut config = test_config(temp.path());
     config.reaper_batch = 1;
     let api = Arc::new(FakeApi::new());
@@ -405,25 +407,24 @@ async fn startup_incomplete_snapshot_defers_recovery_until_complete_snapshot() {
     history_one.effective_desired_state = WorkerDesiredState::Stopped;
     let mut history_two = sample_snapshot_row("launch_hist0002", WorkerLaunchState::Failed);
     history_two.effective_desired_state = WorkerDesiredState::Stopped;
+    let live_row = sample_snapshot_row("launch_live0001", WorkerLaunchState::Provisioning);
     api.push_snapshot(Ok(sample_snapshot(
         vec![history_one, history_two],
         Some("cursor-more"),
     )));
-    let summary = engine.startup(t0).await.expect("startup defers");
-    assert_eq!(summary, ma_worker_launcher::StartupSummary::default());
-    assert!(provider.stops().is_empty());
-    assert!(temp.path().join("launch_nonlive1/credential").exists());
-
-    api.push_snapshot(Ok(sample_snapshot(Vec::new(), None)));
-    engine.reconcile_once(t0).await;
+    api.push_snapshot(Ok(sample_snapshot(vec![live_row], None)));
+    let summary = engine.startup(t0).await.expect("startup recovers");
+    assert_eq!(summary.stopped, 1, "{summary:?}");
     assert_eq!(provider.stops().len(), 1);
     assert_eq!(provider.stops()[0].launch_request_id, "launch_nonlive1");
     assert!(!temp.path().join("launch_nonlive1").exists());
-
-    seed_launch_dir(temp.path(), "launch_after0001", "default", "after-ref").await;
-    engine.reconcile_once(t0 + time::Duration::seconds(1)).await;
-    assert_eq!(provider.stops().len(), 1);
-    assert!(temp.path().join("launch_after0001").exists());
+    let queries = api.snapshot_queries();
+    assert!(
+        queries
+            .iter()
+            .any(|query| query.cursor.as_deref() == Some("cursor-more")),
+        "{queries:?}"
+    );
 }
 
 #[tokio::test]

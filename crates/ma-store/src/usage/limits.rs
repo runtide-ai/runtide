@@ -259,13 +259,15 @@ impl Store {
             return Ok(true);
         }
         let mut conn = self.scoped_conn(workspace_id).await?;
-        let active: i64 = sqlx::query_scalar(
-            "SELECT count(*)::bigint FROM sessions \
-             WHERE workspace_id = $1 AND archived_at IS NULL AND status <> 'terminated'",
+        let limit_exceeded: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM sessions \
+             WHERE workspace_id = $1 AND archived_at IS NULL AND status <> 'terminated' \
+             LIMIT 1 OFFSET $2)",
         )
         .bind(workspace_id)
+        .bind(i64::from(limit) - 1)
         .fetch_one(&mut *conn)
         .await?;
-        Ok(active >= i64::from(limit))
+        Ok(limit_exceeded)
     }
 }

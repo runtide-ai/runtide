@@ -418,7 +418,9 @@ fn resource_secrets(resources: &[SessionResourceParams]) -> Vec<(i32, String)> {
 pub fn run_error_auto_pauses(error_type: &str) -> bool {
     !matches!(
         error_type,
-        "session_rate_limited_error" | "session_creation_rejected_error"
+        "session_rate_limited_error"
+            | "session_creation_rejected_error"
+            | "session_creation_transient_error"
     )
 }
 

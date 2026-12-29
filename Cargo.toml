@@ -9,6 +9,9 @@ members = [
     "crates/ma-harness",
     "crates/ma-provider",
     "crates/ma-store",
+    "crates/ma-runtime",
+    "crates/ma-http",
+    "crates/ma-admin",
     "crates/ma-server",
     "crates/ma-worker",
     "crates/ma-worker-launcher",
@@ -16,7 +19,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -35,6 +38,8 @@ clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.2"
 hex = "0.4"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 jiff = "1.1"
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 nix = { version = "0.32", default-features = false, features = ["signal", "fs", "dir"] }

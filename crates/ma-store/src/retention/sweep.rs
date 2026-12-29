@@ -17,8 +17,13 @@ impl Store {
     ///
     /// Workspaces with no expired row or enqueueable tombstone are skipped
     /// without opening a scoped transaction; each workspace with pending work
-    /// runs in its own transaction with explicit workspace RLS context. Every
-    /// statement is bounded by `batch_limit`. Queue cleanup
+    /// runs in its own transaction with explicit workspace RLS context. A
+    /// workspace whose sweep fails has its transaction rolled back, logs a
+    /// warning with the workspace id, and does not block the remaining
+    /// workspaces; totals from workspaces that succeeded are preserved. Every
+    /// statement is bounded by `batch_limit`. Failed deletion tombstones are
+    /// re-queued with a fresh attempt budget rather than permanently skipping
+    /// retention for their resource. Queue cleanup
     /// removes only idle `environment_work_workers` rows, `session_tokens` of
     /// terminal (`stopped`) work once the work terminal timestamp and any
     /// `revoked_at` exceed the token window, and terminal (`stopped`)
@@ -35,27 +40,25 @@ impl Store {
         }
         let workspaces: Vec<(String, Value)> =
             sqlx::query_as("SELECT id, retention_overrides FROM workspaces ORDER BY id ASC")
-                .fetch_all(self.pool())
+                .fetch_all(&mut *self.acquire_primary_conn().await?)
                 .await?;
         let workspaces = workspaces_with_retention_work(self, workspaces).await?;
         let mut totals = RetentionSweepResult::default();
         for (workspace_id, policy) in workspaces {
-            let mut tx = self.begin_scoped_tx(&workspace_id).await?;
-            let counts = sweep_workspace(&mut tx, &workspace_id, policy, batch_limit).await?;
-            if counts.audit_rows_deleted > 0 {
-                self.append_audit(
-                    &mut tx,
-                    &workspace_id,
-                    "system:retention",
-                    "audit.retention_delete",
-                    Some("workspace"),
-                    Some(&workspace_id),
-                    "success",
-                    None,
-                )
-                .await?;
-            }
-            tx.commit().await?;
+            let counts = match self
+                .sweep_one_workspace(&workspace_id, policy, batch_limit)
+                .await
+            {
+                Ok(counts) => counts,
+                Err(error) => {
+                    tracing::warn!(
+                        %workspace_id,
+                        error = %error,
+                        "retention sweep failed for workspace"
+                    );
+                    continue;
+                }
+            };
             totals.event_tombstones += counts.event_tombstones;
             totals.session_tombstones += counts.session_tombstones;
             totals.audit_rows_deleted += counts.audit_rows_deleted;
@@ -82,6 +85,31 @@ impl Store {
             );
         }
         Ok(totals)
+    }
+
+    async fn sweep_one_workspace(
+        &self,
+        workspace_id: &str,
+        policy: RetentionPolicy,
+        batch_limit: i64,
+    ) -> Result<RetentionSweepResult, StoreError> {
+        let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        let counts = sweep_workspace(&mut tx, workspace_id, policy, batch_limit).await?;
+        if counts.audit_rows_deleted > 0 {
+            self.append_audit(
+                &mut tx,
+                workspace_id,
+                "system:retention",
+                "audit.retention_delete",
+                Some("workspace"),
+                Some(workspace_id),
+                "success",
+                None,
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(counts)
     }
 }
 
@@ -178,10 +206,17 @@ async fn enqueue_session_tombstones(
              WHERE t.workspace_id = s.workspace_id \
                AND t.resource_type = $4 \
                AND t.resource_id = s.id \
+               AND t.status <> 'failed' \
            ) \
          ORDER BY COALESCE(s.archived_at, s.updated_at) ASC, s.id ASC \
          LIMIT $3 \
-         ON CONFLICT (resource_type, resource_id) DO NOTHING",
+         ON CONFLICT (resource_type, resource_id) DO UPDATE \
+           SET status = 'pending', \
+               requested_at = now(), \
+               attempts = 0, \
+               last_error = NULL \
+         WHERE deletion_tombstones.workspace_id = EXCLUDED.workspace_id \
+           AND deletion_tombstones.status = 'failed'",
     )
     .bind(workspace_id)
     .bind(days)

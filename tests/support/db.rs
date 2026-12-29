@@ -5,10 +5,63 @@
 //! Every helper derives from `MA_DATABASE_URL` and works against a uniquely
 //! named database created and dropped through an administrative connection.
 
+use std::any::Any;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use ma_store::{Store, StoreError};
+
+/// Runs `future` to completion, turning a panic into `Err(payload)` so callers can release
+/// resources before resuming the unwind.
+pub async fn catch_unwind<F: Future>(future: F) -> Result<F::Output, Box<dyn Any + Send>> {
+    CatchUnwind(Box::pin(future)).await
+}
+
+struct CatchUnwind<F: Future>(Pin<Box<F>>);
+
+/// Wraps a test scenario future so a panic is captured and released only after
+/// the caller has dropped temporary resources.
+pub struct UnwindOutcome<T, E>(Result<Result<T, E>, Box<dyn Any + Send>>);
+
+impl<T, E: std::fmt::Display> UnwindOutcome<T, E> {
+    /// Returns the scenario value, panicking with `context` on a returned error
+    /// after cleanup, or resuming the captured panic.
+    pub fn expect(self, context: &str) -> T {
+        match self.0 {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => panic!("{context}: {error}"),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+}
+
+/// Runs a scenario future while catching panics, so callers can drop
+/// temporary databases and roles before [`UnwindOutcome::expect`] resumes the
+/// panic.
+pub async fn guard<T, E, F>(future: F) -> UnwindOutcome<T, E>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    UnwindOutcome(catch_unwind(future).await)
+}
+
+impl<F: Future> Unpin for CatchUnwind<F> {}
+
+impl<F: Future> Future for CatchUnwind<F> {
+    type Output = Result<F::Output, Box<dyn Any + Send>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let future = &mut self.as_mut().get_mut().0;
+        match std::panic::catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+            Ok(Poll::Pending) => Poll::Pending,
+            Ok(Poll::Ready(value)) => Poll::Ready(Ok(value)),
+            Err(payload) => Poll::Ready(Err(payload)),
+        }
+    }
+}
 
 /// Returns `MA_DATABASE_URL`, panicking with an actionable message when the
 /// integration-test database is not configured.
@@ -121,11 +174,12 @@ pub async fn apply_migration(store: &Store, version: i64) -> Result<(), String> 
     Ok(())
 }
 
-/// Runs `run` against a dedicated temporary database and always drops it.
+/// Runs `run` against a dedicated temporary database and always drops it, including when the
+/// closure panics.
 ///
 /// The closure receives the fresh database URL. On error the temporary
 /// database is dropped first and the error is surfaced as a panic named after
-/// `prefix`.
+/// `prefix`; cleanup also runs before a panic from the closure is resumed.
 pub async fn with_temp_database<T, E, F, Fut>(prefix: &str, run: F) -> T
 where
     E: std::fmt::Display,
@@ -134,11 +188,12 @@ where
 {
     let admin = connect_admin().await;
     let (name, fresh_url) = create_temp_database(&admin, prefix).await;
-    let outcome = run(fresh_url).await;
+    let outcome = catch_unwind(run(fresh_url)).await;
     drop_temp_database(&admin, &name).await;
     drop(admin);
     match outcome {
-        Ok(value) => value,
-        Err(error) => panic!("{prefix} failed: {error}"),
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => panic!("{prefix} failed: {error}"),
+        Err(payload) => std::panic::resume_unwind(payload),
     }
 }

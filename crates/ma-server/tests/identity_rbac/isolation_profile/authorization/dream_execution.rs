@@ -17,8 +17,8 @@ use ma_harness::model::{
     TextDeltaEvent, TextEndEvent, TextStartEvent,
 };
 use ma_harness::provider::{ModelProviderRoute, ModelRequest, ModelRouteResolver, ProviderFailure};
+use ma_runtime::isolation::IsolationGuard;
 use ma_server::dream_executor::{DreamExecutor, DreamExecutorSettings, DreamExecutorSummary};
-use ma_server::isolation::IsolationGuard;
 use ma_store::attribution::ResourceAttribution;
 use ma_store::dream_execution::DreamOutputIds;
 use ma_store::dreams::NewDream;

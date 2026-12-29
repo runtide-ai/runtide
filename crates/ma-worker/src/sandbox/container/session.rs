@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use tracing::{debug, warn};
+use tracing::warn;
 
 use super::super::contract::SandboxError;
 use super::super::egress::EgressGatewayState;
@@ -24,8 +24,10 @@ use tokio::time::Instant;
 
 mod maintenance;
 
-/// Upper bound for creating and starting one session container (including an image pull).
+/// Upper bound for creating and starting one session container after its image is present.
 const SESSION_CREATE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Brief grace period before confirming cleanup of a create that raced a timeout cancel.
+const CREATE_CANCEL_GRACE: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone)]
 struct ManagedContainer {
@@ -160,15 +162,23 @@ impl SessionContainerManager {
     ) -> Result<Option<(String, String)>, SandboxError> {
         let existing = {
             let state = self.lock_state();
-            state
-                .containers
-                .get(key)
-                .map(|entry| (entry.name.clone(), entry.identity.clone()))
+            state.containers.get(key).map(|entry| {
+                let proxy_alive = entry
+                    .cleanup
+                    .as_ref()
+                    .and_then(|cleanup| cleanup.proxy.as_ref())
+                    .map(|proxy| proxy.is_running());
+                (entry.name.clone(), entry.identity.clone(), proxy_alive)
+            })
         };
-        let Some((name, expected)) = existing else {
+        let Some((name, expected, proxy_alive)) = existing else {
             return Ok(None);
         };
         if expected.is_empty() {
+            return Ok(None);
+        }
+        if self.egress_required && proxy_alive != Some(true) {
+            self.remove_stale_entry(key).await;
             return Ok(None);
         }
         match self.runtime.inspect(&name).await {
@@ -340,12 +350,20 @@ impl SessionContainerManager {
             }
         };
         let (spec, cleanup) = (provision.spec, provision.cleanup);
+        let cleanup_timeout = self.lifecycle.cleanup_timeout;
         if spec.name != proposed_name {
             self.rollback_reservation(key, proposed_name);
-            cleanup_provision(self.runtime.as_ref(), cleanup).await;
+            cleanup_provision(self.runtime.as_ref(), cleanup, cleanup_timeout).await;
             return Err(SandboxError::Rejected(
                 "provisioned container name mismatch".to_owned(),
             ));
+        }
+        if let Err(error) = self.runtime.ensure_image(&spec.image).await {
+            self.rollback_reservation(key, proposed_name);
+            cleanup_provision(self.runtime.as_ref(), cleanup, cleanup_timeout).await;
+            return Err(SandboxError::Rejected(format!(
+                "session container image unavailable: {error}"
+            )));
         }
         let created =
             tokio::time::timeout(SESSION_CREATE_TIMEOUT, self.runtime.create_and_start(&spec))
@@ -357,7 +375,7 @@ impl SessionContainerManager {
                     if identity.is_empty() {
                         self.rollback_reservation(key, proposed_name);
                         let _ = self.force_remove(&spec.name).await;
-                        cleanup_provision(self.runtime.as_ref(), cleanup).await;
+                        cleanup_provision(self.runtime.as_ref(), cleanup, cleanup_timeout).await;
                         return Err(SandboxError::Rejected(
                             "session container identity unavailable after create".to_owned(),
                         ));
@@ -375,7 +393,7 @@ impl SessionContainerManager {
                 Ok(_) => {
                     self.rollback_reservation(key, proposed_name);
                     let _ = self.force_remove(&spec.name).await;
-                    cleanup_provision(self.runtime.as_ref(), cleanup).await;
+                    cleanup_provision(self.runtime.as_ref(), cleanup, cleanup_timeout).await;
                     Err(SandboxError::Rejected(
                         "created session container could not be verified".to_owned(),
                     ))
@@ -383,7 +401,7 @@ impl SessionContainerManager {
                 Err(error) => {
                     self.rollback_reservation(key, proposed_name);
                     let _ = self.force_remove(&spec.name).await;
-                    cleanup_provision(self.runtime.as_ref(), cleanup).await;
+                    cleanup_provision(self.runtime.as_ref(), cleanup, cleanup_timeout).await;
                     Err(SandboxError::Rejected(format!(
                         "created session container inspect failed: {error}"
                     )))
@@ -392,35 +410,19 @@ impl SessionContainerManager {
             Ok(Err(error)) => {
                 self.rollback_reservation(key, proposed_name);
                 let _ = self.force_remove(&spec.name).await;
-                cleanup_provision(self.runtime.as_ref(), cleanup).await;
+                cleanup_provision(self.runtime.as_ref(), cleanup, cleanup_timeout).await;
                 Err(SandboxError::Rejected(format!(
                     "session container create failed: {error}"
                 )))
             }
             Err(_) => {
                 self.rollback_reservation(key, proposed_name);
-                let _ = self.force_remove(&spec.name).await;
-                cleanup_provision(self.runtime.as_ref(), cleanup).await;
+                self.remove_after_timed_out_create(&spec.name).await;
+                cleanup_provision(self.runtime.as_ref(), cleanup, cleanup_timeout).await;
                 Err(SandboxError::Rejected(
                     "session container create timed out".to_owned(),
                 ))
             }
-        }
-    }
-
-    async fn remove_stale_entry(&self, key: &ClaimKey) {
-        let removed = {
-            let mut state = self.lock_state();
-            state.containers.remove(key)
-        };
-        let Some(entry) = removed else {
-            return;
-        };
-        if let Err(error) = self.force_remove(&entry.name).await {
-            debug!(container = %entry.name, error = %error, "failed to remove stale session container");
-        }
-        if let Some(cleanup) = entry.cleanup {
-            cleanup_provision(self.runtime.as_ref(), cleanup).await;
         }
     }
 
@@ -448,7 +450,12 @@ impl SessionContainerManager {
             return Err(SandboxError::Rejected(error.to_string()));
         }
         if let Some(cleanup) = cleanup {
-            cleanup_provision(self.runtime.as_ref(), cleanup).await;
+            cleanup_provision(
+                self.runtime.as_ref(),
+                cleanup,
+                self.lifecycle.cleanup_timeout,
+            )
+            .await;
         }
         Ok(())
     }
@@ -468,21 +475,6 @@ impl SessionContainerManager {
             .is_some_and(|entry| entry.name == reserved_name)
         {
             state.containers.remove(key);
-        }
-    }
-
-    async fn force_remove(&self, name: &str) -> Result<(), RuntimeError> {
-        match tokio::time::timeout(
-            self.lifecycle.cleanup_timeout,
-            self.runtime.remove_force(name),
-        )
-        .await
-        {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(RuntimeError::TimedOut(format!(
-                "container removal for {name} timed out"
-            ))),
         }
     }
 }

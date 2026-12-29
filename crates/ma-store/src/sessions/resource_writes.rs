@@ -12,7 +12,7 @@ use super::{
     ensure_session_work_idle, resource_id_for, resource_targets::ResourceTargetAuth,
 };
 use crate::Store;
-use crate::dek::ActiveDek;
+use crate::dek::{ActiveDek, dek_version_unusable};
 use crate::kms::Kms;
 use crate::resource_access::ResourceAccess;
 
@@ -116,6 +116,13 @@ impl Store {
         actor: &str,
     ) -> Result<SessionResourceRow, StoreError> {
         let resource_id = resource_id_for(input);
+        if let Some(active) = dek
+            && !self
+                .fence_dek_version_tx(tx, workspace_id, active.version)
+                .await?
+        {
+            return Err(dek_version_unusable(active.version));
+        }
         lock_session_for_resource_write_tx(tx, workspace_id, session_id).await?;
         let resolved =
             Self::resolve_resource(tx, workspace_id, session_id, &resource_id, input, dek).await?;
@@ -177,6 +184,12 @@ impl Store {
         active: &ActiveDek,
         actor: &str,
     ) -> Result<SessionResourceRow, StoreError> {
+        if !self
+            .fence_dek_version_tx(tx, workspace_id, active.version)
+            .await?
+        {
+            return Err(dek_version_unusable(active.version));
+        }
         lock_session_for_resource_write_tx(tx, workspace_id, session_id).await?;
         let current = sqlx::query_as::<_, SessionResourceRow>(&format!(
             "SELECT {RESOURCE_COLUMNS} FROM session_resources \

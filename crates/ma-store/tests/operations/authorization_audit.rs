@@ -41,7 +41,7 @@ async fn legacy_audit_rows_stay_readable_and_structured_rows_populate_columns() 
     rls::require_role_capability(&base_admin).await;
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_audit").await;
     let (role, password) = rls::role_identity("runtide_audit_app");
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let ws_a = unique("ws_audit_a");
         let ws_b = unique("ws_audit_b");
@@ -250,7 +250,7 @@ async fn legacy_audit_rows_stay_readable_and_structured_rows_populate_columns() 
             ));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     rls::drop_role(&base_admin, &role).await;

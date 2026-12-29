@@ -29,7 +29,11 @@ async fn identity_resolution_creates_only_global_user_and_rejects_collisions() {
         insert_workspace(&store, &workspace).await?;
 
         let resolved = store
-            .resolve_oidc_identity("  https://issuer.example///  ", " alice ", "Alice Example")
+            .resolve_oidc_identity(
+                "  https://issuer.example///  ",
+                FIXTURE_SUBJECT,
+                "Alice Example",
+            )
             .await
             .map_err(|error| error.to_string())?;
         if resolved.user_id != FIXTURE_USER_ID || resolved.display_name != "Alice Example" {
@@ -174,7 +178,7 @@ async fn concurrent_identity_resolution_converges_on_one_user() {
             .await
             .map_err(|error| error.to_string())?;
         let (first, second) = tokio::join!(
-            store.resolve_oidc_identity(" https://issuer.example/ ", " alice ", "Alice"),
+            store.resolve_oidc_identity(" https://issuer.example/ ", FIXTURE_SUBJECT, "Alice"),
             store.resolve_oidc_identity(FIXTURE_ISSUER, FIXTURE_SUBJECT, "Alice"),
         );
         let first = first.map_err(|error| format!("first resolve: {error}"))?;
@@ -385,7 +389,7 @@ async fn new_tables_isolate_workspaces_under_application_role() {
     rls::require_role_capability(&base_admin).await;
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_identity_rls").await;
     let (role_name, role_password) = rls::role_identity("runtide_identity_rls_app");
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let admin = connect_migrated(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -554,7 +558,7 @@ async fn new_tables_isolate_workspaces_under_application_role() {
         }
         app_store.pool().close().await;
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     let _ = sqlx::query(&format!("DROP ROLE \"{role_name}\""))

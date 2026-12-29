@@ -13,7 +13,7 @@ async fn resource_grants_enforce_workspace_rls_under_application_role() {
     rls::require_role_capability(&base_admin).await;
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_rls").await;
     let (role, password) = rls::role_identity("runtide_authz_rls");
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let temp_admin = connect_migrated(&fresh_url).await?;
         rls::create_role(
             &temp_admin,
@@ -105,7 +105,7 @@ async fn resource_grants_enforce_workspace_rls_under_application_role() {
             return Err(format!("unset RLS context saw {no_context} grants"));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     rls::drop_role(&base_admin, &role).await;

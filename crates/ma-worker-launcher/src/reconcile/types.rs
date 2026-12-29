@@ -96,6 +96,15 @@ pub(super) fn is_live_row(row: &SnapshotRow) -> bool {
     row.effective_desired_state == WorkerDesiredState::Running && row.state.occupies_slot()
 }
 
+/// Whether a snapshot row shows the launch is online or polled within the presence window.
+#[must_use]
+pub(super) fn presence_is_fresh(row: &SnapshotRow, now: OffsetDateTime) -> bool {
+    row.state == WorkerLaunchState::Online
+        || row
+            .presence_last_seen_at
+            .is_some_and(|seen| seen >= now - time::Duration::seconds(PRESENCE_FRESH_SECONDS))
+}
+
 impl ManagedLaunch {
     pub(super) fn from_claim(claim: &ClaimedLaunch, now: OffsetDateTime) -> Self {
         let ttl = claim.lease_ttl_seconds.max(1);

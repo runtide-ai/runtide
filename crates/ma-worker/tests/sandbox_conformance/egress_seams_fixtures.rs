@@ -10,13 +10,11 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use ma_worker::sandbox::{
     ActiveWorkClaim, CONTAINER_LABEL_CLAIM_GENERATION, CONTAINER_LABEL_MANAGED,
     CONTAINER_LABEL_WORK_ID, CONTAINER_LABEL_WORKER_ID, ContainerRuntimeAvailability,
-    ContainerRuntimeProbe, ContainerRuntimeUnavailableReason, CredentialBinding,
-    DEFAULT_HTTPS_PORT, DockerRuntimeProbe, EgressAllowEntry, EgressCredentialProvider,
-    EgressDecision, EgressDenyReason, EgressDestination, EgressError, EgressGateway,
+    ContainerRuntimeUnavailableReason, CredentialBinding, DEFAULT_HTTPS_PORT, EgressAllowEntry,
+    EgressCredentialProvider, EgressDecision, EgressDenyReason, EgressDestination, EgressError,
     EgressGatewayState, EgressPolicy, EgressPolicyError, ObservedContainer,
     SessionContainerAdmission, SessionContainerLabels, SessionContainerQuotas,
     SessionContainerRejectReason, SessionLabelError, SessionLifecyclePolicy,
@@ -93,33 +91,6 @@ fn gateway_state(case: &Value) -> EgressGatewayState {
 // ---------------------------------------------------------------------------
 // Fakes at the daemon and proxy boundaries.
 // ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy)]
-struct FixedRuntimeProbe(ContainerRuntimeAvailability);
-
-#[async_trait]
-impl ContainerRuntimeProbe for FixedRuntimeProbe {
-    async fn probe(&self) -> ContainerRuntimeAvailability {
-        self.0
-    }
-}
-
-#[derive(Debug, Clone)]
-struct FixedEgressGateway {
-    state: EgressGatewayState,
-    policy: EgressPolicy,
-}
-
-#[async_trait]
-impl EgressGateway for FixedEgressGateway {
-    async fn state(&self) -> EgressGatewayState {
-        self.state
-    }
-
-    fn policy(&self) -> &EgressPolicy {
-        &self.policy
-    }
-}
 
 struct SyntheticCredentialProvider;
 
@@ -325,57 +296,6 @@ fn injected_credential_redacts_secret_and_propagates_provider_errors() {
         "provider failures must propagate unchanged"
     );
     let _unsupported: EgressError = EgressError::UnsupportedBinding;
-}
-
-#[tokio::test]
-async fn runtime_probe_fixtures_report_every_availability_reason() {
-    let available = FixedRuntimeProbe(ContainerRuntimeAvailability::Available);
-    assert_eq!(
-        available.probe().await,
-        ContainerRuntimeAvailability::Available
-    );
-    assert!(available.probe().await.is_available());
-    for reason in [
-        ContainerRuntimeUnavailableReason::SocketUnavailable,
-        ContainerRuntimeUnavailableReason::ConnectionFailed,
-        ContainerRuntimeUnavailableReason::TimedOut,
-    ] {
-        let probe = FixedRuntimeProbe(ContainerRuntimeAvailability::Unavailable(reason));
-        let availability = probe.probe().await;
-        assert_eq!(
-            availability,
-            ContainerRuntimeAvailability::Unavailable(reason)
-        );
-        assert!(!availability.is_available());
-    }
-}
-
-#[test]
-fn docker_runtime_probe_constructs_without_probing() {
-    let custom = DockerRuntimeProbe::new(Duration::from_millis(250));
-    let standard = DockerRuntimeProbe::default();
-    assert!(format!("{custom:?}").contains("DockerRuntimeProbe"));
-    assert!(format!("{standard:?}").contains("DockerRuntimeProbe"));
-}
-
-#[tokio::test]
-async fn egress_gateway_fixtures_report_state_and_policy() {
-    let mut policy = EgressPolicy::new();
-    policy
-        .allow_https("api.example.com")
-        .expect("allowlisted fixture host");
-    let up = FixedEgressGateway {
-        state: EgressGatewayState::Available,
-        policy: policy.clone(),
-    };
-    assert_eq!(up.state().await, EgressGatewayState::Available);
-    assert_eq!(up.policy(), &policy);
-    let down = FixedEgressGateway {
-        state: EgressGatewayState::Unavailable,
-        policy: EgressPolicy::default(),
-    };
-    assert_eq!(down.state().await, EgressGatewayState::Unavailable);
-    assert_eq!(down.policy(), &EgressPolicy::default());
 }
 
 #[test]

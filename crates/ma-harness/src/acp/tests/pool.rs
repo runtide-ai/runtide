@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -234,9 +235,9 @@ fn open_request(
         workspace_id: workspace_id.to_owned(),
         session_id: session_id.to_owned(),
         model: None,
-        replay_prompt: replay.iter().map(|text| text_block(text)).collect(),
+        replay_prompt: Arc::new(replay.iter().map(|text| text_block(text)).collect()),
         incremental_prompt: incremental
-            .map(|texts| texts.iter().map(|text| text_block(text)).collect()),
+            .map(|texts| Arc::new(texts.iter().map(|text| text_block(text)).collect())),
     }
 }
 

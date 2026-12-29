@@ -2,7 +2,7 @@
 
 //! Attachment actor cleanup attempt handling and backoff.
 
-use super::super::heartbeat_stopped;
+use super::super::{MAX_CLEANUP_ATTEMPTS, heartbeat_stopped};
 use super::*;
 
 const CLEANUP_BACKOFF_BASE_MS: u64 = 500;
@@ -55,17 +55,33 @@ impl AttachmentActor {
             stop_error,
         } = result;
         if let Some(error) = sandbox_error.or(stop_error) {
-            warn!(work_id = %self.work.id, error = %error, "attachment cleanup failed; retrying with backoff");
-            self.manager.mark_cleanup_failed(self.id);
-            self.metrics.cleanup_failure();
             self.cleanup_attempts = self.cleanup_attempts.saturating_add(1);
-            let control = self.control_tx.clone();
-            let backoff = cleanup_backoff(self.cleanup_attempts);
-            tokio::spawn(async move {
-                tokio::time::sleep(backoff).await;
-                let _ = control.send(ControlMessage::CleanupRetry).await;
-            });
-            return;
+            self.metrics.cleanup_failure();
+            if self.cleanup_attempts >= MAX_CLEANUP_ATTEMPTS {
+                warn!(
+                    work_id = %self.work.id,
+                    root = %self.root.display(),
+                    attempts = self.cleanup_attempts,
+                    error = %error,
+                    "attachment cleanup failed; retry limit reached, releasing capacity without confirmed provider absence"
+                );
+            } else {
+                warn!(
+                    work_id = %self.work.id,
+                    attempt = self.cleanup_attempts,
+                    max_attempts = MAX_CLEANUP_ATTEMPTS,
+                    error = %error,
+                    "attachment cleanup failed; retrying with backoff"
+                );
+                self.manager.mark_cleanup_failed(self.id);
+                let control = self.control_tx.clone();
+                let backoff = cleanup_backoff(self.cleanup_attempts);
+                tokio::spawn(async move {
+                    tokio::time::sleep(backoff).await;
+                    let _ = control.send(ControlMessage::CleanupRetry).await;
+                });
+                return;
+            }
         }
         if let Some(sync_error) = sync_error {
             let fatal = self
@@ -98,7 +114,7 @@ impl AttachmentActor {
 }
 
 fn cleanup_backoff(attempt: u32) -> Duration {
-    let exponent = attempt.min(6);
+    let exponent = attempt.saturating_sub(1).min(6);
     let millis = CLEANUP_BACKOFF_BASE_MS.saturating_mul(1u64 << exponent);
     Duration::from_millis(millis).min(Duration::from_secs(CLEANUP_BACKOFF_MAX_SECS))
 }

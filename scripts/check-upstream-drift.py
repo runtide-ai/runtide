@@ -23,24 +23,39 @@ Individual registry URLs may be overridden for mirrors or offline tests:
   RUNTIDE_UPSTREAM_ANTHROPIC_CLI_URL
                                    Default: https://api.github.com/repos/anthropics/anthropic-cli/releases/latest
 
-A configured source that cannot be fetched fails the run. The OpenAPI digest check cannot pass
-silently: when RUNTIDE_UPSTREAM_OPENAPI_URL is unset the script reports a configuration failure
-unless --skip-openapi is passed explicitly. Direct script runs remain fail-closed by default; the
-scheduled workflow passes --skip-openapi when the repository variable is unset to run the SDK/CLI
-checks and record the OpenAPI check as skipped.
+Transport failures (timeouts, connection errors, HTTP 403/429/5xx) are attempted up to three
+times with jittered exponential backoff, honoring a `Retry-After` header when present.
+Deterministic 4xx responses are not retried. The GitHub release lookup authenticates with
+`GITHUB_TOKEN` (or `GH_TOKEN`) when the URL host is `api.github.com`.
+
+Exit status is 0 when every source matches its pin, 1 when any source drifted, and 2 when one or
+more sources were unavailable. Pass --strict to collapse availability failures into exit status
+1 (the historical behavior). The OpenAPI digest check cannot pass silently: when
+RUNTIDE_UPSTREAM_OPENAPI_URL is unset the script reports a configuration failure unless
+--skip-openapi is passed explicitly. Direct script runs remain fail-closed by default; the
+scheduled workflow passes --skip-openapi when the repository variable is unset to run the
+SDK/CLI checks and record the OpenAPI check as skipped, and treats exit status 2 as a warning
+annotation while drift stays a failing job.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import json
 import os
+import random
 import re
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ElementTree
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable
 
@@ -49,6 +64,10 @@ PINS = ROOT / "spec/pins.md"
 SNAPSHOT = ROOT / "spec/anthropic/openapi.json"
 DEFAULT_TIMEOUT_S = 30.0
 USER_AGENT = "runtide-upstream-drift/1"
+RETRY_ATTEMPTS = 3
+RETRY_BACKOFF_BASE_S = 1.0
+MAX_RETRY_DELAY_S = 60.0
+RETRYABLE_HTTP_STATUS = frozenset({403, 429, 500, 502, 503, 504})
 
 ROW = re.compile(r"^\|\s*(.+?)\s*\|\s*`([^`]+)`\s*\|$")
 STABLE_VERSION = re.compile(r"^v?(\d+(?:\.\d+)*)$")
@@ -96,13 +115,68 @@ def latest_stable(versions: list[str]) -> str:
     return best
 
 
+def github_token_for(url: str) -> str | None:
+    if urllib.parse.urlsplit(url).hostname != "api.github.com":
+        return None
+    for env_name in ("GITHUB_TOKEN", "GH_TOKEN"):
+        token = os.environ.get(env_name, "").strip()
+        if token:
+            return token
+    return None
+
+
+def retry_delay_seconds(exc: BaseException, attempt: int) -> float:
+    delay = RETRY_BACKOFF_BASE_S * (2 ** attempt) * random.uniform(0.8, 1.2)
+    if isinstance(exc, urllib.error.HTTPError) and exc.headers is not None:
+        header = (exc.headers.get("Retry-After") or "").strip()
+        if header:
+            retry_after: float | None = None
+            try:
+                retry_after = float(header)
+            except ValueError:
+                try:
+                    when = parsedate_to_datetime(header)
+                except (TypeError, ValueError):
+                    when = None
+                if when is not None:
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=timezone.utc)
+                    retry_after = (
+                        when - datetime.now(timezone.utc)
+                    ).total_seconds()
+            if retry_after is not None:
+                delay = max(delay, retry_after)
+    return min(max(delay, 0.0), MAX_RETRY_DELAY_S)
+
+
+def retryable_fetch_error(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in RETRYABLE_HTTP_STATUS
+    return isinstance(
+        exc,
+        (
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+            http.client.HTTPException,
+        ),
+    )
+
+
 def fetch_bytes(url: str, timeout: float, token: str | None = None) -> bytes:
     headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read()
+    for attempt in range(RETRY_ATTEMPTS):
+        request = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return response.read()
+        except Exception as exc:
+            if not retryable_fetch_error(exc) or attempt + 1 >= RETRY_ATTEMPTS:
+                raise
+            time.sleep(retry_delay_seconds(exc, attempt))
+    raise RuntimeError(f"failed to fetch {url}")
 
 
 def parse_npm(data: bytes) -> str:
@@ -282,6 +356,15 @@ def main() -> int:
         default=float(os.environ.get("RUNTIDE_UPSTREAM_TIMEOUT_S", DEFAULT_TIMEOUT_S)),
         help="Per-request timeout in seconds (default: 30, or RUNTIDE_UPSTREAM_TIMEOUT_S).",
     )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help=(
+            "Exit 1 when one or more upstream sources are unavailable (historical behavior). "
+            "Without this flag, unavailable sources exit 2 so scheduled runs can warn while "
+            "reported drift still exits 1."
+        ),
+    )
     args = parser.parse_args()
 
     pins = parse_pins()
@@ -299,19 +382,30 @@ def main() -> int:
     failed = 0
     skipped = 0
 
-    for source in SOURCES:
+    def probe_source(source: dict[str, object]) -> tuple[str, str | None, str | None]:
         label = str(source["label"])
         env_name = str(source["env"])
         url = os.environ.get(env_name, "").strip() or str(source["default_url"])
         parse = source["parse"]
         assert callable(parse)
-        pinned = pins[label]
         try:
-            upstream = parse(fetch_bytes(url, args.timeout))
+            upstream = parse(
+                fetch_bytes(url, args.timeout, token=github_token_for(url))
+            )
         except Exception as exc:  # report every upstream failure
-            print(f"  {label}: pinned {pinned}, upstream FETCH FAILED ({describe_error(exc)}) from {url} - FAILED")
+            return label, None, f"{describe_error(exc)} from {url}"
+        return label, upstream, None
+
+    with ThreadPoolExecutor(max_workers=min(8, len(SOURCES))) as pool:
+        results = list(pool.map(probe_source, SOURCES))
+
+    for label, upstream, error in results:
+        pinned = pins[label]
+        if error is not None:
+            print(f"  {label}: pinned {pinned}, upstream FETCH FAILED ({error}) - FAILED")
             failed += 1
             continue
+        assert upstream is not None
         if normalize_version(upstream) == normalize_version(pinned):
             print(f"  {label}: pinned {pinned}, upstream {upstream} - ok")
             current += 1
@@ -387,7 +481,11 @@ def main() -> int:
     print(
         f"Summary: {drifted} drifted, {current} current, {failed} failed, {skipped} skipped"
     )
-    return 1 if drifted or failed else 0
+    if drifted:
+        return 1
+    if failed:
+        return 1 if args.strict else 2
+    return 0
 
 
 if __name__ == "__main__":

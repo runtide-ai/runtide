@@ -18,7 +18,7 @@ use super::support::db::{create_temp_database, database_url, drop_temp_database,
 async fn deployment_readiness_reports_dependency_and_resource_failures() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_depl_ready").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_depl_ready");
         seed_workspace(&store, &workspace).await?;
@@ -44,13 +44,15 @@ async fn deployment_readiness_reports_dependency_and_resource_failures() {
         let skill_id = unique("skl_ready");
         seed_skill(&store, &workspace, &skill_id, "1").await?;
 
-        let missing_agent = create_for_readiness(
+        let baseline = create_for_readiness(
             &store,
             &workspace,
             &kms,
-            new_deployment("agt_missing", &env, Vec::new(), json!([]), Vec::new()),
+            new_deployment(&agent, &env, Vec::new(), json!([]), Vec::new()),
         )
         .await?;
+        let mut missing_agent = baseline.clone();
+        missing_agent.agent_id = "agt_missing".to_owned();
         assert_eq!(
             store
                 .deployment_readiness_error(&workspace, &missing_agent)
@@ -128,13 +130,8 @@ async fn deployment_readiness_reports_dependency_and_resource_failures() {
         )
         .await?;
 
-        let missing_env = create_for_readiness(
-            &store,
-            &workspace,
-            &kms,
-            new_deployment(&agent, "env_missing", Vec::new(), json!([]), Vec::new()),
-        )
-        .await?;
+        let mut missing_env = baseline.clone();
+        missing_env.environment_id = "env_missing".to_owned();
         assert_eq!(
             store
                 .deployment_readiness_error(&workspace, &missing_env)
@@ -405,7 +402,7 @@ async fn deployment_readiness_reports_dependency_and_resource_failures() {
             None
         );
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("deployment readiness scenarios");
@@ -415,7 +412,7 @@ async fn deployment_readiness_reports_dependency_and_resource_failures() {
 async fn deployment_readiness_preserves_dependency_and_resource_order() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_depl_order").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_depl_order");
         seed_workspace(&store, &workspace).await?;
@@ -591,7 +588,7 @@ async fn deployment_readiness_preserves_dependency_and_resource_order() {
             Some(DeploymentErrorType::SkillNotFound)
         );
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("deployment readiness ordering");

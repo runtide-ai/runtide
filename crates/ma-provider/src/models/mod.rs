@@ -25,9 +25,9 @@ use self::catalog::CatalogRoute;
 use self::normalize::{find_model, list_page};
 use self::upstream::{
     MODEL_REQUEST_TIMEOUT, UpstreamResponse, anthropic_endpoint_url, anthropic_headers,
-    complete_url, get_upstream, header_value, invalid_response, map_status, not_configured,
-    unavailable, unsupported_listing_status, validate_complete_response, validate_list_response,
-    validate_model_response,
+    complete_url, get_upstream, header_value, invalid_response, map_complete_status, map_status,
+    not_configured, read_limited_body, unavailable, unsupported_listing_status,
+    validate_complete_response, validate_list_response, validate_model_response,
 };
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -37,6 +37,8 @@ const X_API_KEY: &str = "x-api-key";
 pub const DEFAULT_MODEL_LIST_LIMIT: u32 = 20;
 /// Maximum number of models requested per page.
 pub const MAX_MODEL_LIST_LIMIT: u32 = 1_000;
+/// Maximum byte length for `before_id`/`after_id` pagination cursors.
+pub const MAX_MODEL_CURSOR_BYTES: usize = 256;
 
 /// Validated query parameters for listing provider models.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +80,16 @@ impl ModelListQuery {
                 "before_id and after_id cannot be used together".to_owned(),
             ));
         }
+        for cursor in [self.before_id.as_deref(), self.after_id.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if cursor.is_empty() || cursor.len() > MAX_MODEL_CURSOR_BYTES {
+                return Err(ModelsError::InvalidRequest(format!(
+                    "cursor must be 1-{MAX_MODEL_CURSOR_BYTES} characters"
+                )));
+            }
+        }
         if self
             .provider
             .as_deref()
@@ -106,18 +118,31 @@ pub enum ModelsError {
     /// The requested resource does not exist.
     #[error("{0}")]
     NotFound(String),
-    /// The provider rate limited the request.
+    /// The provider rate limited the request, optionally with a `Retry-After` hint.
     #[error("{0}")]
-    RateLimit(String),
+    RateLimit(String, Option<Duration>),
     /// The provider returned an unexpected server failure.
     #[error("{0}")]
     Api(String),
-    /// The provider could not be reached or is not configured.
+    /// The provider could not be reached, timed out, or is temporarily unavailable.
     #[error("{0}")]
-    Unavailable(String),
-    /// The provider is overloaded.
+    Unavailable(String, Option<Duration>),
+    /// The provider is overloaded, optionally with a `Retry-After` hint.
     #[error("{0}")]
-    Overloaded(String),
+    Overloaded(String, Option<Duration>),
+}
+
+impl ModelsError {
+    /// Provider-supplied `Retry-After` hint for retryable variants, capped at 30 seconds.
+    #[must_use]
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::RateLimit(_, retry_after)
+            | Self::Unavailable(_, retry_after)
+            | Self::Overloaded(_, retry_after) => *retry_after,
+            _ => None,
+        }
+    }
 }
 
 /// Client for configured provider Models APIs.
@@ -246,12 +271,10 @@ impl ModelsClient {
         let response = request.send().await.map_err(|_| unavailable())?;
         let status = response.status();
         if !status.is_success() {
-            return Err(map_status(status));
+            return Err(map_complete_status(status));
         }
-        let value = response
-            .json::<Value>()
-            .await
-            .map_err(|_| invalid_response())?;
+        let bytes = read_limited_body(response).await?;
+        let value = serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid_response())?;
         validate_complete_response(&value)?;
         Ok(value)
     }
@@ -298,7 +321,7 @@ impl ModelsClient {
             );
         }
         if !status.is_success() {
-            return Err(map_status(status));
+            return Err(map_status(status, response.retry_after));
         }
         self.clear_catalog_unsupported(&profile.id);
         let value = response.body.ok_or_else(invalid_response)?;
@@ -349,7 +372,7 @@ impl ModelsClient {
             return self.unsupported_catalog_get(profile, model_id, beta);
         }
         if !status.is_success() {
-            return Err(map_status(status));
+            return Err(map_status(status, response.retry_after));
         }
         self.clear_catalog_unsupported(&profile.id);
         let value = response.body.ok_or_else(invalid_response)?;
@@ -363,6 +386,21 @@ impl ModelsClient {
         headers: HeaderMap,
     ) -> Result<UpstreamResponse, ModelsError> {
         get_upstream(self.http.as_ref(), self.request_timeout, url, headers).await
+    }
+
+    pub(super) async fn send_detailed_with_timeout(
+        &self,
+        url: Url,
+        headers: HeaderMap,
+        timeout: Duration,
+    ) -> Result<UpstreamResponse, ModelsError> {
+        get_upstream(
+            self.http.as_ref(),
+            self.request_timeout.min(timeout),
+            url,
+            headers,
+        )
+        .await
     }
 
     fn resolve_profile(

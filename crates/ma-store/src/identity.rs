@@ -170,7 +170,7 @@ impl Store {
         admin: bool,
     ) -> Result<(WorkspaceRow, IssuedKey), StoreError> {
         let trimmed = validate_workspace_name(name)?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.begin_primary_tx().await?;
         let workspace = sqlx::query_as::<_, WorkspaceRow>(
             "INSERT INTO workspaces (id, name) VALUES ($1, $2) \
              ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name \
@@ -292,7 +292,7 @@ impl Store {
              FROM runtide_authenticate_session_token($1)",
         )
         .bind(hash)
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *self.acquire_primary_conn().await?)
         .await?;
         Ok(row.map(|row| SessionTokenAuth {
             token_id: row.token_id,
@@ -318,7 +318,7 @@ impl Store {
             "SELECT id, name, created_at, archived_at FROM workspaces WHERE id = $1",
         )
         .bind(workspace_id)
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *self.acquire_primary_conn().await?)
         .await?
         .ok_or(StoreError::NotFound)
     }
@@ -656,7 +656,7 @@ impl Store {
              FROM runtide_authenticate_environment_key($1)",
         )
         .bind(hash)
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *self.acquire_primary_conn().await?)
         .await?;
         let Some((id, workspace_id, environment_id)) = row else {
             return Ok(None);

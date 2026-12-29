@@ -119,7 +119,7 @@ async fn claim_credential_report_snapshot_end_to_end() {
             &router,
             &credentials_uri,
             &token,
-            json!({"lease_token": lease_token, "worker_id": "worker-1", "rotate": false}),
+            json!({"lease_token": lease_token}),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{issued}");
@@ -169,6 +169,21 @@ async fn claim_credential_report_snapshot_end_to_end() {
         .await;
         assert_eq!(status, StatusCode::OK, "{progress}");
         assert_eq!(progress["state"], "provisioning");
+        for invalid in [
+            json!({"lease_token": lease_token, "worker_id": "worker-1"}),
+            json!({"lease_token": lease_token, "rotate": true}),
+        ] {
+            let (status, headers, body) =
+                launcher_post(&router, &credentials_uri, &token, invalid).await;
+            assert_launcher_error(
+                status,
+                &body,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                Some("launch_event_invalid"),
+            );
+            assert_no_store(&headers);
+        }
 
         for invalid in [
             json!({"lease_token": lease_token, "event": "bogus"}),
@@ -231,7 +246,7 @@ async fn claim_credential_report_snapshot_end_to_end() {
             &router,
             &credentials_uri,
             &token,
-            json!({"lease_token": lease_token, "worker_id": "worker-1", "rotate": true}),
+            json!({"lease_token": lease_token}),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{rotated}");
@@ -415,7 +430,7 @@ async fn claim_credential_report_snapshot_end_to_end() {
         for (uri, body) in [
             (
                 credentials_uri.as_str(),
-                json!({"lease_token": cleanup_lease, "worker_id": "worker-1", "rotate": false}),
+                json!({"lease_token": cleanup_lease}),
             ),
             (
                 reports_uri.as_str(),

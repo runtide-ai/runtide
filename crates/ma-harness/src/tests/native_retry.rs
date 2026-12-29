@@ -123,11 +123,11 @@ impl HookedHost {
         self.inner.cancel_token()
     }
 
-    pub(super) fn events(&self) -> Vec<StoredEvent> {
+    pub(super) fn events(&self) -> Arc<Vec<StoredEvent>> {
         self.inner.events()
     }
 
-    pub(super) fn attempts(&self) -> HashMap<String, AttemptState> {
+    pub(super) fn attempts(&self) -> Arc<HashMap<String, AttemptState>> {
         self.inner.attempts()
     }
 
@@ -234,10 +234,10 @@ pub(super) fn step_input(events: Vec<StoredEvent>) -> DriverStepInput {
         thread_id: "thread_1".to_owned(),
         session_status: "running".to_owned(),
         idle_requires_action: false,
-        agent_snapshot: snapshot(),
-        events: Arc::from(events.into_boxed_slice()),
-        attempts: HashMap::new(),
-        discovered_mcp: BTreeMap::new(),
+        agent_snapshot: Arc::new(snapshot()),
+        events: Arc::new(events),
+        attempts: Arc::new(HashMap::new()),
+        discovered_mcp: Arc::new(BTreeMap::new()),
         mcp_exposure: crate::policy::McpExposurePlan::default(),
         memory_stores: Vec::new(),
         skills: Vec::new(),

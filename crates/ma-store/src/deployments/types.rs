@@ -120,6 +120,8 @@ pub enum DeploymentErrorType {
     SessionRateLimited,
     /// Session creation rejected.
     SessionCreationRejected,
+    /// Session creation hit a transient infrastructure error.
+    SessionCreationTransient,
     /// Unknown failure.
     Unknown,
     /// Self-hosted resources unsupported.
@@ -146,6 +148,7 @@ impl DeploymentErrorType {
             Self::OrganizationDisabled => "organization_disabled_error",
             Self::SessionRateLimited => "session_rate_limited_error",
             Self::SessionCreationRejected => "session_creation_rejected_error",
+            Self::SessionCreationTransient => "session_creation_transient_error",
             Self::Unknown => "unknown_error",
             Self::SelfHostedResourcesUnsupported => "self_hosted_resources_unsupported_error",
             Self::McpEgressBlocked => "mcp_egress_blocked_error",

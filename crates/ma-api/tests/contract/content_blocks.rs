@@ -277,6 +277,53 @@ fn image_sources_are_validated_per_source_kind() {
 }
 
 #[test]
+fn document_citations_are_optional_and_validated_when_present() {
+    for event_type in ["user.message", "user.tool_result"] {
+        for citations in [
+            None,
+            Some(Value::Null),
+            Some(json!({"enabled": true})),
+            Some(json!({"enabled": false})),
+        ] {
+            let mut block = json!({
+                "type": "document",
+                "source": {"type": "text", "data": "doc", "media_type": "text/plain"}
+            });
+            if let Some(citations) = citations {
+                block
+                    .as_object_mut()
+                    .expect("document object")
+                    .insert("citations".to_owned(), citations);
+            }
+            assert_eq!(
+                accepted_block(event_type, block).len(),
+                1,
+                "{event_type} citations"
+            );
+        }
+    }
+    let document = |citations: Value| {
+        json!({
+            "type": "document",
+            "source": {"type": "file", "file_id": "file_1"},
+            "citations": citations,
+        })
+    };
+    assert_eq!(
+        reject_user_block(document(json!("yes"))),
+        "events[0].content[0].citations must be an object"
+    );
+    assert_eq!(
+        reject_user_block(document(json!({"enabled": "true"}))),
+        "events[0].content[0].citations.enabled must be a boolean"
+    );
+    assert_eq!(
+        reject_user_block(document(json!({"enabled": true, "style": "numeric"}))),
+        "events[0].content[0].citations.style is not supported"
+    );
+}
+
+#[test]
 fn document_title_and_context_must_be_strings_or_null() {
     for (field, value) in [
         ("title", json!(7)),
@@ -501,6 +548,27 @@ fn media_sources_validate_base64_media_types_urls_and_bounds() {
         )
         .len(),
         1
+    );
+    for media_type in ["Text/Plain", "text/plain; charset=utf-8"] {
+        assert_eq!(
+            accepted_block(
+                "user.message",
+                json!({
+                    "type": "document",
+                    "source": {"type": "text", "data": "body", "media_type": media_type}
+                })
+            )
+            .len(),
+            1,
+            "{media_type}"
+        );
+    }
+    assert_eq!(
+        reject_user_block(json!({
+            "type": "document",
+            "source": {"type": "text", "data": "body", "media_type": "application/pdf; charset=utf-8"}
+        })),
+        "events[0].content[0].source.media_type must be text/plain for text sources"
     );
 }
 

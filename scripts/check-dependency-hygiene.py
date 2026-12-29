@@ -13,10 +13,10 @@ Rules:
    (``ma-api``/``ma-domain``/``ma-tls``/``ma-probe`` are leaves; ``ma-store``/``ma-harness``/
    ``ma-provider``/``ma-worker`` cannot depend on ``ma-server``; ``ma-worker`` stays
    independent of server/store/harness/provider; unknown crates fail until registered).
-4. Controlled external dependencies stay confined to their owning crate boundary
+ 4. Controlled external dependencies stay confined to their owning crate boundary
    (``opencode-ai`` in ``ma-provider`` per ADR 0035; ``sqlx`` production deps in ``ma-store``
    per ADR 0034; ``rmcp`` in ``ma-harness``; ``bollard`` in ``ma-worker``; ``axum`` production
-   deps in ``ma-server``).
+   deps in ``ma-http``/``ma-server`` and explicitly listed test-only dev deps).
 5. ``install_default(`` for the rustls crypto provider is only allowed in ``crates/ma-tls/src``;
    all other crates must call ``ma_tls::ensure_crypto_provider()``.
 
@@ -193,12 +193,34 @@ ARCH_ALLOWED_WORKSPACE_DEPS = {
     "ma-tls": (set(), set()),
     "ma-probe": (set(), set()),
     "ma-store": ({"ma-domain", "ma-tls"}, set()),
+    "ma-runtime": (
+        {"ma-api", "ma-domain", "ma-store", "ma-harness", "ma-provider", "ma-tls"},
+        set(),
+    ),
+    "ma-http": (
+        {"ma-api", "ma-domain", "ma-store", "ma-runtime", "ma-harness", "ma-provider"},
+        set(),
+    ),
+    "ma-admin": (
+        {"ma-api", "ma-domain", "ma-store", "ma-runtime", "ma-tls"},
+        set(),
+    ),
     "ma-harness": ({"ma-api", "ma-domain", "ma-tls"}, set()),
     "ma-provider": ({"ma-harness"}, set()),
     "ma-worker": ({"ma-api", "ma-domain", "ma-tls", "ma-probe"}, set()),
     "ma-worker-launcher": ({"ma-api", "ma-domain", "ma-tls", "ma-probe"}, set()),
     "ma-server": (
-        {"ma-api", "ma-domain", "ma-tls", "ma-store", "ma-harness", "ma-provider"},
+        {
+            "ma-api",
+            "ma-domain",
+            "ma-tls",
+            "ma-store",
+            "ma-runtime",
+            "ma-http",
+            "ma-admin",
+            "ma-harness",
+            "ma-provider",
+        },
         # ma-worker and ma-worker-launcher are test-only clients for the real
         # server/worker and server/launcher HTTP contract suites.
         {"ma-worker", "ma-worker-launcher"},
@@ -215,7 +237,7 @@ CONTROLLED_EXTERNAL_DEPS = {
     ),
     "sqlx": (
         {"ma-store"},
-        {"ma-server"},
+        {"ma-server", "ma-runtime", "ma-http"},
         "ADR 0034 confines database queries and sqlx production dependencies to ma-store",
     ),
     "rmcp": (
@@ -234,9 +256,9 @@ CONTROLLED_EXTERNAL_DEPS = {
         "container runtime API stays confined to ma-worker",
     ),
     "axum": (
-        {"ma-server"},
-        {"ma-provider"},
-        "HTTP server framework stays confined to ma-server in production dependencies",
+        {"ma-server", "ma-http"},
+        {"ma-provider", "ma-runtime"},
+        "HTTP server framework stays confined to ma-http/ma-server in production dependencies",
     ),
 }
 

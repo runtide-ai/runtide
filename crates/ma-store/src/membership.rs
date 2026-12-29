@@ -101,7 +101,7 @@ impl Store {
              FROM runtide_workspace_membership_list($1)",
         )
         .bind(user_id)
-        .fetch_all(self.pool())
+        .fetch_all(&mut *self.acquire_primary_conn().await?)
         .await
         .map_err(map_identity_function_error)
     }

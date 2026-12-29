@@ -6,8 +6,8 @@ use std::time::Instant;
 use axum::http::StatusCode;
 use ma_domain::authorization::IsolationProfile;
 use ma_domain::identity::Role;
+use ma_runtime::isolation::IsolationGuard;
 use ma_server::config::OidcConfig;
-use ma_server::isolation::IsolationGuard;
 use ma_server::{OidcVerifier, build_router_with_oidc};
 
 use super::matrix::{expect_error, expect_ok, seed};

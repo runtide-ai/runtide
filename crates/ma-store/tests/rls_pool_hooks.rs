@@ -78,7 +78,7 @@ async fn workspace_context_switches_and_clears_on_reused_connection() {
 async fn release_does_not_spend_a_roundtrip_resetting_workspace_context() {
     let admin = Store::connect(&database_url()).await.expect("base connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_rls_pool_hooks").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let mut setup = sqlx::PgConnection::connect(&fresh_url)
             .await
             .map_err(|error| format!("connect setup: {error}"))?;
@@ -179,7 +179,7 @@ async fn release_does_not_spend_a_roundtrip_resetting_workspace_context() {
         store.lock_pool().close().await;
         drop(setup);
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("rls pool hook accounting");

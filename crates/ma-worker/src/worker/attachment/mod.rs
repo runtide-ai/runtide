@@ -23,6 +23,10 @@ pub(crate) use manager::{AttachmentManager, PollReservation};
 /// Monotonic id of one live session attachment inside a worker process.
 pub(crate) type AttachmentId = u64;
 
+/// Maximum cleanup attempts (initial attempt plus three backed-off retries) before an
+/// attachment abandons unconfirmed provider cleanup and releases its capacity slot.
+pub(crate) const MAX_CLEANUP_ATTEMPTS: u32 = 4;
+
 /// Outcome reported when one attachment reaches `Cleaned`.
 pub(crate) struct AttachmentOutcome {
     /// Session end classification (stopped/terminated/fatal).

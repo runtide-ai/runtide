@@ -53,6 +53,28 @@ and are refused by the `production` profile. This default deployment does not de
 providers: the Kubernetes Pod sandbox provider, operator-maintained production-like Compose
 deployments, and the development profile remain supported in the roles described below.
 
+### Configuration layers
+
+[`.env.example`](../.env.example) is the deployment-facing environment reference and starts with
+the 12-item **core required** checklist for a production server and worker (deployment profile,
+three database roles, public URL, Vault Transit, S3, model provider credentials, sandbox
+provider/image, OIDC all-or-nothing, and the metrics token). Configuration layers are classified
+by operational intent; the file keeps related variables in their existing ownership order:
+
+- **Core required**: deployment profile, database roles/URLs, KMS, blobs, public URL, model
+  provider, sandbox provider/image, OIDC, and metrics protection. Missing or unsafe combinations
+  fail startup or render validation instead of falling back to development providers.
+- **Common operational tuning**: pool sizes and timeouts, HTTP transport bounds, retention, harness,
+  MCP, and web limits, worker concurrency, and optional worker auto-launch.
+- **Advanced/internal**: experimental extensions (`MA_TUNNELS_ENABLED`), sandbox egress proxy
+  internals, test gates, and OIDC claim overrides. Most deployments should leave these at defaults.
+
+For Kubernetes, the Helm chart values are the production source of truth; the environment reference
+lists the equivalent `MA_*` variables for non-Helm deployments and local development. For
+non-Kubernetes `ma-server` deployments, [`runtide.toml.example`](../runtide.toml.example) shows the
+flat TOML file form with the same keys; `ma-worker` reads only flags/environment, and the launcher
+uses its own table-based `runtide-launcher.toml`.
+
 ## Supported and unsupported combinations
 
 | Combination | Status | Notes |

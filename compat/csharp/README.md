@@ -15,3 +15,11 @@ dotnet run --project compat/csharp
 
 Requires the .NET 8 SDK. The smoke exits nonzero on any failed assertion and
 performs best-effort cleanup of created resources.
+
+## Coverage
+
+This Tier 2 smoke covers the `environments`, `agents`, `files`, and `sessions`
+resource groups (including session events/SSE, update, and archive). Memory
+stores, skills, and vaults are covered by the Tier 1 smokes
+(`compat/typescript`, `compat/python`, `compat/go`, `compat/java`); the checked
+per-language matrix lives in `../coverage.json`.

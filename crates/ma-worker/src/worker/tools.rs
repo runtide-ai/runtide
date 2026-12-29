@@ -201,17 +201,25 @@ pub(super) fn preserve_execution_after_stop(
 }
 
 pub(super) fn normalize_tool_output(content: &str, limit: usize) -> String {
+    const MARKER: &str = "\n[output truncated]";
     if content.is_empty() {
         return "(no output)".to_owned();
     }
     if content.len() <= limit {
         return content.to_owned();
     }
-    let mut end = limit.max(1);
+    if limit <= MARKER.len() {
+        let mut end = limit;
+        while end > 0 && !content.is_char_boundary(end) {
+            end -= 1;
+        }
+        return content[..end].to_owned();
+    }
+    let mut end = limit - MARKER.len();
     while !content.is_char_boundary(end) && end > 0 {
         end -= 1;
     }
-    format!("{}\n[output truncated]", &content[..end])
+    format!("{}{MARKER}", &content[..end])
 }
 
 pub(super) fn tool_result_event_id(tool_use_id: &str) -> String {

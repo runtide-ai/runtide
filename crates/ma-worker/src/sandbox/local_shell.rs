@@ -85,11 +85,7 @@ impl LocalGuard {
         self.signal_group();
         kill_tracked_descendants(&descendants);
         self.signal_group();
-        drop(self.watchdog_stdin.take());
-        if let Some(mut watchdog) = self.watchdog.take() {
-            let _ = watchdog.start_kill();
-            let _ = watchdog.wait().await;
-        }
+        disarm_watchdog(self.watchdog.take(), self.watchdog_stdin.take()).await;
         self.anchor_stdin.take();
         if let Some(mut anchor) = self.anchor.take() {
             let _ = anchor.start_kill();
@@ -102,7 +98,26 @@ impl LocalGuard {
 impl Drop for LocalGuard {
     fn drop(&mut self) {
         self.signal_group();
+        if let Some(mut watchdog) = self.watchdog.take() {
+            let _ = watchdog.start_kill();
+        }
+        drop(self.watchdog_stdin.take());
     }
+}
+
+/// Stops the watchdog guard before its stdin closes. The watchdog kills the shell process group
+/// with a pgid captured at spawn time when stdin reaches EOF, so it is killed and reaped while
+/// stdin is still open; closing stdin first would let it race teardown and signal a stale
+/// process-group id the kernel may have already recycled.
+pub(super) async fn disarm_watchdog(
+    watchdog: Option<tokio::process::Child>,
+    watchdog_stdin: Option<tokio::process::ChildStdin>,
+) {
+    if let Some(mut watchdog) = watchdog {
+        let _ = watchdog.start_kill();
+        let _ = watchdog.wait().await;
+    }
+    drop(watchdog_stdin);
 }
 
 struct LocalShellKiller {
@@ -219,8 +234,7 @@ async fn spawn_local_processes(sandbox: &LocalSandbox) -> Result<SpawnedLocal, S
             signal_pgid(pgid);
             let _ = anchor.start_kill();
             let _ = anchor.wait().await;
-            let _ = watchdog.start_kill();
-            let _ = watchdog.wait().await;
+            disarm_watchdog(Some(watchdog), watchdog_stdin).await;
             Err(format!("failed to start bash: {error}"))
         }
     }

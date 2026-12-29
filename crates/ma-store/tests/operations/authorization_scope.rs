@@ -166,7 +166,7 @@ async fn run_scope(
 async fn compiled_scopes_execute_against_postgres() {
     let base_admin = Store::connect(&database_url()).await.expect("base admin");
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_authz_scope").await;
-    let outcome: Result<(), String> = async {
+    let outcome = crate::support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace = unique("ws_authz_scope");
         let other_workspace = unique("ws_authz_scope_other");
@@ -475,7 +475,7 @@ async fn compiled_scopes_execute_against_postgres() {
             "expired grant must not match on point read"
         );
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     outcome.expect("compiled scope execution");

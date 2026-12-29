@@ -123,6 +123,35 @@ curl -sS localhost:8080/v1/agents \
   -H "anthropic-version: 2023-06-01"
 ```
 
+### Production configuration
+
+The checked-in defaults are for local development. Before deploying, start from the 12-item
+checklist at the top of [`.env.example`](.env.example) and follow
+[`docs/deployment-topology.md`](docs/deployment-topology.md) and
+[`docs/production-validation.md`](docs/production-validation.md).
+
+| Layer | Use it for | Examples |
+| --- | --- | --- |
+| **Core required** | A production server and worker; a partial configuration fails closed | `MA_DEPLOYMENT_PROFILE=production`, three database roles (`MA_DATABASE_URL`, `MA_DATABASE_BACKGROUND_URL`, `MA_DATABASE_MIGRATE_URL`), `MA_SERVER_BASE_URL`, Vault Transit (`MA_KMS_*`/`MA_VAULT_*`), S3 (`MA_BLOB_BACKEND`/`MA_S3_*`), model provider credentials, sandbox provider/image, OIDC (all or none), `MA_METRICS_TOKEN` |
+| **Common operational tuning** | Capacity, timeouts, limits, optional features | pool sizes and timeouts, HTTP transport bounds, retention, harness/MCP/web limits, worker concurrency, optional auto-launch |
+| **Advanced/internal** | Experimental extensions, test hooks, low-level egress internals | tunnels (`MA_TUNNELS_ENABLED`), sandbox egress proxy tuning, E2E test gates, OAuth/refresh internals |
+
+The Helm chart is the recommended production source of truth: chart values render the ConfigMaps
+and Secrets, and `ma-server doctor`, `ma-server config check`, and
+`scripts/validate-production-deployment.sh` verify the effective configuration.
+
+#### TOML vs environment variables
+
+| Binary | Configuration input | Notes |
+| --- | --- | --- |
+| `ma-server` | `runtide.toml` (flat TOML subset), `MA_*` environment variables, CLI flags | Precedence: defaults < file < environment < CLI. Copy [`runtide.toml.example`](runtide.toml.example); table headers and TOML arrays are rejected, and keys map one-to-one to `MA_*` variables. The file must be a regular non-symlink file with mode `0600` in production. |
+| `ma-worker-launcher` | `runtide-launcher.toml` (tables and `[[profiles]]`), `MA_LAUNCHER_*`, `--config` | See the launcher ConfigMap template in [`docs/helm.md`](docs/helm.md). |
+| `ma-worker` | CLI flags and `MA_WORKER_*` / `MA_SANDBOX_*` environment variables | Does not read `runtide.toml` or env files; inject settings through the process environment/ConfigMap. |
+
+`ma-server config check --config runtide.toml --explain` reports every effective value and its
+source (`default`, `file`, `env`, or `cli`). Existing environment-based deployments can keep using
+`.env`; TOML is an alternative for the same server keys, not an additional layer.
+
 ---
 
 ## Measured local benchmarks
@@ -165,7 +194,10 @@ and [`docs/roadmap.md`](docs/roadmap.md).
 | `crates/ma-harness` | Standalone event-sourced harness kernel: canonical events, context projection, compaction, loop guard, tool policy, MCP client, Zed ACP v1 pool, `local-runner` |
 | `crates/ma-provider` | Provider routing and Anthropic Messages adapter behind the `opencode-ai` ACL |
 | `crates/ma-store` | Postgres pools, forced RLS, migrations, `object_store` blobs (local + S3), KMS envelopes, idempotency, audit, harness persistence/leases |
-| `crates/ma-server` | axum HTTP/SSE server, handlers, MCP runtime, deployment scheduler, harness dispatcher, CLI (`bootstrap`, `migrate`, `validate-constraints`, `replay-tombstones`, `doctor`, `config`, `api-key`, `env-key`, `workspace`, plus the `admin` alias group) |
+| `crates/ma-runtime` | Axum-free server runtime primitives (ADR 0073): typed configuration, doctor, isolation guards, claim fence liveness monitor, harness dispatcher, MCP runtime and OAuth, deployment scheduler, dream executor, event materialization, session fan-out, rate limits, metrics/observability |
+| `crates/ma-http` | Axum HTTP/SSE boundary: router, resource handlers, auth middleware, authz guards, Anthropic error envelope, worker-launch operation routes |
+| `crates/ma-admin` | Administrative CLI commands (`bootstrap`, `migrate`, `validate-constraints`, `replay-tombstones`, `doctor`, `config`, `api-key`, `env-key`, `workspace`, plus the `admin` alias group) and startup argument parsing shared by the `ma-server` binary |
+| `crates/ma-server` | Binary composition root: serve lifecycle (HTTP/SSE listener, shutdown signals), worker-launch sweep, and wiring of the `ma-runtime`, `ma-http`, and `ma-admin` layers |
 | `crates/ma-worker` | Official-protocol environment worker, resource hydration, session containers, egress proxy, Kubernetes Pod & local sandbox providers |
 | `crates/ma-worker-launcher` | Optional environment worker auto-launch reconciler: TOML profiles, `local-process`/`external-spec` providers, per-launch work root, reaper, and probe/metrics listener |
 

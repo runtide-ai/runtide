@@ -45,10 +45,14 @@ fn issuer_normalization_trims_ascii_space_and_trailing_slashes_only() {
 }
 
 #[test]
-fn subject_normalization_trims_ascii_space_and_rejects_controls_or_empty() {
+fn subject_normalization_preserves_exact_string_and_rejects_controls_or_empty() {
     assert_eq!(
         normalize_oidc_subject("  alice  ").expect("normalize"),
-        "alice"
+        "  alice  "
+    );
+    assert_ne!(
+        normalize_oidc_subject(" alice").expect("padded"),
+        normalize_oidc_subject("alice").expect("plain")
     );
     assert_eq!(
         normalize_oidc_subject("\u{00a0}alice\u{2003}").expect("unicode space kept"),
@@ -117,7 +121,7 @@ fn validate_principal_identity_requires_complete_pair_for_users() {
 }
 
 #[test]
-fn validate_principal_identity_normalizes_user_pair() {
+fn validate_principal_identity_normalizes_issuer_and_preserves_subject() {
     assert_eq!(
         validate_principal_identity(
             "user",
@@ -127,7 +131,7 @@ fn validate_principal_identity_normalizes_user_pair() {
         .expect("valid pair"),
         (
             Some("https://issuer.example".to_owned()),
-            Some("alice".to_owned())
+            Some(" alice ".to_owned())
         )
     );
 }

@@ -25,6 +25,9 @@ mod truncate;
 #[cfg(test)]
 mod tests;
 
+/// Name prefix of host egress CA trust directories created beside work directories.
+pub(crate) const EGRESS_CA_DIR_PREFIX: &str = ".runtide-egress-ca-";
+
 pub use container::{
     ContainerSandbox, ContainerSandboxFactory, ContainerSandboxOptions, DEFAULT_CONTAINER_CPUS,
     DEFAULT_CONTAINER_MEMORY_MB, DEFAULT_CONTAINER_PIDS_LIMIT, DEFAULT_CONTAINER_RUNTIME,
@@ -43,8 +46,8 @@ pub use contract::{
 pub use egress::{
     CredentialBinding, DEFAULT_HTTPS_PORT, EgressAllowEntry, EgressConfig, EgressConfigError,
     EgressCredentialProvider, EgressCredentialScope, EgressCredentialStore, EgressDecision,
-    EgressDenyReason, EgressDestination, EgressError, EgressGateway, EgressGatewayState,
-    EgressPolicy, EgressPolicyError, EgressProxyError, EgressProxyIdentity, EgressProxySession,
+    EgressDenyReason, EgressDestination, EgressError, EgressGatewayState, EgressPolicy,
+    EgressPolicyError, EgressProxyError, EgressProxyIdentity, EgressProxySession,
     EgressResolveError, EgressResolver, EgressTlsError, EgressUpstream, EphemeralEgressCa,
     InjectedCredential, ReqwestUpstream, SystemEgressResolver, UpstreamError, UpstreamRequest,
     UpstreamResponse, basic_authorization_secret, git_resource_credential_id, inject_credential,
@@ -60,10 +63,7 @@ pub(crate) use kubernetes::{validate_kubernetes_namespace, validate_kubernetes_n
 pub use local::LocalSandbox;
 pub(crate) use paths::{normalize_logical_path, normalize_tool_path};
 pub use proxy_process::run_egress_proxy_child_if_requested;
-pub use runtime::{
-    ContainerRuntimeAvailability, ContainerRuntimeProbe, ContainerRuntimeUnavailableReason,
-    DockerRuntimeProbe,
-};
+pub use runtime::{ContainerRuntimeAvailability, ContainerRuntimeUnavailableReason};
 pub(crate) use session::MAX_LABEL_VALUE_LENGTH;
 pub use session::{
     ActiveWorkClaim, CONTAINER_LABEL_CLAIM_GENERATION, CONTAINER_LABEL_MANAGED,

@@ -12,9 +12,14 @@
 #     key reference for the target environment.
 #   - Populate /backups/blob-export/runtide-blobs.tar from a blob snapshot
 #     matching the database schedule (local blob tree export or S3 snapshot
-#     export). For S3 versioning snapshots, replace --blobs-archive with
-#     --blobs-reference and pass the snapshot identifier from your snapshot
-#     automation; backup-set fails fast rather than recording a partial set.
+#     export). The archive must be refreshed within
+#     MA_BACKUP_BLOB_EXPORT_MAX_AGE_MINUTES (default 480 minutes, slightly
+#     longer than the 6-hour backup interval); backup-set fails closed when
+#     the export is stale instead of packaging an old snapshot. Prefer a
+#     content-addressed export plus atomic "latest" symlink switch. For S3
+#     versioning snapshots, replace --blobs-archive with --blobs-reference
+#     and pass the snapshot identifier from your snapshot automation;
+#     backup-set fails fast rather than recording a partial set.
 #   - Optional offsite staging, static encryption, and Prometheus textfile
 #     metrics come from runtide-backup-config (MA_BACKUP_OFFSITE_DIR,
 #     MA_BACKUP_ENCRYPTION_KEY_FILE, MA_BACKUP_METRICS_DIR); see README.md.
@@ -64,9 +69,11 @@ spec:
                     echo "blob archive missing: /backups/blob-export/runtide-blobs.tar" >&2
                     exit 1
                   fi
+                  blob_max_age="${MA_BACKUP_BLOB_EXPORT_MAX_AGE_MINUTES:?MA_BACKUP_BLOB_EXPORT_MAX_AGE_MINUTES must be set in runtide-backup-config}"
                   /opt/runtide/scripts/backup-set.sh \
                     --output-dir "$output_dir" \
                     --blobs-archive /backups/blob-export/runtide-blobs.tar \
+                    --blobs-archive-max-age-minutes "$blob_max_age" \
                     --kms-reference "$MA_BACKUP_KMS_REFERENCE" \
                     --commit "${RUNTIDE_COMMIT:?RUNTIDE_COMMIT must be baked into the backup image}"
                   /opt/runtide/scripts/verify-backup-set.sh --backup-set "$output_dir"
@@ -81,6 +88,11 @@ spec:
                     configMapKeyRef:
                       name: runtide-backup-config
                       key: MA_BACKUP_KMS_REFERENCE
+                - name: MA_BACKUP_BLOB_EXPORT_MAX_AGE_MINUTES
+                  valueFrom:
+                    configMapKeyRef:
+                      name: runtide-backup-config
+                      key: MA_BACKUP_BLOB_EXPORT_MAX_AGE_MINUTES
                 - name: MA_BACKUP_OFFSITE_DIR
                   valueFrom:
                     configMapKeyRef:

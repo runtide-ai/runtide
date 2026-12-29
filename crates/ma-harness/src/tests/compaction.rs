@@ -14,10 +14,10 @@ use super::context_helpers::{
 use super::event;
 use crate::budget::OUTPUT_FIT_HEADWAY_TOKENS;
 use crate::compaction::{
-    COMPACTED_TOOL_RESULT_MAX_BYTES, COMPACTION_MAX_OUTPUT_TOKENS, COMPACTION_SYSTEM_PROMPT,
-    CompactionPlan, build_compaction_request, checkpoint_for, compaction_max_output_tokens,
-    compaction_pressure, escape_boundary_tags, is_complete_turn_boundary, latest_safe_boundary,
-    plan_compaction, serialize_transcript,
+    COMPACTED_TOOL_INPUT_MAX_BYTES, COMPACTED_TOOL_RESULT_MAX_BYTES, COMPACTION_MAX_OUTPUT_TOKENS,
+    COMPACTION_SYSTEM_PROMPT, CompactionPlan, build_compaction_request, checkpoint_for,
+    compaction_max_output_tokens, compaction_pressure, escape_boundary_tags,
+    is_complete_turn_boundary, latest_safe_boundary, plan_compaction, serialize_transcript,
 };
 use crate::context::{
     AttemptState, CompactionCheckpoint, ModelContext, latest_compaction_checkpoint,
@@ -342,6 +342,131 @@ fn turn_boundaries_never_split_a_model_span_or_tool_pair() {
 }
 
 #[test]
+fn latest_safe_boundary_matches_prefix_scan_for_tricky_sequences() {
+    let expected = |refs: &[&StoredEvent]| {
+        (1..refs.len())
+            .filter(|&index| {
+                matches!(
+                    refs[index].event_type.as_str(),
+                    "user.message" | "user.define_outcome" | "span.model_request_start"
+                )
+            })
+            .rfind(|&index| is_complete_turn_boundary(&refs[..index]))
+    };
+    let custom_use = event(
+        2,
+        "ct",
+        "agent.custom_tool_use",
+        json!({"type": "agent.custom_tool_use", "name": "custom"}),
+    );
+    let custom_result = event(
+        3,
+        "cr",
+        "user.custom_tool_result",
+        json!({"custom_tool_use_id": "ct", "content": []}),
+    );
+    let mcp_use = event(
+        5,
+        "mt",
+        "agent.mcp_tool_use",
+        json!({
+            "type": "agent.mcp_tool_use",
+            "name": "search",
+            "mcp_server_name": "docs",
+            "input": {}
+        }),
+    );
+    let mcp_result = event(
+        6,
+        "mr",
+        "agent.mcp_tool_result",
+        json!({"mcp_tool_use_id": "mt", "content": []}),
+    );
+    let cases = [
+        vec![
+            user_event(1, "u1", "question"),
+            tool_result_event(2, "r1", "t1", "early result", false),
+            tool_use_event(3, "t1", "read"),
+            user_event(4, "u2", "next"),
+        ],
+        vec![
+            user_event(1, "u1", "question"),
+            tool_use_event(2, "t1", "read"),
+            tool_use_event(3, "t1", "read"),
+            tool_result_event(4, "r1", "t1", "body", false),
+            user_event(5, "u2", "next"),
+        ],
+        vec![
+            user_event(1, "u1", "first"),
+            tool_use_event(2, "t1", "read"),
+            user_event(3, "u2", "second"),
+            tool_result_event(4, "r1", "t1", "body", false),
+            user_event(5, "u3", "third"),
+        ],
+        vec![
+            user_event(1, "u1", "first"),
+            span_start(2, "s1"),
+            span_end(3, "e1", "s1"),
+            user_event(4, "u2", "second"),
+            event(5, "bad", "span.model_request_end", json!({})),
+            user_event(6, "u3", "third"),
+        ],
+        vec![
+            event(1, "bad", "span.model_request_end", json!({})),
+            user_event(2, "u1", "after malformed span end"),
+        ],
+        vec![
+            user_event(1, "u1", "question"),
+            custom_use,
+            custom_result,
+            user_event(4, "u2", "second"),
+            mcp_use,
+            mcp_result,
+            user_event(7, "u3", "third"),
+        ],
+    ];
+    for (index, events) in cases.iter().enumerate() {
+        let refs: Vec<&StoredEvent> = events.iter().collect();
+        assert_eq!(latest_safe_boundary(&refs), expected(&refs), "case {index}");
+    }
+}
+
+#[test]
+fn escape_boundary_tags_matches_sequential_replacement() {
+    let reference = |text: &str| {
+        let mut escaped = text.to_owned();
+        for tag in [
+            "</conversation>",
+            "<conversation>",
+            "</previous-summary>",
+            "<previous-summary>",
+        ] {
+            escaped = escaped.replace(tag, &tag.replace('<', "&lt;"));
+        }
+        escaped
+    };
+    for sample in [
+        "",
+        "plain text",
+        "</conversation><conversation></previous-summary><previous-summary>",
+        "a <<conversation> b &lt;conversation> c",
+        "<conversation",
+        "</conversation>></conversation>",
+        "é😀</previous-summary>日本語<conversation>\n<previous-summary>",
+    ] {
+        assert_eq!(
+            escape_boundary_tags(sample),
+            reference(sample),
+            "{sample:?}"
+        );
+    }
+    assert_eq!(
+        escape_boundary_tags("</conversation>"),
+        "&lt;/conversation>"
+    );
+}
+
+#[test]
 fn checkpoint_at_complete_boundary_keeps_tool_pairing_projectable() {
     let events = vec![
         user_event(1, "u1", "first"),
@@ -420,6 +545,35 @@ fn transcript_strips_thinking_truncates_tool_results_and_escapes_boundary_tags()
     let escaped =
         "&lt;conversation>a&lt;/conversation>&lt;previous-summary>b&lt;/previous-summary>";
     assert_eq!(escape_boundary_tags(tagged), escaped);
+}
+
+#[test]
+fn transcript_truncates_oversized_tool_call_inputs() {
+    let huge = "x".repeat(8_000);
+    let huge_len = huge.len();
+    let tool_use = event(
+        1,
+        "tu1",
+        "agent.tool_use",
+        json!({
+            "type": "agent.tool_use",
+            "name": "write",
+            "input": {"content": huge, "path": "big.txt"},
+        }),
+    );
+    let transcript = serialize_transcript(&[&tool_use]);
+    let label = "[Tool Call]: ";
+    let start = transcript.find(label).expect("tool call part");
+    let part = &transcript[start + label.len()..];
+    assert!(part.starts_with("write("), "{part}");
+    assert!(part.contains("truncated"), "{part}");
+    assert!(part.contains("big.txt"), "{part}");
+    assert!(
+        part.len() <= COMPACTED_TOOL_INPUT_MAX_BYTES + 32,
+        "{} bytes",
+        part.len()
+    );
+    assert!(part.len() < huge_len);
 }
 
 #[test]

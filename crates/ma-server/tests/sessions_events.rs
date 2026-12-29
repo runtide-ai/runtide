@@ -93,12 +93,12 @@ struct SseFrame {
 
 async fn read_sse_frame(
     stream: &mut (impl tokio_stream::Stream<Item = Result<Bytes, axum::Error>> + Unpin),
-    buffer: &mut String,
+    buffer: &mut Vec<u8>,
 ) -> SseFrame {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
-        if let Some(position) = buffer.find("\n\n") {
-            let raw = buffer[..position].to_owned();
+        if let Some(position) = buffer.windows(2).position(|window| window == b"\n\n") {
+            let raw = String::from_utf8(buffer[..position].to_vec()).expect("utf8 frame");
             buffer.drain(..position + 2);
             let mut event = None;
             let mut id = None;
@@ -127,7 +127,7 @@ async fn read_sse_frame(
             .expect("sse chunk timeout")
             .expect("sse stream ended")
             .expect("sse chunk");
-        buffer.push_str(std::str::from_utf8(&chunk).expect("utf8"));
+        buffer.extend_from_slice(&chunk);
     }
 }
 
@@ -617,7 +617,7 @@ async fn session_sse_streaming_multi_subscriber_and_resume() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "text/event-stream");
     let mut stream_a = response.into_body().into_data_stream();
-    let mut buffer_a = String::new();
+    let mut buffer_a = Vec::new();
 
     let response = key_raw_send(
         &router,
@@ -629,7 +629,7 @@ async fn session_sse_streaming_multi_subscriber_and_resume() {
     )
     .await;
     let mut stream_b = response.into_body().into_data_stream();
-    let mut buffer_b = String::new();
+    let mut buffer_b = Vec::new();
 
     let (status, sent) = key_send(
         &router,
@@ -660,7 +660,7 @@ async fn session_sse_streaming_multi_subscriber_and_resume() {
     )
     .await;
     let mut replay_stream = response.into_body().into_data_stream();
-    let mut replay_buffer = String::new();
+    let mut replay_buffer = Vec::new();
     let replay = read_sse_frame(&mut replay_stream, &mut replay_buffer).await;
     assert_eq!(replay.data["id"], sent_id);
 
@@ -674,7 +674,7 @@ async fn session_sse_streaming_multi_subscriber_and_resume() {
     )
     .await;
     let mut resume_stream = response.into_body().into_data_stream();
-    let mut resume_buffer = String::new();
+    let mut resume_buffer = Vec::new();
     let (status, second) = key_send(
         &router,
         "POST",
@@ -710,7 +710,7 @@ async fn session_sse_streaming_multi_subscriber_and_resume() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut thread_stream = response.into_body().into_data_stream();
-    let mut thread_buffer = String::new();
+    let mut thread_buffer = Vec::new();
     let thread_frame = read_sse_frame(&mut thread_stream, &mut thread_buffer).await;
     assert_eq!(thread_frame.data["id"], sent_id);
 }
@@ -746,7 +746,7 @@ async fn session_thread_sse_immediate_preview_is_received_without_delay() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
     let message_id = "sevt_thread_immediate_preview_1";
     store
         .publish_session_preview(SessionPreview {
@@ -805,7 +805,7 @@ async fn session_thread_sse_previews_do_not_require_database_polling() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
     let replay = read_sse_frame(&mut stream, &mut buffer).await;
     assert_eq!(replay.event.as_deref(), Some("user.message"));
     assert_eq!(replay.id.as_deref(), Some("1"));
@@ -866,7 +866,7 @@ async fn session_sse_stream_wakes_on_notifications_before_fallback_poll() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
     let replay = read_sse_frame(&mut stream, &mut buffer).await;
     assert_eq!(replay.data["id"], first["data"][0]["id"]);
     assert_eq!(replay.id.as_deref(), Some("1"));
@@ -916,7 +916,7 @@ async fn session_sse_streams_canonical_backlog_larger_than_buffer() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
-    let mut buffer = String::new();
+    let mut buffer = Vec::new();
     for seq in 1..=20 {
         let frame = read_sse_frame(&mut stream, &mut buffer).await;
         assert_eq!(frame.event.as_deref(), Some("user.interrupt"));

@@ -149,6 +149,28 @@ impl Store {
             tx.commit().await?;
             return Ok(None);
         }
+        // Lock and re-check the deployment row before inserting the run. The guarded
+        // cursor update takes the row lock first, so a concurrent schedule replacement
+        // either completes before this statement (revision mismatch returns `None`) or
+        // waits until this claim commits; the old schedule cursor can never overwrite a
+        // replacement's reset cursor and a removed schedule cannot still claim a run.
+        let current: Option<String> = sqlx::query_scalar(
+            "UPDATE deployments SET schedule_last_run_at = $3 \
+             WHERE workspace_id = $1 AND id = $2 AND revision = $4 \
+               AND status = 'active' AND archived_at IS NULL \
+               AND schedule_expression IS NOT NULL \
+             RETURNING id",
+        )
+        .bind(workspace_id)
+        .bind(deployment_id)
+        .bind(now)
+        .bind(expected_revision)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if current.is_none() {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         let inserted = sqlx::query_as::<_, DeploymentRunRow>(&format!(
             "INSERT INTO deployment_runs \
              (id, workspace_id, deployment_id, agent_id, agent_version, trigger_type, \
@@ -171,17 +193,11 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(row) = inserted else {
+            // Duplicate occurrence won the unique dedupe; roll back the cursor change
+            // so a losing replica does not advance `schedule_last_run_at`.
+            tx.rollback().await?;
             return Ok(None);
         };
-        sqlx::query(
-            "UPDATE deployments SET schedule_last_run_at = $3 \
-             WHERE workspace_id = $1 AND id = $2",
-        )
-        .bind(workspace_id)
-        .bind(deployment_id)
-        .bind(now)
-        .execute(&mut *tx)
-        .await?;
         tx.commit().await?;
         Ok(Some(row))
     }

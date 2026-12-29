@@ -42,7 +42,8 @@ mod usage_ledger;
 
 #[path = "operations/retention_sweep.rs"]
 mod retention_sweep;
-
+#[path = "operations/tier1_store_audit.rs"]
+mod tier1_store_audit;
 #[path = "operations/work_retention.rs"]
 mod work_retention;
 
@@ -200,7 +201,7 @@ async fn limits_rate_windows_usage_cost_and_reports_are_isolated() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_operations").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         if !store
             .schema_up_to_date()
@@ -492,7 +493,7 @@ async fn limits_rate_windows_usage_cost_and_reports_are_isolated() {
             return Err("unexpected token total".to_owned());
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("operations store behavior");
@@ -503,7 +504,7 @@ async fn poll_throttles_worker_last_polled_at_upsert() {
     let base_url = database_url();
     let admin = Store::connect(&base_url).await.expect("admin connect");
     let (db_name, fresh_url) = create_temp_database(&admin, "runtide_p6_poll_throttle").await;
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let store = connect_migrated(&fresh_url).await?;
         let workspace_id = unique("ws_poll_throttle");
         let (workspace, _) = store
@@ -608,7 +609,7 @@ async fn poll_throttles_worker_last_polled_at_upsert() {
             return Err(format!("unexpected worker stats: {stats:?}"));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&admin, &db_name).await;
     outcome.expect("poll timestamp throttle");
@@ -621,7 +622,7 @@ async fn new_operation_tables_enforce_rls_under_application_role() {
     rls::require_role_capability(&base_admin).await;
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_p6_ops_rls").await;
     let (role_name, role_password) = rls::role_identity("runtide_ops_app");
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let temp_admin = connect_migrated(&fresh_url).await?;
         rls::create_role(
             &temp_admin,
@@ -791,7 +792,7 @@ async fn new_operation_tables_enforce_rls_under_application_role() {
             return Err("workspace B must not see workspace A model prices".to_owned());
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     rls::drop_role(&base_admin, &role_name).await;

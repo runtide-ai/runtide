@@ -11,7 +11,7 @@
 # runtime socket on every node that runs worker pods.
 #
 # Values not listed here fall back to the defaults and comments in
-# charts/runtide/values.yaml; see docs/helm.md for the full values reference.
+# charts/runtide/values.yaml; see docs/reference/helm-values.md for the full values reference.
 
 # The production profile is the chart default; kept explicit so a copied file
 # never silently downgrades it. The server requires Vault Transit KMS and S3

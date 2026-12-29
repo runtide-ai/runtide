@@ -5,7 +5,7 @@
 use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 
-use ma_api::resources::sanitize_skill_directory;
+use ma_domain::sanitize_skill_directory;
 use tracing_subscriber::fmt::MakeWriter;
 
 use super::super::skills::{collect_session_skills, extract_skill_zip, reserve_skill_directory};

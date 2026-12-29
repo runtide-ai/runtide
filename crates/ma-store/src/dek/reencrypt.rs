@@ -14,6 +14,7 @@ use super::types::{
 };
 use crate::Store;
 use crate::StoreError;
+use crate::dek::dek_version_unusable;
 use crate::kms::{Kms, field_aad, open, seal};
 
 impl Store {
@@ -111,6 +112,12 @@ impl Store {
         batch_size: i64,
     ) -> Result<u64, StoreError> {
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        if !self
+            .fence_dek_version_tx(&mut tx, workspace_id, target_version)
+            .await?
+        {
+            return Err(dek_version_unusable(target_version));
+        }
         let rows = sqlx::query_as::<_, EncryptedCredentialRow>(
             "SELECT id, secret_nonce, secret_ciphertext, secret_encryption_version, \
                     secret_dek_version \
@@ -168,6 +175,12 @@ impl Store {
         batch_size: i64,
     ) -> Result<u64, StoreError> {
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        if !self
+            .fence_dek_version_tx(&mut tx, workspace_id, target_version)
+            .await?
+        {
+            return Err(dek_version_unusable(target_version));
+        }
         let rows = sqlx::query_as::<_, EncryptedResourceRow>(
             "SELECT id, token_nonce, token_ciphertext, token_encryption_version, \
                     token_dek_version \
@@ -225,6 +238,12 @@ impl Store {
         batch_size: i64,
     ) -> Result<u64, StoreError> {
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        if !self
+            .fence_dek_version_tx(&mut tx, workspace_id, target_version)
+            .await?
+        {
+            return Err(dek_version_unusable(target_version));
+        }
         let rows = sqlx::query_as::<_, EncryptedDeploymentSecretRow>(
             "SELECT deployment_id, resource_index, token_nonce, token_ciphertext, \
                     token_encryption_version, token_dek_version \
@@ -285,6 +304,12 @@ impl Store {
         batch_size: i64,
     ) -> Result<u64, StoreError> {
         let mut tx = self.begin_scoped_tx(workspace_id).await?;
+        if !self
+            .fence_dek_version_tx(&mut tx, workspace_id, target_version)
+            .await?
+        {
+            return Err(dek_version_unusable(target_version));
+        }
         let rows = sqlx::query_as::<_, EncryptedTunnelRow>(
             "SELECT id, token_nonce, token_ciphertext, token_encryption_version, \
                     token_dek_version \

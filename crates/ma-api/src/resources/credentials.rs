@@ -73,6 +73,17 @@ impl UpdateCredentialRequest {
     }
 }
 
+fn validate_mcp_server_url(value: Option<&Value>) -> Result<(), ApiError> {
+    if let Some(Value::String(url)) = value
+        && crate::media::validate_media_url(url).is_err()
+    {
+        return Err(invalid(
+            "auth.mcp_server_url must be an absolute http or https URL",
+        ));
+    }
+    Ok(())
+}
+
 /// Validates a credential auth object for create (`create == true`) or update.
 pub fn validate_credential_auth(auth: &Value, create: bool) -> Result<(), ApiError> {
     let object = require_object(auth, "auth")?;
@@ -107,6 +118,7 @@ pub fn validate_credential_auth(auth: &Value, create: bool) -> Result<(), ApiErr
                     ));
                 }
             }
+            validate_mcp_server_url(object.get("mcp_server_url"))?;
             Ok(())
         }
         "mcp_oauth" => {
@@ -145,6 +157,7 @@ pub fn validate_credential_auth(auth: &Value, create: bool) -> Result<(), ApiErr
                     ));
                 }
             }
+            validate_mcp_server_url(object.get("mcp_server_url"))?;
             match object.get("expires_at") {
                 None | Some(Value::Null) => {}
                 Some(Value::String(text))

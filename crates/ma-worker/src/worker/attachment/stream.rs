@@ -23,6 +23,7 @@ use super::{CanonicalEvent, ControlMessage, StopReason};
 const WORKER_STREAM_POLL_MS: u64 = 250;
 const CONNECT_BACKOFF_MIN_MS: u64 = 250;
 const CONNECT_BACKOFF_MAX_SECS: u64 = 2;
+const MAX_NO_PROGRESS_DISCONNECTS: u32 = 3;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_stream_pump(
@@ -77,6 +78,7 @@ async fn run_stream_pump(
     }
     let mut cursor = 0i64;
     let mut backoff = Duration::from_millis(CONNECT_BACKOFF_MIN_MS);
+    let mut no_progress_disconnects = 0u32;
     loop {
         if *cancel_rx.borrow() {
             return;
@@ -84,6 +86,7 @@ async fn run_stream_pump(
         match connect_stream(&client, &config, &work, cursor, &mut cancel_rx).await {
             StreamConnectOutcome::Connected(response) => {
                 backoff = Duration::from_millis(CONNECT_BACKOFF_MIN_MS);
+                let cursor_before = cursor;
                 let disposition = consume_stream(
                     &config,
                     &work,
@@ -97,6 +100,23 @@ async fn run_stream_pump(
                 match disposition {
                     StreamDisposition::Stopped => return,
                     StreamDisposition::Disconnected => {
+                        if cursor > cursor_before {
+                            no_progress_disconnects = 0;
+                        } else {
+                            no_progress_disconnects += 1;
+                            if no_progress_disconnects >= MAX_NO_PROGRESS_DISCONNECTS {
+                                warn!(
+                                    work_id = %work.id,
+                                    "session event stream made no progress after repeated reconnects; stopping work"
+                                );
+                                let _ = control_tx
+                                    .send(ControlMessage::StreamFailed(WorkerError::InvalidResponse(
+                                        "session event stream made no progress after repeated reconnect attempts".to_owned(),
+                                    )))
+                                    .await;
+                                return;
+                            }
+                        }
                         if sleep_or_cancel(&cancel_rx, Duration::from_millis(WORKER_STREAM_POLL_MS))
                             .await
                         {
@@ -214,24 +234,71 @@ async fn consume_stream(
                 return StreamDisposition::Disconnected;
             }
         };
-        let frames = match decoder.feed(&chunk) {
-            Ok(frames) => frames,
-            Err(error) => {
-                warn!(work_id = %work.id, error = %error, "invalid SSE frame; reconnecting");
-                return StreamDisposition::Disconnected;
-            }
-        };
-        for frame in frames {
-            if let Some(disposition) =
-                dispatch_frame(&frame, event_tx, cursor, cancel_rx, metrics).await
-            {
-                return disposition;
-            }
+        if let Some(disposition) = process_chunk(
+            &chunk,
+            &mut decoder,
+            work,
+            event_tx,
+            cursor,
+            cancel_rx,
+            metrics,
+        )
+        .await
+        {
+            return disposition;
         }
         if *cancel_rx.borrow() {
             return StreamDisposition::Stopped;
         }
     }
+}
+
+async fn process_chunk(
+    chunk: &[u8],
+    decoder: &mut SseDecoder,
+    work: &WorkItem,
+    event_tx: &mpsc::Sender<CanonicalEvent>,
+    cursor: &mut i64,
+    cancel_rx: &mut watch::Receiver<bool>,
+    metrics: &WorkerRuntimeMetrics,
+) -> Option<StreamDisposition> {
+    let frames = match decoder.feed(chunk) {
+        Ok(frames) => frames,
+        Err(error) => {
+            return handle_frame_error(error, work, event_tx, cursor, cancel_rx, metrics).await;
+        }
+    };
+    for frame in frames {
+        if let Some(disposition) =
+            dispatch_frame(&frame, event_tx, cursor, cancel_rx, metrics).await
+        {
+            return Some(disposition);
+        }
+    }
+    None
+}
+
+async fn handle_frame_error(
+    error: super::super::sse::SseDecodeError,
+    work: &WorkItem,
+    event_tx: &mpsc::Sender<CanonicalEvent>,
+    cursor: &mut i64,
+    cancel_rx: &mut watch::Receiver<bool>,
+    metrics: &WorkerRuntimeMetrics,
+) -> Option<StreamDisposition> {
+    for frame in &error.frames {
+        if let Some(disposition) = dispatch_frame(frame, event_tx, cursor, cancel_rx, metrics).await
+        {
+            return Some(disposition);
+        }
+    }
+    warn!(work_id = %work.id, error = %error, "invalid SSE frame; reconnecting");
+    if let Some(seq) = error.frame_id
+        && seq > *cursor
+    {
+        return skip_frame(seq, event_tx, cursor, cancel_rx, metrics).await;
+    }
+    Some(StreamDisposition::Disconnected)
 }
 
 async fn dispatch_frame(
@@ -243,18 +310,19 @@ async fn dispatch_frame(
 ) -> Option<StreamDisposition> {
     match decode_canonical(frame) {
         CanonicalFrame::Skip => None,
-        CanonicalFrame::Reconnect => Some(StreamDisposition::Disconnected),
+        CanonicalFrame::Reconnect { skip_seq } => {
+            if let Some(seq) = skip_seq
+                && seq > *cursor
+                && let Some(disposition) =
+                    skip_frame(seq, event_tx, cursor, cancel_rx, metrics).await
+            {
+                return Some(disposition);
+            }
+            Some(StreamDisposition::Disconnected)
+        }
         CanonicalFrame::Event { seq, event } => {
             let item = CanonicalEvent { seq, event };
-            let sent = match event_tx.try_send(item) {
-                Ok(()) => true,
-                Err(mpsc::error::TrySendError::Full(item)) => {
-                    metrics.canonical_backpressure();
-                    send_event(event_tx, cancel_rx, item).await
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => false,
-            };
-            if !sent {
+            if !enqueue_event(event_tx, cancel_rx, item, metrics).await {
                 return Some(StreamDisposition::Stopped);
             }
             if seq > *cursor {
@@ -265,9 +333,47 @@ async fn dispatch_frame(
     }
 }
 
+async fn skip_frame(
+    seq: i64,
+    event_tx: &mpsc::Sender<CanonicalEvent>,
+    cursor: &mut i64,
+    cancel_rx: &mut watch::Receiver<bool>,
+    metrics: &WorkerRuntimeMetrics,
+) -> Option<StreamDisposition> {
+    // A skipped durable frame still occupies its sequence: a synthetic ignored event preserves
+    // replay ordering and marks replay complete when the skipped frame was the tip.
+    let item = CanonicalEvent {
+        seq,
+        event: Value::Object(serde_json::Map::new()),
+    };
+    if !enqueue_event(event_tx, cancel_rx, item, metrics).await {
+        return Some(StreamDisposition::Stopped);
+    }
+    if seq > *cursor {
+        *cursor = seq;
+    }
+    None
+}
+
+async fn enqueue_event(
+    event_tx: &mpsc::Sender<CanonicalEvent>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    item: CanonicalEvent,
+    metrics: &WorkerRuntimeMetrics,
+) -> bool {
+    match event_tx.try_send(item) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(item)) => {
+            metrics.canonical_backpressure();
+            send_event(event_tx, cancel_rx, item).await
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
 enum CanonicalFrame {
     Skip,
-    Reconnect,
+    Reconnect { skip_seq: Option<i64> },
     Event { seq: i64, event: Value },
 }
 
@@ -279,18 +385,20 @@ fn decode_canonical(frame: &SseFrame) -> CanonicalFrame {
         return CanonicalFrame::Skip;
     }
     if event_name == "error" {
-        return CanonicalFrame::Reconnect;
+        return CanonicalFrame::Reconnect { skip_seq: None };
     }
     let Some(data) = frame.data.as_deref() else {
         return CanonicalFrame::Skip;
     };
     let Some(seq) = frame.id.as_deref().and_then(|id| id.parse::<i64>().ok()) else {
         warn!("canonical SSE frame missing numeric id; reconnecting");
-        return CanonicalFrame::Reconnect;
+        return CanonicalFrame::Reconnect { skip_seq: None };
     };
     let Ok(event) = serde_json::from_str::<Value>(data) else {
-        warn!(seq, "invalid canonical event JSON; reconnecting");
-        return CanonicalFrame::Reconnect;
+        warn!(seq, "invalid canonical event JSON; skipping durable frame");
+        return CanonicalFrame::Reconnect {
+            skip_seq: Some(seq),
+        };
     };
     CanonicalFrame::Event { seq, event }
 }

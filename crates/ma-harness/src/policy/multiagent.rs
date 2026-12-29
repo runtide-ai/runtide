@@ -85,6 +85,27 @@ fn list_agents_definition() -> ToolDefinition {
     )
 }
 
+/// Maximum UTF-8 bytes of a roster member description embedded in a tool description.
+const MAX_ROSTER_DESCRIPTION_BYTES: usize = 512;
+
+/// Sanitizes and bounds a roster member description before embedding it in a line-oriented tool
+/// description: control characters become spaces so a description cannot forge extra roster lines,
+/// and the result is truncated on a character boundary to [`MAX_ROSTER_DESCRIPTION_BYTES`].
+fn roster_hint_description(text: &str) -> String {
+    let sanitized: String = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    if sanitized.len() <= MAX_ROSTER_DESCRIPTION_BYTES {
+        return sanitized;
+    }
+    let mut end = MAX_ROSTER_DESCRIPTION_BYTES;
+    while end > 0 && !sanitized.is_char_boundary(end) {
+        end -= 1;
+    }
+    sanitized[..end].to_owned()
+}
+
 fn send_to_agent_definition(members: &[SessionRosterMember]) -> ToolDefinition {
     let mut description = String::from(
         "Send a task or follow-up message to a subagent. Provide exactly one of `agent_id` \
@@ -101,7 +122,7 @@ fn send_to_agent_definition(members: &[SessionRosterMember]) -> ToolDefinition {
             description.push(')');
             if let Some(desc) = &member.description {
                 description.push_str(": ");
-                description.push_str(desc);
+                description.push_str(&roster_hint_description(desc));
             }
         }
     }

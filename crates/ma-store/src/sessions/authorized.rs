@@ -58,7 +58,8 @@ pub(super) async fn list_sessions_query(
     if let Some(memory_store_id) = &filters.memory_store_id {
         builder.push(
             " AND EXISTS (SELECT 1 FROM session_resources sr \
-             WHERE sr.session_id = s.id AND sr.memory_store_id = ",
+             WHERE sr.session_id = s.id AND sr.workspace_id = s.workspace_id \
+               AND sr.type = 'memory_store' AND sr.memory_store_id = ",
         );
         builder.push_bind(memory_store_id);
         builder.push(")");

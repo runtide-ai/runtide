@@ -19,7 +19,7 @@ use super::super::session::{
 use super::runtime::{PodInspect, PodRuntime, PodRuntimeError, PodSpec};
 use tokio::time::Instant;
 
-const SESSION_CREATE_TIMEOUT: Duration = Duration::from_secs(120);
+const CREATE_CANCEL_GRACE: Duration = Duration::from_millis(50);
 const REMOVE_RETRY_ATTEMPTS: usize = 3;
 const REMOVE_RETRY_DELAY: Duration = Duration::from_millis(25);
 
@@ -28,6 +28,7 @@ mod maintenance;
 #[derive(Debug, Clone)]
 struct ManagedPod {
     name: String,
+    labels: SessionContainerLabels,
     session_id: String,
     identity: String,
     last_used: Instant,
@@ -35,9 +36,10 @@ struct ManagedPod {
 }
 
 impl ManagedPod {
-    fn new(name: String, session_id: String) -> Self {
+    fn new(name: String, labels: SessionContainerLabels, session_id: String) -> Self {
         Self {
             name,
+            labels,
             session_id,
             identity: String::new(),
             last_used: Instant::now(),
@@ -177,7 +179,11 @@ impl PodSessionManager {
                 SessionContainerAdmission::Admit => {
                     state.pods.insert(
                         key.clone(),
-                        ManagedPod::new(proposed_name.to_owned(), session_id.to_owned()),
+                        ManagedPod::new(
+                            proposed_name.to_owned(),
+                            labels.clone(),
+                            session_id.to_owned(),
+                        ),
                     );
                 }
                 SessionContainerAdmission::Reject(reason) => {
@@ -204,8 +210,9 @@ impl PodSessionManager {
         {
             return Ok(adopted);
         }
+        let create_timeout = self.runtime.create_timeout();
         let created =
-            tokio::time::timeout(SESSION_CREATE_TIMEOUT, self.runtime.create_and_start(spec)).await;
+            tokio::time::timeout(create_timeout, self.runtime.create_and_start(spec)).await;
         match created {
             Ok(Ok(())) => match self.runtime.inspect(&spec.name).await {
                 Ok(Some(info)) if info.running && labels_equal(&info.labels, labels) => {
@@ -240,12 +247,34 @@ impl PodSessionManager {
             }
             Err(_) => {
                 self.rollback_reservation(&key, proposed_name);
-                let _ = self.force_remove(&spec.name).await;
+                self.remove_after_timed_out_create(&spec.name).await;
                 Err(SandboxError::Rejected(
                     "sandbox pod create timed out".to_owned(),
                 ))
             }
         }
+    }
+
+    /// Removes a Pod whose create was cancelled by timeout, then verifies it is gone.
+    ///
+    /// The API server may still finish a create that raced the cancelled request, so removal is
+    /// retried and confirmed with an inspect; bounded to two attempts.
+    async fn remove_after_timed_out_create(&self, name: &str) {
+        tokio::time::sleep(CREATE_CANCEL_GRACE).await;
+        for _ in 0..2 {
+            if let Err(error) = self.force_remove(name).await {
+                debug!(pod = %name, error = %error, "failed to remove timed out sandbox pod");
+            }
+            match self.runtime.inspect(name).await {
+                Ok(None) => return,
+                Ok(Some(_)) => {}
+                Err(error) => {
+                    debug!(pod = %name, error = %error, "failed to verify removal of timed out sandbox pod");
+                    return;
+                }
+            }
+        }
+        warn!(pod = %name, "sandbox pod may still exist after create timeout cleanup");
     }
 
     fn tracked_binding(&self, key: &ClaimKey) -> Option<(String, String)> {
@@ -396,24 +425,6 @@ impl PodSessionManager {
         }
     }
 
-    /// Drops tracking and removes a Pod that failed mid-exec so the next call recreates it.
-    pub(super) async fn mark_broken(&self, name: &str) {
-        let removed = {
-            let mut state = self.lock_state();
-            let key = state
-                .pods
-                .iter()
-                .find(|(_, entry)| entry.name == name)
-                .map(|(key, _)| key.clone());
-            key.and_then(|key| state.pods.remove(&key))
-        };
-        if let Some(entry) = removed
-            && let Err(error) = self.force_remove(&entry.name).await
-        {
-            debug!(pod = %entry.name, error = %error, "failed to remove broken sandbox pod");
-        }
-    }
-
     /// Startup orphan reconciliation before claiming new work.
     pub(super) async fn reconcile_startup(&self, worker_id: &str) -> Result<(), SandboxError> {
         let availability = self.runtime.probe().await;
@@ -428,15 +439,19 @@ impl PodSessionManager {
             ))
         })?;
         let plan = plan_orphan_cleanup(worker_id, &[], &observed);
+        let mut surviving_pods: Vec<String> = plan.foreign.clone();
+        surviving_pods.extend(plan.keep.iter().cloned());
         for name in &plan.remove {
             if let Err(error) = self.remove_with_retry(name).await {
                 warn!(pod = %name, error = %error, "failed to remove stale sandbox pod during reconciliation");
+                surviving_pods.push(name.clone());
             }
         }
         for name in &plan.foreign {
             warn!(pod = %name, "leaving foreign or unmanaged pod untouched during reconciliation");
         }
-        Ok(())
+        self.reconcile_network_policies(worker_id, &surviving_pods)
+            .await
     }
 
     /// Force-removes every Pod still tracked by this worker.

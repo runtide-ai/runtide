@@ -229,11 +229,16 @@ with open(sys.argv[1], "w", encoding="utf-8") as handle:
     handle.write("\n")
 PY
 
-if [ -e "$output_dir" ]; then
-  echo "refusing to overwrite existing base backup: $output_dir" >&2
+publish_status=0
+backup_publish_dir_no_replace "$staging" "$output_dir" || publish_status=$?
+if [ "$publish_status" -ne 0 ]; then
+  if [ "$publish_status" -eq 10 ]; then
+    echo "refusing to overwrite existing base backup: $output_dir" >&2
+  else
+    echo "failed to publish base backup: $output_dir" >&2
+  fi
   exit 1
 fi
-mv "$staging" "$output_dir"
 staging=""
 metrics_path="$output_dir"
 metrics_bytes="$(backup_path_size_bytes "$output_dir")"
@@ -243,6 +248,11 @@ offsite_encrypted=false
 if [ -n "$offsite_dir" ]; then
   if [ -n "$encryption_key_file" ]; then
     offsite_dest="$(backup_publish_offsite_archive basebackups "$output_dir" "$offsite_dir" "$encryption_key_file")" || exit 1
+    if ! backup_verify_published_checksum "$offsite_dest" "${offsite_dest}.sha256"; then
+      rm -f "$offsite_dest" "${offsite_dest}.sha256"
+      echo "offsite encrypted base backup verification failed: $offsite_dest" >&2
+      exit 1
+    fi
     offsite_encrypted=true
   else
     offsite_dest="$(backup_publish_offsite_dir basebackups "$output_dir" "$offsite_dir")" || exit 1

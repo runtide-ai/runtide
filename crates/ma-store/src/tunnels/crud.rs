@@ -8,6 +8,7 @@ use sqlx::{Postgres, QueryBuilder};
 use super::{TUNNEL_COLUMNS, TunnelListFilters, TunnelRow};
 use crate::Store;
 use crate::StoreError;
+use crate::dek::{MAX_DEK_FENCE_RETRIES, dek_version_unusable};
 use crate::kms::{Kms, seal};
 use crate::map_unique_conflict;
 use crate::pagination::push_composite_cursor;
@@ -27,43 +28,57 @@ impl Store {
         actor: impl Into<crate::attribution::ResourceAttribution>,
     ) -> Result<TunnelRow, StoreError> {
         let attribution: crate::attribution::ResourceAttribution = actor.into();
-        let active = self.get_or_create_active_dek(workspace_id, kms).await?;
         let aad = Self::tunnel_token_aad(workspace_id, id);
-        let (nonce, ciphertext) = seal(&active.key, &aad, token_plaintext.as_bytes())?;
-        let mut tx = self.begin_scoped_tx(workspace_id).await?;
-        let row = sqlx::query_as::<_, TunnelRow>(&format!(
-            "INSERT INTO tunnels \
-             (id, workspace_id, domain, display_name, token_id, token_nonce, \
-              token_ciphertext, token_encryption_version, token_dek_version, created_at, \
-              updated_at, archived_at, created_by_principal_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, now(), now(), NULL, $9) \
-             RETURNING {TUNNEL_COLUMNS}"
-        ))
-        .bind(id)
-        .bind(workspace_id)
-        .bind(domain)
-        .bind(display_name)
-        .bind(token_id)
-        .bind(&nonce)
-        .bind(&ciphertext)
-        .bind(active.version)
-        .bind(attribution.created_by_principal_id())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|error| map_unique_conflict(error, "tunnel domain is already allocated"))?;
-        self.append_audit(
-            &mut tx,
-            workspace_id,
-            &attribution.audit_actor,
-            "tunnel.create",
-            Some("tunnel"),
-            Some(id),
-            "success",
-            None,
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(row)
+        let mut fence_attempts = 0usize;
+        loop {
+            let active = self.get_or_create_active_dek(workspace_id, kms).await?;
+            let (nonce, ciphertext) = seal(&active.key, &aad, token_plaintext.as_bytes())?;
+            let mut tx = self.begin_scoped_tx(workspace_id).await?;
+            if !self
+                .fence_dek_version_tx(&mut tx, workspace_id, active.version)
+                .await?
+            {
+                tx.rollback().await?;
+                fence_attempts += 1;
+                if fence_attempts >= MAX_DEK_FENCE_RETRIES {
+                    return Err(dek_version_unusable(active.version));
+                }
+                continue;
+            }
+            let row = sqlx::query_as::<_, TunnelRow>(&format!(
+                "INSERT INTO tunnels \
+                 (id, workspace_id, domain, display_name, token_id, token_nonce, \
+                  token_ciphertext, token_encryption_version, token_dek_version, created_at, \
+                  updated_at, archived_at, created_by_principal_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8, now(), now(), NULL, $9) \
+                 RETURNING {TUNNEL_COLUMNS}"
+            ))
+            .bind(id)
+            .bind(workspace_id)
+            .bind(domain)
+            .bind(display_name)
+            .bind(token_id)
+            .bind(&nonce)
+            .bind(&ciphertext)
+            .bind(active.version)
+            .bind(attribution.created_by_principal_id())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| map_unique_conflict(error, "tunnel domain is already allocated"))?;
+            self.append_audit(
+                &mut tx,
+                workspace_id,
+                &attribution.audit_actor,
+                "tunnel.create",
+                Some("tunnel"),
+                Some(id),
+                "success",
+                None,
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(row);
+        }
     }
 
     /// Fetches one tunnel.

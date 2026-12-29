@@ -28,7 +28,7 @@ async fn extended_resource_tables_enforce_workspace_rls_under_application_role()
     let (db_name, fresh_url) =
         create_temp_database(&base_admin, "runtide_extended_resources_rls").await;
     let (role_name, role_password) = rls::role_identity("runtide_extended_resources_app");
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let temp_admin = support::db::connect_migrated(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -255,7 +255,7 @@ async fn extended_resource_tables_enforce_workspace_rls_under_application_role()
             return Err("workspace B cross-updated workspace A tunnel".to_owned());
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     rls::drop_role(&base_admin, &role_name).await;
@@ -441,7 +441,7 @@ async fn enrollment_functions_resolve_by_hash_under_application_role() {
     rls::require_role_capability(&base_admin).await;
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_enroll_app").await;
     let (role_name, role_password) = rls::role_identity("runtide_enroll_app");
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let temp_admin = support::db::connect_migrated(&fresh_url)
             .await
             .map_err(|error| error.to_string())?;
@@ -536,7 +536,7 @@ async fn enrollment_functions_resolve_by_hash_under_application_role() {
             ));
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     rls::drop_role(&base_admin, &role_name).await;

@@ -545,8 +545,8 @@ async fn assert_identity_sql_helpers(store: &Store) -> Result<(), String> {
         .fetch_one(store.pool())
         .await
         .map_err(|error| error.to_string())?;
-    if subject != FIXTURE_SUBJECT {
-        return Err(format!("unexpected normalized subject: {subject}"));
+    if subject != "  alice  " {
+        return Err(format!("OIDC spaces must be preserved: {subject:?}"));
     }
     assert_pg_message(
         sqlx::query_scalar::<_, String>("SELECT runtide_normalize_oidc_issuer($1)")

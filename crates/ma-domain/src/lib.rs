@@ -15,6 +15,7 @@ pub mod multiagent;
 pub mod net;
 pub mod outcome;
 pub mod session;
+pub mod skills;
 pub mod work;
 pub mod worker_contract;
 pub mod worker_launch;
@@ -25,6 +26,7 @@ pub use identity::{
 };
 pub use net::is_global_ip;
 pub use session::SessionStatus;
+pub use skills::sanitize_skill_directory;
 pub use work::WorkState;
 pub use worker_contract::{
     DeploymentProfile, SandboxProvider, WorkerInvocation, is_valid_launcher_credential_plaintext,

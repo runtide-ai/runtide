@@ -2,6 +2,7 @@
 
 - **Status**: Accepted
 - **Deciders**: Runtide maintainers
+- **Implementation note**: When a refresh response omits `expires_in`, rotation retains a still-future stored `expires_at` and clears an expired one; the decision body above is retained as accepted history.
 - **Related**: [ADR 0003](0003-tenancy-and-auth.md), [ADR 0005](0005-storage-secrets-and-migrations.md), [ADR 0013](0013-mcp-and-resource-mounting.md), [ADR 0015](0015-key-management-and-envelope-format.md)
 - **Amends**: [ADR 0013](0013-mcp-and-resource-mounting.md) (implements the OAuth refresh and live validation deferred in the initial MCP rollout; post-clone sandbox `git push`/`fetch` remains deferred)
 

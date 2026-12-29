@@ -122,12 +122,17 @@ fn hash_value(hasher: &mut Sha256, value: &Value) {
         }
         Value::Object(map) => {
             hasher.update(b"O");
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort_unstable();
-            hasher.update((keys.len() as u64).to_le_bytes());
-            for key in keys {
-                hash_bytes(hasher, key.as_bytes());
-                if let Some(item) = map.get(key.as_str()) {
+            hasher.update((map.len() as u64).to_le_bytes());
+            if map.keys().is_sorted() {
+                for (key, item) in map {
+                    hash_bytes(hasher, key.as_bytes());
+                    hash_value(hasher, item);
+                }
+            } else {
+                let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+                entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+                for (key, item) in entries {
+                    hash_bytes(hasher, key.as_bytes());
                     hash_value(hasher, item);
                 }
             }

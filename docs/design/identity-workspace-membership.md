@@ -547,10 +547,12 @@ Archived Workspace semantics:
   All other human/admin/Workspace-API-key data routes deny archived selection.
 - Existing claimed work reaches terminal settlement under normal lease fencing, while new work
   is never created:
-  - environment-key `poll` returns the existing empty poll response (HTTP `200` with JSON
+  - environment keys not backing a live claim are revoked on archive; a retained in-flight
+    environment key's `poll` returns the existing empty poll response (HTTP `200` with JSON
     `null`) immediately for an archived Workspace, without entering long-poll waiting; it must
-    not return `204`. `ack`, `heartbeat`, `stop`, and existing-work lookup remain allowed for
-    already-issued claims until terminal state or lease expiry;
+    not return `204`. `ack` (environment key or bound session token), `heartbeat`, `stop`, and
+    existing-work lookup remain allowed for already-issued claims until terminal state or lease
+    expiry;
   - session-token SSE/event/tool-result routes remain allowed for already-claimed in-flight work
     until its current claim settles (so workers can submit results and close the turn), but new
     harness work/step scheduling, new user turns, and new session creation are denied;

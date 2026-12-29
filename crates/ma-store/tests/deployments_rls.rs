@@ -31,7 +31,7 @@ async fn deployment_tables_enforce_workspace_rls_under_application_role() {
     rls::require_role_capability(&base_admin).await;
     let (db_name, fresh_url) = create_temp_database(&base_admin, "runtide_deployments_rls").await;
     let (role_name, role_password) = rls::role_identity("runtide_depl_app");
-    let outcome: Result<(), String> = async {
+    let outcome = support::db::guard::<(), String, _>(async {
         let temp_admin = connect_migrated(&fresh_url).await?;
         rls::create_role(
             &temp_admin,
@@ -49,6 +49,29 @@ async fn deployment_tables_enforce_workspace_rls_under_application_role() {
                 .execute(temp_admin.pool())
                 .await
                 .map_err(|error| format!("seed workspace: {error}"))?;
+        }
+        for (workspace_id, agent_id, environment_id) in [
+            (&ws_a, "agent_a", "env_a"),
+            (&ws_b, "agent_b", "env_b"),
+        ] {
+            sqlx::query(
+                "INSERT INTO agents (id, workspace_id, name, latest_version) \
+                 VALUES ($1, $2, $1, 1)",
+            )
+            .bind(agent_id)
+            .bind(workspace_id)
+            .execute(temp_admin.pool())
+            .await
+            .map_err(|error| format!("seed agent: {error}"))?;
+            sqlx::query(
+                "INSERT INTO environments (id, workspace_id, name, config) \
+                 VALUES ($1, $2, $1, '{\"type\":\"self_hosted\"}'::jsonb)",
+            )
+            .bind(environment_id)
+            .bind(workspace_id)
+            .execute(temp_admin.pool())
+            .await
+            .map_err(|error| format!("seed environment: {error}"))?;
         }
         temp_admin.pool().close().await;
         let app_store =
@@ -226,7 +249,7 @@ async fn deployment_tables_enforce_workspace_rls_under_application_role() {
             return Err("workspace B cross-updated workspace A deployment".to_owned());
         }
         Ok(())
-    }
+    })
     .await;
     drop_temp_database(&base_admin, &db_name).await;
     rls::drop_role(&base_admin, &role_name).await;

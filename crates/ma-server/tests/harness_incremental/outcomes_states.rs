@@ -17,8 +17,8 @@ use super::outcomes::{
     create_outcome_session, define_outcome_event, events_of_type, get_session, judge_reply,
 };
 use super::{
-    ScriptedReply, ScriptedRoute, create_agent, create_environment, reply_stream, scripted_runtime,
-    setup,
+    ScriptedReply, ScriptedRoute, create_agent, create_environment, events, reply_stream,
+    scripted_runtime, setup,
 };
 
 struct OutcomeStateRoute {
@@ -107,6 +107,62 @@ impl ModelRouteResolver for OutcomeStateResolver {
     fn resolve(&self, _model: &Value) -> Result<Arc<dyn ModelProviderRoute>, ProviderFailure> {
         Ok(self.0.clone())
     }
+}
+
+#[tokio::test]
+async fn judge_retry_budget_is_fixed_independent_of_step_attempt_setting() {
+    let (router, store, workspace_id, admin_key) = setup().await;
+    store
+        .set_workspace_runtime_settings(
+            &workspace_id,
+            &json!({"harness_max_model_attempts": 1}),
+            "test",
+        )
+        .await
+        .expect("set override");
+    let agent_id = create_agent(&router, &admin_key).await;
+    let env_id = create_environment(&router, &admin_key).await;
+    let session = create_outcome_session(
+        &router,
+        &admin_key,
+        &agent_id,
+        &env_id,
+        json!([define_outcome_event(
+            "Fixed judge retries",
+            json!({"type": "text", "content": "Done"}),
+            Some(1),
+        )]),
+    )
+    .await;
+    let session_id = session["id"].as_str().expect("session id").to_owned();
+    let route = ScriptedRoute::new(
+        &store,
+        &workspace_id,
+        &session_id,
+        vec![
+            ScriptedReply::Text("agent work".to_owned()),
+            ScriptedReply::Text("not json".to_owned()),
+            ScriptedReply::Text("not json".to_owned()),
+            ScriptedReply::Text("not json".to_owned()),
+            ScriptedReply::Text("not json".to_owned()),
+        ],
+        None,
+    );
+    let runtime = scripted_runtime(&store, &route);
+    assert!(runtime.run_once(Some(&workspace_id)).await.expect("run"));
+    assert_eq!(
+        route.requests().len(),
+        5,
+        "step override of one attempt must not narrow the judge's four attempts"
+    );
+    let listing = events(&router, &admin_key, &session_id).await;
+    let ends = events_of_type(&listing, "span.outcome_evaluation_end");
+    assert_eq!(ends.len(), 1);
+    assert!(
+        ends[0]["explanation"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("llm judge exhausted retries"))
+    );
 }
 
 #[tokio::test]
@@ -203,7 +259,7 @@ async fn outcome_explanations_and_feedback_are_normalized_and_bounded() {
     let runtime = scripted_runtime(&store, &route);
     assert!(runtime.run_once(Some(&workspace_id)).await.expect("run"));
 
-    let listing = super::events(&router, &admin_key, &session_id).await;
+    let listing = events(&router, &admin_key, &session_id).await;
     let ends = events_of_type(&listing, "span.outcome_evaluation_end");
     assert_eq!(ends.len(), 2);
     assert_eq!(ends[0]["result"], "needs_revision");

@@ -127,11 +127,14 @@ impl AcpStreamMapper {
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => match chunk.content {
                 ContentBlock::Text(text) => self.push_text(text.text),
-                _ => Ok(Vec::new()),
+                _ => self.push_text("[unsupported ACP content block omitted]".to_owned()),
             },
             SessionUpdate::AgentThoughtChunk(chunk) => match chunk.content {
                 ContentBlock::Text(text) => self.push_thinking(text.text),
-                _ => Ok(Vec::new()),
+                _ => {
+                    tracing::debug!("ignoring non-text ACP agent thought chunk");
+                    Ok(Vec::new())
+                }
             },
             SessionUpdate::UsageUpdate(usage) => {
                 self.context_usage = Some(AcpContextUsage {
@@ -175,13 +178,7 @@ impl AcpStreamMapper {
                 Ok(Vec::new())
             }
             SessionUpdate::ToolCallUpdate(update) => {
-                let observation = self.observe_tool_call_update(update);
-                tracing::debug!(
-                    tool_call_id = %observation.tool_call_id,
-                    status = %observation.status,
-                    terminal = observation.terminal,
-                    "ACP tool call update observed"
-                );
+                self.observe_tool_call_update(update);
                 Ok(Vec::new())
             }
             _ => {
@@ -229,7 +226,7 @@ impl AcpStreamMapper {
     fn observe_tool_call_update(
         &mut self,
         update: agent_client_protocol_schema::v1::ToolCallUpdate,
-    ) -> AcpToolCallObservation {
+    ) {
         let id = update.tool_call_id.0.to_string();
         let index = match self
             .tool_calls
@@ -254,7 +251,7 @@ impl AcpStreamMapper {
             }
         };
         let Some(observation) = self.tool_calls.get_mut(index) else {
-            return AcpToolCallObservation::default();
+            return;
         };
         if let Some(title) = update.fields.title {
             observation.title = title;
@@ -278,7 +275,14 @@ impl AcpStreamMapper {
         if update.fields.raw_output.is_some() {
             observation.has_output = true;
         }
-        observation.clone()
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(
+                tool_call_id = %observation.tool_call_id,
+                status = %observation.status,
+                terminal = observation.terminal,
+                "ACP tool call update observed"
+            );
+        }
     }
 
     fn push_text(&mut self, text: String) -> Result<Vec<AcpPreview>, AcpProtocolError> {

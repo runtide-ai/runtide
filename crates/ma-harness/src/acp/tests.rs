@@ -18,6 +18,8 @@ mod prompt_outcome;
 mod retry_backoff;
 #[path = "tests/standard.rs"]
 mod standard;
+#[path = "tests/stdio_cancel.rs"]
+mod stdio_cancel;
 #[path = "tests/support.rs"]
 mod support;
 #[path = "tests/timeouts.rs"]
@@ -106,17 +108,17 @@ fn sample_input() -> DriverStepInput {
         thread_id: "thr_1".to_owned(),
         session_status: "running".to_owned(),
         idle_requires_action: false,
-        agent_snapshot: json!({
+        agent_snapshot: Arc::new(json!({
             "system": "be concise",
             "tools": [
                 {"type": "agent_toolset_20260401"},
                 {"type": "mcp_toolset", "mcp_server_name": "docs"}
             ],
             "mcp_servers": [{"type":"url","name":"docs","url":"https://mcp.example.com"}]
-        }),
-        events: Arc::from(events),
-        attempts: HashMap::new(),
-        discovered_mcp: discovered,
+        })),
+        events: Arc::new(events),
+        attempts: Arc::new(HashMap::new()),
+        discovered_mcp: Arc::new(discovered),
         mcp_exposure: crate::policy::McpExposurePlan::default(),
         memory_stores: vec![MemoryStoreResource {
             name: "notes".to_owned(),
@@ -260,7 +262,7 @@ fn standard_zed_acp_v1_frames_parse_and_forward_unknown_fields() {
     let prompt = build_prompt_request(
         RequestId::Number(3),
         &session_id,
-        vec![ContentBlock::Text(TextContent::new("hello"))],
+        &[ContentBlock::Text(TextContent::new("hello"))],
     )
     .expect("prompt request");
     let JsonRpcFrame::Request(request) = prompt else {
@@ -283,6 +285,32 @@ fn standard_zed_acp_v1_frames_parse_and_forward_unknown_fields() {
         FinishReason::Other("future_stop_reason".to_owned())
     );
     assert!(parse_prompt_response(&json!({})).is_err());
+}
+
+#[test]
+fn non_text_agent_message_chunk_emits_visible_placeholder() {
+    let mut mapper = AcpStreamMapper::new();
+    let message = json!({
+        "sessionId": "sesn_1",
+        "update": {
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "image", "data": "AA==", "mimeType": "image/png"}
+        }
+    });
+    let update = parse_session_notification(&message, "sesn_1")
+        .expect("message update")
+        .expect("known update");
+    mapper.apply_standard_update(update).expect("apply message");
+    mapper.apply_finish(
+        parse_prompt_response(&json!({"stopReason": "end_turn"}))
+            .expect("finish")
+            .finish,
+    );
+    let assembled = mapper.finish().expect("assembled");
+    assert_eq!(
+        assembled.output.texts,
+        vec!["[unsupported ACP content block omitted]"]
+    );
 }
 
 #[test]
@@ -612,10 +640,55 @@ fn render_acp_prompt_contains_system_memory_and_history() {
 }
 
 #[test]
+fn render_acp_prompt_bounds_oversized_replay_history() {
+    let mut input = sample_input();
+    let mut events = Vec::new();
+    for index in 0..80u64 {
+        let text = format!("turn-{index} {}", "x".repeat(64 * 1024));
+        events.push(stored_event(
+            index as i64 + 1,
+            &format!("u{index}"),
+            "user.message",
+            json!({
+                "type": "user.message",
+                "id": format!("u{index}"),
+                "content": [{"type": "text", "text": text}]
+            }),
+        ));
+    }
+    input.events = Arc::new(events);
+    let first = render_acp_prompt(&input).expect("render");
+    let second = render_acp_prompt(&input).expect("render again");
+    assert_eq!(first, second);
+    let ContentBlock::Text(text) = &first[0] else {
+        panic!("expected text block");
+    };
+    assert!(
+        text.text.len() < MAX_STEP_FRAME_BYTES,
+        "prompt must be bounded, got {} bytes",
+        text.text.len()
+    );
+    assert!(text.text.contains("turn-79 "), "newest turn must be kept");
+    assert!(
+        text.text.contains("earlier transcript omitted"),
+        "omission marker missing"
+    );
+    assert!(
+        !text.text.contains("turn-0 "),
+        "oldest turn must be replaced by the omission marker"
+    );
+    let frame = build_prompt_request(RequestId::Number(3), &SessionId::new("sesn_1"), &first)
+        .expect("prompt request");
+    let encoded = encode_frame(&frame, MAX_STEP_FRAME_BYTES)
+        .expect("bounded replay prompt must fit the step frame cap");
+    assert!(encoded.len() <= MAX_STEP_FRAME_BYTES);
+}
+
+#[test]
 fn large_prompt_payload_encodes_only_with_step_limit() {
     let session_id = SessionId::new("sesn_1");
     let prompt = vec![ContentBlock::Text(TextContent::new("x".repeat(300 * 1024)))];
-    let frame = build_prompt_request(RequestId::Number(3), &session_id, prompt).expect("request");
+    let frame = build_prompt_request(RequestId::Number(3), &session_id, &prompt).expect("request");
     assert!(matches!(
         encode_frame(&frame, 256 * 1024),
         Err(AcpProtocolError::FrameTooLarge { .. })

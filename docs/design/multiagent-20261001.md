@@ -394,7 +394,23 @@ Every JSON patch field uses `PatchField<T> { Omitted, Null, Value(T) }`:
    - `{"type":"agent","id":<1..=255>,"version"?:<1..=i32::MAX>}` (`version: null` treated as omitted),
    - `{"type":"self"}` (no extra keys).
 
-#### Read behavior for historical legacy `coordinator` rows
+#### Legacy `coordinator` rows (removed at `0.3.0`)
+
+Migration `0080_legacy_coordinator_cleanup.sql` rewrites stored `multiagent.type = "coordinator"`
+rows in `agent_versions.config` and `sessions.agent_snapshot` to `multiagent_20261001` with
+`subagents`, `workflows`, and `advisor` disabled (ADR 0074), so no coordinator row reaches a read
+path after the upgrade. The prior read-only behavior below is recorded as history:
+
+- `GET /v1/agents`, `GET /v1/agents/{id}`, and `GET /v1/agents/{id}/versions` remain pure reads of
+  immutable stored `agent_versions.config` and return historical legacy `coordinator` JSON as-is
+  (never 400 on GET).
+- `POST /v1/agents/{id}` with a `multiagent_20261001` object or `multiagent: null` replaces the
+  block cleanly in the new immutable version. Any update to a historical legacy `coordinator` agent
+  (even changing only `name` or other non-`multiagent` fields) must supply a valid
+  `multiagent_20261001` object or `multiagent: null` in the same request; omitting `multiagent`
+  preserves the legacy object and fails closed with `400 invalid_request_error` in
+  `validate_agent_snapshot`.
+- `POST /v1/sessions` and harness execution admission fail closed on any legacy `coordinator` row.
 
 - `GET /v1/agents`, `GET /v1/agents/{id}`, and `GET /v1/agents/{id}/versions` remain pure reads of
   immutable stored `agent_versions.config` and return historical legacy `coordinator` JSON as-is
@@ -547,7 +563,7 @@ Implementation structure in `crates/ma-harness/src/driver/mod.rs`:
   value, it registers no orchestration tools; fail-closed rejection is enforced by the three
   explicit admission methods above.
 
-To close the child-thread fail-open gap in `crates/ma-server/src/harness/process.rs`:
+To close the child-thread fail-open gap in `crates/ma-runtime/src/harness/process.rs`:
 
 1. **`resolve_admitted_driver` validates `session.agent_snapshot` unconditionally**:
    - Always call `driver.descriptor().capabilities.validate_session_execution(&ctx.session.agent_snapshot)`
@@ -592,7 +608,7 @@ To close the child-thread fail-open gap in `crates/ma-server/src/harness/process
    - `ToolCatalog::has_builtin_tools`, `HarnessCapabilities::authoritative_tool_catalog`
      (`filter_tool_catalog`), and `step_commit::classify_tool_family` (`ToolFamily::Delegation`)
      all use `is_orchestration_tool_name`.
-   - **Collector / execution split (`crates/ma-server/src/harness/model/tool_calls.rs` + `model.rs`)**:
+   - **Collector / execution split (`crates/ma-runtime/src/harness/model/tool_calls.rs` + `model.rs`)**:
      - `step_commit::classify_tool_family` mapping all three tools to `ToolFamily::Delegation`
        (`"subagent"`) determines only the persisted `harness_tool_calls.family` label and canonical
        `agent.tool_use` / `agent.tool_result` event wrapper (including in `ma-harness::local_runner`);
@@ -846,7 +862,7 @@ When the parent run wakes (`settle_open_calls` -> `load_child_delegation_states`
 
 ### 4.5 Host-level layered web domain filtering (`agent_tool_web.rs`, `web_runtime.rs`, `web.rs`)
 
-Runtide's web domain runtime filter (`crates/ma-server/src/harness/web_runtime.rs`) is host-level
+Runtide's web domain runtime filter (`crates/ma-runtime/src/harness/web_runtime.rs`) is host-level
 (`allows_host(&str)`), matching `fetch.rs:81` and `search.rs:157`. Accepting a path suffix on
 `web_search` and stripping it in `normalize_domain` would silently widen an allowlist (for example
 `example.com/private` becoming all of `example.com`). Therefore:
@@ -962,7 +978,7 @@ Delete or replace every legacy `coordinator` and `delegate_to_agent` reference i
    use `is_orchestration_tool_name`.
 8. `crates/ma-harness/src/context.rs`: update `agent.thread_message_received` comment referencing
    `delegate_to_agent`.
-9. `crates/ma-server/src/harness/process.rs`, `subagent.rs`, `model/tool_calls.rs`, `model.rs`,
+9. `crates/ma-runtime/src/harness/process.rs`, `subagent.rs`, `model/tool_calls.rs`, `model.rs`,
    `recovery/open_calls.rs`, `web_runtime.rs`, `web.rs`, `render.rs`: implement session+child
    admission, `list_agents` / `send_to_agent` / `spawn_inline_agent`, round-scoped settlement,
    `workflow_run_id` rendering, and layered host `WebDomainFilter`.
@@ -989,7 +1005,7 @@ Delete or replace every legacy `coordinator` and `delegate_to_agent` reference i
   while leaving `workflows` and `advisor` as planned follow-ups.
 - `docs/design/ma-harness.md` and `docs/design/ma-worker.md`: update multiagent snapshot,
   orchestration tools, ignored server-side tool names, and skill hydration sections.
-- On ADR 0072 acceptance: add `Amended by: [ADR 0072](0072-multiagent-20261001-and-inline-subagents.md)`
+- On ADR 0072 acceptance: add `Amended by: [ADR 0072](../adr/0072-multiagent-20261001-and-inline-subagents.md)`
   metadata lines to `docs/adr/0045-multiagent-coordinator-and-subagent-threads.md` and
   `docs/adr/0068-upstream-drift-fail-closed-wire-additions.md` (without rewriting their bodies).
 

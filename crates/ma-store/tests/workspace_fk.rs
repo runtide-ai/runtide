@@ -20,7 +20,9 @@ mod support;
 #[path = "workspace_fk/partition_dryrun.rs"]
 mod partition_dryrun;
 
-use support::db::{database_url, unique};
+use support::db::{
+    apply_migration, apply_migrations_through, database_url, unique, with_temp_database,
+};
 
 fn assert_fk_violation<T: std::fmt::Debug>(result: Result<T, sqlx::Error>) {
     match result {
@@ -104,20 +106,13 @@ async fn insert_session(
 
 #[tokio::test]
 async fn fresh_database_applies_all_migrations() {
-    let admin = support::db::connect_admin().await;
-    let (database_name, fresh_url) =
-        support::db::create_temp_database(&admin, "runtide_fresh_migrations").await;
-    let outcome = async {
+    with_temp_database("runtide_fresh_migrations", |fresh_url| async move {
         let store = support::db::connect_migrated(&fresh_url).await?;
-        store.schema_up_to_date().await
-    }
+        let up_to_date = store.schema_up_to_date().await?;
+        assert!(up_to_date, "fresh database schema must be up to date");
+        Ok::<(), StoreError>(())
+    })
     .await;
-    support::db::drop_temp_database(&admin, &database_name).await;
-    let up_to_date: bool = match outcome {
-        Ok(value) => value,
-        Err(error) => panic!("fresh migration failed: {error}"),
-    };
-    assert!(up_to_date, "fresh database schema must be up to date");
 }
 
 #[tokio::test]
@@ -234,6 +229,114 @@ async fn zero_heartbeat_ttl_is_rejected() {
         other => panic!("expected check violation, got {other:?}"),
     }
     tx.rollback().await.expect("rollback");
+}
+
+#[tokio::test]
+async fn rejects_cross_workspace_deployment_references() {
+    let store = setup().await;
+    let mut tx = store.pool().begin().await.expect("begin");
+    let ws_a = unique("ws_a");
+    let ws_b = unique("ws_b");
+    let (agent_a, env_a, memstore_a) = (unique("agt"), unique("env"), unique("mst"));
+    let (agent_b, env_b, memstore_b) = (unique("agt"), unique("env"), unique("mst"));
+    seed_workspace(&mut tx, &ws_a, &agent_a, &env_a, &memstore_a).await;
+    seed_workspace(&mut tx, &ws_b, &agent_b, &env_b, &memstore_b).await;
+
+    let cross = sqlx::query(
+        "INSERT INTO deployments \
+         (id, workspace_id, name, agent_id, agent_version, environment_id, initial_events) \
+         VALUES ($1, $2, 'cross', $3, 1, $4, '[]'::jsonb)",
+    )
+    .bind(unique("depl_cross"))
+    .bind(&ws_b)
+    .bind(&agent_a)
+    .bind(&env_a)
+    .execute(&mut *tx)
+    .await;
+    assert_fk_violation(cross);
+    tx.rollback().await.expect("rollback");
+
+    let mut tx = store.pool().begin().await.expect("begin");
+    seed_workspace(&mut tx, &ws_a, &agent_a, &env_a, &memstore_a).await;
+    let deployment_id = unique("depl");
+    sqlx::query(
+        "INSERT INTO deployments \
+         (id, workspace_id, name, agent_id, agent_version, environment_id, initial_events) \
+         VALUES ($1, $2, 'owned', $3, 1, $4, '[]'::jsonb)",
+    )
+    .bind(&deployment_id)
+    .bind(&ws_a)
+    .bind(&agent_a)
+    .bind(&env_a)
+    .execute(&mut *tx)
+    .await
+    .expect("insert workspace deployment");
+    let delete_environment =
+        sqlx::query("DELETE FROM environments WHERE workspace_id = $1 AND id = $2")
+            .bind(&ws_a)
+            .bind(&env_a)
+            .execute(&mut *tx)
+            .await;
+    assert_fk_violation(delete_environment);
+    tx.rollback().await.expect("rollback");
+}
+
+#[tokio::test]
+async fn migration_0079_keeps_legacy_dangling_deployments_and_enforces_new_references() {
+    with_temp_database("runtide_deployment_fk_legacy", |url| async move {
+        let store = Store::connect(&url)
+            .await
+            .map_err(|error| error.to_string())?;
+        apply_migrations_through(&store, 78).await?;
+        let workspace_id = unique("ws_legacy");
+        sqlx::query("INSERT INTO workspaces (id, name) VALUES ($1, $1)")
+            .bind(&workspace_id)
+            .execute(store.pool())
+            .await
+            .map_err(|error| format!("workspace: {error}"))?;
+        let legacy_id = unique("depl_legacy");
+        sqlx::query(
+            "INSERT INTO deployments \
+             (id, workspace_id, name, agent_id, agent_version, environment_id, initial_events) \
+             VALUES ($1, $2, 'legacy', 'missing_agent', 1, 'missing_environment', '[]'::jsonb)",
+        )
+        .bind(&legacy_id)
+        .bind(&workspace_id)
+        .execute(store.pool())
+        .await
+        .map_err(|error| format!("legacy deployment: {error}"))?;
+
+        apply_migration(&store, 79).await?;
+
+        let legacy_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM deployments WHERE id = $1)")
+                .bind(&legacy_id)
+                .fetch_one(store.pool())
+                .await
+                .map_err(|error| format!("legacy deployment check: {error}"))?;
+        if !legacy_exists {
+            return Err("migration must preserve legacy dangling deployment rows".to_owned());
+        }
+        let dangling = sqlx::query(
+            "INSERT INTO deployments \
+             (id, workspace_id, name, agent_id, agent_version, environment_id, initial_events) \
+             VALUES ($1, $2, 'dangling', 'missing_agent', 1, 'missing_environment', '[]'::jsonb)",
+        )
+        .bind(unique("depl_dangling"))
+        .bind(&workspace_id)
+        .execute(store.pool())
+        .await;
+        match dangling {
+            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("23503") => {}
+            other => {
+                return Err(format!(
+                    "new dangling deployment must violate the foreign key, got {other:?}"
+                ));
+            }
+        }
+        Ok::<(), String>(())
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -492,7 +595,7 @@ async fn migration_0024_indexes_and_fk_cleanup_are_applied() {
 
 #[tokio::test]
 async fn validate_constraints_rolls_back_all_validations_when_one_violates() {
-    support::db::with_temp_database("runtide_validate_constraints", |url| async move {
+    with_temp_database("runtide_validate_constraints", |url| async move {
         let outcome: Result<(), Box<dyn std::error::Error>> = async {
             let store = support::db::connect_migrated(&url).await?;
             // Fresh schemas carry the documented legacy NOT VALID foreign key

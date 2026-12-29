@@ -291,16 +291,17 @@ impl Store {
         if locked.is_none() {
             return Err(StoreError::NotFound);
         }
-        let has_sessions: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE workspace_id = $1 AND environment_id = $2)",
+        let has_references: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE workspace_id = $1 AND environment_id = $2) \
+             OR EXISTS(SELECT 1 FROM deployments WHERE workspace_id = $1 AND environment_id = $2)",
         )
         .bind(workspace_id)
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
-        if has_sessions {
+        if has_references {
             return Err(StoreError::Conflict(
-                "environment is referenced by existing sessions".to_owned(),
+                "environment is referenced by existing sessions or deployments".to_owned(),
             ));
         }
         let deleted: Option<String> = sqlx::query_scalar(
@@ -311,7 +312,10 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|error| {
-            map_foreign_key_conflict(error, "environment is referenced by existing sessions")
+            map_foreign_key_conflict(
+                error,
+                "environment is referenced by existing sessions or deployments",
+            )
         })?;
         if deleted.is_none() {
             return Err(StoreError::NotFound);

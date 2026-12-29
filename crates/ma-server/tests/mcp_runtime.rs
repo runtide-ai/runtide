@@ -10,6 +10,8 @@
 )]
 
 mod common;
+#[path = "mcp_runtime/malformed_credential.rs"]
+mod malformed_credential;
 #[path = "mcp_runtime/runtime_settings.rs"]
 mod runtime_settings;
 
@@ -674,34 +676,18 @@ async fn credential_url_variants_match_and_malformed_url_fails_closed() {
     );
 
     let before = state.total_requests.load(Ordering::SeqCst);
-    let bad_vault =
-        create_vault_with_credential(&server, "bad-mcp-vault", "mcp-secret", "not a valid url")
-            .await;
-    let bad_session = create_session(&server, &agent_id, &env_id, vec![bad_vault]).await;
-    let bad_route = MockRoute::new(vec![]);
-    let bad_runtime = make_runtime(&server.store, &bad_route, "p5-bad-credential", 30);
-    assert!(
-        bad_runtime
-            .run_once(Some(&server.workspace_id))
-            .await
-            .expect("run")
-    );
-    let bad_listing = events(&server, &bad_session).await;
-    let error = bad_listing
-        .iter()
-        .find(|event| event["type"] == "session.error")
-        .expect("mcp credential error");
-    assert_eq!(error["error"]["type"], "mcp_connection_failed_error");
+    let rejected =
+        malformed_credential::reject_malformed_credential_url(&server, "mcp-secret").await;
     assert_eq!(
         state.total_requests.load(Ordering::SeqCst),
         before,
-        "malformed credential URL must fail before contacting the server"
+        "malformed credential URL must be rejected before contacting the server"
     );
     assert!(
-        !serde_json::to_string(&bad_listing)
-            .expect("events json")
+        !serde_json::to_string(&rejected)
+            .expect("rejection json")
             .contains("mcp-secret"),
-        "credential must not appear in failure events"
+        "credential must not appear in failure responses"
     );
     mcp_task.abort();
     server.stop().await;

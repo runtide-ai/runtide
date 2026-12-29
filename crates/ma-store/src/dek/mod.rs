@@ -17,6 +17,9 @@ mod rotation;
 mod types;
 
 pub(crate) use cache::DekCache;
-pub use cache::{DEFAULT_DEK_CACHE_MAX_ENTRIES, DEFAULT_DEK_CACHE_TTL_SECONDS};
+pub use cache::{
+    DEFAULT_DEK_CACHE_MAX_ENTRIES, DEFAULT_DEK_CACHE_TTL_SECONDS, MAX_DEK_CACHE_TTL_SECONDS,
+};
+pub(crate) use keys::{MAX_DEK_FENCE_RETRIES, dek_version_unusable};
 pub use rotation::DEFAULT_REENCRYPT_BATCH_SIZE;
 pub use types::{ActiveDek, DekReencryptionBatchReport, WorkspaceKeyVersionMetadata};

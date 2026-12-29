@@ -22,36 +22,54 @@ pub(super) struct BaseAgentSnapshot {
     pub(super) harness_version: i32,
 }
 
+#[derive(sqlx::FromRow)]
+struct BaseAgentSnapshotRow {
+    name: String,
+    archived_at: Option<OffsetDateTime>,
+    version: i32,
+    config: Option<Value>,
+    harness_id: Option<String>,
+    harness_version: Option<i32>,
+}
+
 async fn load_agent_snapshot(
     tx: &mut Transaction<'_, Postgres>,
     workspace_id: &str,
     selection: &AgentSelection,
 ) -> Result<BaseAgentSnapshot, StoreError> {
-    let agent: Option<(String, Option<OffsetDateTime>, i32)> = sqlx::query_as(
-        "SELECT name, archived_at, latest_version FROM agents \
-         WHERE workspace_id = $1 AND id = $2 FOR SHARE",
+    let row = sqlx::query_as::<_, BaseAgentSnapshotRow>(
+        "SELECT a.name, a.archived_at, \
+                COALESCE($3::integer, a.latest_version) AS version, \
+                v.config, v.harness_id, v.harness_version \
+         FROM agents a \
+         LEFT JOIN agent_versions v \
+           ON v.workspace_id = a.workspace_id AND v.agent_id = a.id \
+          AND v.version = COALESCE($3::integer, a.latest_version) \
+         WHERE a.workspace_id = $1 AND a.id = $2 \
+         FOR SHARE OF a",
     )
     .bind(workspace_id)
     .bind(&selection.id)
+    .bind(selection.version)
     .fetch_optional(&mut **tx)
-    .await?;
-    let (name, archived_at, latest_version) = agent.ok_or(StoreError::NotFound)?;
+    .await?
+    .ok_or(StoreError::NotFound)?;
+    let BaseAgentSnapshotRow {
+        name,
+        archived_at,
+        version,
+        config,
+        harness_id,
+        harness_version,
+    } = row;
     if archived_at.is_some() {
         return Err(StoreError::Invalid(
             "agent is archived and cannot start a session".to_owned(),
         ));
     }
-    let version = selection.version.unwrap_or(latest_version);
-    let config: Option<(Value, String, i32)> = sqlx::query_as(
-        "SELECT config, harness_id, harness_version FROM agent_versions \
-         WHERE workspace_id = $1 AND agent_id = $2 AND version = $3",
-    )
-    .bind(workspace_id)
-    .bind(&selection.id)
-    .bind(version)
-    .fetch_optional(&mut **tx)
-    .await?;
-    let (config, harness_id, harness_version) = config.ok_or(StoreError::NotFound)?;
+    let config = config.ok_or(StoreError::NotFound)?;
+    let harness_id = harness_id.ok_or(StoreError::NotFound)?;
+    let harness_version = harness_version.ok_or(StoreError::NotFound)?;
     let mut config = config.as_object().cloned().unwrap_or_default();
     apply_overrides(&mut config, selection.overrides.as_ref());
     let snapshot = build_snapshot(
@@ -293,17 +311,23 @@ async fn resolve_predefined_members_tx(
         .into_iter()
         .collect();
     sorted_member_ids.sort();
+    let agent_rows: Vec<(String, String, Option<OffsetDateTime>)> = sqlx::query_as(
+        "SELECT a.id, a.name, a.archived_at \
+         FROM unnest($2::text[]) WITH ORDINALITY AS k(id, ord) \
+         JOIN agents a ON a.workspace_id = $1 AND a.id = k.id \
+         ORDER BY k.ord FOR KEY SHARE OF a",
+    )
+    .bind(workspace_id)
+    .bind(&sorted_member_ids)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut agents = BTreeMap::new();
+    for (id, name, archived_at) in agent_rows {
+        agents.insert(id, (name, archived_at));
+    }
     let mut locked = BTreeMap::new();
     for member_id in &sorted_member_ids {
-        let row: Option<(String, Option<OffsetDateTime>)> = sqlx::query_as(
-            "SELECT name, archived_at FROM agents \
-             WHERE workspace_id = $1 AND id = $2 FOR KEY SHARE",
-        )
-        .bind(workspace_id)
-        .bind(member_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-        let Some((name, archived_at)) = row else {
+        let Some((name, archived_at)) = agents.get(member_id) else {
             return Err(StoreError::Invalid(format!(
                 "multiagent predefined_agents references agent {member_id:?}, which does not exist in this workspace"
             )));
@@ -313,7 +337,34 @@ async fn resolve_predefined_members_tx(
                 "multiagent predefined_agents references archived agent {member_id:?}"
             )));
         }
-        locked.insert(member_id.clone(), name);
+        locked.insert(member_id.clone(), name.clone());
+    }
+    let mut pairs: Vec<(String, i32)> = Vec::new();
+    let mut seen_pairs = HashSet::new();
+    for entry in predefined {
+        if entry.id != base.id && seen_pairs.insert((entry.id.clone(), entry.version)) {
+            pairs.push((entry.id.clone(), entry.version));
+        }
+    }
+    let mut versions = BTreeMap::new();
+    if !pairs.is_empty() {
+        let version_agent_ids: Vec<String> = pairs.iter().map(|(id, _)| id.clone()).collect();
+        let version_numbers: Vec<i32> = pairs.iter().map(|(_, version)| *version).collect();
+        let version_rows: Vec<(String, i32, Value, String, i32)> = sqlx::query_as(
+            "SELECT v.agent_id, v.version, v.config, v.harness_id, v.harness_version \
+             FROM unnest($2::text[], $3::integer[]) AS kv(agent_id, version) \
+             JOIN agent_versions v \
+               ON v.workspace_id = $1 AND v.agent_id = kv.agent_id \
+              AND v.version = kv.version",
+        )
+        .bind(workspace_id)
+        .bind(&version_agent_ids)
+        .bind(&version_numbers)
+        .fetch_all(&mut **tx)
+        .await?;
+        for (agent_id, version, config, harness_id, harness_version) in version_rows {
+            versions.insert((agent_id, version), (config, harness_id, harness_version));
+        }
     }
     let mut members = Vec::with_capacity(predefined.len());
     for entry in predefined {
@@ -344,21 +395,17 @@ async fn resolve_predefined_members_tx(
                 entry.id
             ))
         })?;
-        let version_row: Option<(Value, String, i32)> = sqlx::query_as(
-            "SELECT config, harness_id, harness_version FROM agent_versions \
-             WHERE workspace_id = $1 AND agent_id = $2 AND version = $3",
-        )
-        .bind(workspace_id)
-        .bind(&entry.id)
-        .bind(entry.version)
-        .fetch_optional(&mut **tx)
-        .await?;
-        let Some((config, harness_id, harness_version)) = version_row else {
+        let Some((config, harness_id, harness_version)) =
+            versions.get(&(entry.id.clone(), entry.version))
+        else {
             return Err(StoreError::Invalid(format!(
                 "multiagent predefined_agents references missing agent version {:?}@{}",
                 entry.id, entry.version
             )));
         };
+        let config = config.clone();
+        let harness_id = harness_id.clone();
+        let harness_version = *harness_version;
         if config
             .get("multiagent")
             .is_some_and(|value| !value.is_null())

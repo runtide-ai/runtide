@@ -66,6 +66,21 @@ impl std::fmt::Debug for SessionResourceParams {
     }
 }
 
+fn canonical_mount_key(mount_path: &str) -> String {
+    let stripped = if mount_path == "/workspace" || mount_path.starts_with("/workspace/") {
+        mount_path.strip_prefix("/workspace").unwrap_or(mount_path)
+    } else {
+        mount_path
+    };
+    stripped.trim_matches('/').to_lowercase()
+}
+
+fn is_reserved_mount_root(key: &str) -> bool {
+    key.split('/').next().is_some_and(|segment| {
+        segment.eq_ignore_ascii_case("skills") || segment.eq_ignore_ascii_case(".tmp")
+    })
+}
+
 fn validate_mount_path(mount_path: &str) -> Result<(), ApiError> {
     if mount_path.is_empty() || mount_path.chars().count() > 4096 {
         return Err(invalid("mount_path must be 1-4096 characters"));
@@ -81,6 +96,15 @@ fn validate_mount_path(mount_path: &str) -> Result<(), ApiError> {
     {
         return Err(invalid(
             "mount_path must be an absolute non-root path without empty, traversal, or trailing-dot segments",
+        ));
+    }
+    let key = canonical_mount_key(mount_path);
+    if key.is_empty() {
+        return Err(invalid("mount_path must not resolve to the workspace root"));
+    }
+    if is_reserved_mount_root(&key) {
+        return Err(invalid(
+            "mount_path must not use a reserved internal directory",
         ));
     }
     Ok(())
